@@ -3,8 +3,14 @@
 This example uses the upstream Unlimited-OCR model, processor and request-level
 N-gram processor with vLLM 0.32.0. The verified scope is BF16, TP1 and eager
 execution, including full multimodal profiling and original PNG uploads.
-Follow the [MetaX deployment guide](../../docs/usage/metax.md) for the
-pinned runtime image and installation of this plugin checkout.
+Use the published MACA 3.8.1.3 release image for this validated configuration:
+`harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-release@sha256:fc28a0284a7fc703cad89dd9041ec19d35b7db59850cf699141f4a3f4b4da6c7`.
+Install this plugin checkout with `--no-deps --no-build-isolation` so the vendor
+Torch/FlashAttention ABI remains matched. This image provides Torch
+`2.10.0+metax3.8.1.0`, FlagGems `5.5.0.dev0`, FlagTree `0.7.0+metax3.6` and
+FlashAttention `2.6.3+metax3.8.1.0torch2.10`.
+The [MetaX deployment guide](../../docs/usage/metax.md) also describes the newer
+MACA 3.10 / Torch 2.13 CI stack, which needs separate model qualification.
 
 Download `PaddlePaddle/Unlimited-OCR` from ModelScope, revision
 `200e38f0f061fd44bd70c8589a053086f7a01e39`, into a directory readable by the
@@ -46,35 +52,43 @@ constant. It is a deployment prerequisite for this runtime combination.
 The text attention backend is selected from its R-SWA capability requirements.
 On C550, an available FGV `paged_prefix_window_attention` API and compatible
 MACA KV-cache ABI enable vendor prefix/window decode for multiple requests.
-Native Triton retains KV layout, prefill, single-request decode and feature
-combinations outside that fast path. The documented image's original FGV pin
-does not provide the optional API, so that installation keeps native Triton.
+The optional `paged_causal_attention` API accelerates full and chunked prefill
+whose effective KV remains inside the original prompt. Mixed batches use
+scheduler metadata to split adjacent request runs, without moving KV data.
+Native Triton retains KV layout, single-request decode, generated multi-query
+requests and feature combinations outside those fast paths. The documented
+image's original FGV pin lacks these optional APIs and keeps native Triton.
 For the validated vendor provider, install the public runtime revision below
 inside the same image before starting the server:
 
 ```bash
 python -m pip install --no-deps --no-build-isolation --force-reinstall \
-  'git+https://github.com/cshujie131-bot/FlagGems-vllm.git@66c4970920c2834e23765a68bf7a08a16cae5874'
+  'git+https://github.com/cshujie131-bot/FlagGems-vllm.git@08def27b1a05dcec8913c577f75d6eb6ed8c44b8'
 ```
 
-This fixed revision preserves the image's e0055710 operator baseline and adds
-the public prefix/window API. Its numerical implementation and tests match
-the [upstream operator submission](https://github.com/flagos-ai/FlagGems-vllm/pull/1386);
-the runtime pin avoids unrelated provider
-changes. Vendor decode is selected automatically from `use_rswa` when the API
-and native ABI are available; no model-specific backend switch is needed.
+This fixed public revision is the verified head of the
+[upstream operator submission](https://github.com/flagos-ai/FlagGems-vllm/pull/1386),
+which remains open. It includes the prefix/window and paged causal APIs,
+typed checks for the deployed MACA binding, and the merged
+[upstream RoPE fix](https://github.com/flagos-ai/FlagGems-vllm/pull/1082).
+FGV main does not yet export the two paged APIs; the image's original provider
+continues to use native Triton when they are absent.
+Vendor attention is selected automatically from `use_rswa` when each
+API and native ABI are available; no model-specific backend switch is needed.
 The startup example remains single-request serving. Multiple active decode
-requests are needed to select the vendor path; increasing the configured
+requests are needed to select vendor decode; increasing the configured
 sequence capacity alone does not change B1 dispatch.
 The TP1 example reserves 45% of the device memory and uses the default
 multimodal memory profiling. The MetaX split-half RoPE adapter retains the FGV
 provider and uses out-of-place rotation followed by copyback to preserve its
-in-place interface without the provider's rotation-partner race.
+in-place interface, including compatibility with the image's original provider.
+The fixed provider above already contains the upstream in-place RoPE repair.
 
 The pinned FlagGems AA bicubic interpolator misreads non-contiguous inputs,
 including SAM position-embedding views. The MetaX policy excludes
 `_upsample_bicubic2d_aa` and uses native ATen for that operator. Validate and pin
-the provider's layout fix before removing this exclusion.
+the provider's [pending layout fix](https://github.com/flagos-ai/FlagGems/pull/9680)
+before removing this exclusion.
 
 ## Transcribe pages
 
