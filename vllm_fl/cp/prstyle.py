@@ -7,6 +7,7 @@ native TP heads over a gathered sequence and reduce-scatters its partial
 output. Decode uses the unmodified native TP path.
 """
 
+import os
 from dataclasses import replace
 from functools import lru_cache
 from itertools import islice
@@ -264,6 +265,128 @@ def _overlap_pr_moe(
         # Join even on exceptions before releasing cross-stream tensor storage.
         compute_stream.wait_stream(comm_stream)
     return output
+
+
+# Chunked comm/GEMM overlap measured no faster than one AG + RS at 64K (C1 TTFT
+# 2977 vs 2978 ms), so it is off by default.
+_DENSE_MLP_CHUNK = int(os.environ.get("VLLM_FL_DENSE_MLP_CHUNK", "0"))
+_DENSE_MLP_REPLICATE = os.environ.get("VLLM_FL_DENSE_MLP_REPLICATE", "0") == "1"
+
+
+@torch.no_grad()
+def _replicate_dense_weights(mlp, group):
+    """Gather full dense MLP weights once; native TP shards become views.
+
+    all_gather(dim=0) of the merged gate_up shards gives rank-major blocks
+    [gate_r, up_r]; all_gather(dim=1) of the down shards gives the matching
+    rank-major intermediate columns. Decode/TP fallback keeps using the shard
+    views, so the extra memory is (TP - 1) / TP of the MLP weights.
+    """
+    full = getattr(mlp, "_fl_full_dense", None)
+    if full is not None:
+        return full
+    rank, world = group.rank_in_group, group.world_size
+    gate_up = mlp.gate_up_proj.weight
+    down = mlp.down_proj.weight
+    shard_rows, shard_cols = gate_up.shape[0], down.shape[1]
+    full_gate_up = group.all_gather(gate_up.data.contiguous(), dim=0)
+    full_down = group.all_gather(down.data.contiguous(), dim=1).contiguous()
+    gate_up.data = full_gate_up[rank * shard_rows:(rank + 1) * shard_rows]
+    down.data = full_down[:, rank * shard_cols:(rank + 1) * shard_cols]
+    mlp._fl_full_dense = full = (full_gate_up, full_down, world)
+    return full
+
+
+def _replicated_dense_mlp(mlp, local_input: torch.Tensor, group) -> torch.Tensor:
+    """Full dense MLP on this rank's rows only: no sequence collectives."""
+    full_gate_up, full_down, world = _replicate_dense_weights(mlp, group)
+    rows = local_input.shape[0]
+    gate_up = F.linear(local_input, full_gate_up)
+    # Each rank block is [gate_r | up_r]; SiluAndMul applies per block.
+    inter = mlp.act_fn(gate_up.view(rows * world, -1)).view(rows, -1)
+    return F.linear(inter, full_down)
+
+
+def _dense_partial(mlp, full_input: torch.Tensor) -> torch.Tensor:
+    """Run a dense TP MLP and return its unreduced RowParallel partial."""
+    down = mlp.down_proj
+    old_reduce = down.reduce_results
+    down.reduce_results = False
+    try:
+        return mlp(full_input)
+    finally:
+        down.reduce_results = old_reduce
+
+
+def _pr_dense_mlp(mlp, local_input: torch.Tensor, plan: ZigZagPlan,
+                  group) -> torch.Tensor:
+    """Dense TP MLP on CP rows: all-gather, partial MLP, reduce-scatter.
+
+    The MLP is token-wise, so rows stay in collective (rank-major) order and
+    the reduce-scatter returns this rank's rows directly. This replaces the
+    full-sequence all-reduce plus restore/select copies. Long inputs pipeline
+    chunk i's reduce-scatter and chunk i+1's all-gather under chunk i's GEMMs.
+    """
+    if (_DENSE_MLP_REPLICATE and getattr(mlp, "expert_gate", None) is None
+            and not getattr(mlp.gate_up_proj, "disable_tp", False)):
+        return _replicated_dense_mlp(mlp, local_input, group)
+    rows = len(plan.rows)
+    if plan.uniform_rows:
+        local = local_input if local_input.is_contiguous() else local_input.contiguous()
+    else:
+        # Ragged owners pad to the common row count; padded rows are zeros
+        # through a token-wise MLP and are dropped after the reduce-scatter.
+        local = local_input.new_zeros((plan.padded_rows, *local_input.shape[1:]))
+        local[:rows].copy_(local_input)
+    comm = _flagcx_comm(group)
+    chunk_rows = _DENSE_MLP_CHUNK
+    if (comm is None or chunk_rows <= 0 or local.ndim != 2
+            or local.shape[0] <= chunk_rows or not local.is_cuda):
+        full_input = group.all_gather(local, dim=0)
+        return group.reduce_scatter(_dense_partial(mlp, full_input), dim=0)[:rows]
+
+    local_rows = local.shape[0]
+    chunks = tuple((start, min(start + chunk_rows, local_rows))
+                   for start in range(0, local_rows, chunk_rows))
+    device = local.device
+    compute_stream = torch.cuda.current_stream(device)
+    comm_stream = torch.cuda.Stream(device=device)
+    gathered = [torch.empty(((end - start) * group.world_size, local.shape[1]),
+                            dtype=local.dtype, device=device)
+                for start, end in chunks]
+    output = torch.empty_like(local)
+    # Partials are allocated on compute_stream; keep them alive until the join.
+    partials = []
+
+    input_ready = torch.cuda.Event()
+    input_ready.record(compute_stream)
+    comm_stream.wait_event(input_ready)
+    gathered_done = []
+
+    def launch_gather(index: int):
+        start, end = chunks[index]
+        comm.all_gather(gathered[index], local[start:end], stream=comm_stream)
+        done = torch.cuda.Event()
+        done.record(comm_stream)
+        gathered_done.append(done)
+
+    try:
+        with torch.cuda.stream(comm_stream):
+            launch_gather(0)
+        for index, (start, end) in enumerate(chunks):
+            compute_stream.wait_event(gathered_done[index])
+            partial = _dense_partial(mlp, gathered[index])
+            partials.append(partial)
+            computed = torch.cuda.Event()
+            computed.record(compute_stream)
+            with torch.cuda.stream(comm_stream):
+                if index + 1 < len(chunks):
+                    launch_gather(index + 1)
+                comm_stream.wait_event(computed)
+                comm.reduce_scatter(output[start:end], partial, stream=comm_stream)
+    finally:
+        compute_stream.wait_stream(comm_stream)
+    return output[:rows]
 
 
 def _pr_moe(mlp: Qwen3NextSparseMoeBlock, local_input: torch.Tensor,
@@ -655,9 +778,7 @@ def _pr_layer_forward(self, hidden_states, residual, positions=None, **kwargs):
     if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
         hidden_states = _pr_moe(self.mlp, hidden_states, plan, plans, group)
     else:
-        # Dense TP MLPs also require matching token rows on every rank.
-        full_mlp_input = plan.gather(hidden_states, group.all_gather)
-        hidden_states = plan.select(self.mlp(full_mlp_input))
+        hidden_states = _pr_dense_mlp(self.mlp, hidden_states, plan, group)
 
     if self.layer_scale:
         if len(hidden_states.shape) == 2:
