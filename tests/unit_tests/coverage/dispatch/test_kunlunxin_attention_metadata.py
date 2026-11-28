@@ -773,6 +773,14 @@ class TestForwardProfilingPath:
         impl_name = "vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention"
         saved_xml = sys.modules.get("torch_xmlir")
         saved_impl = sys.modules.get(impl_name)
+        # "import a.b as m" binds m through the PARENT package attribute,
+        # not sys.modules, so the parent attribute must be restored too —
+        # otherwise a later suite's plain import resolves this run's fresh
+        # module while sys.modules holds the original (split class
+        # identity; fixed together with the stage-3 kunlunxin suites)
+        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl as impl_pkg
+
+        saved_pkg_attr = getattr(impl_pkg, "attention", None)
         sys.modules["torch_xmlir"] = xmlir
         sys.modules.pop(impl_name, None)
         try:
@@ -822,6 +830,11 @@ class TestForwardProfilingPath:
                 sys.modules.pop(impl_name, None)
             else:
                 sys.modules[impl_name] = saved_impl
+            if saved_pkg_attr is None:
+                if hasattr(impl_pkg, "attention"):
+                    delattr(impl_pkg, "attention")
+            else:
+                setattr(impl_pkg, "attention", saved_pkg_attr)
             if saved_xml is None:
                 sys.modules.pop("torch_xmlir", None)
             else:
@@ -894,6 +907,14 @@ class TestReshapeAndCacheFlashRejections:
         impl_name = "vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention"
         saved_xml = sys.modules.get("torch_xmlir")
         saved_impl = sys.modules.get(impl_name)
+        # "import a.b as m" binds m through the PARENT package attribute,
+        # not sys.modules, so the parent attribute must be restored too —
+        # otherwise a later suite's plain import resolves this run's fresh
+        # module while sys.modules holds the original (split class
+        # identity; fixed together with the stage-3 kunlunxin suites)
+        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl as impl_pkg
+
+        saved_pkg_attr = getattr(impl_pkg, "attention", None)
         sys.modules["torch_xmlir"] = xmlir
         sys.modules.pop(impl_name, None)
         try:
@@ -917,6 +938,11 @@ class TestReshapeAndCacheFlashRejections:
                 sys.modules.pop(impl_name, None)
             else:
                 sys.modules[impl_name] = saved_impl
+            if saved_pkg_attr is None:
+                if hasattr(impl_pkg, "attention"):
+                    delattr(impl_pkg, "attention")
+            else:
+                setattr(impl_pkg, "attention", saved_pkg_attr)
             if saved_xml is None:
                 sys.modules.pop("torch_xmlir", None)
             else:
