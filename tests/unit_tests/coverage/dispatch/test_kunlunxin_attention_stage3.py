@@ -69,47 +69,60 @@ class _AttnRecorder:
         rec = self
 
         def fake_prefill(*args, **kwargs):
-            rec._mark("prefill", dict(
-                causal=kwargs.get("is_causal"),
-                prefix=kwargs.get("is_prefix_cache"),
-                alpha=kwargs.get("alpha"),
-                swa_left=kwargs.get("swa_left"),
-                swa_right=kwargs.get("swa_right"),
-                qlen_host=None
-                if kwargs.get("context_qlen_lod_cpu") is None
-                else kwargs["context_qlen_lod_cpu"].tolist(),
-                kvlen_host=None
-                if kwargs.get("context_kvlen_lod_cpu") is None
-                else kwargs["context_kvlen_lod_cpu"].tolist(),
-                has_block_table="block_table" in kwargs,
-            ))
+            rec._mark(
+                "prefill",
+                dict(
+                    causal=kwargs.get("is_causal"),
+                    prefix=kwargs.get("is_prefix_cache"),
+                    alpha=kwargs.get("alpha"),
+                    swa_left=kwargs.get("swa_left"),
+                    swa_right=kwargs.get("swa_right"),
+                    qlen_host=None
+                    if kwargs.get("context_qlen_lod_cpu") is None
+                    else kwargs["context_qlen_lod_cpu"].tolist(),
+                    kvlen_host=None
+                    if kwargs.get("context_kvlen_lod_cpu") is None
+                    else kwargs["context_kvlen_lod_cpu"].tolist(),
+                    has_block_table="block_table" in kwargs,
+                ),
+            )
             # write a per-call sentinel into the output buffer (args[3])
             out = args[3]
             if out is not None:
                 out.fill_(1.0)
 
         def fake_decode(*args, **kwargs):
-            rec._mark("decode", dict(
-                qshape=tuple(args[0].shape),
-                lens=tuple(args[3].shape),
-                tbl=tuple(args[5].shape),
-                outshape=tuple(args[6].shape),
-                alpha=kwargs.get("alpha"),
-            ))
+            rec._mark(
+                "decode",
+                dict(
+                    qshape=tuple(args[0].shape),
+                    lens=tuple(args[3].shape),
+                    tbl=tuple(args[5].shape),
+                    outshape=tuple(args[6].shape),
+                    alpha=kwargs.get("alpha"),
+                ),
+            )
             args[6].fill_(2.0)
 
-        def fake_flash(key, value, key_cache, value_cache, slot_mapping,
-                       **kwargs):
-            rec._mark("flash", dict(
-                key=tuple(key.shape), cache=tuple(key_cache.shape),
-                layout=kwargs.get("BLHD_LAYOUT"),
-            ))
+        def fake_flash(key, value, key_cache, value_cache, slot_mapping, **kwargs):
+            rec._mark(
+                "flash",
+                dict(
+                    key=tuple(key.shape),
+                    cache=tuple(key_cache.shape),
+                    layout=kwargs.get("BLHD_LAYOUT"),
+                ),
+            )
             return 0
 
         def fake_rac(key, value, key_cache, value_cache, slot_mapping):
-            rec._mark("rac", dict(
-                key=tuple(key.shape), cache=tuple(key_cache.shape),
-            ))
+            rec._mark(
+                "rac",
+                dict(
+                    key=tuple(key.shape),
+                    cache=tuple(key_cache.shape),
+                ),
+            )
 
         stub = ModuleType("xtorch_ops")
         stub.prefill_attention = fake_prefill
@@ -157,6 +170,22 @@ def _attention_env():
     sys.modules.setdefault("torch_xmlir", ModuleType("torch_xmlir"))
     for name in klx_modules:
         sys.modules.pop(name, None)
+    # vLLM ships two CustomOp modules (model_executor/custom_op.py and
+    # model_executor/hw_agnostic/custom_op.py), each with its own global
+    # op_registry. Re-importing the vendor impl package transitively
+    # executes ops/fla/chunk.py, whose @CustomOp.register asserts on
+    # duplicates when another suite (e.g. test_fla_stage3) already
+    # registered the op. Clear the op names from BOTH registries so this
+    # fresh import re-registers cleanly.
+    import vllm.model_executor.custom_op as _me_co
+    import vllm.model_executor.hw_agnostic.custom_op as _ha_co
+
+    for _name in (
+        "chunk_gated_delta_rule",
+        "fused_recurrent_gated_delta_rule",
+    ):
+        _me_co.op_registry.pop(_name, None)
+        _ha_co.op_registry.pop(_name, None)
     try:
         att_mod = importlib.import_module(_ATTN_IMPL)
         yield rec, att_mod
@@ -247,8 +276,12 @@ class TestForwardOrchestration:
 
             with _capture_flag(False):
                 out = impl.forward(
-                    layer=None, query=query, key=key, value=value,
-                    kv_cache=kv_cache, attn_metadata=meta,
+                    layer=None,
+                    query=query,
+                    key=key,
+                    value=value,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
                     attn_type=AttentionType.DECODER,
                 )
 
@@ -289,8 +322,12 @@ class TestForwardOrchestration:
 
             with _capture_flag(False):
                 out = impl.forward(
-                    layer=None, query=query, key=None, value=None,
-                    kv_cache=kv_cache, attn_metadata=meta,
+                    layer=None,
+                    query=query,
+                    key=None,
+                    value=None,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
                     attn_type=AttentionType.DECODER,
                 )
             # num_actual_tokens=6 < 8 rows: rows 6-7 were pre-zeroed
@@ -311,8 +348,12 @@ class TestForwardOrchestration:
             with _capture_flag(False):
                 with pytest.raises(AssertionError, match="sliding window"):
                     impl.forward(
-                        layer=None, query=query, key=key, value=value,
-                        kv_cache=kv_cache, attn_metadata=meta,
+                        layer=None,
+                        query=query,
+                        key=key,
+                        value=value,
+                        kv_cache=kv_cache,
+                        attn_metadata=meta,
                         attn_type=AttentionType.DECODER,
                     )
 
@@ -325,7 +366,9 @@ class TestForwardOrchestration:
             kv_cache = torch.zeros(2, 8, 2, 4, 64, dtype=torch.bfloat16)
             query = torch.randn(6, 4, 64, dtype=torch.bfloat16)
             meta = _make_metadata(
-                att_mod, num_prefills=0, num_prefill_tokens=0,
+                att_mod,
+                num_prefills=0,
+                num_prefill_tokens=0,
                 is_spec_decode=True,
             )
             with _capture_flag(False):
@@ -333,8 +376,12 @@ class TestForwardOrchestration:
                     AssertionError, match="speculative_attention_variable"
                 ):
                     impl.forward(
-                        layer=None, query=query, key=None, value=None,
-                        kv_cache=kv_cache, attn_metadata=meta,
+                        layer=None,
+                        query=query,
+                        key=None,
+                        value=None,
+                        kv_cache=kv_cache,
+                        attn_metadata=meta,
                         attn_type=AttentionType.DECODER,
                     )
 
@@ -357,8 +404,12 @@ class TestForwardOrchestration:
             meta = _make_metadata(att_mod, num_prefills=0, num_prefill_tokens=0)
             with _capture_flag(False):
                 impl.forward(
-                    layer=None, query=query, key=None, value=None,
-                    kv_cache=kv_cache, attn_metadata=meta,
+                    layer=None,
+                    query=query,
+                    key=None,
+                    value=None,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
                     attn_type=AttentionType.DECODER,
                 )
             decode = rec.calls["decode"][0]
@@ -381,17 +432,20 @@ class TestForwardOrchestration:
             meta = _make_metadata(
                 att_mod,
                 kv_prefix_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
-                kv_prefix_start_loc_host=torch.tensor(
-                    [0, 2, 4, 6], dtype=torch.int32
-                ),
+                kv_prefix_start_loc_host=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
             )
             for attn_type in (
-                AttentionType.ENCODER, AttentionType.ENCODER_ONLY,
+                AttentionType.ENCODER,
+                AttentionType.ENCODER_ONLY,
             ):
                 rec.calls.clear()
                 out = impl.forward(
-                    layer=None, query=query, key=key, value=value,
-                    kv_cache=kv_cache, attn_metadata=meta,
+                    layer=None,
+                    query=query,
+                    key=key,
+                    value=value,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
                     attn_type=attn_type,
                 )
                 # encoder attention skips the kv cache write entirely
@@ -415,8 +469,12 @@ class TestForwardOrchestration:
             meta = _make_metadata(att_mod)
             with pytest.raises(AssertionError, match="Unsupported attention"):
                 impl.forward(
-                    layer=None, query=query, key=None, value=None,
-                    kv_cache=kv_cache, attn_metadata=meta,
+                    layer=None,
+                    query=query,
+                    key=None,
+                    value=None,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
                     attn_type=AttentionType.ENCODER_DECODER,
                 )
 
@@ -440,8 +498,12 @@ class TestForwardOrchestration:
             meta = _make_metadata(att_mod, num_prefills=0, num_prefill_tokens=0)
             with _capture_flag(False):
                 impl.forward(
-                    layer=None, query=query, key=key, value=value,
-                    kv_cache=kv_cache, attn_metadata=meta,
+                    layer=None,
+                    query=query,
+                    key=key,
+                    value=value,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
                     attn_type=AttentionType.DECODER,
                 )
             assert len(rec.calls["flash"]) == 1
@@ -465,7 +527,11 @@ class TestContextForwardBranches:
             out = torch.zeros(4, 4, 64, dtype=torch.bfloat16)
             meta = _make_metadata(att_mod)
             impl.context_forward(
-                query, key, value, out, meta,
+                query,
+                key,
+                value,
+                out,
+                meta,
                 key_cache=torch.zeros(8, 2, 4, 64, dtype=torch.bfloat16),
                 value_cache=torch.zeros(8, 2, 4, 64, dtype=torch.bfloat16),
                 is_causal=True,
@@ -491,9 +557,7 @@ class TestContextForwardBranches:
             meta = _make_metadata(
                 att_mod,
                 kv_prefix_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
-                kv_prefix_start_loc_host=torch.tensor(
-                    [0, 2, 4, 6], dtype=torch.int32
-                ),
+                kv_prefix_start_loc_host=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
             )
             impl.context_forward(query, key, value, out, meta, is_causal=False)
             call = rec.calls["prefill"][0]
@@ -525,8 +589,21 @@ class TestForwardDecode:
             output[3].fill_(torch.nan)
             with _capture_flag(True):
                 result = att_mod.KunlunxinPagedAttention.forward_decode(
-                    query, cache, cache, table, seq_lens, seq_lens, 3, 4,
-                    "auto", 1, 1.0, None, scale, scale, output=output,
+                    query,
+                    cache,
+                    cache,
+                    table,
+                    seq_lens,
+                    seq_lens,
+                    3,
+                    4,
+                    "auto",
+                    1,
+                    1.0,
+                    None,
+                    scale,
+                    scale,
+                    output=output,
                 )
             assert result is output
             # the kernel wrote the first two rows; the padded zero-length
@@ -544,8 +621,20 @@ class TestForwardDecode:
             scale = torch.tensor(1.0)
             with _capture_flag(False):
                 result = att_mod.KunlunxinPagedAttention.forward_decode(
-                    query, cache, cache, table, seq_lens, seq_lens, 2, 2,
-                    "auto", 2, 1.0, None, scale, scale,
+                    query,
+                    cache,
+                    cache,
+                    table,
+                    seq_lens,
+                    seq_lens,
+                    2,
+                    2,
+                    "auto",
+                    2,
+                    1.0,
+                    None,
+                    scale,
+                    scale,
                 )
             assert tuple(result.shape) == (6, 2, 8)
             call = rec.calls["decode"][0]
@@ -706,9 +795,7 @@ class TestGraphRollbackNotOwnedSurface:
 
         assert "dispatch" not in vars(SubDispatcher)
         replacements = []
-        ns["_install_graph_patch"](
-            SubDispatcher, "dispatch", replacement, replacements
-        )
+        ns["_install_graph_patch"](SubDispatcher, "dispatch", replacement, replacements)
         staged = replacements[0]
         assert staged[4] is False, "inherited-only surface must stage as not-owned"
 
@@ -844,8 +931,8 @@ class TestLegacyAppliedShortCircuit:
 
             legacy_calls = []
             real_legacy = shared["_apply_legacy_kunlunxin_patches"]
-            shared["_apply_legacy_kunlunxin_patches"] = (
-                lambda: legacy_calls.append("legacy")
+            shared["_apply_legacy_kunlunxin_patches"] = lambda: legacy_calls.append(
+                "legacy"
             )
             # the graph preflight must run (its failure path also runs
             # only the graph stage — assert the legacy chain was skipped)
