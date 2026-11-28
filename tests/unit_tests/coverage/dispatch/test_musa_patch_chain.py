@@ -137,6 +137,23 @@ def musa_patch(monkeypatch):
 
     accelerator = _Accelerator()
     monkeypatch.setattr(torch, "accelerator", accelerator, raising=False)
+    # apply_musa_patches rebinds REAL torch.cuda functions (stream,
+    # set_stream, current_stream, capability, properties). The shim's
+    # production code never restores them (it is a boot patch), so this
+    # test must snapshot and restore every global it touches — later
+    # tests on the same worker (thead's own attention tests) call
+    # torch.cuda.stream and hit the musa isinstance against our stub.
+    for fn_name in (
+        "stream",
+        "set_stream",
+        "current_stream",
+        "get_device_capability",
+        "get_device_properties",
+    ):
+        if hasattr(torch.cuda, fn_name):
+            monkeypatch.setattr(
+                torch.cuda, fn_name, getattr(torch.cuda, fn_name), raising=False
+            )
     real_get_capability = torch.cuda.get_device_capability
     real_get_props = torch.cuda.get_device_properties
     if hasattr(torch.cuda, "_musa_device_props_patched"):

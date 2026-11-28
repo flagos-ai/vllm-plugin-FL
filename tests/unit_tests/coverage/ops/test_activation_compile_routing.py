@@ -34,6 +34,7 @@ the plugin sources themselves run verbatim, so coverage attributes every
 executed statement to the real module files.
 """
 
+import contextlib
 import importlib
 import sys
 import types
@@ -171,6 +172,29 @@ class TestSiluAndMulAmdGraphOps:
         assert len(amd_calls) == 1
         torch.testing.assert_close(out, x * 100.0)
 
+    @staticmethod
+    def _fullgraph_compile_works():
+        """Probe whether this torch build supports fullgraph dynamo.
+
+        Some vendor builds (thead's FlagTree triton integration) raise
+        dynamo-internal TypeErrors on any fullgraph compile; the routing
+        logic under test is fine, the tracer is what is broken.
+        """
+        import torch
+
+        try:
+
+            def _trivial(x):
+                return x * 2
+
+            compiled = torch.compile(_trivial, backend="eager", fullgraph=True)
+            compiled(torch.ones(2))
+            return True
+        except Exception:
+            with contextlib.suppress(Exception):
+                torch._dynamo.reset()
+            return False
+
     def test_real_compile_amd_call_routes_to_graph_ops(self, ops_modules, monkeypatch):
         """Behavioural check: real torch.compile also routes AMD layers.
 
@@ -191,6 +215,8 @@ class TestSiluAndMulAmdGraphOps:
         activation = ops_modules.reimport("vllm_fl.ops.activation")
         layer = activation.SiluAndMulFL.__new__(activation.SiluAndMulFL)
         layer._use_amd_graph_ops = True
+        if not self._fullgraph_compile_works():
+            pytest.skip("this torch build cannot fullgraph-compile (dynamo broken)")
         compiled = torch.compile(layer.forward_oot, backend="eager", fullgraph=True)
         x = torch.tensor([1.0, 2.0, 3.0, 4.0])
         try:
