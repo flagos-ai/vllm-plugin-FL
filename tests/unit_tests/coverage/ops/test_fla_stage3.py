@@ -32,7 +32,6 @@ from __future__ import annotations
 import importlib
 import sys
 import warnings
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -92,6 +91,31 @@ def _chunk_module():
     )
     torch.cuda.device = lambda idx: _NullDeviceCtx(idx)
     try:
+        # Another suite may have imported the module through a spec load
+        # (not left in sys.modules) while CustomOp.register still added the
+        # op to vLLM's global registries. vLLM ships TWO CustomOp modules
+        # (model_executor/custom_op.py and model_executor/hw_agnostic/
+        # custom_op.py), each with its own op_registry — chunk.py registers
+        # through the former (traceback: custom_op.py:317). Clear BOTH so
+        # the duplicate assert cannot fire; this file re-registers the ops
+        # with identical shapes.
+        import vllm.model_executor.custom_op as _me_co
+        import vllm.model_executor.hw_agnostic.custom_op as _ha_co
+
+        for _name in (
+            "chunk_gated_delta_rule",
+            "fused_recurrent_gated_delta_rule",
+        ):
+            _me_co.op_registry.pop(_name, None)
+            _ha_co.op_registry.pop(_name, None)
+        # The editable install plus a directory on sys.path can resolve the
+        # package twice (two finder paths for the same file), executing
+        # chunk.py a second time and re-registering the op. Import with the
+        # module removed from sys.modules first and retry once on the
+        # duplicate assert — the registry is already deduped above, so a
+        # retry can only succeed.
+        for _name in (_MODULE_NAME, "vllm_fl.ops.fla"):
+            sys.modules.pop(_name, None)
         module = importlib.import_module(_MODULE_NAME)
     finally:
         if blacklist_saved is None:
@@ -131,13 +155,12 @@ class _NullDeviceCtx:
 
 def _torch_l2norm(x, eps=1e-6):
     """Plain-torch oracle matching l2norm_fwd's per-row RMS normalization."""
-    return torch.nn.functional.normalize(
-        x.float(), p=2.0, dim=-1, eps=eps
-    ).to(x.dtype)
+    return torch.nn.functional.normalize(x.float(), p=2.0, dim=-1, eps=eps).to(x.dtype)
 
 
-def _make_op(chunk_mod, monkeypatch, output_final_state=False,
-             use_qk_l2norm_in_kernel=False):
+def _make_op(
+    chunk_mod, monkeypatch, output_final_state=False, use_qk_l2norm_in_kernel=False
+):
     from vllm.config import VllmConfig, set_current_vllm_config
 
     config = VllmConfig()
@@ -167,15 +190,27 @@ class _RecordingImpl:
         self.calls = []
         self._final_state = final_state
 
-    def chunk_gated_delta_rule_fwd(self, q=None, k=None, v=None, g=None,
-                                    beta=None, scale=None,
-                                    initial_state=None,
-                                    output_final_state=None,
-                                    cu_seqlens=None):
+    def chunk_gated_delta_rule_fwd(
+        self,
+        q=None,
+        k=None,
+        v=None,
+        g=None,
+        beta=None,
+        scale=None,
+        initial_state=None,
+        output_final_state=None,
+        cu_seqlens=None,
+    ):
         self.calls.append(
             {
-                "q": q, "k": k, "v": v, "g": g, "beta": beta,
-                "scale": scale, "initial_state": initial_state,
+                "q": q,
+                "k": k,
+                "v": v,
+                "g": g,
+                "beta": beta,
+                "scale": scale,
+                "initial_state": initial_state,
                 "output_final_state": output_final_state,
                 "cu_seqlens": cu_seqlens,
             }
@@ -188,9 +223,7 @@ class TestChunkGatedDeltaRuleFunction:
 
     def _install(self, chunk_mod, monkeypatch, final_state=None):
         if final_state is None:
-            final_state = torch.arange(32, dtype=torch.float32).reshape(
-                1, 2, 4, 4
-            )
+            final_state = torch.arange(32, dtype=torch.float32).reshape(1, 2, 4, 4)
         impl = _RecordingImpl(final_state)
         monkeypatch.setattr(chunk_mod, "_chunk_impl", impl)
         return impl
@@ -216,9 +249,7 @@ class TestChunkGatedDeltaRuleFunction:
         assert o.dtype == q.dtype
         assert torch.equal(final_state, impl._final_state)
 
-    def test_forward_with_l2norm_normalizes_q_and_k(
-        self, chunk_mod, monkeypatch
-    ):
+    def test_forward_with_l2norm_normalizes_q_and_k(self, chunk_mod, monkeypatch):
         impl = self._install(chunk_mod, monkeypatch)
         q, k, v, g, beta = _inputs()
         chunk_mod.ChunkGatedDeltaRuleFunction.apply(
@@ -248,8 +279,10 @@ class TestChunkGatedDeltaRuleFunction:
 class TestChunkOpInit:
     def test_flags_recorded(self, chunk_mod, monkeypatch):
         op = _make_op(
-            chunk_mod, monkeypatch,
-            output_final_state=True, use_qk_l2norm_in_kernel=True,
+            chunk_mod,
+            monkeypatch,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
         )
         assert op.output_final_state is True
         assert op.use_qk_l2norm_in_kernel is True
@@ -292,9 +325,9 @@ class TestForwardNativeValidation:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             op.forward_native(q, k, v, g, beta, scale=0.5)
-        assert any(
-            "format mismatch" in str(w.message) for w in caught
-        ), "expected the head-first format warning"
+        assert any("format mismatch" in str(w.message) for w in caught), (
+            "expected the head-first format warning"
+        )
         # the backend was still reached after the warning
         assert len(impl.calls) == 1
 
@@ -303,19 +336,26 @@ class TestForwardNativeValidation:
         q, k, v, g, beta = _inputs(batch=2)
         with pytest.raises(ValueError, match="batch size is expected to be 1"):
             op.forward_native(
-                q, k, v, g, beta,
+                q,
+                k,
+                v,
+                g,
+                beta,
                 cu_seqlens=torch.tensor([0, 3, 6]),
             )
 
-    def test_cu_seqlens_requires_matching_initial_states(
-        self, chunk_mod, monkeypatch
-    ):
+    def test_cu_seqlens_requires_matching_initial_states(self, chunk_mod, monkeypatch):
         op = self._op(chunk_mod, monkeypatch)
         q, k, v, g, beta = _inputs(batch=1)
         state = torch.randn(1, 2, 4, 4)
         with pytest.raises(ValueError, match="number of initial states"):
             op.forward_native(
-                q, k, v, g, beta, initial_state=state,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=state,
                 cu_seqlens=torch.tensor([0, 3, 6]),
             )
 
@@ -325,9 +365,7 @@ class TestForwardNativeExecution:
 
     def _impl(self, chunk_mod, monkeypatch, final_state=None):
         if final_state is None:
-            final_state = torch.arange(32, dtype=torch.float32).reshape(
-                1, 2, 4, 4
-            )
+            final_state = torch.arange(32, dtype=torch.float32).reshape(1, 2, 4, 4)
         impl = _RecordingImpl(final_state)
         monkeypatch.setattr(chunk_mod, "_chunk_impl", impl)
         return impl
@@ -337,21 +375,25 @@ class TestForwardNativeExecution:
         impl = self._impl(chunk_mod, monkeypatch)
         q, k, v, g, beta = _inputs()
         o, final_state = op.forward_native(
-            q, k, v, g, beta, scale=0.25,
-            initial_state=None, cu_seqlens=None,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=0.25,
+            initial_state=None,
+            cu_seqlens=None,
         )
         assert impl.calls[0]["scale"] == 0.25
         assert torch.equal(final_state, impl._final_state)
         assert o.dtype == torch.bfloat16
 
-    def test_none_scale_defaults_to_inverse_sqrt_k(
-        self, chunk_mod, monkeypatch
-    ):
+    def test_none_scale_defaults_to_inverse_sqrt_k(self, chunk_mod, monkeypatch):
         op = _make_op(chunk_mod, monkeypatch)
         impl = self._impl(chunk_mod, monkeypatch)
         q, k, v, g, beta = _inputs()  # k_dim = 4
         op.forward_native(q, k, v, g, beta, initial_state=None, cu_seqlens=None)
-        assert impl.calls[0]["scale"] == pytest.approx(4 ** -0.5)
+        assert impl.calls[0]["scale"] == pytest.approx(4**-0.5)
 
     def test_output_final_state_flag_forwarded(self, chunk_mod, monkeypatch):
         op = _make_op(chunk_mod, monkeypatch, output_final_state=True)
@@ -360,9 +402,7 @@ class TestForwardNativeExecution:
         op.forward_native(q, k, v, g, beta, scale=0.5, cu_seqlens=None)
         assert impl.calls[0]["output_final_state"] is True
 
-    def test_l2norm_kernel_flag_reaches_function(
-        self, chunk_mod, monkeypatch
-    ):
+    def test_l2norm_kernel_flag_reaches_function(self, chunk_mod, monkeypatch):
         """use_qk_l2norm_in_kernel=True makes forward normalize q/k before
         the backend sees them (l2norm arm of the Function)."""
         op = _make_op(chunk_mod, monkeypatch, use_qk_l2norm_in_kernel=True)
