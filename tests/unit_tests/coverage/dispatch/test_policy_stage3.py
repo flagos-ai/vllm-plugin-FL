@@ -37,9 +37,9 @@ import textwrap
 import pytest
 
 from vllm_fl.dispatch.policy import (
+    PREFER_DEFAULT,
     PolicyManager,
     SelectionPolicy,
-    PREFER_DEFAULT,
     reset_global_policy,
 )
 
@@ -179,9 +179,7 @@ class TestParsePerOp:
         """VLLM_FL_PER_OP drives _policy_from_env through _parse_per_op."""
         monkeypatch.delenv("VLLM_FL_CONFIG", raising=False)
         monkeypatch.setenv("VLLM_FL_PER_OP", "rms=flagos|vendor")
-        monkeypatch.setattr(
-            "vllm_fl.dispatch.policy.get_op_config", lambda: None
-        )
+        monkeypatch.setattr("vllm_fl.dispatch.policy.get_op_config", lambda: None)
         policy = PolicyManager.get_instance()._policy_from_env()
         assert policy.get_per_op_order("rms") == ["flagos", "vendor"]
 
@@ -208,9 +206,7 @@ class TestPolicyFromConfigErrors:
 
     def test_deny_vendors_as_csv_string(self, tmp_path):
         config = tmp_path / "deny_str.yaml"
-        config.write_text(
-            "deny_vendors: amd, intel\n", encoding="utf-8"
-        )
+        config.write_text("deny_vendors: amd, intel\n", encoding="utf-8")
         policy = self._manager()._policy_from_config(str(config))
         assert policy.deny_vendors == {"amd", "intel"}
 
@@ -260,9 +256,7 @@ class TestOpConfigPriority:
 
     def _patch_op_config(self, monkeypatch, value):
         monkeypatch.delenv("VLLM_FL_CONFIG", raising=False)
-        monkeypatch.setattr(
-            "vllm_fl.dispatch.policy.get_op_config", lambda: value
-        )
+        monkeypatch.setattr("vllm_fl.dispatch.policy.get_op_config", lambda: value)
 
     def test_op_config_routes_ops_to_single_backend(self, monkeypatch):
         self._patch_op_config(monkeypatch, {"silu": "vendor", "rms": "flagos"})
@@ -296,9 +290,9 @@ class TestOpConfigPriority:
         # import time; policy reads it through get_op_config.
         import vllm_fl.utils as utils
 
-        monkeypatch.setattr(utils, "_OP_CONFIG", {
-            "silu": "flagos", "rms_norm": "vendor"
-        })
+        monkeypatch.setattr(
+            utils, "_OP_CONFIG", {"silu": "flagos", "rms_norm": "vendor"}
+        )
         monkeypatch.setattr(
             "vllm_fl.dispatch.policy.get_op_config",
             lambda: utils.get_op_config(),
@@ -321,9 +315,7 @@ class TestWithDeniedVendors:
 
         with pytest.MonkeyPatch.context() as m:
             m.delenv("VLLM_FL_CONFIG", raising=False)
-            m.setattr(
-                "vllm_fl.dispatch.policy.get_op_config", lambda: None
-            )
+            m.setattr("vllm_fl.dispatch.policy.get_op_config", lambda: None)
             from vllm_fl.dispatch.policy import get_policy, with_denied_vendors
 
             with with_denied_vendors("hygon", "thead"):

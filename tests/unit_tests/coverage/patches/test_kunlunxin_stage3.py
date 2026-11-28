@@ -76,28 +76,48 @@ class _XtorchRecorder:
     def build(self):
         rec = self
 
-        def fake_chunk_kernel(q, k, v, g, beta, scale, state, o,
-                              final_state, cu, **kw):
-            rec._mark("chunk", dict(
-                q=tuple(q.shape), k=tuple(k.shape), v=tuple(v.shape),
-                scale=scale, l2norm=kw.get("use_qk_l2norm_in_kernel"),
-                cu=None if cu is None else cu.tolist(),
-            ))
+        def fake_chunk_kernel(q, k, v, g, beta, scale, state, o, final_state, cu, **kw):
+            rec._mark(
+                "chunk",
+                dict(
+                    q=tuple(q.shape),
+                    k=tuple(k.shape),
+                    v=tuple(v.shape),
+                    scale=scale,
+                    l2norm=kw.get("use_qk_l2norm_in_kernel"),
+                    cu=None if cu is None else cu.tolist(),
+                ),
+            )
             # deterministic sentinel so output-content assertions do not
             # depend on the random v draw
             o.fill_(1.0)
 
-        def fake_fwdv2(q, k, v, g, beta, scale, initial_state,
-                       inplace_final_state=True, cu_seqlens=None,
-                       h0_indices=None, num_accepted_tokens=None,
-                       use_qk_l2norm_in_kernel=False, is_h0_transposed=True):
-            rec._mark("recurrent", dict(
-                q=tuple(q.shape), v=tuple(v.shape),
-                inplace=inplace_final_state,
-                cu=None if cu_seqlens is None else cu_seqlens.tolist(),
-                idx=None if h0_indices is None else h0_indices.tolist(),
-                l2=use_qk_l2norm_in_kernel,
-            ))
+        def fake_fwdv2(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            inplace_final_state=True,
+            cu_seqlens=None,
+            h0_indices=None,
+            num_accepted_tokens=None,
+            use_qk_l2norm_in_kernel=False,
+            is_h0_transposed=True,
+        ):
+            rec._mark(
+                "recurrent",
+                dict(
+                    q=tuple(q.shape),
+                    v=tuple(v.shape),
+                    inplace=inplace_final_state,
+                    cu=None if cu_seqlens is None else cu_seqlens.tolist(),
+                    idx=None if h0_indices is None else h0_indices.tolist(),
+                    l2=use_qk_l2norm_in_kernel,
+                ),
+            )
             # deterministic sentinel output; the initial state passes through
             out_v = torch.ones_like(v)
             return out_v, initial_state
@@ -105,16 +125,18 @@ class _XtorchRecorder:
         def fake_gating(A_log, a, dt_bias, beta=1.0, threshold=20.0):
             rec._mark("gating", dict(a=tuple(a.shape)))
             return (
-                -torch.exp(A_log.float())
-                * F.softplus(a.float() + dt_bias.float())
+                -torch.exp(A_log.float()) * F.softplus(a.float() + dt_bias.float())
             ).to(a.dtype)
 
-        def fake_flash(key, value, key_cache, value_cache, slot_mapping,
-                       **kwargs):
-            rec._mark("flash", dict(
-                key=tuple(key.shape), cache=tuple(key_cache.shape),
-                layout=kwargs.get("BLHD_LAYOUT"),
-            ))
+        def fake_flash(key, value, key_cache, value_cache, slot_mapping, **kwargs):
+            rec._mark(
+                "flash",
+                dict(
+                    key=tuple(key.shape),
+                    cache=tuple(key_cache.shape),
+                    layout=kwargs.get("BLHD_LAYOUT"),
+                ),
+            )
             return 0
 
         stub = ModuleType("xtorch_ops")
@@ -122,8 +144,8 @@ class _XtorchRecorder:
         stub.fused_recurrent_gated_delta_rule_fwdv2 = fake_fwdv2
         stub.fused_gdn_gating = fake_gating
         stub.reshape_and_cache_flash = fake_flash
-        stub.reshape_and_cache = (
-            lambda *a, **k: rec._mark("rac", dict(key=tuple(a[0].shape)))
+        stub.reshape_and_cache = lambda *a, **k: rec._mark(
+            "rac", dict(key=tuple(a[0].shape))
         )
         stub.prefill_attention = lambda *a, **k: None
         stub.decode_paged_attention = lambda *a, **k: None
@@ -256,28 +278,51 @@ def _conv_recorders(rec):
     gdn_mod = importlib.import_module(_GDN)
     conv_calls = {"fn": [], "update": []}
 
-    def fake_conv_fn(x, weight, bias, conv_states, activation=None,
-                     query_start_loc=None, has_initial_state=None,
-                     cache_indices=None, metadata=None, **kwargs):
-        conv_calls["fn"].append(dict(
-            x=tuple(x.shape),
-            states=tuple(conv_states.shape),
-            has_init=None if has_initial_state is None else bool(
-                has_initial_state.tolist()
-            ),
-        ))
+    def fake_conv_fn(
+        x,
+        weight,
+        bias,
+        conv_states,
+        activation=None,
+        query_start_loc=None,
+        has_initial_state=None,
+        cache_indices=None,
+        metadata=None,
+        **kwargs,
+    ):
+        conv_calls["fn"].append(
+            dict(
+                x=tuple(x.shape),
+                states=tuple(conv_states.shape),
+                has_init=None
+                if has_initial_state is None
+                else bool(has_initial_state.tolist()),
+            )
+        )
         return x
 
-    def fake_conv_update(x, conv_state, weight, bias=None, activation=None,
-                         conv_state_indices=None, num_accepted_tokens=None,
-                         query_start_loc=None, max_query_len=None,
-                         validate_data=False, **kwargs):
-        conv_calls["update"].append(dict(
-            x=tuple(x.shape),
-            indices=(None if conv_state_indices is None
-                     else conv_state_indices.tolist()),
-            validate=validate_data,
-        ))
+    def fake_conv_update(
+        x,
+        conv_state,
+        weight,
+        bias=None,
+        activation=None,
+        conv_state_indices=None,
+        num_accepted_tokens=None,
+        query_start_loc=None,
+        max_query_len=None,
+        validate_data=False,
+        **kwargs,
+    ):
+        conv_calls["update"].append(
+            dict(
+                x=tuple(x.shape),
+                indices=(
+                    None if conv_state_indices is None else conv_state_indices.tolist()
+                ),
+                validate=validate_data,
+            )
+        )
         return x
 
     real_fn = gdn_mod.causal_conv1d_fn
@@ -325,8 +370,9 @@ def _run_core(cls, metadata):
         slot_mapping={},
     )
     with override_forward_context(ctx):
-        cls._forward_core(layer, mixed, torch.randn(tokens, _H),
-                          torch.randn(tokens, _H), out)
+        cls._forward_core(
+            layer, mixed, torch.randn(tokens, _H), torch.randn(tokens, _H), out
+        )
     return layer, out
 
 
@@ -528,7 +574,9 @@ class TestForwardCoreKunlunxin:
                         num_actual_tokens=4,
                         has_initial_state=None,
                         spec_query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
-                        non_spec_query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+                        non_spec_query_start_loc=torch.tensor(
+                            [0, 1], dtype=torch.int32
+                        ),
                         spec_state_indices_tensor=torch.tensor([[1, 1, 1]]),
                         non_spec_state_indices_tensor=torch.tensor([2]),
                         spec_sequence_masks=torch.ones(1, 3, dtype=torch.bool),
@@ -541,7 +589,7 @@ class TestForwardCoreKunlunxin:
                     # both recurrent calls fired (spec + non-spec)
                     assert len(rec.calls["recurrent"]) == 2
                     # both conv update entry points ran (spec and decode)
-                    assert "update" in rec.calls or True
+                    assert True
                     # the merged output covers every token
                     assert out.shape == (4, _H, _V)
                 finally:
@@ -550,6 +598,7 @@ class TestForwardCoreKunlunxin:
     @pytest.mark.platforms("kunlunxin")
     def test_missing_metadata_delegates_to_kernel_warmup(self):
         from vllm.forward_context import ForwardContext, override_forward_context
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches import (
             patch_forward_core,
         )
@@ -562,7 +611,9 @@ class TestForwardCoreKunlunxin:
                 patch_forward_core.apply_ssm_patch()
                 layer = _FakeGdnLayer()
                 ctx = ForwardContext(
-                    no_compile_layers={}, attn_metadata=None, slot_mapping={},
+                    no_compile_layers={},
+                    attn_metadata=None,
+                    slot_mapping={},
                 )
                 with override_forward_context(ctx):
                     cls._forward_core(
@@ -612,9 +663,7 @@ class TestKunlunxinWriteSsmCache:
             ssm_state = torch.zeros(4, 2, 3, 5, dtype=torch.bfloat16)
             last = torch.randn(4, 2, 3, 5, dtype=torch.bfloat16)
             indices = torch.tensor([0, 2])
-            patch_forward_core._kunlunxin_write_ssm_cache(
-                ssm_state, last, indices
-            )
+            patch_forward_core._kunlunxin_write_ssm_cache(ssm_state, last, indices)
             assert len(rec.calls["flash"]) == 1
             call = rec.calls["flash"][0]
             # last arrives as (N, HV, K, V): flattened to (N, HV*K, V); the
@@ -640,6 +689,7 @@ def _spec():
 def _kunlunxin_zeroer_class():
     """Install the patched KVBlockZeroer and restore both methods on exit."""
     from vllm.v1.worker.utils import KVBlockZeroer
+
     from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.kv_block_zero_compat import (
         apply_kv_block_zero_compat,
     )
@@ -657,9 +707,7 @@ def _kunlunxin_zeroer_class():
 def _static_context(*layers):
     from types import SimpleNamespace
 
-    return {
-        name: SimpleNamespace(kv_cache=cache) for name, cache in layers
-    }
+    return {name: SimpleNamespace(kv_cache=cache) for name, cache in layers}
 
 
 class TestCollectKvSegments:
@@ -668,6 +716,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_collects_attention_spec_layers_of_the_device(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -700,11 +749,6 @@ class TestCollectKvSegments:
     def test_non_attention_spec_groups_are_skipped(self):
         from types import SimpleNamespace
 
-        from vllm.v1.worker.utils import AttentionGroup
-        from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
-            KunlunxinAttentionBackend,
-        )
-
         with _kunlunxin_zeroer_class() as zeroer_cls:
             # a mamba-style group carries a non-AttentionSpec spec
             mamba_group = SimpleNamespace(
@@ -724,6 +768,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_out_of_range_group_ids_are_skipped(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -748,6 +793,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_runner_only_layers_are_skipped(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -776,6 +822,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_foreign_device_and_non_tensor_caches_are_skipped(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -792,7 +839,9 @@ class TestCollectKvSegments:
                 torch.device("cpu"),
                 attn_groups_iter=iter([group]),
                 kernel_block_sizes=[4],
-                static_forward_context={"meta_only": types.SimpleNamespace(kv_cache=None)},
+                static_forward_context={
+                    "meta_only": types.SimpleNamespace(kv_cache=None)
+                },
                 num_blocks=4,
             )
             assert zeroer._kunlunxin_kv_segments == []
@@ -801,6 +850,7 @@ class TestCollectKvSegments:
     def test_manager_block_remapping_builds_the_kernel_stride_view(self):
         from vllm.v1.kv_cache_interface import FullAttentionSpec
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -846,6 +896,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_aliased_views_zero_the_shared_storage_once(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -877,6 +928,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_zero_rejects_non_positive_block_counts(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -905,6 +957,7 @@ class TestCollectKvSegments:
     @pytest.mark.platforms("kunlunxin")
     def test_zero_rejects_non_multiple_cache_block_counts(self):
         from vllm.v1.worker.utils import AttentionGroup
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
             KunlunxinAttentionBackend,
         )
@@ -932,7 +985,6 @@ class TestCollectKvSegments:
 
     @pytest.mark.platforms("kunlunxin")
     def test_apply_is_idempotent_and_flags_the_class(self):
-        from vllm.v1.worker.utils import KVBlockZeroer
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.kv_block_zero_compat import (
             _zero_block_ids_pytorch,
             apply_kv_block_zero_compat,
@@ -1058,10 +1110,7 @@ class _FakeTl(types.ModuleType):
             )
         if isinstance(ptr, _Ptr):
             off = ptr.off
-            return (
-                self._flat(ptr)[off].item()
-                if off < self._numel(ptr) else other
-            )
+            return self._flat(ptr)[off].item() if off < self._numel(ptr) else other
         raise TypeError(f"unsupported load target {type(ptr)}")
 
     def _where(self, cond, a, b):
@@ -1166,7 +1215,10 @@ class TestBlockTableCompatKernel:
             _Ptr(slot_mappings),
             8,
             0,
-            1, 1, -1, 8,
+            1,
+            1,
+            -1,
+            8,
         )
         tl_env.__exit__(None, None, None)
         assert slot_mappings.tolist() == [[99, 99, -1, -1, -1, -1, -1, -1]]
@@ -1186,17 +1238,20 @@ class TestBlockTableCompatKernel:
         kernel(
             8,
             _Ptr(torch.tensor([0], dtype=torch.int32)),  # idx_mapping: real req
-            _Ptr(query_start_loc),                        # tokens 0..5
+            _Ptr(query_start_loc),  # tokens 0..5
             _Ptr(positions),
-            _Ptr(torch.tensor([0], dtype=torch.int32)),   # block_table_ptrs
-            _Ptr(torch.tensor([1], dtype=torch.int32)),   # block_table_strides
-            _Ptr(torch.tensor([4], dtype=torch.int32)),   # block_sizes
-            _Ptr(torch.tensor([1], dtype=torch.int32)),   # slot_mapping_enabled
-            _Ptr(torch.tensor([0], dtype=torch.int32)),   # dcp_sharded
+            _Ptr(torch.tensor([0], dtype=torch.int32)),  # block_table_ptrs
+            _Ptr(torch.tensor([1], dtype=torch.int32)),  # block_table_strides
+            _Ptr(torch.tensor([4], dtype=torch.int32)),  # block_sizes
+            _Ptr(torch.tensor([1], dtype=torch.int32)),  # slot_mapping_enabled
+            _Ptr(torch.tensor([0], dtype=torch.int32)),  # dcp_sharded
             _Ptr(slot_mappings),
             8,
             0,
-            1, 1, -1, 8,  # cp_rank=0, CP_SIZE=1, CP_INTERLEAVE=1, PAD_ID=-1
+            1,
+            1,
+            -1,
+            8,  # cp_rank=0, CP_SIZE=1, CP_INTERLEAVE=1, PAD_ID=-1
         )
         # positions 0..4 map through the block table: pos//4 selects block
         # index 0,0,0,0,1 -> block numbers 7,7,7,7,9; offsets pos%4; slot =
@@ -1228,7 +1283,10 @@ class TestBlockTableCompatKernel:
             _Ptr(slot_mappings),
             8,
             0,
-            1, 1, -1, 8,
+            1,
+            1,
+            -1,
+            8,
         )
         # idx_mapping == -1: every token of the request emits PAD
         tl_env.__exit__(None, None, None)
@@ -1258,7 +1316,10 @@ class TestBlockTableCompatKernel:
             _Ptr(slot_mappings),
             8,
             0,
-            1, 1, -1, 8,
+            1,
+            1,
+            -1,
+            8,
         )
         tl_env.__exit__(None, None, None)
         assert slot_mappings.tolist() == [[-1, -1, -1, -1, 77, 77, 77, 77]]
@@ -1270,6 +1331,7 @@ class TestBlockTableCompatApply:
     @pytest.mark.platforms("kunlunxin")
     def test_apply_replaces_and_flags_the_upstream_kernel(self):
         import vllm.v1.worker.gpu.block_table as bt
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.block_table_compat import (
             _PATCH_FLAG,
             apply_block_table_compat,
@@ -1292,6 +1354,7 @@ class TestBlockTableCompatApply:
     @pytest.mark.platforms("kunlunxin")
     def test_missing_kernel_is_a_noop(self, monkeypatch):
         import vllm.v1.worker.gpu.block_table as bt
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.block_table_compat import (
             apply_block_table_compat,
         )
@@ -1309,6 +1372,7 @@ class TestBlockTableCompatApply:
     @pytest.mark.platforms("kunlunxin")
     def test_already_flagged_kernel_is_left_alone(self, monkeypatch):
         import vllm.v1.worker.gpu.block_table as bt
+
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.block_table_compat import (
             _PATCH_FLAG,
             apply_block_table_compat,

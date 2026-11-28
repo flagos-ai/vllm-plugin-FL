@@ -89,24 +89,25 @@ class TestTheadPlatformRows:
     def _bound(self, platform_class, **overrides):
         fields = dict(device_type="cuda", vendor_name="thead")
         fields.update(overrides)
-        return SimpleNamespace(**fields).__class__ and platform_class.__new__(
-            platform_class
-        ) if False else SimpleNamespace(
-            # The methods only read the two vendor fields off self; a
-            # SimpleNamespace carrying the class's unbound functions keeps
-            # them callable exactly as production calls them.
-            vendor_name=fields["vendor_name"],
-            device_type=fields["device_type"],
-            is_cuda_alike=platform_class.is_cuda_alike.__get__(SimpleNamespace()),
+        return (
+            SimpleNamespace(**fields).__class__
+            and platform_class.__new__(platform_class)
+            if False
+            else SimpleNamespace(
+                # The methods only read the two vendor fields off self; a
+                # SimpleNamespace carrying the class's unbound functions keeps
+                # them callable exactly as production calls them.
+                vendor_name=fields["vendor_name"],
+                device_type=fields["device_type"],
+                is_cuda_alike=platform_class.is_cuda_alike.__get__(SimpleNamespace()),
+            )
         )
 
     def test_thead_is_cuda_alike(self, platform_class):
         # The PPU is CUDA-compatible and NOT in the exclusion set
         # (iluvatar/hygon/amd), so upstream's cuda-alike execution paths
         # apply — the contract thezw810e's CUDA-shaped API depends on.
-        fake_self = SimpleNamespace(
-            vendor_name="thead", device_type="cuda"
-        )
+        fake_self = SimpleNamespace(vendor_name="thead", device_type="cuda")
         assert platform_class.is_cuda_alike(fake_self) is True
 
     def test_hygon_contrast_is_not_cuda_alike(self, platform_class):
@@ -344,17 +345,17 @@ class TestCacheWriterLaunchLayout:
             cache,
             cache,
             slots,
-            *key.stride(),          # 3
-            *value.stride(),       # 3
-            *cache_strides,        # 4
-            *cache_strides,        # 4 — the same cache object doubles as both
-            slots.stride(0),        # 1
-            blocks,                 # key_cache.shape[0]
-            block_size,             # key_cache.shape[1]
-            heads,                  # key.shape[1]
-            head_dim,               # key.shape[2]
-            1,                      # tiles_per_token = cdiv(16, 256)
-            256,                    # block_elements
+            *key.stride(),  # 3
+            *value.stride(),  # 3
+            *cache_strides,  # 4
+            *cache_strides,  # 4 — the same cache object doubles as both
+            slots.stride(0),  # 1
+            blocks,  # key_cache.shape[0]
+            block_size,  # key_cache.shape[1]
+            heads,  # key.shape[1]
+            head_dim,  # key.shape[2]
+            1,  # tiles_per_token = cdiv(16, 256)
+            256,  # block_elements
         )
         assert len(launch_args) == len(expected) == 26, (
             f"launch layout arity changed: {len(launch_args)} args"
@@ -363,9 +364,7 @@ class TestCacheWriterLaunchLayout:
             if isinstance(want, torch.Tensor):
                 # Tensor arguments must be the very objects passed in
                 # (identity, not elementwise equality).
-                assert got is want, (
-                    f"launch argument {index}: wrong tensor object"
-                )
+                assert got is want, f"launch argument {index}: wrong tensor object"
             else:
                 assert got == want, f"launch argument {index}: {got!r} != {want!r}"
 

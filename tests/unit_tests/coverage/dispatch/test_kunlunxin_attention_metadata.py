@@ -834,7 +834,7 @@ class TestForwardProfilingPath:
                 if hasattr(impl_pkg, "attention"):
                     delattr(impl_pkg, "attention")
             else:
-                setattr(impl_pkg, "attention", saved_pkg_attr)
+                impl_pkg.attention = saved_pkg_attr
             if saved_xml is None:
                 sys.modules.pop("torch_xmlir", None)
             else:
@@ -942,7 +942,7 @@ class TestReshapeAndCacheFlashRejections:
                 if hasattr(impl_pkg, "attention"):
                     delattr(impl_pkg, "attention")
             else:
-                setattr(impl_pkg, "attention", saved_pkg_attr)
+                impl_pkg.attention = saved_pkg_attr
             if saved_xml is None:
                 sys.modules.pop("torch_xmlir", None)
             else:

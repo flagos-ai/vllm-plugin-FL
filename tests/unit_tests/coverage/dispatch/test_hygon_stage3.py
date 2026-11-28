@@ -55,12 +55,12 @@ pytestmark = [pytest.mark.supplementary, pytest.mark.platforms("hygon")]
 def platform_fl():
     """The resolved PlatformFL class, skipping when the vendor is not hygon."""
     module = pytest.importorskip(
-        "vllm_fl.platform", reason="vllm_fl.platform must import under GEMS_VENDOR=hygon"
+        "vllm_fl.platform",
+        reason="vllm_fl.platform must import under GEMS_VENDOR=hygon",
     )
     if module.PlatformFL.vendor_name != "hygon":
         pytest.skip(
-            f"requires a hygon-resolved platform; got "
-            f"{module.PlatformFL.vendor_name!r}"
+            f"requires a hygon-resolved platform; got {module.PlatformFL.vendor_name!r}"
         )
     return module.PlatformFL
 
@@ -126,7 +126,9 @@ class TestMemoryAndComputeProbes:
         assert usage == 12345
         assert order == ["empty_cache", ("reset_peak", None), ("max_alloc", None)]
 
-    def test_set_device_without_the_nvidia_context_force(self, platform_fl, monkeypatch):
+    def test_set_device_without_the_nvidia_context_force(
+        self, platform_fl, monkeypatch
+    ):
         # platform.py:249-257 — the nvidia-only torch.zeros context force must
         # not run for hygon; only torch_device_fn.set_device is called.
         calls = []
@@ -255,12 +257,12 @@ class TestDeviceUuidCudaArm:
 
         fake_pynvml = ModuleType("pynvml")
         fake_pynvml.nvmlInit = lambda: order.append("init")
-        fake_pynvml.nvmlDeviceGetHandleByIndex = lambda idx: order.append(
-            ("handle", idx)
-        ) or f"handle-{idx}"
-        fake_pynvml.nvmlDeviceGetUUID = lambda handle: order.append(
-            ("uuid", handle)
-        ) or "GPU-hygon-0000"
+        fake_pynvml.nvmlDeviceGetHandleByIndex = lambda idx: (
+            order.append(("handle", idx)) or f"handle-{idx}"
+        )
+        fake_pynvml.nvmlDeviceGetUUID = lambda handle: (
+            order.append(("uuid", handle)) or "GPU-hygon-0000"
+        )
         fake_pynvml.nvmlShutdown = lambda: order.append("shutdown")
         monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
         monkeypatch.setattr(
@@ -394,9 +396,7 @@ class TestCheckAndUpdateConfigHygonRows:
         platform_fl.check_and_update_config(config)
         assert config.cache_config.block_size == 128
 
-    def test_mm_prefix_multimodal_forces_disable_chunked_mm_input(
-        self, platform_fl
-    ):
+    def test_mm_prefix_multimodal_forces_disable_chunked_mm_input(self, platform_fl):
         # platform.py:488-499 — the vendor-agnostic row that fires for a
         # multimodal model with bidirectional prefix attention; hygon takes
         # it through the shared path.

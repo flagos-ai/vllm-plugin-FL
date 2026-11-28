@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import importlib
 import sys
-from types import MethodType, ModuleType, SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -189,8 +189,7 @@ class TestDeviceCommunicator:
             return_value="native.cuda.Communicator",
         ) as native:
             assert (
-                platform_cls.get_device_communicator_cls()
-                == "native.cuda.Communicator"
+                platform_cls.get_device_communicator_cls() == "native.cuda.Communicator"
             )
             native.assert_called_once_with()
 
@@ -252,9 +251,7 @@ class TestGetAttnBackendCls:
             "get_attn_backend_cls",
             return_value="native.attention.Backend",
         ) as native:
-            result = platform_cls.get_attn_backend_cls(
-                None, self._selector(), 32
-            )
+            result = platform_cls.get_attn_backend_cls(None, self._selector(), 32)
         assert result == "native.attention.Backend"
         native.assert_called_once()
 

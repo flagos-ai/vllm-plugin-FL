@@ -130,9 +130,7 @@ def deepseek_mod(monkeypatch):
 
 
 def _set_attn_metadata(module, attn_metadata):
-    module.get_forward_context = lambda: SimpleNamespace(
-        attn_metadata=attn_metadata
-    )
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=attn_metadata)
 
 
 class _RotaryEmb:
@@ -188,14 +186,14 @@ def _make_attention(
     rotary = _RotaryEmb(rope_head_dim, max_pos)
 
     compressor = SimpleNamespace(
-        state_cache=SimpleNamespace(
-            prefix="layer.state_cache", kv_cache=state_cache
-        ),
+        state_cache=SimpleNamespace(prefix="layer.state_cache", kv_cache=state_cache),
         ape=torch.zeros(ratio, state_width),
         norm=SimpleNamespace(weight=torch.ones(head_dim)),
     )
     kv_cache = torch.zeros(
-        state_blocks, max(state_block_size // ratio, 1), head_dim,
+        state_blocks,
+        max(state_block_size // ratio, 1),
+        head_dim,
         dtype=torch.float32,
     )
 
@@ -256,19 +254,26 @@ class TestCompressKvBf16SecondHalf:
 
     RATIO = 4
 
-    def _drive(self, deepseek_mod, ratio=4, positions=None, num_tokens=6,
-               head_dim=4, rope_head_dim=2, state_blocks=8,
-               state_block_size=4, compressed_block_size=4):
-        attention, compressor, rotary, state_cache, kv_cache = (
-            _make_attention(
-                ratio,
-                head_dim=head_dim,
-                rope_head_dim=rope_head_dim,
-                state_blocks=state_blocks,
-                state_block_size=state_block_size,
-                num_tokens=num_tokens,
-                max_pos=128,
-            )
+    def _drive(
+        self,
+        deepseek_mod,
+        ratio=4,
+        positions=None,
+        num_tokens=6,
+        head_dim=4,
+        rope_head_dim=2,
+        state_blocks=8,
+        state_block_size=4,
+        compressed_block_size=4,
+    ):
+        attention, compressor, rotary, state_cache, kv_cache = _make_attention(
+            ratio,
+            head_dim=head_dim,
+            rope_head_dim=rope_head_dim,
+            state_blocks=state_blocks,
+            state_block_size=state_block_size,
+            num_tokens=num_tokens,
+            max_pos=128,
         )
         state_width = (1 + (ratio == 4)) * head_dim
         g = torch.Generator().manual_seed(2027)
@@ -279,7 +284,10 @@ class TestCompressKvBf16SecondHalf:
             # positions where (pos+1) % ratio == 0 → pos = 3, 7, 11, ...
             positions = torch.arange(num_tokens) * ratio + (ratio - 1)
         metadata = _metadata(
-            ratio, num_tokens, state_block_size, state_blocks,
+            ratio,
+            num_tokens,
+            state_block_size,
+            state_blocks,
             compressed_block_size,
         )
         _set_attn_metadata(deepseek_mod, metadata)
@@ -318,7 +326,8 @@ class TestCompressKvBf16SecondHalf:
         """All (pos+1) % ratio != 0: the function returns before any
         compression; kv_cache stays untouched."""
         result = self._drive(
-            deepseek_mod, ratio=4,
+            deepseek_mod,
+            ratio=4,
             positions=torch.tensor([0, 1, 2, 4, 5, 6]),
         )
         assert torch.count_nonzero(result["kv_cache"]) == 0
@@ -338,7 +347,11 @@ class TestCompressKvBf16SecondHalf:
         )
         positions = torch.arange(num_tokens) * 4 + 3
         metadata = _metadata(
-            4, num_tokens, 4, 4, 4,
+            4,
+            num_tokens,
+            4,
+            4,
+            4,
         )
         metadata["layer"].slot_mapping[1] = -1  # invalidate the 2nd token
         _set_attn_metadata(deepseek_mod, metadata)
@@ -387,8 +400,7 @@ class TestCompressKvBf16SecondHalf:
             # the window shifts channels by head_dim.
             channel_offsets = torch.arange(head_dim)
             channel_offsets = (
-                channel_offsets[None, :]
-                + (offsets[:, None] >= ratio).long() * head_dim
+                channel_offsets[None, :] + (offsets[:, None] >= ratio).long() * head_dim
             )  # [window, head_dim]
 
             state_kv = history[:, :state_width][
@@ -406,9 +418,7 @@ class TestCompressKvBf16SecondHalf:
             norm_weight = state["compressor"].norm.weight
             compressed = (
                 compressed
-                * torch.rsqrt(
-                    compressed.square().mean(-1, keepdim=True) + 1e-6
-                )
+                * torch.rsqrt(compressed.square().mean(-1, keepdim=True) + 1e-6)
                 * norm_weight.float()
             )
 
@@ -419,7 +429,7 @@ class TestCompressKvBf16SecondHalf:
             cos_sin = cache[compressed_pos]
             rope = compressed[-rope_dim:]
             even, odd = rope[::2], rope[1::2]
-            cos, sin = cos_sin[: rope_dim // 2], cos_sin[rope_dim // 2:]
+            cos, sin = cos_sin[: rope_dim // 2], cos_sin[rope_dim // 2 :]
             rotated = torch.stack(
                 (even * cos - odd * sin, odd * cos + even * sin), dim=-1
             ).flatten()
@@ -428,7 +438,10 @@ class TestCompressKvBf16SecondHalf:
             block_size = state["compressed_metadata"].block_size // ratio
             actual = state["kv_cache"][slot // block_size, slot % block_size]
             torch.testing.assert_close(
-                actual, expected, rtol=1e-5, atol=1e-5,
+                actual,
+                expected,
+                rtol=1e-5,
+                atol=1e-5,
             )
 
     def test_ratio128_non_overlap_matches_oracle(self, deepseek_mod):
@@ -441,9 +454,13 @@ class TestCompressKvBf16SecondHalf:
         state_block_size = 128  # one block holds the whole window
         state_blocks = 2
         state = self._drive(
-            deepseek_mod, ratio=ratio, num_tokens=num_tokens,
-            head_dim=head_dim, rope_head_dim=rope_head_dim,
-            state_blocks=state_blocks, state_block_size=state_block_size,
+            deepseek_mod,
+            ratio=ratio,
+            num_tokens=num_tokens,
+            head_dim=head_dim,
+            rope_head_dim=rope_head_dim,
+            state_blocks=state_blocks,
+            state_block_size=state_block_size,
             compressed_block_size=128,
         )
         state_width = state["state_width"]  # == head_dim (no overlap)
@@ -465,12 +482,8 @@ class TestCompressKvBf16SecondHalf:
             safe_pos = history_pos.clamp_min(0)
             state_block_ids = safe_pos // sb_size
             history_valid &= state_block_ids >= 0
-            history_slots = (
-                state_block_ids.clamp_min(0) * sb_size + safe_pos % sb_size
-            )
-            history = state_cache[
-                history_slots // sb_size, history_slots % sb_size
-            ]
+            history_slots = state_block_ids.clamp_min(0) * sb_size + safe_pos % sb_size
+            history = state_cache[history_slots // sb_size, history_slots % sb_size]
             # non-overlap channel offsets: plain expand
             channel_offsets = torch.arange(head_dim)[None, :].expand(window, -1)
             state_kv = history[:, :state_width][
@@ -494,7 +507,7 @@ class TestCompressKvBf16SecondHalf:
             cos_sin = state["rotary"].cos_sin_cache[compressed_pos]
             rope = compressed[-rope_dim:]
             even, odd = rope[::2], rope[1::2]
-            cos, sin = cos_sin[: rope_dim // 2], cos_sin[rope_dim // 2:]
+            cos, sin = cos_sin[: rope_dim // 2], cos_sin[rope_dim // 2 :]
             rotated = torch.stack(
                 (even * cos - odd * sin, odd * cos + even * sin), dim=-1
             ).flatten()

@@ -17,10 +17,9 @@ matching the established stage-3 pattern in this directory.
 """
 
 from __future__ import annotations
+import __future__
 
 import ast
-import __future__
-import importlib
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -76,8 +75,11 @@ def _worker(**attrs):
             model_config=NS(dtype=torch.float16, seed=0),
             speculative_config=None,
             scheduler_config=NS(
-                async_scheduling=False, scheduler_cls="x", max_num_seqs=4,
-                max_num_batched_tokens=8, is_multimodal_model=False,
+                async_scheduling=False,
+                scheduler_cls="x",
+                max_num_seqs=4,
+                max_num_batched_tokens=8,
+                is_multimodal_model=False,
             ),
             parallel_config=NS(
                 tensor_parallel_size=1,
@@ -130,16 +132,20 @@ def _worker(**attrs):
 
 
 class TestInitBranches:
-    def _init(self, monkeypatch, *, vendor="kunlunxin", device_type="cuda",
-              async_sched=False, num_spec=0, hybrid=False):
+    def _init(
+        self,
+        monkeypatch,
+        *,
+        vendor="kunlunxin",
+        device_type="cuda",
+        async_sched=False,
+        num_spec=0,
+        hybrid=False,
+    ):
         # The real constructor resolves these names from the module
         # globals; patch them there (monkeypatch restores on teardown).
-        monkeypatch.setattr(
-            worker_mod, "_initialize_fl_runtime", lambda rank: None
-        )
-        monkeypatch.setattr(
-            worker_mod, "_is_hybrid_kv_model", lambda cfg: hybrid
-        )
+        monkeypatch.setattr(worker_mod, "_initialize_fl_runtime", lambda rank: None)
+        monkeypatch.setattr(worker_mod, "_is_hybrid_kv_model", lambda cfg: hybrid)
         monkeypatch.setattr(
             worker_mod, "envs", NS(VLLM_FLOAT32_MATMUL_PRECISION="high")
         )
@@ -147,7 +153,8 @@ class TestInitBranches:
         from vllm.distributed.elastic_ep import elastic_execute
 
         monkeypatch.setattr(
-            elastic_execute, "ElasticEPScalingExecutor",
+            elastic_execute,
+            "ElasticEPScalingExecutor",
             lambda w: NS(execute=lambda *a, **k: None),
         )
         platform = NS(vendor_name=vendor, device_type=device_type)
@@ -162,9 +169,15 @@ class TestInitBranches:
             cfg = kwargs.get("vllm_config")
             if cfg is not None:
                 for section in (
-                    "model_config", "cache_config", "parallel_config",
-                    "scheduler_config", "compilation_config", "load_config",
-                    "lora_config", "offload_config", "speculative_config",
+                    "model_config",
+                    "cache_config",
+                    "parallel_config",
+                    "scheduler_config",
+                    "compilation_config",
+                    "load_config",
+                    "lora_config",
+                    "offload_config",
+                    "speculative_config",
                     "observability_config",
                 ):
                     setattr(self, section, getattr(cfg, section, None))
@@ -175,7 +188,8 @@ class TestInitBranches:
             num_speculative_tokens=num_spec,
             speculative_config=None,
             scheduler_config=NS(
-                async_scheduling=async_sched, scheduler_cls="orig",
+                async_scheduling=async_sched,
+                scheduler_cls="orig",
             ),
             use_v2_model_runner=False,
             profiler_config=None,
@@ -300,10 +314,12 @@ class TestInitDevice:
 
     def _platform(self, vendor="kunlunxin"):
         return NS(
-            device_type="cuda", vendor_name=vendor,
+            device_type="cuda",
+            vendor_name=vendor,
             dist_backend="nccl",
             logical_device_id_to_visible_device_id=lambda i: i,
-            set_device=Mock(), check_if_supports_dtype=Mock(),
+            set_device=Mock(),
+            check_if_supports_dtype=Mock(),
         )
 
     def test_v1_runner_selected_by_default(self, monkeypatch):
@@ -335,20 +351,19 @@ class TestInitDevice:
             "vllm_fl.dispatch.backends.vendor.ascend.worker.model_runner_v2"
         )
         fake_mod.GPUModelRunnerFLV2 = made
-        monkeypatch.setitem(
-            sys.modules, fake_mod.__name__, fake_mod
-        )
+        monkeypatch.setitem(sys.modules, fake_mod.__name__, fake_mod)
         # Patch the real patches package module (a ModuleType stub would
         # break the ascend package __init__ re-import below).
         import vllm_fl.dispatch.backends.vendor.ascend.patches as patches
 
         monkeypatch.setattr(
-            patches, "ascend_v2_device",
-            NS(install_ascend_v2_device_shims=Mock()), raising=False,
+            patches,
+            "ascend_v2_device",
+            NS(install_ascend_v2_device_shims=Mock()),
+            raising=False,
         )
         # torch.device("npu:0") is rejected by this CPU build; accept any
         # device string for the duration of the branch.
-        import vllm_fl.worker.model_runner as mr_mod
 
         real_device = torch.device
 
@@ -361,9 +376,7 @@ class TestInitDevice:
         monkeypatch.setattr(torch, "device", any_device)
         # The npu branch imports the triton device-properties helper,
         # whose module needs torch_npu; stub it.
-        tri = ModuleType(
-            "vllm_fl.dispatch.backends.vendor.ascend.impl.triton_utils"
-        )
+        tri = ModuleType("vllm_fl.dispatch.backends.vendor.ascend.impl.triton_utils")
         tri.init_device_properties_triton = Mock()
         monkeypatch.setitem(sys.modules, tri.__name__, tri)
         method = self._method_ns(monkeypatch, platform)
@@ -453,7 +466,8 @@ class TestInitDevice:
 
         published = []
         monkeypatch.setattr(
-            iface, "set_assigned_physical_gpu_ids",
+            iface,
+            "set_assigned_physical_gpu_ids",
             lambda ids: published.append(ids),
         )
         method = self._method_ns(monkeypatch, self._platform())
@@ -519,13 +533,13 @@ class TestLoadModel:
         monkeypatch.setattr(
             worker_mod.WorkerFL,
             "_maybe_get_memory_pool_context",
-            lambda self, tag: (events.append(f"pool-{tag}") or nullcontext()),
+            lambda self, tag: events.append(f"pool-{tag}") or nullcontext(),
         )
-        from vllm.config import set_current_vllm_config
 
         monkeypatch.setattr(
-            worker_mod, "set_current_vllm_config",
-            lambda cfg: (events.append("set-cfg") or nullcontext()),
+            worker_mod,
+            "set_current_vllm_config",
+            lambda cfg: events.append("set-cfg") or nullcontext(),
         )
         monkeypatch.setattr(
             worker_mod.WorkerFL,
@@ -540,9 +554,7 @@ class TestLoadModel:
         method = _method("WorkerFL", "load_model", namespace)
         method(worker, load_dummy_weights=True)
         assert events == ["pool-weights", "set-cfg", "split-20"]
-        worker.model_runner.load_model.assert_called_once_with(
-            load_dummy_weights=True
-        )
+        worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=True)
 
     def test_weight_transfer_engine_created_when_configured(self, monkeypatch):
         monkeypatch.setattr(
@@ -560,7 +572,8 @@ class TestLoadModel:
         )
         made = Mock()
         monkeypatch.setattr(
-            worker_mod, "WeightTransferEngineFactory",
+            worker_mod,
+            "WeightTransferEngineFactory",
             NS(create_engine=made),
         )
         worker = _worker(
@@ -590,9 +603,7 @@ class TestSleepWake:
             model=NS(named_buffers=lambda: list(live.items())),
             post_kv_cache_wake_up=Mock(),
         )
-        worker._sleep_mode_backend = NS(
-            suspend=Mock(), resume=Mock()
-        )
+        worker._sleep_mode_backend = NS(suspend=Mock(), resume=Mock())
         worker._live_buffers = live
         return worker
 
@@ -601,12 +612,12 @@ class TestSleepWake:
             torch.accelerator, "synchronize", lambda: None, raising=False
         )
         monkeypatch.setattr(
-            torch.accelerator, "get_memory_info",
-            lambda: (freed, 8 << 30), raising=False,
+            torch.accelerator,
+            "get_memory_info",
+            lambda: (freed, 8 << 30),
+            raising=False,
         )
-        monkeypatch.setattr(
-            worker_mod.current_platform, "is_rocm", lambda: False
-        )
+        monkeypatch.setattr(worker_mod.current_platform, "is_rocm", lambda: False)
 
     def test_level_one_sleep_suspends_without_buffer_save(self, monkeypatch):
         self._patch_accel(monkeypatch)
@@ -655,8 +666,16 @@ class TestSleepWake:
 
 
 class TestDetermineAvailableMemory:
-    def _method(self, monkeypatch, *, vendor="kunlunxin", device="cuda",
-                kv_bytes=None, is_cuda_alike=True, estimate=0):
+    def _method(
+        self,
+        monkeypatch,
+        *,
+        vendor="kunlunxin",
+        device="cuda",
+        kv_bytes=None,
+        is_cuda_alike=True,
+        estimate=0,
+    ):
         profile = NS(
             total_consumed=0,
             transient_peak_headroom=0,
@@ -714,9 +733,7 @@ class TestDetermineAvailableMemory:
             profile_cudagraph_memory=Mock(return_value=0),
         )
         worker = _worker(
-            cache_config=NS(
-                kv_cache_memory_bytes=None, gpu_memory_utilization=0.8
-            ),
+            cache_config=NS(kv_cache_memory_bytes=None, gpu_memory_utilization=0.8),
             init_snapshot=NS(free_memory=0, total_memory=0),
             requested_memory=0,
             model_runner=runner,
@@ -742,7 +759,7 @@ class TestDetermineAvailableMemory:
 
 class TestCompileWarmupSizes:
     def _method(self, monkeypatch):
-        from vllm.config import CUDAGraphMode, CompilationMode
+        from vllm.config import CUDAGraphMode
 
         activated = []
         monkeypatch.setattr(
@@ -756,9 +773,7 @@ class TestCompileWarmupSizes:
         monkeypatch.setattr(jm, "activate", lambda **k: activated.append("jit"))
         import vllm.utils.torch_utils as torch_utils
 
-        monkeypatch.setattr(
-            torch_utils, "set_torch_threads_for_runtime", lambda: None
-        )
+        monkeypatch.setattr(torch_utils, "set_torch_threads_for_runtime", lambda: None)
         monkeypatch.setattr(worker_mod, "freeze_gc_heap", lambda: None)
         monkeypatch.setattr(worker_mod, "enable_gpu_sync_check", lambda: None)
         monkeypatch.setattr(worker_mod, "get_pp_group", lambda: NS(is_last_rank=True))
@@ -800,16 +815,15 @@ class TestCompileWarmupSizes:
                     jit_monitor_mode="off", jit_monitor_verbose=False
                 ),
                 parallel_config=NS(
-                    use_ubatching=False, tensor_parallel_size=1,
+                    use_ubatching=False,
+                    tensor_parallel_size=1,
                     data_parallel_size=1,
                 ),
             ),
             model_runner=runner,
             execute_model=Mock(),
             sample_tokens=Mock(),
-            observability_config=NS(
-                jit_monitor_mode="off", jit_monitor_verbose=False
-            ),
+            observability_config=NS(jit_monitor_mode="off", jit_monitor_verbose=False),
         )
         namespace = dict(worker_mod.__dict__)
         method = _method("WorkerFL", "compile_or_warm_up_model", namespace)
@@ -853,12 +867,8 @@ class TestMiscBranches:
         import sys
 
         released = []
-        monkeypatch.setattr(
-            worker_mod, "ensure_kv_transfer_shutdown", lambda: None
-        )
-        monkeypatch.setattr(
-            worker_mod, "ensure_ec_transfer_shutdown", lambda: None
-        )
+        monkeypatch.setattr(worker_mod, "ensure_kv_transfer_shutdown", lambda: None)
+        monkeypatch.setattr(worker_mod, "ensure_ec_transfer_shutdown", lambda: None)
         # shutdown imports vllm.device_allocator.cumem lazily; that module
         # needs libcuda on this host, so inject a stub into sys.modules.
         fake = ModuleType("vllm.device_allocator.cumem")
@@ -867,18 +877,14 @@ class TestMiscBranches:
             instance = NS(release_pools=lambda: released.append("pools"))
 
         fake.CuMemAllocator = _FakeAlloc
-        monkeypatch.setitem(
-            sys.modules, "vllm.device_allocator.cumem", fake
-        )
+        monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", fake)
         worker = _worker()
         worker.model_runner = Mock()
         worker.profiler = None
         del worker.weight_transfer_engine
         # CPU platform (patched below) takes the no-release branch; with
         # cuda-alike, release_pools runs when an instance exists.
-        monkeypatch.setattr(
-            worker_mod.current_platform, "is_cuda_alike", lambda: True
-        )
+        monkeypatch.setattr(worker_mod.current_platform, "is_cuda_alike", lambda: True)
         worker.shutdown()
         assert released == ["pools"]
 

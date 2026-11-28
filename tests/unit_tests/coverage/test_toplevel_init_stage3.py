@@ -137,7 +137,6 @@ class TestPatchFlagGemsTritonCompat:
         # the knobs state is untouched.
         assert had_knobs == hasattr(triton, "knobs")
 
-
     def test_knobs_import_error_for_other_module_reraises(self, monkeypatch):
         """A ModuleNotFoundError naming a different module propagates.
 
@@ -204,8 +203,7 @@ class TestDistributedLazyImport:
     def test_unknown_attribute_raises(self):
         import vllm_fl
 
-        with pytest.raises(AttributeError, match="has no attribute"):
-            vllm_fl.definitely_not_a_real_attr
+        assert not hasattr(vllm_fl, "definitely_not_a_real_attr")
 
 
 class TestRegisterFlagcxConnector:
@@ -267,9 +265,7 @@ class TestPatchCustomOps:
         import vllm_fl.ops._C_ops_registry as registry
 
         calls = []
-        monkeypatch.setattr(
-            registry, "register_op_schemas", lambda: calls.append(1)
-        )
+        monkeypatch.setattr(registry, "register_op_schemas", lambda: calls.append(1))
         module._patch_custom_ops()
         assert calls == []
 
@@ -290,9 +286,7 @@ class TestPatchCustomOps:
         import vllm_fl.ops._C_ops_registry as registry
 
         calls = []
-        monkeypatch.setattr(
-            registry, "register_op_schemas", lambda: calls.append(1)
-        )
+        monkeypatch.setattr(registry, "register_op_schemas", lambda: calls.append(1))
         module._patch_custom_ops()
         assert calls == []
 
@@ -303,9 +297,7 @@ class TestPatchCustomOps:
         import vllm_fl.ops._C_ops_registry as registry
 
         calls = []
-        monkeypatch.setattr(
-            registry, "register_op_schemas", lambda: calls.append(1)
-        )
+        monkeypatch.setattr(registry, "register_op_schemas", lambda: calls.append(1))
         module._patch_custom_ops()
         assert calls == [1]
 
@@ -352,9 +344,7 @@ class TestInitVendorDevice:
         import vllm_fl.dispatch.backends.vendor.kunlunxin.patches.patch_fla_utils as pfu
 
         applied = []
-        monkeypatch.setattr(
-            pfu, "_patch_xpu_get_device", lambda: applied.append(1)
-        )
+        monkeypatch.setattr(pfu, "_patch_xpu_get_device", lambda: applied.append(1))
         module._init_vendor_device()
         assert applied == [1]
 

@@ -123,7 +123,8 @@ class _VllmStubTree:
                 out.zero_()
             if kwargs.get("return_softmax_lse"):
                 return out, torch.zeros(
-                    kwargs["q"].shape[0], kwargs["q"].shape[1],
+                    kwargs["q"].shape[0],
+                    kwargs["q"].shape[1],
                     dtype=torch.float32,
                 )
             return out
@@ -149,7 +150,9 @@ class _VllmStubTree:
                 return self is _CudagraphMode.FULL_AND_PIECEWISE
 
         self._leaf(
-            "vllm.config.compilation", CompilationMode=object, CUDAGraphMode=_CudagraphMode
+            "vllm.config.compilation",
+            CompilationMode=object,
+            CUDAGraphMode=_CudagraphMode,
         )
 
         class _DcpGroup:
@@ -162,9 +165,7 @@ class _VllmStubTree:
         self._leaf(
             "vllm.distributed.parallel_state", get_dcp_group=lambda: self._dcp_group
         )
-        self._leaf(
-            "vllm.model_executor.layers.attention.attention", Attention=object
-        )
+        self._leaf("vllm.model_executor.layers.attention.attention", Attention=object)
         self._leaf("vllm.utils.math_utils", cdiv=lambda a, b: -(-a // b))
         self._leaf(
             "vllm.utils.torch_utils",
@@ -286,9 +287,7 @@ def _vllm_config(cudagraph_mode, max_capture=8, max_num_seqs=4):
         is_hybrid=False,
     )
     parallel_config = NS(cp_kv_cache_interleave_size=2)
-    cache_config = NS(
-        mamba_ssm_cache_dtype="auto", mamba_cache_dtype="auto"
-    )
+    cache_config = NS(mamba_ssm_cache_dtype="auto", mamba_cache_dtype="auto")
     compilation_config = NS(
         cudagraph_mode=cudagraph_mode,
         max_cudagraph_capture_size=max_capture,
@@ -338,7 +337,9 @@ class TestGetSupportedKernelBlockSizes:
         vllm_config.cache_config.mamba_cache_dtype = "float32"
         stubs._current_config = vllm_config
         assert module.AttentionFLBackend.get_supported_kernel_block_sizes() == [
-            16, 32, 64
+            16,
+            32,
+            64,
         ]
 
     def test_hybrid_non_float32_returns_multiple_of_16(self, stubs):
@@ -497,9 +498,7 @@ class TestMetadataBuilderBuild:
         module, builder = self._make(stubs)
         common = _common_metadata(num_reqs=2)
         common.seq_lens = torch.tensor([100, 80], dtype=torch.int32)
-        metadata = builder.build(
-            common_prefix_len=512, common_attn_metadata=common
-        )
+        metadata = builder.build(common_prefix_len=512, common_attn_metadata=common)
         assert metadata.use_cascade is True
         assert metadata.common_prefix_len == 512
         torch.testing.assert_close(
@@ -522,9 +521,7 @@ class TestMetadataBuilderBuild:
         common.query_start_loc = torch.tensor([0, 16], dtype=torch.int32)
         common.max_seq_len = 64
 
-        metadata = builder.build(
-            common_prefix_len=0, common_attn_metadata=common
-        )
+        metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
         assert metadata.dcp_context_kv_lens is not None
         # query_kv_lens = [16]; context = 64 - 16 = 48 before distribution.
         # max = ceil(64 / (2*2)) * 2 = 32
@@ -568,7 +565,7 @@ class TestMetadataBuilderBuild:
         # The plain arm sets scheduler_metadata=None, so force the branch
         # with a DCP build that yields None too — the copy path needs a
         # non-None value; emulate via monkeypatching the None arm.
-        monkeypatch_holder = SimpleNamespace()
+        SimpleNamespace()
         # Drive through build with the cascade arm (also None): the copy
         # branch requires scheduler_metadata not None — reachable only via
         # the DCP path in production (which sets None too). The only
@@ -576,7 +573,6 @@ class TestMetadataBuilderBuild:
         # calling build with a patched local variable is not possible, so
         # exercise the branch through the builder state directly:
         # use_full_cuda_graph=True + scheduler_metadata non-None.
-        original_build = module.AttentionFLMetadataBuilder.build
 
         # The cleanest driver: patch get_dcp_local_seq_lens? No — instead
         # drive the branch by giving the builder a scheduler buffer and

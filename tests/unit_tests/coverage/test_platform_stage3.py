@@ -31,13 +31,13 @@ plat = pytest.importorskip("vllm_fl.platform")
 PlatformFL = plat.PlatformFL
 
 
-def _vendor(monkeypatch, vendor="kunlunxin", device="cuda", name=None,
-            dist="nccl"):
+def _vendor(monkeypatch, vendor="kunlunxin", device="cuda", name=None, dist="nccl"):
     """Pin PlatformFL's class identity to one vendor for the test."""
     monkeypatch.setattr(PlatformFL, "vendor_name", vendor, raising=False)
     monkeypatch.setattr(PlatformFL, "device_type", device, raising=False)
-    monkeypatch.setattr(PlatformFL, "device_name",
-                       name if name is not None else device, raising=False)
+    monkeypatch.setattr(
+        PlatformFL, "device_name", name if name is not None else device, raising=False
+    )
     monkeypatch.setattr(PlatformFL, "dist_backend", dist, raising=False)
 
 
@@ -85,7 +85,9 @@ class TestPredicates:
 
     def test_supported_dtypes(self):
         assert PlatformFL().supported_dtypes == [
-            torch.bfloat16, torch.float16, torch.float32,
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
         ]
 
     def test_is_pin_memory_available(self, monkeypatch):
@@ -137,7 +139,9 @@ class TestDeviceUtils:
         _vendor(monkeypatch, "nvidia")
         made = []
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn", NS(set_device=made.append),
+            PlatformFL,
+            "torch_device_fn",
+            NS(set_device=made.append),
             raising=False,
         )
         monkeypatch.setattr(torch, "zeros", lambda *a, **k: made.append("zeros"))
@@ -148,7 +152,9 @@ class TestDeviceUtils:
         _vendor(monkeypatch, "kunlunxin")
         made = []
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn", NS(set_device=made.append),
+            PlatformFL,
+            "torch_device_fn",
+            NS(set_device=made.append),
             raising=False,
         )
         PlatformFL.set_device(torch.device("cuda:0"))
@@ -173,7 +179,9 @@ class TestImportKernels:
         import vllm.platforms.interface as iface
 
         monkeypatch.setattr(
-            iface.Platform, "import_kernels", classmethod(lambda cls: called.append("super"))
+            iface.Platform,
+            "import_kernels",
+            classmethod(lambda cls: called.append("super")),
         )
         PlatformFL.import_kernels()
         assert called == ["super"]
@@ -246,11 +254,13 @@ class TestApplyConfigDefaults:
         _vendor(monkeypatch, "metax")
         from vllm.config.compilation import CompilationMode
 
-        cfg = NS(compilation_config=NS(
-            mode=CompilationMode.VLLM_COMPILE,
-            cudagraph_mode=NS(),
-            cudagraph_capture_sizes=None,
-        ))
+        cfg = NS(
+            compilation_config=NS(
+                mode=CompilationMode.VLLM_COMPILE,
+                cudagraph_mode=NS(),
+                cudagraph_capture_sizes=None,
+            )
+        )
         PlatformFL.apply_config_platform_defaults(cfg)
         assert cfg.compilation_config.cudagraph_mode is not None
 
@@ -260,31 +270,61 @@ class TestApplyConfigDefaults:
 # ---------------------------------------------------------------------------
 
 
-def _vllm_config(*, model_config=None, cache_config=None, parallel=None,
-                 scheduler=None, compilation=None, speculative=None):
+def _vllm_config(
+    *,
+    model_config=None,
+    cache_config=None,
+    parallel=None,
+    scheduler=None,
+    compilation=None,
+    speculative=None,
+):
     return NS(
-        model_config=model_config if model_config is not None else NS(
-            is_hybrid=False, is_attention_free=False, is_mm_prefix_lm=False,
-            use_mla=False, is_moe=False,
+        model_config=model_config
+        if model_config is not None
+        else NS(
+            is_hybrid=False,
+            is_attention_free=False,
+            is_mm_prefix_lm=False,
+            use_mla=False,
+            is_moe=False,
         ),
-        cache_config=cache_config if cache_config is not None else NS(
-            block_size=None, mamba_cache_mode="none",
+        cache_config=cache_config
+        if cache_config is not None
+        else NS(
+            block_size=None,
+            mamba_cache_mode="none",
         ),
-        parallel_config=parallel if parallel is not None else NS(
-            tensor_parallel_size=1, pipeline_parallel_size=1,
-            data_parallel_size=1, prefill_context_parallel_size=1,
-            decode_context_parallel_size=1, world_size_across_dp=None,
-            disable_custom_all_reduce=False, all2all_backend="none",
+        parallel_config=parallel
+        if parallel is not None
+        else NS(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            world_size_across_dp=None,
+            disable_custom_all_reduce=False,
+            all2all_backend="none",
             worker_cls="orig",
         ),
-        scheduler_config=scheduler if scheduler is not None else NS(
-            is_multimodal_model=False, disable_chunked_mm_input=False,
+        scheduler_config=scheduler
+        if scheduler is not None
+        else NS(
+            is_multimodal_model=False,
+            disable_chunked_mm_input=False,
             async_scheduling=False,
         ),
-        compilation_config=compilation if compilation is not None else NS(
-            mode=None, backend=None, compile_sizes=None,
-            cudagraph_mode=_no_graph_mode(), inductor_compile_config={},
-            cudagraph_capture_sizes=[], cudagraph_mm_encoder=None,
+        compilation_config=compilation
+        if compilation is not None
+        else NS(
+            mode=None,
+            backend=None,
+            compile_sizes=None,
+            cudagraph_mode=_no_graph_mode(),
+            inductor_compile_config={},
+            cudagraph_capture_sizes=[],
+            cudagraph_mm_encoder=None,
             max_cudagraph_capture_size=0,
         ),
         speculative_config=speculative,
@@ -307,9 +347,7 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "kunlunxin")
         cfg = _vllm_config()
         PlatformFL.check_and_update_config(cfg)
-        assert cfg.parallel_config.worker_cls == (
-            "vllm_fl.worker.worker.WorkerFL"
-        )
+        assert cfg.parallel_config.worker_cls == ("vllm_fl.worker.worker.WorkerFL")
 
     def test_iluvatar_selects_vendor_worker(self, monkeypatch):
         _vendor(monkeypatch, "iluvatar")
@@ -347,18 +385,22 @@ class TestCheckAndUpdateConfig:
 
     def test_existing_block_size_kept(self, monkeypatch):
         _vendor(monkeypatch, "kunlunxin")
-        cfg = _vllm_config(cache_config=NS(
-            block_size=32, mamba_cache_mode="none"
-        ))
+        cfg = _vllm_config(cache_config=NS(block_size=32, mamba_cache_mode="none"))
         PlatformFL.check_and_update_config(cfg)
         assert cfg.cache_config.block_size == 32
 
     def test_mla_forces_block_64(self, monkeypatch):
         _vendor(monkeypatch, "nvidia")
-        cfg = _vllm_config(model_config=NS(
-            is_hybrid=False, is_attention_free=False, is_mm_prefix_lm=False,
-            use_mla=True, is_moe=False,
-        ), cache_config=NS(block_size=96, mamba_cache_mode="none"))
+        cfg = _vllm_config(
+            model_config=NS(
+                is_hybrid=False,
+                is_attention_free=False,
+                is_mm_prefix_lm=False,
+                use_mla=True,
+                is_moe=False,
+            ),
+            cache_config=NS(block_size=96, mamba_cache_mode="none"),
+        )
         PlatformFL.check_and_update_config(cfg)
         assert cfg.cache_config.block_size == 64
 
@@ -366,11 +408,15 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "nvidia")
         cfg = _vllm_config(
             model_config=NS(
-                is_hybrid=False, is_attention_free=False, is_mm_prefix_lm=True,
-                use_mla=False, is_moe=False,
+                is_hybrid=False,
+                is_attention_free=False,
+                is_mm_prefix_lm=True,
+                use_mla=False,
+                is_moe=False,
             ),
             scheduler=NS(
-                is_multimodal_model=True, disable_chunked_mm_input=False,
+                is_multimodal_model=True,
+                disable_chunked_mm_input=False,
                 async_scheduling=False,
             ),
         )
@@ -381,11 +427,15 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "nvidia")
         cfg = _vllm_config(
             model_config=NS(
-                is_hybrid=False, is_attention_free=False, is_mm_prefix_lm=True,
-                use_mla=False, is_moe=False,
+                is_hybrid=False,
+                is_attention_free=False,
+                is_mm_prefix_lm=True,
+                use_mla=False,
+                is_moe=False,
             ),
             scheduler=NS(
-                is_multimodal_model=False, disable_chunked_mm_input=False,
+                is_multimodal_model=False,
+                disable_chunked_mm_input=False,
                 async_scheduling=False,
             ),
         )
@@ -396,8 +446,11 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "kunlunxin")
         cfg = _vllm_config(
             model_config=NS(
-                is_hybrid=True, is_attention_free=False,
-                is_mm_prefix_lm=False, use_mla=False, is_moe=False,
+                is_hybrid=True,
+                is_attention_free=False,
+                is_mm_prefix_lm=False,
+                use_mla=False,
+                is_moe=False,
             ),
             cache_config=NS(block_size=None, mamba_cache_mode="align"),
             speculative=NS(),
@@ -409,8 +462,11 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "kunlunxin")
         cfg = _vllm_config(
             model_config=NS(
-                is_hybrid=False, is_attention_free=True,
-                is_mm_prefix_lm=False, use_mla=False, is_moe=False,
+                is_hybrid=False,
+                is_attention_free=True,
+                is_mm_prefix_lm=False,
+                use_mla=False,
+                is_moe=False,
             ),
             cache_config=NS(block_size=None, mamba_cache_mode="align"),
             speculative=NS(),
@@ -422,19 +478,21 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "kunlunxin", device="cuda")
         from vllm.config import CUDAGraphMode
 
-        cfg = _vllm_config(compilation=NS(
-            mode=None, backend=None, compile_sizes=None,
-            cudagraph_mode=CUDAGraphMode.FULL,
-            cudagraph_capture_sizes=[1, 2, 4, 8, 16],
-            cudagraph_mm_encoder=True,
-            max_cudagraph_capture_size=16,
-            inductor_compile_config={},
-        ))
+        cfg = _vllm_config(
+            compilation=NS(
+                mode=None,
+                backend=None,
+                compile_sizes=None,
+                cudagraph_mode=CUDAGraphMode.FULL,
+                cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+                cudagraph_mm_encoder=True,
+                max_cudagraph_capture_size=16,
+                inductor_compile_config={},
+            )
+        )
         PlatformFL.check_and_update_config(cfg)
         # Native decode graphs: eager mode + bounded decode descriptors.
-        assert cfg.compilation_config.cudagraph_mode is (
-            CUDAGraphMode.FULL_DECODE_ONLY
-        )
+        assert cfg.compilation_config.cudagraph_mode is (CUDAGraphMode.FULL_DECODE_ONLY)
         assert cfg.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
         assert cfg.compilation_config.max_cudagraph_capture_size == 8
         assert cfg.compilation_config.cudagraph_mm_encoder is False
@@ -443,13 +501,17 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "kunlunxin", device="cuda")
         from vllm.config import CUDAGraphMode
 
-        cfg = _vllm_config(compilation=NS(
-            mode=None, backend=None, compile_sizes=None,
-            cudagraph_mode=CUDAGraphMode.FULL,
-            cudagraph_capture_sizes=[16, 32],
-            cudagraph_mm_encoder=None,
-            inductor_compile_config={},
-        ))
+        cfg = _vllm_config(
+            compilation=NS(
+                mode=None,
+                backend=None,
+                compile_sizes=None,
+                cudagraph_mode=CUDAGraphMode.FULL,
+                cudagraph_capture_sizes=[16, 32],
+                cudagraph_mm_encoder=None,
+                inductor_compile_config={},
+            )
+        )
         PlatformFL.check_and_update_config(cfg)
         assert cfg.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
         assert cfg.compilation_config.cudagraph_capture_sizes == []
@@ -458,14 +520,18 @@ class TestCheckAndUpdateConfig:
         _vendor(monkeypatch, "kunlunxin", device="cuda")
         cfg = _vllm_config(
             scheduler=NS(
-                is_multimodal_model=False, disable_chunked_mm_input=False,
+                is_multimodal_model=False,
+                disable_chunked_mm_input=False,
                 async_scheduling=True,
             ),
             compilation=NS(
-                mode=None, backend=None, compile_sizes=None,
+                mode=None,
+                backend=None,
+                compile_sizes=None,
                 cudagraph_mode=_no_graph_mode(),
                 inductor_compile_config={},
-                cudagraph_capture_sizes=[], cudagraph_mm_encoder=None,
+                cudagraph_capture_sizes=[],
+                cudagraph_mm_encoder=None,
                 max_cudagraph_capture_size=0,
             ),
         )
@@ -478,8 +544,10 @@ class TestCheckAndUpdateConfig:
 
         cfg = _vllm_config(
             parallel=NS(
-                tensor_parallel_size=1, pipeline_parallel_size=1,
-                data_parallel_size=2, prefill_context_parallel_size=1,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=2,
+                prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
                 world_size_across_dp=None,
                 disable_custom_all_reduce=False,
@@ -487,7 +555,9 @@ class TestCheckAndUpdateConfig:
                 worker_cls="orig",
             ),
             compilation=NS(
-                mode=None, backend=None, compile_sizes=None,
+                mode=None,
+                backend=None,
+                compile_sizes=None,
                 cudagraph_mode=CUDAGraphMode.FULL,
                 inductor_compile_config={},
             ),
@@ -513,20 +583,17 @@ class TestAttentionBackends:
         import vllm_fl.dispatch as dispatch_mod
 
         monkeypatch.setattr(
-            dispatch_mod, "call_op",
+            dispatch_mod,
+            "call_op",
             lambda op, **kw: "vllm_fl.attention.backends.fl.FLAttention",
         )
-        out = PlatformFL.get_attn_backend_cls(
-            None, NS(use_mla=False, use_sparse=False)
-        )
+        out = PlatformFL.get_attn_backend_cls(None, NS(use_mla=False, use_sparse=False))
         assert out == "vllm_fl.attention.backends.fl.FLAttention"
 
     def test_amd_sparse_mla_rejected(self, monkeypatch):
         _vendor(monkeypatch, "amd")
         with pytest.raises(NotImplementedError, match="Sparse MLA"):
-            PlatformFL.get_attn_backend_cls(
-                None, NS(use_mla=True, use_sparse=True)
-            )
+            PlatformFL.get_attn_backend_cls(None, NS(use_mla=True, use_sparse=True))
 
     def test_supported_vit_backends_non_amd(self, monkeypatch):
         _vendor(monkeypatch, "kunlunxin")
@@ -541,7 +608,8 @@ class TestAttentionBackends:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         out = PlatformFL.get_vit_attn_backend(
-            head_size=64, dtype=torch.float16,
+            head_size=64,
+            dtype=torch.float16,
             backend=AttentionBackendEnum.TORCH_SDPA,
         )
         assert out is AttentionBackendEnum.TORCH_SDPA
@@ -591,8 +659,17 @@ class TestWrapperSelection:
 
     def test_support_static_graph_mode_matrix(self, monkeypatch):
         for vendor in (
-            "nvidia", "ascend", "metax", "hygon", "mthreads", "iluvatar",
-            "thead", "gcu", "enflame", "kunlunxin", "amd",
+            "nvidia",
+            "ascend",
+            "metax",
+            "hygon",
+            "mthreads",
+            "iluvatar",
+            "thead",
+            "gcu",
+            "enflame",
+            "kunlunxin",
+            "amd",
         ):
             _vendor(monkeypatch, vendor)
             assert PlatformFL.support_static_graph_mode() is True, vendor
@@ -696,7 +773,8 @@ class TestPreRegister:
             return real_find(name, *a, **k)
 
         monkeypatch.setattr(
-            "importlib.util.find_spec", fake_find,
+            "importlib.util.find_spec",
+            fake_find,
         )
         PlatformFL.pre_register_and_update()
         assert os.environ.get("VLLM_ROCM_USE_SKINNY_GEMM") == "0"
@@ -713,9 +791,7 @@ class TestPreRegister:
 
     def test_get_device_uuid_npu_env(self, monkeypatch):
         _vendor(monkeypatch, "ascend", device="npu")
-        monkeypatch.setattr(
-            PlatformFL, "device_type", "npu", raising=False
-        )
+        monkeypatch.setattr(PlatformFL, "device_type", "npu", raising=False)
         monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "4,5,6")
         assert PlatformFL.get_device_uuid(1) == "NPU-5"
 
@@ -726,9 +802,7 @@ class TestPreRegister:
 
     def test_get_device_uuid_other(self, monkeypatch):
         _vendor(monkeypatch, "ascend", device="npu")
-        monkeypatch.setattr(
-            PlatformFL, "device_type", "gcu", raising=False
-        )
+        monkeypatch.setattr(PlatformFL, "device_type", "gcu", raising=False)
         assert PlatformFL.get_device_uuid(0) == "gcu-0"
 
 
@@ -746,7 +820,6 @@ class TestCapabilityProbes:
         plain function (losing the classmethod binding), so argumentless
         calls raise. Re-expose the real body as a proper classmethod.
         """
-        import vllm_fl.platform as _plat
 
         def _real(cls, device_id=0):
             # Body of PlatformFL.get_device_capability from platform.py
@@ -768,9 +841,7 @@ class TestCapabilityProbes:
             major, minor = cls.torch_device_fn.get_device_capability(device_id)
             return plat.DeviceCapability(major=major, minor=minor)
 
-        monkeypatch.setattr(
-            PlatformFL, "get_device_capability", classmethod(_real)
-        )
+        monkeypatch.setattr(PlatformFL, "get_device_capability", classmethod(_real))
 
     def test_npu_capability_none(self, monkeypatch):
         _vendor(monkeypatch, "ascend", device="npu")
@@ -786,10 +857,12 @@ class TestCapabilityProbes:
 
     def test_cuda_capability_from_torch(self, monkeypatch):
         _vendor(monkeypatch, "nvidia")
-        cap = NS(major=8, minor=0)
+        NS(major=8, minor=0)
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn",
-            NS(get_device_capability=lambda i: (8, 0)), raising=False,
+            PlatformFL,
+            "torch_device_fn",
+            NS(get_device_capability=lambda i: (8, 0)),
+            raising=False,
         )
         out = PlatformFL.get_device_capability()
         assert out.major == 8 and out.minor == 0
@@ -806,7 +879,8 @@ class TestCapabilityProbes:
 
     def test_get_device_total_memory(self, monkeypatch):
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn",
+            PlatformFL,
+            "torch_device_fn",
             NS(get_device_properties=lambda i: NS(total_memory=123)),
             raising=False,
         )
@@ -814,7 +888,8 @@ class TestCapabilityProbes:
 
     def test_num_compute_units(self, monkeypatch):
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn",
+            PlatformFL,
+            "torch_device_fn",
             NS(get_device_properties=lambda i: NS(multi_processor_count=7)),
             raising=False,
         )
@@ -836,8 +911,10 @@ class TestCapabilityProbes:
     def test_manual_seed_all_with_device_fn(self, monkeypatch):
         seeded = []
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn",
-            NS(manual_seed_all=seeded.append), raising=False,
+            PlatformFL,
+            "torch_device_fn",
+            NS(manual_seed_all=seeded.append),
+            raising=False,
         )
         PlatformFL.manual_seed_all(7)
         assert seeded == [7]
@@ -846,22 +923,27 @@ class TestCapabilityProbes:
         calls = []
         fn = NS(device_count=lambda: 1)
         monkeypatch.setattr(
-            PlatformFL, "torch_device_fn", fn, raising=False,
+            PlatformFL,
+            "torch_device_fn",
+            fn,
+            raising=False,
         )
-        monkeypatch.setattr(
-            torch, "manual_seed", lambda s: calls.append(("torch", s))
-        )
+        monkeypatch.setattr(torch, "manual_seed", lambda s: calls.append(("torch", s)))
         # Without manual_seed_all but without the generator hook either,
         # the plain torch fallback runs.
         if not hasattr(fn, "_get_or_create_default_generator"):
-            fn._get_or_create_default_generator = (
-                lambda i: NS(manual_seed=lambda s: calls.append(("gen", s)))
+            fn._get_or_create_default_generator = lambda i: NS(
+                manual_seed=lambda s: calls.append(("gen", s))
             )
         PlatformFL.manual_seed_all(9)
         assert ("torch", 9) in calls
 
     def test_is_fully_connected_without_pynvml(self, monkeypatch):
-        real_import = __builtins__.__import__ if hasattr(__builtins__, "__import__") else __import__
+        real_import = (
+            __builtins__.__import__
+            if hasattr(__builtins__, "__import__")
+            else __import__
+        )
         import builtins
 
         def fake_import(name, *a, **k):

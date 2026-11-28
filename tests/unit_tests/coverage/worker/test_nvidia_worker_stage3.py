@@ -88,7 +88,7 @@ class TestInstallNativeRunnerIoMethods:
         for name in ("execute_model", "sample_tokens", "pool"):
             bound = getattr(runner, name)
             assert isinstance(bound, MethodType)
-            assert getattr(bound.__func__, "_vllm_fl_managed_io") is True
+            assert bound.__func__._vllm_fl_managed_io is True
         # The managed wrapper disables inference mode while io is active.
         from vllm_fl.dispatch.io_common import set_io_active
 
@@ -256,17 +256,13 @@ class TestEnsureIoDumpInitialized:
         worker = object.__new__(nw.NvidiaWorkerFL)
         worker._fl_io_dump_initialized = False
         worker.model_config = SimpleNamespace(enforce_eager=False)
-        worker.model_runner = SimpleNamespace(
-            get_model=Mock(return_value=object())
-        )
+        worker.model_runner = SimpleNamespace(get_model=Mock(return_value=object()))
         return worker
 
     def test_dump_disabled_still_marks_initialized(self, monkeypatch):
         worker = self._worker(monkeypatch)
         with (
-            patch(
-                "vllm_fl.dispatch.io_dumper.init_io_dump_from_env"
-            ) as init_io_dump,
+            patch("vllm_fl.dispatch.io_dumper.init_io_dump_from_env") as init_io_dump,
             patch(
                 "vllm_fl.dispatch.io_dumper.is_dump_enabled",
                 return_value=False,
@@ -286,9 +282,7 @@ class TestEnsureIoDumpInitialized:
     def test_dump_enabled_installs_runner_and_hooks(self, monkeypatch):
         worker = self._worker(monkeypatch)
         with (
-            patch(
-                "vllm_fl.dispatch.io_dumper.init_io_dump_from_env"
-            ) as init_io_dump,
+            patch("vllm_fl.dispatch.io_dumper.init_io_dump_from_env") as init_io_dump,
             patch(
                 "vllm_fl.dispatch.io_dumper.is_dump_enabled",
                 return_value=True,
@@ -320,7 +314,6 @@ class TestExecuteEntryPoints:
 
     def test_execute_model_none_output_skips_advance(self, monkeypatch):
         worker, nw = self._worker(monkeypatch)
-        calls = []
 
         def fake_native(worker, scheduler_output):
             return None
@@ -409,9 +402,7 @@ class TestExecuteEntryPoints:
         monkeypatch.setattr(nw.NativeGPUWorker, "execute_model", fake_native)
 
         with (
-            patch(
-                "vllm_fl.dispatch.io_dumper.init_io_dump_from_env"
-            ) as init_io_dump,
+            patch("vllm_fl.dispatch.io_dumper.init_io_dump_from_env") as init_io_dump,
             patch(
                 "vllm_fl.dispatch.io_dumper.is_dump_enabled",
                 return_value=False,

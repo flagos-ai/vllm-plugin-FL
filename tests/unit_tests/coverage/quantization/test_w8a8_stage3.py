@@ -75,9 +75,7 @@ class TestLinearIsSupported:
         """OOT on + policy on: the acceptance arm (paired with the two
         rejection arms already covered by the core suite)."""
         monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
-        monkeypatch.setattr(
-            linear, "use_flaggems_op", lambda op: True
-        )
+        monkeypatch.setattr(linear, "use_flaggems_op", lambda op: True)
         supported, reason = linear.FLW8A8DynamicLinearKernel.is_supported()
         assert supported is True
         assert reason is None
@@ -136,8 +134,7 @@ class TestPackedCreateWeightsGuard:
             lambda: 0,
         )
         monkeypatch.setattr(
-            "vllm.model_executor.parameter."
-            "get_tensor_model_parallel_world_size",
+            "vllm.model_executor.parameter.get_tensor_model_parallel_world_size",
             lambda: 1,
         )
         with pytest.raises(ValueError, match="divisible by 4"):
@@ -187,12 +184,15 @@ class TestInstallPackedScheme:
     def test_packed_metadata_routes_to_fl_scheme(self):
         """The wrapped selector returns CompressedTensorsPackedW8A8Int8 for
         canonical packed channelwise INT8 + dynamic-token activation."""
-        config_cls = self._config().__class__
+        cfg = self._config()
+        assert cfg is not None  # scheme installed under a real config
         packed.install_packed_w8a8_scheme()
         config = self._config()
 
         scheme = config._get_scheme_from_parts(
-            _weight_args(), _activation_args(), format="pack-quantized",
+            _weight_args(),
+            _activation_args(),
+            format="pack-quantized",
             layer_name="model.layers.0",
         )
         assert isinstance(scheme, packed.CompressedTensorsPackedW8A8Int8)
@@ -200,12 +200,15 @@ class TestInstallPackedScheme:
 
     def test_format_none_falls_back_to_quant_format(self):
         """format=None makes the selector read self.quant_format."""
-        config_cls = self._config().__class__
+        cfg = self._config()
+        assert cfg is not None  # scheme installed under a real config
         packed.install_packed_w8a8_scheme()
         config = self._config("pack-quantized")
 
         scheme = config._get_scheme_from_parts(
-            _weight_args(), _activation_args(), format=None,
+            _weight_args(),
+            _activation_args(),
+            format=None,
         )
         assert isinstance(scheme, packed.CompressedTensorsPackedW8A8Int8)
 
@@ -216,10 +219,21 @@ class TestInstallPackedScheme:
         sentinel2 = object()
         captured = {}
 
-        def original(self, weight_quant, input_quant, output_quant=None,
-                     format=None, layer_name=None):
-            captured["args"] = (weight_quant, input_quant, output_quant,
-                                format, layer_name)
+        def original(
+            self,
+            weight_quant,
+            input_quant,
+            output_quant=None,
+            format=None,
+            layer_name=None,
+        ):
+            captured["args"] = (
+                weight_quant,
+                input_quant,
+                output_quant,
+                format,
+                layer_name,
+            )
             return sentinel
 
         config_cls._get_scheme_from_parts = original
@@ -229,8 +243,11 @@ class TestInstallPackedScheme:
         weight_quant = _weight_args()
         input_quant = _activation_args()
         result = config._get_scheme_from_parts(
-            weight_quant, input_quant,
-            output_quant=sentinel2, format=None, layer_name="x",
+            weight_quant,
+            input_quant,
+            output_quant=sentinel2,
+            format=None,
+            layer_name="x",
         )
         assert result is sentinel
         assert captured["args"][0] is weight_quant
@@ -245,14 +262,22 @@ class TestInstallPackedScheme:
         config_cls = self._config().__class__
         sentinel = object()
 
-        def original(self, weight_quant, input_quant, output_quant=None,
-                     format=None, layer_name=None):
+        def original(
+            self,
+            weight_quant,
+            input_quant,
+            output_quant=None,
+            format=None,
+            layer_name=None,
+        ):
             return sentinel
 
         config_cls._get_scheme_from_parts = original
         packed.install_packed_w8a8_scheme()
         config = self._config("dense-quantized")
         result = config._get_scheme_from_parts(
-            _weight_args(), _activation_args(), format="dense-quantized",
+            _weight_args(),
+            _activation_args(),
+            format="dense-quantized",
         )
         assert result is sentinel

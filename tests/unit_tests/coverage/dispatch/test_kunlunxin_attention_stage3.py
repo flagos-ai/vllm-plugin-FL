@@ -345,17 +345,19 @@ class TestForwardOrchestration:
             key = torch.randn(6, 2, 64, dtype=torch.bfloat16)
             value = torch.randn(6, 2, 64, dtype=torch.bfloat16)
             meta = _make_metadata(att_mod, num_prefills=0, num_prefill_tokens=0)
-            with _capture_flag(False):
-                with pytest.raises(AssertionError, match="sliding window"):
-                    impl.forward(
-                        layer=None,
-                        query=query,
-                        key=key,
-                        value=value,
-                        kv_cache=kv_cache,
-                        attn_metadata=meta,
-                        attn_type=AttentionType.DECODER,
-                    )
+            with (
+                _capture_flag(False),
+                pytest.raises(AssertionError, match="sliding window"),
+            ):
+                impl.forward(
+                    layer=None,
+                    query=query,
+                    key=key,
+                    value=value,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
+                    attn_type=AttentionType.DECODER,
+                )
 
     @pytest.mark.platforms("kunlunxin")
     def test_spec_decode_metadata_is_rejected_in_forward(self):
@@ -371,19 +373,19 @@ class TestForwardOrchestration:
                 num_prefill_tokens=0,
                 is_spec_decode=True,
             )
-            with _capture_flag(False):
-                with pytest.raises(
-                    AssertionError, match="speculative_attention_variable"
-                ):
-                    impl.forward(
-                        layer=None,
-                        query=query,
-                        key=None,
-                        value=None,
-                        kv_cache=kv_cache,
-                        attn_metadata=meta,
-                        attn_type=AttentionType.DECODER,
-                    )
+            with (
+                _capture_flag(False),
+                pytest.raises(AssertionError, match="speculative_attention_variable"),
+            ):
+                impl.forward(
+                    layer=None,
+                    query=query,
+                    key=None,
+                    value=None,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
+                    attn_type=AttentionType.DECODER,
+                )
 
     @pytest.mark.platforms("kunlunxin")
     def test_padded_block_tables_are_scaled_by_physical_stride(self):
@@ -875,6 +877,7 @@ class TestLegacyAppliedShortCircuit:
             module.is_breakable_cudagraph_enabled = lambda: True
             module._device_graph_capture = lambda *a, **k: "FL_CAPTURE"
         import vllm.v1.worker.gpu as gpu_pkg
+
         import vllm_fl
 
         saved_gpu_attr = getattr(gpu_pkg, "gpu_model_runner", None)
@@ -896,12 +899,13 @@ class TestLegacyAppliedShortCircuit:
         # replacements)
         import vllm.compilation.breakable_cudagraph as real_breakable
         import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
-        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_snapshot
-        import vllm_fl.distributed.communicator as comm_mod
-        from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
             QwenGatedDeltaNetAttention,
         )
+        from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+
+        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_snapshot
+        import vllm_fl.distributed.communicator as comm_mod
 
         surfaces = [
             (real_breakable, "is_breakable_cudagraph_enabled"),
@@ -936,12 +940,10 @@ class TestLegacyAppliedShortCircuit:
             )
             # the graph preflight must run (its failure path also runs
             # only the graph stage — assert the legacy chain was skipped)
-            try:
+            # a graph preflight failure is acceptable: the legacy chain
+            # must still have been skipped either way
+            with contextlib.suppress(RuntimeError):
                 ns["apply_kunlunxin_patches"]()
-            except RuntimeError:
-                # a graph preflight failure is acceptable: the legacy
-                # chain must still have been skipped either way
-                pass
             assert legacy_calls == []
             # state flags survive unchanged by the skipped legacy stage
             assert state.legacy_applied is True
@@ -951,29 +953,21 @@ class TestLegacyAppliedShortCircuit:
                 if existed:
                     setattr(owner, name, saved_value)
                 else:
-                    try:
+                    with contextlib.suppress(AttributeError):
                         delattr(owner, name)
-                    except AttributeError:
-                        pass
             if saved_gpu_attr is None:
-                try:
+                with contextlib.suppress(AttributeError):
                     del gpu_pkg.gpu_model_runner
-                except AttributeError:
-                    pass
             else:
                 gpu_pkg.gpu_model_runner = saved_gpu_attr
             if saved_fl_mr_attr is None:
-                try:
+                with contextlib.suppress(AttributeError):
                     del vllm_fl.worker.model_runner
-                except AttributeError:
-                    pass
             else:
                 vllm_fl.worker.model_runner = saved_fl_mr_attr
             if saved_fl_worker is None:
-                try:
+                with contextlib.suppress(AttributeError):
                     del vllm_fl.worker
-                except AttributeError:
-                    pass
             else:
                 vllm_fl.worker = saved_fl_worker
             for name, entry in saved.items():

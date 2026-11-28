@@ -90,7 +90,6 @@ class TestFlashinferMoeBackendShim:
     def test_shim_supports_oracle_comparison(self, fmu, monkeypatch):
         """The selector oracle compares moe_backend strings against these
         constants; the shim must satisfy that comparison both ways."""
-        from types import SimpleNamespace
 
         # _get_priority_backends reads current_platform; CPU arm avoids the
         # FlashInfer constants entirely, so drive the comparison directly
