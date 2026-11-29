@@ -14,8 +14,14 @@ from tests.utils import device_utils
 @pytest.fixture
 def sunrise_runtime(monkeypatch):
     monkeypatch.setattr(device_utils, "_BACKEND", "")
+    # Simulate Sunrise independently of the host's SDKs and CI platform.
+    monkeypatch.delenv("FL_TEST_PLATFORM", raising=False)
+    monkeypatch.setattr(device_utils, "_is_metax_backend", lambda: False)
+    monkeypatch.setattr(device_utils, "_txda_runtime", lambda: None)
+    monkeypatch.setattr(device_utils, "_gcu_runtime", lambda: None)
     monkeypatch.setattr(device_utils.torch.cuda, "is_available", lambda: False)
     monkeypatch.setitem(sys.modules, "torch_npu", None)
+    monkeypatch.setitem(sys.modules, "torch_musa", None)
     runtime = SimpleNamespace(is_available=lambda: True, device_count=lambda: 2)
     monkeypatch.setattr(device_utils.torch, "ptpu", runtime, raising=False)
     return runtime
