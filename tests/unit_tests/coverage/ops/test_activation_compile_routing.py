@@ -131,6 +131,11 @@ def ops_modules(monkeypatch):
         for name in list(sys.modules)
         if name.split(".")[0] in ("vllm", "vllm_fl") and name not in saved
     ]:
+        mod = sys.modules.get(name)
+        if mod is not None and getattr(mod, "__spec__", None) is not None:
+            # REAL modules imported during the test stay registered: evicting
+            # them makes later re-imports re-run torch.library registrations.
+            continue
         sys.modules.pop(name, None)
     for name, module in saved.items():
         if module is None:

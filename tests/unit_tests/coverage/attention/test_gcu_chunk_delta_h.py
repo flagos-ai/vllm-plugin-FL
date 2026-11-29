@@ -46,6 +46,13 @@ def _fl_sys_modules():
             for name in list(sys.modules)
             if name.split(".")[0] in _STUB_ROOTS and name not in saved
         ]:
+            mod = sys.modules.get(name)
+            if mod is not None and getattr(mod, "__spec__", None) is not None:
+                # A REAL module imported during the test (e.g. through a
+                # loader chain) stays registered: evicting it makes a later
+                # re-import re-run torch.library registrations (duplicate
+                # op/type asserts on CI). Only fabricated stubs are removed.
+                continue
             del sys.modules[name]
         for name, module in saved.items():
             if module is _MISSING:
