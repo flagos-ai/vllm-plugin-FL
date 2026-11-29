@@ -145,3 +145,30 @@ def _attach_caplog_to_dispatch_loggers(caplog):
     yield
     for lgr in attached:
         lgr.removeHandler(caplog.handler)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _defuse_stubs_after_file():
+    """Pop fabricated vllm/vllm_fl stub modules when a coverage file ends.
+
+    Function-scope stub graphs (per-test _leaf installs) get re-inserted by
+    their per-test restore at the last test's teardown, surviving into later
+    files on the same xdist worker — real-vllm imports there then fail
+    ('cannot import get_current_vllm_config', 'no attribute OffloadConfig').
+    A module-scope autouse teardown runs once per file AFTER those function
+    fixtures, which is the right point to remove every spec-less entry (a
+    fabricated ModuleType never carries ``__spec__``; real site-packages
+    modules always do), letting the import system reload the real modules.
+
+    Files whose own module-scope fixtures install stubs (mla_builder et al.)
+    are unaffected: their teardowns run at the same scope, and stubs they
+    re-install for their session are cleaned by their own finally blocks
+    (which now also defuse).
+    """
+    yield
+    for name in [
+        n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
+    ]:
+        mod = sys.modules.get(name)
+        if mod is not None and getattr(mod, "__spec__", None) is None:
+            sys.modules.pop(name, None)
