@@ -22,8 +22,6 @@ parent ``tests/unit_tests`` structure):
 * ``attention/``  — attention utils vendor branches
 * ``distributed/`` — FlagCX connector/loader/stats
 
-The functional counterpart lives in ``tests/functional_tests/coverage/``.
-
 Integration with the standard tree:
 
 * ``tests/run.py --scope unit`` points at ``tests/unit_tests/`` and

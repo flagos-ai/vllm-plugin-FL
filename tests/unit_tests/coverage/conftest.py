@@ -12,8 +12,7 @@ parent during the standard-tree migration:
   now in the root ``tests/conftest.py`` ``pytest_configure``;
 * the ``platforms`` collection gate — now the ``_platforms_gate`` step in
   the root ``tests/conftest.py`` ``pytest_collection_modifyitems`` (same
-  shape as the ``gpu`` hardware skip, and it also covers
-  ``tests/functional_tests/coverage/``).
+  shape as the ``gpu`` hardware skip).
 
 What remains here is only the fixture specific to this sub-tree. The root
 ``tests/conftest.py`` fixtures (``device``, ``env_override``, ...) and the

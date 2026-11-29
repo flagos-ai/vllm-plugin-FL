@@ -84,11 +84,10 @@ def pytest_configure(config):
         "flagcx: marks tests as requiring the FlagCX library",
         "functional: marks tests as functional tests",
         "benchmark: marks tests as benchmark smoke tests",
-        # Coverage-suite markers: tests under tests/unit_tests/coverage/ and
-        # tests/functional_tests/coverage/ carry these (moved over from the
-        # former tests/supplementary_tests tree, which registered them
-        # locally; the standard-tree migration requires root registration so
-        # bare pytest runs stay warning-free).
+        # Coverage-suite markers: tests under tests/unit_tests/coverage/
+        # carry these (moved over from the former tests/supplementary_tests
+        # tree, which registered them locally; the standard-tree migration
+        # requires root registration so bare pytest runs stay warning-free).
         (
             "supplementary: coverage-suite test beyond the core suites "
             "(moved from tests/supplementary_tests, see tests/unit_tests/coverage/)"
@@ -146,8 +145,7 @@ def _active_platform(config) -> str:
 def _platforms_gate(config, items):
     """Skip tests gated to platforms other than the one under test.
 
-    Coverage-suite tests (``tests/unit_tests/coverage/``,
-    ``tests/functional_tests/coverage/``) marked with
+    Coverage-suite tests (``tests/unit_tests/coverage/``) marked with
     ``pytest.mark.platforms("hygon")`` only run when the session's active
     platform is one of the listed names. Tests with no ``platforms`` marker
     are platform-agnostic and always collected; they must not depend on

@@ -18,9 +18,7 @@ the device bound to the BI-V150 — the exact single-card startup shape:
   bind collectives to.
 
 Executing the collective itself requires a second rank (FlagCX or the
-torch.distributed fallback), which is covered by the multi-process
-functional test
-``tests/functional_tests/coverage/test_iluvatar_gpu_flagcx_allreduce.py``;
+torch.distributed fallback), which is not covered here;
 ``CommunicatorFL.all_reduce`` deliberately asserts ``pyflagcx_comm is not
 None`` because in production the GroupCoordinator short-circuits
 ``world_size == 1`` before the device communicator is ever consulted.
