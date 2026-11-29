@@ -247,10 +247,14 @@ class TestLoaderRewrite:
             def exec_module(self, module):
                 _Inner.called = True  # must NOT run: rewrite replaces it
 
-        # The sidecar is written next to the SHIM file: patch __file__ dir
-        # to tmp so the sidecar write stays out of the source tree.
-        shim_file = tmp_path / "_fl_metax_kths_compat.py"
-        shim_file.write_text("# shim placeholder", encoding="utf-8")
+        # The production loader writes its sidecar next to the SHIM
+        # MODULE's __file__ — which is the production _kths_triton_
+        # unified_attention.py itself (the kths rewrite's sidecar IS
+        # that file on the real install). Redirect the shim module's
+        # __file__ into tmp so the rewrite stays out of the source tree.
+        monkeypatch.setattr(
+            kths_shim, "__file__", str(tmp_path / "_fl_metax_kths_compat.py")
+        )
 
         loader = kths_shim._Loader(_Inner(), str(target_file))
         spec = SimpleNamespace(name="rewritten_target")

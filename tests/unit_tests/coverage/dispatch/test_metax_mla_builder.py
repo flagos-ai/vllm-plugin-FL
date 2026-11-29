@@ -236,6 +236,7 @@ def mla_mod():
 
     # sys.modules is intentionally updated WITHOUT snapshot/restore here:
     # the stubs stay registered for the tests' lifetime (see fixture note).
+    saved_before = {name: sys.modules.get(name) for name in modules}
     sys.modules.update(modules)
     try:
         import importlib.util
@@ -249,12 +250,17 @@ def mla_mod():
         module = importlib.util.module_from_spec(spec)
         sys.modules[fq] = module
         spec.loader.exec_module(module)
-        # The stub graph stays registered for the tests' lifetime: the
-        # builder's lazy imports (vllm.config et al.) must keep resolving
-        # against these stubs; the per-test autouse fixture preserves them.
-        return module
+        # The stub graph stays registered for THIS file's tests (the
+        # builder's lazy imports resolve against it) but is torn down
+        # at fixture teardown so it never leaks into other files'
+        # sessions (their real-vllm imports would hit the stubs).
+        yield module
     finally:
-        pass  # stubs intentionally left registered
+        for name, previous in saved_before.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
 
 def _vllm_config(

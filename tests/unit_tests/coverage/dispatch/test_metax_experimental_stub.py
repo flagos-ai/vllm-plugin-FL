@@ -198,6 +198,11 @@ class TestInstallGates:
         simulate the MetaX layout by stubbing _needs_stub."""
         monkeypatch.setenv("FL_TRITON_EXPERIMENTAL_STUB", "metax")
         monkeypatch.setattr(stub_shim, "_needs_stub", lambda: True)
+        # On hosts whose triton ships a real experimental subpackage it may
+        # already be imported by an earlier test in this worker; install()
+        # correctly refuses to replace a present module. Simulate the MetaX
+        # state by starting without it.
+        monkeypatch.delitem(sys.modules, "triton.experimental", raising=False)
         result = stub_shim.install()
         assert "triton.experimental" in sys.modules
         exp = sys.modules["triton.experimental"]
@@ -209,6 +214,7 @@ class TestInstallGates:
     def test_already_present_not_reinstalled(self, stub_shim, monkeypatch):
         monkeypatch.setenv("FL_TRITON_EXPERIMENTAL_STUB", "metax")
         monkeypatch.setattr(stub_shim, "_needs_stub", lambda: True)
+        monkeypatch.delitem(sys.modules, "triton.experimental", raising=False)
         stub_shim.install()
         first = sys.modules["triton.experimental"]
         stub_shim.install()
