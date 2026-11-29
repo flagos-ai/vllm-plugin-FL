@@ -383,3 +383,93 @@ class TestBuilderInit:
         builder = self._build(mla_mod, _vllm_config(), spec=spec)
         # current_platform.is_cuda_alike() is True in the stub → page size taken
         assert builder.page_size == 32
+
+
+class TestVarlenDiffHeaddims:
+    """_flash_attn_varlen_diff_headdims' padding and kwarg routing."""
+
+    def _impl(self, mla_mod, pad_v=False):
+        import types as _types
+
+        impl = _types.SimpleNamespace(
+            _pad_v=pad_v,
+            flash_attn_varlen_func=None,
+        )
+        calls = []
+        impl.flash_attn_varlen_func = lambda **kw: calls.append(kw) or "single"
+        # Bind the unbound method from the class.
+        impl.__class__ = type(
+            "ImplShim",
+            (mla_mod.MLACommonImpl,),
+            {
+                "flash_attn_varlen_func": staticmethod(
+                    lambda **kw: calls.append(kw) or "single"
+                )
+            },
+        )
+        return impl, calls
+
+    def test_v_padded_when_flag_set(self, mla_mod):
+        """_pad_v=True pads v up to q's head dim with zeros."""
+        import torch
+
+        q = torch.zeros(2, 4, 64)
+        v = torch.zeros(2, 4, 48)
+        k = torch.zeros(2, 4, 64)
+        calls = []
+
+        class Impl(mla_mod.MLACommonImpl):
+            _pad_v = True
+
+            def __init__(self):
+                self.flash_attn_varlen_func = lambda **kw: calls.append(kw) or "single"
+
+        impl = Impl.__new__(Impl)
+        impl._pad_v = True
+        impl.flash_attn_varlen_func = lambda **kw: calls.append(kw) or "single"
+        result = impl._flash_attn_varlen_diff_headdims(
+            q=q, k=k, v=v, return_softmax_lse=False, softmax_scale=0.1
+        )
+        # The kernel received the padded v (last dim == q's).
+        assert calls[0]["v"].shape[-1] == 64
+        assert calls[0]["softmax_scale"] == 0.1
+        assert result == "single"
+
+    def test_v_passthrough_when_flag_clear(self, mla_mod):
+        import torch
+
+        q = torch.zeros(2, 4, 64)
+        v = torch.zeros(2, 4, 48)
+        k = torch.zeros(2, 4, 64)
+        calls = []
+
+        class Impl(mla_mod.MLACommonImpl):
+            pass
+
+        impl = Impl.__new__(Impl)
+        impl._pad_v = False
+        impl.flash_attn_varlen_func = lambda **kw: calls.append(kw) or "single"
+        impl._flash_attn_varlen_diff_headdims(
+            q=q, k=k, v=v, return_softmax_lse=False, softmax_scale=0.1
+        )
+        # v untouched.
+        assert calls[0]["v"].shape[-1] == 48
+
+    def test_tuple_output_unpacks_lse(self, mla_mod):
+        import torch
+
+        q = torch.zeros(2, 4, 64)
+        k = torch.zeros(2, 4, 64)
+        v = torch.zeros(2, 4, 64)
+
+        class Impl(mla_mod.MLACommonImpl):
+            pass
+
+        impl = Impl.__new__(Impl)
+        impl._pad_v = False
+        impl.flash_attn_varlen_func = lambda **kw: ("out", "lse")
+        out, lse = impl._flash_attn_varlen_diff_headdims(
+            q=q, k=k, v=v, return_softmax_lse=True, softmax_scale=0.1
+        )
+        assert out == "out"
+        assert lse == "lse"
