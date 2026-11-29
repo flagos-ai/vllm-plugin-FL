@@ -156,34 +156,35 @@ def _attach_caplog_to_dispatch_loggers(caplog):
 
 @pytest.fixture(autouse=True, scope="module")
 def _defuse_stubs_after_file():
-    """Pop fabricated vllm/vllm_fl stub modules when a coverage file ends.
+    """Keep this file's sys.modules side effects from reaching later files.
 
-    Function-scope stub graphs (per-test _leaf installs) get re-inserted by
-    their per-test restore at the last test's teardown, surviving into later
-    files on the same xdist worker — real-vllm imports there then fail
-    ('cannot import get_current_vllm_config', 'no attribute OffloadConfig').
-    A module-scope autouse teardown runs once per file AFTER those function
-    fixtures, which is the right point to remove every spec-less entry (a
-    fabricated ModuleType never carries ``__spec__``; real site-packages
-    modules always do), letting the import system reload the real modules.
+    Two eviction classes at each coverage file's teardown:
 
-    Files whose own module-scope fixtures install stubs (mla_builder et al.)
-    are unaffected: their teardowns run at the same scope, and stubs they
-    re-install for their session are cleaned by their own finally blocks
-    (which now also defuse).
+    * spec-less vllm/vllm_fl entries — fabricated ModuleType stubs (they
+      never carry ``__spec__``; real site-packages modules always do) that
+      per-test restores re-inserted after the last test;
+    * vllm_fl.* entries first-imported DURING this file — production
+      modules loaded while a fabricated vllm graph was live bind stub
+      collaborators (broken triton kernels, stub bases) yet carry a real
+      ``__spec__``, surviving every spec-based guard. Only the delta over
+      the file-start snapshot is evicted, so modules imported before this
+      file (identity-sensitive base tests rely on them) keep their object
+      identity. Re-import is safe: the vllm_fl modules register through
+      vllm's CustomOp.register_oot (an idempotent dict registry), never
+      torch.library defs.
     """
+    before = frozenset(
+        n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
+    )
     yield
     for name in [
         n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
     ]:
         mod = sys.modules.get(name)
-        if mod is not None and getattr(mod, "__spec__", None) is None or mod is None:
+        if (
+            mod is None
+            or getattr(mod, "__spec__", None) is None
+            or name.split(".")[0] == "vllm_fl"
+            and name not in before
+        ):
             sys.modules.pop(name, None)
-    # vllm_fl.ops modules may have been first-imported while a fabricated
-    # vllm graph was live (stub bases bound at import, cached with a real
-    # __spec__ so every guard keeps them). Evict them at each file's end:
-    # re-import against the real vllm is safe — vllm_fl.ops registers
-    # through vllm's CustomOp.register_oot (an idempotent dict registry),
-    # never torch.library defs.
-    for name in [n for n in list(sys.modules) if n.startswith("vllm_fl.ops.")]:
-        sys.modules.pop(name, None)
