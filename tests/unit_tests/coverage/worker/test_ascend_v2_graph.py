@@ -48,31 +48,40 @@ _V2_STUB_PREFIXES = (
 )
 
 
+# Pre-stub REAL module objects, captured at file import time (before any
+# fixture can install stubs). The teardown restores these, so a stub can
+# never outlive a test even if pytest reorders fixture teardowns. The
+# snapshot covers the ENTIRE vllm/vllm_fl namespaces: the _leaf helper
+# stubs intermediate parents (vllm.v1 etc.) whose empty __path__ would
+# otherwise break later lazy imports of sibling submodules.
+_REAL_BEFORE = {}
+for _name in list(sys.modules):
+    if _name.split(".")[0] in ("vllm", "vllm_fl"):
+        _REAL_BEFORE[_name] = sys.modules.get(_name)
+
+
 @pytest.fixture(autouse=True)
 def _fl_sys_modules():
-    """Snapshot sys.modules around the load and restore exactly."""
-    saved = {}
-    for name in list(sys.modules):
-        if name.split(".")[0] in _STUB_ROOTS:
-            saved[name] = sys.modules.get(name, _MISSING)
+    """Guarantee the v2 stub graph never outlives a single test.
+
+    The module fixture installs stub modules under vllm*/vllm_fl*. On
+    CI (16 xdist workers, alphabetical file order) later files on the
+    same worker import the REAL vllm.config and getattr OffloadConfig —
+    any surviving stub breaks them. After each test, every stub-prefix
+    entry is either popped (no pre-stub real) or replaced with the
+    real module captured at file import time.
+    """
     try:
-        yield saved
+        yield {}
     finally:
-        for prefix in _V2_STUB_PREFIXES:
-            for name in [n for n in list(sys.modules) if n.startswith(prefix)]:
-                if name not in saved or saved[name] is _MISSING:
-                    sys.modules.pop(name, None)
         for name in [
-            name
-            for name in list(sys.modules)
-            if name.split(".")[0] in _STUB_ROOTS and name not in saved
+            n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
         ]:
-            del sys.modules[name]
-        for name, module in saved.items():
-            if module is _MISSING:
+            real = _REAL_BEFORE.get(name)
+            if real is None:
                 sys.modules.pop(name, None)
             else:
-                sys.modules[name] = module
+                sys.modules[name] = real
 
 
 def _leaf(modules, name, **attrs):
@@ -195,7 +204,6 @@ def v2_graph():
         ),
     )
 
-    saved = {name: sys.modules.get(name) for name in modules}
     sys.modules.update(modules)
     try:
         source = (
@@ -209,11 +217,20 @@ def v2_graph():
         spec.loader.exec_module(module)
         yield module
     finally:
-        for name, previous in saved.items():
-            if previous is None:
+        # Full-namespace restore from the file-import-time snapshot plus
+        # popping the fq module: the _leaf helper stubbed not only the
+        # listed leaves but every intermediate parent (vllm.v1 etc.),
+        # and only restoring the whole pre-stub namespace keeps later
+        # files' lazy imports working.
+        for name in [
+            n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
+        ]:
+            real = _REAL_BEFORE.get(name)
+            if real is None:
                 sys.modules.pop(name, None)
             else:
-                sys.modules[name] = previous
+                sys.modules[name] = real
+        sys.modules.pop(fq, None)
 
 
 def _batch(num_reqs=2, eligible=True, tokens=(1, 1)):
