@@ -173,13 +173,17 @@ def _defuse_stubs_after_file():
       vllm's CustomOp.register_oot (an idempotent dict registry), never
       torch.library defs.
     """
+    # vllm/vllm_fl plus triton: fabricated triton entries (spec-less) are
+    # what poison later imports of vllm_fl kernel modules (a plain function
+    # replaces the @triton.jit kernel). Other stub roots (flag_gems etc.)
+    # are per-test fabricated with their own restore and must not be touched
+    # here — evicting them mid-session breaks in-file consumers on Windows.
+    _defusal_roots = ("vllm", "vllm_fl", "triton")
     before = frozenset(
-        n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
+        n for n in list(sys.modules) if n.split(".")[0] in _defusal_roots
     )
     yield
-    for name in [
-        n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
-    ]:
+    for name in [n for n in list(sys.modules) if n.split(".")[0] in _defusal_roots]:
         mod = sys.modules.get(name)
         if (
             mod is None

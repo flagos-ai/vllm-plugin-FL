@@ -240,6 +240,11 @@ class TestSiluAndMulAmdGraphOps:
         x = torch.tensor([1.0, 2.0, 3.0, 4.0])
         try:
             out = compiled(x)
+        except torch._dynamo.exc.InternalTorchDynamoError:
+            # The vendor backend can also crash at the first traced call
+            # rather than during torch.compile (ascend's FlagTree tracer).
+            torch._dynamo.reset()
+            pytest.skip("vendor dynamo backend cannot trace this method body")
         finally:
             torch._dynamo.reset()
         assert len(amd_calls) == 1
