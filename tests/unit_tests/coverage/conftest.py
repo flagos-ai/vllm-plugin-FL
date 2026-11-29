@@ -99,6 +99,13 @@ def fl_sys_modules():
             for name in list(sys.modules)
             if name.split(".")[0] in _STUB_ROOTS and name not in saved
         ]:
+            mod = sys.modules.get(name)
+            if mod is not None and getattr(mod, "__spec__", None) is not None:
+                # A REAL site-packages module imported during the test (e.g.
+                # through a loader chain) must stay registered: evicting it
+                # would make a later re-import re-run torch.library op
+                # registrations (CustomOp duplicate-name assert on CI).
+                continue
             del sys.modules[name]
         for name, module in saved.items():
             if module is _MISSING:
