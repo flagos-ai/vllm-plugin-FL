@@ -116,6 +116,19 @@ def fl_sys_modules():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+        # vllm_fl modules FIRST-IMPORTED during this test (absent from the
+        # setup snapshot) may have loaded while a fabricated vllm graph was
+        # live — stub collaborators bound at import, cached with a real
+        # __spec__ so the guards above keep them. Evicting the per-test delta
+        # removes the corruption without touching pre-test identity (the
+        # fused_moe_factory object-identity regression came from evicting
+        # entries that existed BEFORE the file ran; this delta cannot).
+        for name in [
+            n
+            for n in list(sys.modules)
+            if n.split(".")[0] == "vllm_fl" and n not in saved
+        ]:
+            sys.modules.pop(name, None)
 
 
 @pytest.fixture
