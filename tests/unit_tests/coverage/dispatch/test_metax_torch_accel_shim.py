@@ -174,17 +174,26 @@ class TestInstall:
         assert accel_shim.module._STATE["detail"] == "skipped"
 
     def test_direct_patch_of_imported_module(self, accel_shim, monkeypatch):
+        import torch
+
         accel = accel_shim.fresh_accel()
-        fake_torch = SimpleNamespace(accelerator=accel)
-        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        # Point the real torch's accelerator attribute at the fresh stub
+        # (no sys.modules['torch'] swap).
+        monkeypatch.setattr(torch, "accelerator", accel, raising=False)
         monkeypatch.setitem(sys.modules, "torch.accelerator", accel)
         before = set(dir(accel))
         assert accel_shim.module.install() is True
         assert "memory_stats" in set(dir(accel)) - before
 
     def test_finder_armed_when_not_imported(self, accel_shim, monkeypatch):
-        fake_torch = SimpleNamespace()  # no accelerator attribute
-        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        import torch
+
+        # Hide torch.accelerator without replacing the sys.modules['torch']
+        # entry: swapping that entry would poison any lazy `import torch`
+        # inside vllm modules re-imported during the test (half-imported
+        # submodules later evicted and re-imported → CustomOp duplicate
+        # registration on the CI workers).
+        monkeypatch.delattr(torch, "accelerator", raising=False)
         monkeypatch.setitem(sys.modules, "torch.accelerator", None)
         accel_shim.module._HOOK = None
         before = list(sys.meta_path)
@@ -198,8 +207,9 @@ class TestInstall:
             assert sys.meta_path == before
 
     def test_double_arm_guard(self, accel_shim, monkeypatch):
-        fake_torch = SimpleNamespace()
-        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        import torch
+
+        monkeypatch.delattr(torch, "accelerator", raising=False)
         monkeypatch.setitem(sys.modules, "torch.accelerator", None)
         accel_shim.module._HOOK = None
         assert accel_shim.module.install() is True

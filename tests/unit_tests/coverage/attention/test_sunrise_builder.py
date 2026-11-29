@@ -231,6 +231,16 @@ def sunrise_mod():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = previous
+        # Defuse cross-file leak chains: pop every spec-less vllm/vllm_fl
+        # entry (a fabricated ModuleType stub never carries __spec__), so
+        # the import system reloads the real site-packages modules for
+        # later files. Entries with a __spec__ are real and stay.
+        for name in [
+            n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
+        ]:
+            mod = sys.modules.get(name)
+            if mod is not None and getattr(mod, "__spec__", None) is None:
+                sys.modules.pop(name, None)
 
 
 def _vllm_config(
