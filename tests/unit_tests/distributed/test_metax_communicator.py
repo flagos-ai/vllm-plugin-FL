@@ -111,7 +111,9 @@ def metax_handoff(monkeypatch):
         disabled=False, _current_stream=MagicMock(return_value=stream)
     )
     communicator = MetaxCommunicatorFL.__new__(MetaxCommunicatorFL)
-    communicator.device = torch.device("cuda:0")
+    # SDK migration layers can rewrite torch.device("cuda") to the host device.
+    # These mocked tensors need CUDA metadata without constructing a device.
+    communicator.device = SimpleNamespace(type="cuda", index=0)
     communicator.world_size = 2
     communicator.pyflagcx_comm = native
     value = MagicMock(spec=torch.Tensor)
@@ -206,7 +208,7 @@ def test_metax_handoff_exclusions_do_not_query_capture(
     monkeypatch, metax_handoff, excluded
 ):
     import torch
-    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from torch._subclasses.fake_tensor import FakeTensor
 
     h = metax_handoff
     h.comm._flagcx_capture_seen = True
@@ -215,12 +217,10 @@ def test_metax_handoff_exclusions_do_not_query_capture(
     elif excluded in ("cpu", "meta"):
         h.value = torch.empty(2, device=excluded)
     elif excluded == "fake":
-        # CUDA FakeTensor construction may initialize a real GPU context.
-        # Its local fake-device metadata is sufficient to test this exclusion.
-        h.value = FakeTensor(
-            FakeTensorMode(), torch.empty(2, device="meta"), torch.device("cpu")
-        )
-        h.value.fake_device = h.comm.device
+        # Test the FakeTensor type exclusion without initializing a GPU context
+        # or letting a host SDK rewrite the mocked CUDA device metadata.
+        h.value = MagicMock(spec=FakeTensor)
+        h.value.device = h.comm.device
         assert h.value.device.type == "cuda"
     elif excluded == "not_tensor":
         h.value = object()

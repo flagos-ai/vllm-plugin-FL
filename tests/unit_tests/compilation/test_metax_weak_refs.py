@@ -118,8 +118,10 @@ def test_generic_reconstruction_only_creates_zero_element_tensor(monkeypatch):
 
 def test_cuda_metadata_constructor_avoids_even_zero_element_constructor():
     storage = SimpleNamespace(data_ptr=lambda: 123456, nbytes=lambda: 96)
+    # Keep this mocked CUDA branch independent of SDK device aliases.
+    cuda_device = SimpleNamespace(type="cuda", index=2)
     value = SimpleNamespace(
-        device=torch.device("cuda:2"),
+        device=cuda_device,
         dtype=torch.float32,
         shape=torch.Size([2, 3]),
         untyped_storage=lambda: storage,
@@ -141,11 +143,11 @@ def test_cuda_metadata_constructor_avoids_even_zero_element_constructor():
     )
     module = _load(torch_stub)
     assert module._borrow_metax_tensor_storage(value) is result
-    construct_storage.assert_called_once_with(123456, torch.device("cuda:2"), 96)
+    construct_storage.assert_called_once_with(123456, cuda_device, 96)
     metadata, actual_storage = construct_tensor.call_args.args
     assert actual_storage is borrowed
     assert metadata["storage_offset"] == 4 and metadata["stride"] == (6, 2)
-    assert metadata["device"] == torch.device("cuda:2")
+    assert metadata["device"] is cuda_device
     torch_stub.empty.assert_not_called()
 
 
