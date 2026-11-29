@@ -51,7 +51,14 @@ def release_is_installed(commit=COMMIT, source_archive=None, archive_sha256=None
         source_archive, archive_sha256 = SOURCE_ARCHIVE, SOURCE_ARCHIVE_SHA256
     if source_archive is not None:
         digest = source.get("archive_info", {}).get("hashes", {}).get("sha256")
-        return source.get("url") == source_archive and digest == archive_sha256
+        # Dependency images can install the identical verified archive locally.
+        source_url = source.get("url", "")
+        local_archive = isinstance(source_url, str) and source_url.startswith("file://")
+        return (
+            bool(archive_sha256)
+            and digest == archive_sha256
+            and (source_url == source_archive or local_archive)
+        )
     return (
         source.get("url", "").removesuffix(".git") == REPOSITORY.removesuffix(".git")
         and source.get("vcs_info", {}).get("commit_id") == commit
