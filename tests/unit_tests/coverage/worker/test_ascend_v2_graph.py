@@ -32,6 +32,22 @@ _STUB_ROOTS = ("vllm", "vllm_fl")
 _MISSING = object()
 
 
+# The exact stub module names the module fixture installs; the autouse
+# fixture removes them at each test's teardown so a scheduling quirk in
+# fixture-teardown ordering can never leak them into a later file.
+_V2_STUB_PREFIXES = (
+    "vllm.compilation",
+    "vllm.config",
+    "vllm.distributed",
+    "vllm.forward_context",
+    "vllm.model_executor",
+    "vllm.sequence",
+    "vllm.v1.worker",
+    "vllm_fl.compilation.graph_runtime",
+    "vllm_fl.dispatch.backends.vendor.ascend.worker.ascend_v2_graph",
+)
+
+
 @pytest.fixture(autouse=True)
 def _fl_sys_modules():
     """Snapshot sys.modules around the load and restore exactly."""
@@ -42,6 +58,10 @@ def _fl_sys_modules():
     try:
         yield saved
     finally:
+        for prefix in _V2_STUB_PREFIXES:
+            for name in [n for n in list(sys.modules) if n.startswith(prefix)]:
+                if name not in saved or saved[name] is _MISSING:
+                    sys.modules.pop(name, None)
         for name in [
             name
             for name in list(sys.modules)
@@ -110,6 +130,11 @@ def v2_graph():
         VllmConfig=type("VllmConfig", (), {}),
         CUDAGraphMode=_CUDAGraphMode,
         set_current_vllm_config=lambda *a, **k: None,
+        # Downstream files getattr these off vllm.config; a lingering stub
+        # must not break them.
+        OffloadConfig=type("OffloadConfig", (), {}),
+        get_current_vllm_config=lambda: None,
+        get_current_vllm_config_or_none=lambda: None,
     )
     _leaf(modules, "vllm.config.compilation", CUDAGraphMode=_CUDAGraphMode)
     _leaf(
