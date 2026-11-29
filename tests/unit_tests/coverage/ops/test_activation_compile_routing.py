@@ -142,6 +142,14 @@ def ops_modules(monkeypatch):
             sys.modules.pop(name, None)
         else:
             sys.modules[name] = module
+    # The reimported vllm_fl.ops modules were re-loaded against whatever
+    # vllm entries were live at reimport time (possibly stubs from an
+    # earlier file on this worker), so their class bases may be broken.
+    # Evict them: later files re-import the module cleanly against the
+    # real vllm (op registrations are safe — vllm_fl.ops modules don't
+    # register torch.library ops at import).
+    for name in [n for n in list(sys.modules) if n.startswith("vllm_fl.ops.")]:
+        sys.modules.pop(name, None)
 
 
 class TestSiluAndMulAmdGraphOps:
