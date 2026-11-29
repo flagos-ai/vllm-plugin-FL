@@ -177,5 +177,13 @@ def _defuse_stubs_after_file():
         n for n in list(sys.modules) if n.split(".")[0] in ("vllm", "vllm_fl")
     ]:
         mod = sys.modules.get(name)
-        if mod is not None and getattr(mod, "__spec__", None) is None:
+        if mod is not None and getattr(mod, "__spec__", None) is None or mod is None:
             sys.modules.pop(name, None)
+    # vllm_fl.ops modules may have been first-imported while a fabricated
+    # vllm graph was live (stub bases bound at import, cached with a real
+    # __spec__ so every guard keeps them). Evict them at each file's end:
+    # re-import against the real vllm is safe — vllm_fl.ops registers
+    # through vllm's CustomOp.register_oot (an idempotent dict registry),
+    # never torch.library defs.
+    for name in [n for n in list(sys.modules) if n.startswith("vllm_fl.ops.")]:
+        sys.modules.pop(name, None)

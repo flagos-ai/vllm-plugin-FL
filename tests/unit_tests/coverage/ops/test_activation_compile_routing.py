@@ -230,7 +230,13 @@ class TestSiluAndMulAmdGraphOps:
         layer._use_amd_graph_ops = True
         if not self._fullgraph_compile_works():
             pytest.skip("this torch build cannot fullgraph-compile (dynamo broken)")
-        compiled = torch.compile(layer.forward_oot, backend="eager", fullgraph=True)
+        try:
+            compiled = torch.compile(layer.forward_oot, backend="eager", fullgraph=True)
+        except torch._dynamo.exc.InternalTorchDynamoError:
+            # Some vendor backends (ascend's FlagTree triton) pass the
+            # trivial-compile probe yet crash dynamo's tracer on real
+            # method bodies — the routing logic is fine, the backend isn't.
+            pytest.skip("vendor dynamo backend cannot trace this method body")
         x = torch.tensor([1.0, 2.0, 3.0, 4.0])
         try:
             out = compiled(x)
