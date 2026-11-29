@@ -59,8 +59,6 @@ consume the JSON output of ``--cov-report=json``.
 |---|---|
 | `merge_coverage.py` | statement-level union of one platform's core baseline + supplementary-only report |
 | `aggregate_coverage.py` | **multi-platform aggregate** — union of executed lines across platforms over the full `vllm_fl` denominator |
-| `area_report.py` | per-area (module prefix) numbers from one report |
-| `delta_report.py` | per-area core → combined deltas |
 | `scope_<platform>.json` | reporting-time scope config per platform (measurement scope never changes) |
 
 ## Multi-platform aggregate (`aggregate_coverage.py`)
@@ -194,10 +192,6 @@ empty, the AST pass decides everything (current state).
 
 Statement-level union of the core baseline report and the supplementary
 report of the same platform/commit. See its module docstring.
-
-## area_report.py / delta_report.py
-
-Per-area breakdowns and plan-vs-actual deltas over the combined reports.
 
 ## Dashboard validation procedure (FlagCICD)
 

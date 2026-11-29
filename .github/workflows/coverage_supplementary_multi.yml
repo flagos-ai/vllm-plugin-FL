@@ -20,10 +20,8 @@
 #   1. core baseline       (existing unit + functional scopes)
 #   2. supplementary-only  (tests/run.py --scope supplementary)
 #   3. combined            (statement-level union, same scope)
-#   4. per-area reports    (tools/coverage/area_report.py)
-#   5. delta report        (tools/coverage/delta_report.py)
 # plus, on a plain ubuntu runner, the plan's multi-platform aggregate:
-#   6. aggregate           (union of executed lines across all reporting
+#   4. aggregate           (union of executed lines across all reporting
 #                           platforms over the full vllm_fl denominator,
 #                           tools/coverage/aggregate_coverage.py) — produced
 #                           even when a platform leg fails, then explicitly
@@ -201,9 +199,9 @@ jobs:
           echo "supplementary-only snapshot saved"
 
       # ------------------------------------------------------------------
-      # Phase 3 — combined, per-area, and delta reports
+      # Phase 3 — combined report
       # ------------------------------------------------------------------
-      - name: Combined + per-area + delta reports
+      - name: Combined report
         run: |
           P=${{ matrix.platform.platform }}
           SHA=${{ steps.meta.outputs.sha }}
@@ -212,26 +210,6 @@ jobs:
             --supplementary coverage-$P-supp-only.json \
             --output coverage-$P-combined.json \
             --scope tools/coverage/scope_$P.json \
-            --commit-sha "$SHA"
-          for TAG in core supp-only combined; do
-            case $TAG in
-              core) REPORT=coverage-$P-core.json ;;
-              supp-only) REPORT=coverage-$P-supp-only.json ;;
-              combined) REPORT=coverage-$P-combined.json ;;
-            esac
-            python tools/coverage/area_report.py \
-              --report $REPORT \
-              --scope tools/coverage/scope_$P.json \
-              --tag "$P-$TAG" \
-              --output-json coverage-$P-areas-$TAG.json \
-              --output-md coverage-$P-areas-$TAG.md
-          done
-          python tools/coverage/delta_report.py \
-            --baseline-areas coverage-$P-areas-core.json \
-            --after-areas coverage-$P-areas-combined.json \
-            --platform "$P" \
-            --output-json coverage-$P-delta.json \
-            --output-md coverage-$P-delta.md \
             --commit-sha "$SHA"
 
       - name: Job summary
@@ -243,17 +221,19 @@ jobs:
             echo
             echo "Frozen revision: \`${{ steps.meta.outputs.sha }}\`"
             echo
-            echo "### Core baseline (per area)"
+            echo "Totals per phase (computed by \`merge_coverage.py\`):"
             echo
-            cat coverage-$P-areas-core.md 2>/dev/null || echo "_missing_"
-            echo
-            echo "### Combined (core + supplementary)"
-            echo
-            cat coverage-$P-areas-combined.md 2>/dev/null || echo "_missing_"
-            echo
-            echo "### Delta (core → combined)"
-            echo
-            cat coverage-$P-delta.md 2>/dev/null || echo "_missing_"
+            for TAG in core supp-only combined; do
+              case $TAG in
+                core) REPORT=coverage-$P-core.json ;;
+                supp-only) REPORT=coverage-$P-supp-only.json ;;
+                combined) REPORT=coverage-$P-combined.json ;;
+              esac
+              if [ -f "$REPORT" ]; then
+                TOTALS="$(python -c "import json; t=json.load(open('$REPORT'))['totals']; print(f\"{t['covered_lines']}/{t['num_statements']} ({t['percent_covered']:.2f}%)\")")"
+                echo "- $TAG: $TOTALS"
+              fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage artifacts
