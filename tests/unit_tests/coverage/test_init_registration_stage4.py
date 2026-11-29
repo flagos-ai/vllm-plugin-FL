@@ -57,13 +57,24 @@ class TestPatchFlashAttnImportStage4:
 
 class TestRegisterFlagcxConnectorStage4:
     def test_connector_aliases_registered(self):
-        vllm_fl._register_flagcx_connector()
         from vllm.distributed.kv_transfer.kv_connector.factory import (
             KVConnectorFactory,
         )
 
+        # save, clear, register, assert, restore: the global registry is
+        # left exactly as this test found it (no cross-suite leakage)
+        saved = {
+            alias: KVConnectorFactory._registry.pop(alias, None)
+            for alias in ("FlagCXConnector", "FlagcxConnector")
+        }
+        vllm_fl._register_flagcx_connector()
         for alias in ("FlagCXConnector", "FlagcxConnector"):
             assert alias in KVConnectorFactory._registry
+        for alias, loader in saved.items():
+            if loader is None:
+                KVConnectorFactory._registry.pop(alias, None)
+            else:
+                KVConnectorFactory._registry[alias] = loader
 
 
 class TestRegisterQuantLinearStage4:
