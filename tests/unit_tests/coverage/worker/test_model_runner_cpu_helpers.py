@@ -2047,3 +2047,106 @@ class TestDetermineBatchExecutionAndPadding:
         assert dispatcher.dispatch.call_args.kwargs["invalid_modes"] == {
             CUDAGraphMode.FULL
         }
+
+
+class TestPadQueryStartLocForFia:
+    """_pad_query_start_loc_for_fia's FULL_DECODE_ONLY padding arithmetic."""
+
+    def _runner(self, module, uniform_decode_query_len=1):
+        import numpy as np
+
+        return SimpleNamespace(
+            uniform_decode_query_len=uniform_decode_query_len,
+            arange_np=np.arange(64),
+        )
+
+    def _buffer(self, values):
+        import numpy as np
+
+        class _Buf:
+            pass
+
+        buf = _Buf()
+        buf.np = np.array(values, dtype=np.int64)
+        buf.copied = []
+
+        def _copy_to_gpu():
+            buf.copied.append(True)
+
+        buf.copy_to_gpu = _copy_to_gpu
+        return buf
+
+    def test_uniform_decode_pads_to_batch_size(self, model_runner_module):
+        """Padded token count == reqs × query_len: extend the prefix sums.
+
+        The real buffer has graph_batch+1 rows; rows beyond the live
+        requests are backfilled with the uniform pattern.
+        """
+        module = model_runner_module
+        runner = self._runner(module)
+        # 2 live requests (sums [0,1,2]) in a 4-request graph buffer.
+        buf = self._buffer([0, 1, 2, 0, 0])  # capacity 5 = batch 4 + 1
+        num_reqs_padded = module.ModelRunnerFL._pad_query_start_loc_for_fia(
+            runner, buf, num_tokens_padded=4, num_reqs=2, batch_desc_num_reqs=4
+        )
+        assert num_reqs_padded == 4
+        # Rows 3..4 continue the uniform pattern from last_loc=2.
+        assert buf.np.tolist() == [0, 1, 2, 3, 4]
+        assert buf.copied == [True]
+
+    def test_non_uniform_appends_trailing_request(self, model_runner_module):
+        """Token padding beyond the last row: grow by one request slot."""
+        module = model_runner_module
+        runner = self._runner(module)
+        buf = self._buffer([0, 1, 2, 0])  # capacity 4
+        num_reqs_padded = module.ModelRunnerFL._pad_query_start_loc_for_fia(
+            runner, buf, num_tokens_padded=3, num_reqs=2, batch_desc_num_reqs=None
+        )
+        assert num_reqs_padded == 3
+        assert buf.np.tolist()[:4] == [0, 1, 2, 3]
+        assert buf.copied == [True]
+
+    def test_no_padding_needed_is_passthrough(self, model_runner_module):
+        """Equal counts with no trailing tokens: nothing appended."""
+        module = model_runner_module
+        runner = self._runner(module)
+        buf = self._buffer([0, 1, 2])
+        num_reqs_padded = module.ModelRunnerFL._pad_query_start_loc_for_fia(
+            runner, buf, num_tokens_padded=2, num_reqs=2, batch_desc_num_reqs=None
+        )
+        assert num_reqs_padded == 2
+        # np array still the original 3 entries; nothing was written.
+        assert buf.copied == [True]
+
+
+class TestPrepareMmInputs:
+    """_prepare_mm_inputs' raw-token gating."""
+
+    def test_raw_tokens_requested(self, model_runner_module):
+        import torch
+
+        module = model_runner_module
+        ids = torch.arange(8)
+        embeds = torch.arange(8, dtype=torch.float32)
+        runner = SimpleNamespace(
+            model=SimpleNamespace(requires_raw_input_tokens=True),
+            input_ids=SimpleNamespace(gpu=ids),
+            inputs_embeds=SimpleNamespace(gpu=embeds),
+        )
+        got_ids, got_embeds = module.ModelRunnerFL._prepare_mm_inputs(runner, 4)
+        assert torch.equal(got_ids, ids[:4])
+        assert torch.equal(got_embeds, embeds[:4])
+
+    def test_no_raw_tokens_returns_none_ids(self, model_runner_module):
+        import torch
+
+        module = model_runner_module
+        embeds = torch.arange(8, dtype=torch.float32)
+        runner = SimpleNamespace(
+            model=SimpleNamespace(requires_raw_input_tokens=False),
+            input_ids=SimpleNamespace(gpu=torch.arange(8)),
+            inputs_embeds=SimpleNamespace(gpu=embeds),
+        )
+        got_ids, got_embeds = module.ModelRunnerFL._prepare_mm_inputs(runner, 8)
+        assert got_ids is None
+        assert torch.equal(got_embeds, embeds)
