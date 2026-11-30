@@ -150,24 +150,31 @@ def test_prefill_backend_selection(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
-def test_gather_cache_noncontiguous_blocks():
+@pytest.mark.parametrize("head_dim", [320, 512, 576])
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback):
     from vllm import _custom_ops
 
     from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla import (
         _register_cache_gather,
+        gather_mla_cache,
     )
 
     _register_cache_gather()
-
-    source = torch.arange(3 * 4 * 6, device="cuda", dtype=torch.float16).reshape(
-        3, 4, 6
+    gather = (
+        gather_mla_cache if use_fallback else _custom_ops.gather_and_maybe_dequant_cache
     )
-    destination = torch.empty(5, 6, device="cuda", dtype=torch.float16)
+    source = (
+        torch.arange(3 * 4 * head_dim, device="cuda", dtype=torch.float32)
+        .reshape(3, 4, head_dim)
+        .to(torch.float16)
+    )
+    destination = torch.empty(5, head_dim, device="cuda", dtype=torch.float16)
     block_table = torch.tensor([[2, 0], [1, 2]], device="cuda", dtype=torch.int32)
     cu_seq_lens = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
     token_to_seq = torch.tensor([0, 0, 0, 1, 1], device="cuda", dtype=torch.int32)
     seq_starts = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
-    _custom_ops.gather_and_maybe_dequant_cache(
+    gather(
         source,
         destination,
         block_table,
