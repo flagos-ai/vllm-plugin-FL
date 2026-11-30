@@ -61,6 +61,14 @@ RUN pip install --no-cache-dir --no-deps \
         "flag-gems==${FLAGGEMS_PIN}" --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
+# The Runtime keeps filelock only under /opt/triton, which is on PYTHONPATH
+# during pip installs but not at runtime, while Torch and vLLM import it.
+# Copy the vendored distribution into site-packages instead of adding
+# /opt/triton to PYTHONPATH, which would shadow the FlagTree Triton with the
+# legacy 3.0.0 copy shipped there.
+RUN cp -r /opt/triton/filelock /opt/triton/filelock-4.3.2.dist-info \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+
 WORKDIR /workspace
 
 
