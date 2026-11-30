@@ -21,6 +21,7 @@ The FlagGems-MoE policy gate ``_should_use_fl_triton_experts`` is covered by
 ``test_fl_triton_experts_policy`` truth table and is not re-tested here.
 """
 
+import importlib.util
 import sys
 import types
 from typing import Any
@@ -34,11 +35,9 @@ import torch
 # import against it directly and this block is skipped.
 # ---------------------------------------------------------------------------
 
-_HAS_VLLM = True
-try:  # pragma: no cover - dual-environment guard
-    import vllm  # noqa: F401
-except ImportError:  # pragma: no cover - Windows machines without vllm
-    _HAS_VLLM = False
+# Probe availability without importing: the import itself would register torch
+# custom ops on real-vllm hosts and is unused otherwise (CodeQL py/unused-import).
+_HAS_VLLM = importlib.util.find_spec("vllm") is not None
 
 
 def _make_module(name: str, **attrs: Any) -> types.ModuleType:

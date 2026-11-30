@@ -66,12 +66,23 @@ class _FakeVllmTree:
             (ops / "broken.py").write_text("raise ImportError('broken child')\n")
 
     def install(self):
-        """Put the fake tree first on sys.path.
+        """Put the fake tree first on sys.path and seed it into sys.modules.
 
         Any ``vllm*`` entries already in ``sys.modules`` (leaked stubs from
         earlier tests that fake the vllm boundary) are dropped first: their
         ``find_spec`` resolution would otherwise shadow the on-disk tree and
         make ``_module_exists`` report the whole package as absent.
+
+        The fake ``vllm`` package is then also planted directly into
+        ``sys.modules`` (with ``__path__`` at this tree) rather than left for
+        the import machinery to discover through ``sys.path``: hosts with an
+        editable vllm install (Enflame's ``/workspace/gate-src`` checkout)
+        register a meta-path finder that resolves ``vllm`` to the checkout no
+        matter where the fake tree sits on ``sys.path`` — the relocation
+        logic then finds (and imports) the real package, re-running
+        ``register_opaque_type`` on modules whose type is already registered.
+        Seeding the fabricated package pins every ``find_spec`` /
+        ``import_module`` probe in the module under test to this tree.
         """
         self._saved_path = list(sys.path)
         self._saved_modules = {
@@ -82,6 +93,9 @@ class _FakeVllmTree:
         for name in self._saved_modules:
             del sys.modules[name]
         sys.path.insert(0, str(self.root))
+        vllm_pkg = ModuleType("vllm")
+        vllm_pkg.__path__ = [str(self.root / "vllm")]
+        sys.modules["vllm"] = vllm_pkg
 
     def restore(self):
         """Remove the tree from sys.path and drop its cached modules."""

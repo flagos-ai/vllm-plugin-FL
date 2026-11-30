@@ -59,10 +59,11 @@ def chunked(monkeypatch):
     ]
     assert {node.name for node in functions} == wanted, "both functions must exist"
 
+    functional = __import__("torch.nn.functional", fromlist=["F"])
     namespace = ModuleType(_MODULE_NAME)
     namespace.__dict__.update(
         torch=torch,
-        F=__import__("torch.nn.functional", fromlist=["F"]),
+        F=_gqa_capable_sdpa(functional),
         _KUNLUNXIN_SDPA_QUERY_CHUNK_SIZE=PRODUCTION_CHUNK,
     )
     exec(
@@ -71,6 +72,47 @@ def chunked(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, _MODULE_NAME, namespace)
     return namespace
+
+
+def _gqa_capable_sdpa(functional):
+    """Return an F module whose SDPA honours ``enable_gqa`` on this host.
+
+    TorchGCU (Enflame) replaces the public SDPA composite for every device,
+    including CPU calls, and its kernel lacks the GQA head broadcast — it
+    raises ``The size of tensor a (4) must match the size of tensor b (2)``
+    instead of expanding 2 KV heads against 4 query heads. Probe for that
+    once and, when broken, hand the namespace a shim that emulates only the
+    broadcast (repeat_interleave of K/V onto the query heads) and delegates
+    the math to the host's real SDPA with ``enable_gqa=False``.
+    """
+    try:
+        functional.scaled_dot_product_attention(
+            torch.randn(1, 4, 2, 8),
+            torch.randn(1, 2, 2, 8),
+            torch.randn(1, 2, 2, 8),
+            enable_gqa=True,
+        )
+        return functional
+    except (RuntimeError, TypeError):
+        pass
+
+    class _GqaBroadcastShim:
+        """Delegates everything to the real F; only the GQA flag is emulated."""
+
+        def __getattr__(self, name):
+            return getattr(functional, name)
+
+        @staticmethod
+        def scaled_dot_product_attention(q, k, v, *args, **kwargs):
+            if kwargs.pop("enable_gqa", False) and q.size(1) != k.size(1):
+                repeats = q.size(1) // k.size(1)
+                k = k.repeat_interleave(repeats, dim=1)
+                v = v.repeat_interleave(repeats, dim=1)
+            return functional.scaled_dot_product_attention(
+                q, k, v, *args, enable_gqa=False, **kwargs
+            )
+
+    return _GqaBroadcastShim()
 
 
 def _oracle_bshd(q, k, v, scale, enable_gqa):

@@ -230,6 +230,7 @@ class TestSiluAndMulAmdGraphOps:
         layer._use_amd_graph_ops = True
         if not self._fullgraph_compile_works():
             pytest.skip("this torch build cannot fullgraph-compile (dynamo broken)")
+        compiled = None  # set below unless the skip below fires first
         try:
             compiled = torch.compile(layer.forward_oot, backend="eager", fullgraph=True)
         except torch._dynamo.exc.InternalTorchDynamoError:
@@ -238,6 +239,7 @@ class TestSiluAndMulAmdGraphOps:
             # method bodies — the routing logic is fine, the backend isn't.
             pytest.skip("vendor dynamo backend cannot trace this method body")
         x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        out = None  # assigned by the call below unless the skip below fires first
         try:
             out = compiled(x)
         except torch._dynamo.exc.InternalTorchDynamoError:

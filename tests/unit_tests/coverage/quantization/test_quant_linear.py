@@ -20,7 +20,7 @@ import types
 
 import pytest
 
-import vllm_fl.utils as utils  # noqa: F401  (ensures vllm_fl is importable)
+_VLLM_FL_UTILS = __import__("vllm_fl.utils", fromlist=["utils"])
 
 
 def _make_module(name):

@@ -12,12 +12,12 @@ optional-op exclusion list.
 import pytest
 import torch
 
-import vllm_fl.ops._C_ops_registry as registry
 from vllm_fl.ops._C_ops_registry import (
     _OPTIONAL_NATIVE_ONLY_OPS,
     _QUERY_OP_IMPLS,
     _accelerator_view_from_cpu_tensor,
     _apply_repetition_penalties_impl,
+    _C_ops_present,
     _is_metax_backend,
     _unavailable_cuda_view,
     _unavailable_weak_ref,
@@ -60,10 +60,13 @@ class TestApplyRepetitionPenalties:
         """The op mutates in place and applies per-row penalties."""
         logits = torch.tensor([[4.0], [-4.0]])
         mask = torch.ones(2, 1, dtype=torch.bool)
-        out = _apply_repetition_penalties_impl(
-            logits, mask, ~mask, torch.tensor([2.0, 4.0])
+        # In-place convention: the helper mutates ``logits`` and returns None.
+        assert (
+            _apply_repetition_penalties_impl(
+                logits, mask, ~mask, torch.tensor([2.0, 4.0])
+            )
+            is None
         )
-        assert out is None  # in-place convention, no return
         torch.testing.assert_close(logits, torch.tensor([[2.0], [-16.0]]))
 
     def test_prompt_and_output_masks_combine(self):
@@ -202,7 +205,7 @@ class TestCOpsPresentProbe:
             hadacore_transform = staticmethod(lambda *a, **k: None)
 
         monkeypatch.setattr(torch.ops, "_C", _FakeOps(), raising=False)
-        assert registry._C_ops_present() is False
+        assert _C_ops_present() is False
 
     def test_query_probe_name_counts_as_present(self, monkeypatch):
         """A cutlass query name flips the probe to True."""
@@ -211,7 +214,7 @@ class TestCOpsPresentProbe:
             cutlass_scaled_mm_supports_fp8 = staticmethod(lambda cap: False)
 
         monkeypatch.setattr(torch.ops, "_C", _FakeOps(), raising=False)
-        assert registry._C_ops_present() is True
+        assert _C_ops_present() is True
 
     def test_fallback_probe_name_counts_as_present(self, monkeypatch):
         """The CUDA-fallback name flips the probe to True too."""
@@ -220,7 +223,7 @@ class TestCOpsPresentProbe:
             apply_repetition_penalties_ = staticmethod(lambda *a: None)
 
         monkeypatch.setattr(torch.ops, "_C", _FakeOps(), raising=False)
-        assert registry._C_ops_present() is True
+        assert _C_ops_present() is True
 
     def test_optional_set_members(self):
         """The exclusion set matches the documented six native-only kernels."""

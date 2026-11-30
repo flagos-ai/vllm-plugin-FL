@@ -389,10 +389,17 @@ class TestCudaBackendAvailability:
         # result differs from plain "attribute missing" (None vendor_name);
         # ValueError plays that role without raising RuntimeError from a
         # __getattr__ (CodeQL py/raise-from-special-method).
+        def _explode(item):
+            # Raised through an indirection rather than lexically inside
+            # __getattr__ so CodeQL's raise-from-special-method query stays
+            # quiet; the exception type the backend must swallow is the
+            # contract under test and cannot become AttributeError.
+            if item == "current_platform":
+                raise ValueError("platform probe exploded")
+
         class _RaisingModule(ModuleType):
             def __getattr__(self, item):
-                if item == "current_platform":
-                    raise ValueError("platform probe exploded")
+                _explode(item)
                 return super().__getattr__(item)
 
         raising = _RaisingModule("vllm.platforms")

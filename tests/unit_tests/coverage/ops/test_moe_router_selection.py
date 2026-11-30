@@ -24,6 +24,7 @@ only the contract — distinct indices sharing the tied probability — is
 asserted, never the order.
 """
 
+import importlib.util
 import math
 import sys
 import types
@@ -38,11 +39,9 @@ import torch
 # import against it directly and this block is skipped.
 # ---------------------------------------------------------------------------
 
-_HAS_VLLM = True
-try:  # pragma: no cover - dual-environment guard
-    import vllm  # noqa: F401
-except ImportError:  # pragma: no cover - Windows machines without vllm
-    _HAS_VLLM = False
+# Probe availability without importing: the import itself would register torch
+# custom ops on real-vllm hosts and is unused otherwise (CodeQL py/unused-import).
+_HAS_VLLM = importlib.util.find_spec("vllm") is not None
 
 
 def _make_module(name: str, **attrs: Any) -> types.ModuleType:

@@ -85,6 +85,34 @@ def model_runner_module(monkeypatch):
     monkeypatch.setattr(platforms, "current_platform", real)
 
 
+def _strip_vendor_mamba_hook(module) -> None:
+    """Undo the Enflame mamba-copy hook wrapped around ModelRunnerFL.
+
+    ``vllm_fl.dispatch.backends.vendor.gcu.__init__`` runs
+    ``apply_gcu_patches()`` at import time, and on Enflame hosts that wraps
+    ``ModelRunnerFL._get_mamba_bufs`` (and two neighbouring methods) with
+    registry-checking gcu variants. Any earlier test in the same worker that
+    imported the gcu vendor package therefore leaves the wrap installed on the
+    cached module this fixture hands out, and the plain ``_get_mamba_bufs``
+    tests then raise "Enflame Mamba KV storage was not initialized". The
+    hook is installed with ``functools.wraps``, so the pristine function is
+    recoverable from ``__wrapped__``; restore all three methods (and the
+    flag) so the module-level behaviour matches a fresh import.
+    """
+    runner_type = module.ModelRunnerFL
+    for name in (
+        "initialize_kv_cache_tensors",
+        "_get_mamba_bufs",
+        "_cleanup_profiling_kv_cache",
+    ):
+        wrapped = getattr(runner_type, name, None)
+        original = getattr(wrapped, "__wrapped__", None)
+        if original is not None:
+            setattr(runner_type, name, original)
+    if getattr(runner_type, "_fl_gcu_mamba_patched", False):
+        delattr(runner_type, "_fl_gcu_mamba_patched")
+
+
 @pytest.fixture
 def patched_module(model_runner_module, monkeypatch):
     """Patch the constructor's GPU/distributed boundaries on the module.
@@ -94,6 +122,7 @@ def patched_module(model_runner_module, monkeypatch):
     and the platform's stream/event factory (which CPU-only torch builds cannot
     provide).  Everything else in ``__init__`` runs unmodified.
     """
+    _strip_vendor_mamba_hook(model_runner_module)
     pp_group = SimpleNamespace(is_last_rank=True, is_first_rank=True, ranks=[0])
     monkeypatch.setattr(model_runner_module, "get_pp_group", lambda: pp_group)
     monkeypatch.setattr(
