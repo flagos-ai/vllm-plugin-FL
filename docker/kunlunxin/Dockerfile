@@ -13,10 +13,13 @@
 # limitations under the License.
 
 # FlagOS Runtime 2.3.0 for Kunlunxin XRE 5.37.1. The runtime already carries
-# Python 3.12, the vendor Torch 2.9.0+cu129 stack, FlagCX 0.14.1+xre5.37.1 and
-# the XPU user-mode driver; only the vLLM 0.32 stack and the pinned FlagGems
-# providers are added on top.
-ARG KUNLUNXIN_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:185c1f3d548585f6c643ee125ec2f9e414d070def9e568df829cf52612be884d
+# Python 3.10, the vendor Torch 2.9.0+cu129 stack, FlagCX 0.14.1+xre5.37.1,
+# xtorch_ops and the XPU user-mode driver; only the vLLM 0.32 stack and the
+# pinned FlagGems providers are added on top. Python 3.10 is intentional: the
+# vendor attention backend (and the published plugin and CI images) require
+# xtorch_ops, which the Python 3.12 rebuild of this Runtime no longer ships and
+# Nexus publishes only as a cp310 wheel.
+ARG KUNLUNXIN_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d
 ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
 
 # ---------- base stage ----------
@@ -60,14 +63,6 @@ RUN PYTHONPATH=/opt/triton \
 RUN pip install --no-cache-dir --no-deps \
         "flag-gems==${FLAGGEMS_PIN}" --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
-
-# The Runtime keeps filelock only under /opt/triton, which is on PYTHONPATH
-# during pip installs but not at runtime, while Torch and vLLM import it.
-# Copy the vendored distribution into site-packages instead of adding
-# /opt/triton to PYTHONPATH, which would shadow the FlagTree Triton with the
-# legacy 3.0.0 copy shipped there.
-RUN cp -r /opt/triton/filelock /opt/triton/filelock-4.3.2.dist-info \
-        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 
 WORKDIR /workspace
 
