@@ -17,6 +17,7 @@
 # FlagTree/Triton and the PPU SDK; only the vLLM 0.32 stack, FlagGems and the
 # PPU FlashAttention wheel are added on top.
 ARG THEAD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0@sha256:ae1efdf687406f859ced6828662e5105f8ce4423283acb7d57000831130d1ff5
+ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
 
 # ---------- base stage ----------
 FROM ${THEAD_BASE_IMAGE} AS base
@@ -25,25 +26,20 @@ ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0
-ARG VLLM_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-thead/packages/vllm/0.32.0+flagos/vllm-0.32.0+flagos-py3-none-any.whl
-ARG VLLM_WHEEL_SHA256=ab55d53def642e67070b3645ca8f5928e9230f0ff013d35eba9fabc5d7628d12
-ARG FLAGCX_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-thead/packages/flagcx/0.14.1+ppu2.2.1/flagcx-0.14.1+ppu2.2.1-cp312-cp312-linux_x86_64.whl
-ARG FLAGCX_WHEEL_SHA256=ee1c508167f5c2cfb43b785ea1e3ab6b10af4bc7fc536f8c972e5fa1014c156b
+# The vendor publishes vLLM as 0.32.0+flagos; VLLM_VERSION stays the plain
+# upstream version so build.sh can keep passing it unchanged.
 # Named FLAGGEMS_PIN, not FLAGGEMS_VERSION: a build ARG is visible as an
 # environment variable to every RUN shell, and the Runtime's BASH_ENV hook may
 # take that name as a request to install that exact FlagGems from the daily
 # index, which would abort once the daily line rotates.
 ARG FLAGGEMS_PIN=5.5.0.dev20261129
-ARG FLAGGEMS_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-daily/packages/flag-gems/5.5.0.dev20261129/flag_gems-5.5.0.dev20261129-py3-none-any.whl
-ARG FLAGGEMS_WHEEL_SHA256=3a536c9688b1484ad18dbb3272baa3bb8165594b5ec29d2cb99a02c99a55bdb7
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
-ARG FLAGGEMS_VLLM_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-daily/packages/flaggems-vllm/0.3.0.dev20261129/flaggems_vllm-0.3.0.dev20261129-py3-none-any.whl
-ARG FLAGGEMS_VLLM_WHEEL_SHA256=cb2193e5574d0c1a8273d49c2e18af6e010348d65ab29d42669cba06f3b83c10
-ARG FLASH_ATTN_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-thead/packages/flash-attn-3/3.0.0+v0.2.0.ppu2.2.1/flash_attn_3-3.0.0+v0.2.0.ppu2.2.1-cp312-cp312-linux_x86_64.whl
-ARG FLASH_ATTN_WHEEL_SHA256=4d625b145ab0aeca4046e5e16cad0b572be1db1efaa547701a69cfb8853ba90c
+ARG FLAGCX_VERSION=0.14.1+ppu2.2.1
+ARG FLASH_ATTN_VERSION=3.0.0+v0.2.0.ppu2.2.1
 ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
 ARG THEAD_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-thead/simple
+ARG FLAGOS_DAILY_INDEX_URL
 
 ENV FLAGCX_PATH=/flagos/lib/python3.12/site-packages/flagcx \
     VLLM_PLUGINS=fl \
@@ -63,17 +59,17 @@ RUN PYTHONPATH=/opt/triton \
         "torchvision==0.28.0+v0.1.0.ppu2.2.0" \
         "torchaudio==2.11.0+v0.1.0.ppu2.2.0" \
         "numpy==1.26.4" \
-        "flagcx @ ${FLAGCX_WHEEL_URL}#sha256=${FLAGCX_WHEEL_SHA256}" \
-        "vllm @ ${VLLM_WHEEL_URL}#sha256=${VLLM_WHEEL_SHA256}"
+        "flagcx==${FLAGCX_VERSION}" \
+        "vllm==${VLLM_VERSION}+flagos"
 
-# Install FlagGems and FlagGems-vLLM without re-resolving the Runtime stack
+# Install FlagGems and FlagGems-vLLM from the daily index
 RUN pip install --no-cache-dir --no-deps \
-        "flag-gems @ ${FLAGGEMS_WHEEL_URL}#sha256=${FLAGGEMS_WHEEL_SHA256}" \
-        "flaggems-vllm @ ${FLAGGEMS_VLLM_WHEEL_URL}#sha256=${FLAGGEMS_VLLM_WHEEL_SHA256}"
+        "flag-gems==${FLAGGEMS_PIN}" --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
+        "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install the PPU FlashAttention build the vendor stack expects
 RUN pip install --no-cache-dir --no-deps \
-        "flash-attn-3 @ ${FLASH_ATTN_WHEEL_URL}#sha256=${FLASH_ATTN_WHEEL_SHA256}"
+        "flash-attn-3==${FLASH_ATTN_VERSION}" --extra-index-url "${THEAD_INDEX_URL}"
 
 WORKDIR /workspace
 
