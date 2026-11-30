@@ -33,20 +33,21 @@ containing the TXDA 0.32 adaptation described here.
 
 ## Reference environment
 
-The starting image comes from the 2026-09-17 vLLM 0.24.0 inference record:
+The starting image comes from the 2026-11-30 vLLM 0.32.0 inference record:
 
 ```text
-harbor.baai.ac.cn/plugin/tsingmicro001-gems5.4.0-treenone-triton3.6.0-cx0.1.0-plugin0.3.0-vllm0.24.0-cp310-pt211-x64-v260610164501.01:202609171640
+harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.3.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640
 ```
 
 | Component | Reference image |
 | --- | --- |
 | Driver | V260610164501.01 |
-| Python | 3.10 |
-| PyTorch | 2.11.0+cpu with torch_txda |
-| torch_txda | 0.1.0+20260807.e2f01788 |
-| Triton | 3.6.0.post2026090316+git841474ad |
-| FlagGems | 5.4.0.dev708+gd3a272b8a.d20260825 |
+| Python | 3.12 |
+| PyTorch | 2.13.0+cpu with torch_txda |
+| torch_txda | 0.1.0+20261109.4367a021 |
+| Triton | 3.7.1+git7ea4b5be |
+| FlagGems | 5.5.0.dev1+g5296a32ed.d20261124 |
+| FlagGems-vLLM | 0.3.0.dev1 |
 | FlagCX | 0.1.0, TXDA vendor build |
 | Target vLLM | 0.32.0, empty build |
 
@@ -112,7 +113,7 @@ docker run -d --init --name codex-tsingmicro-028 --network host --ipc=host --pri
   -v "$plugin_checkout:/work/vllm-plugin-FL" \
   -v "$task_root:/work/task" \
   -w /work/vllm-plugin-FL \
-  harbor.baai.ac.cn/plugin/tsingmicro001-gems5.4.0-treenone-triton3.6.0-cx0.1.0-plugin0.3.0-vllm0.24.0-cp310-pt211-x64-v260610164501.01:202609171640 \
+  harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.3.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640 \
   tail -f /dev/null
 ```
 
