@@ -1,0 +1,3748 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index d7a6c6c4b0554316a9b6fc83d2da64d339941fa9..d64a00366a336f518e0206ca9d7d6115e77f0d6a 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -96,6 +96,7 @@ include = ["vllm_fl*"]
+ 
+ [tool.setuptools.package-data]
+ "vllm_fl.dispatch.config" = ["*.yaml"]
++"vllm_fl.dispatch.backends.vendor.iluvatar.impl.attention" = ["native/*.cu", "native/*.cpp"]
+ 
+ [tool.pytest.ini_options]
+ testpaths = ["tests"]
+diff --git a/vllm_fl/__init__.py b/vllm_fl/__init__.py
+index 8754e325aceccf6a7286c990d8d8e4910342995e..af675839a70b2fc67e55fdbd09b7a5076edeef64 100644
+--- a/vllm_fl/__init__.py
++++ b/vllm_fl/__init__.py
+@@ -159,11 +159,17 @@ def register_model():
+     """Register FL-specific models not yet upstream."""
+     # General plugins are loaded independently in spawned model-inspection and
+     # worker processes, so all runtime compatibility hooks must be idempotent.
++    from vllm_fl.patches.fused_swiglu_mlp import patch_vllm_fused_swiglu_mlp
+     from vllm_fl.patches.moe_sum import patch_vllm_moe_sum
+     from vllm_fl.patches.qwen3_5_text import apply_qwen3_5_text_patches
++    from vllm_fl.patches.scheduler_batching import patch_vllm_scheduler_batching
++    from vllm_fl.patches.topk_topp_sampler import patch_vllm_topk_topp_sampler
+ 
+     apply_qwen3_5_text_patches()
+     patch_vllm_moe_sum()
++    patch_vllm_topk_topp_sampler()
++    patch_vllm_fused_swiglu_mlp()
++    patch_vllm_scheduler_batching()
+ 
+     _register_flagcx_connector()
+ 
+diff --git a/vllm_fl/dispatch/__init__.py b/vllm_fl/dispatch/__init__.py
+index c3fb2870c6b84b7a97e77421f88587c8b9d0efd9..9db22858ef571d26d786dcab1d08f2a1592b0d04 100644
+--- a/vllm_fl/dispatch/__init__.py
++++ b/vllm_fl/dispatch/__init__.py
+@@ -77,6 +77,7 @@ Configuration File (YAML):
+ """
+ 
+ import os
++import torch
+ 
+ from .types import OpImpl, BackendImplKind, BackendPriority, match_token
+ from .registry import OpRegistry, OpRegistrySnapshot
+@@ -182,7 +183,39 @@ class CachedOp:
+         self._manager_epoch = -1
+         self._policy_epoch = -1
+ 
++    def pre_resolve(self) -> None:
++        """Eagerly resolve the backend implementation outside torch.compile."""
++        if not _OP_FAST_PATH_ENABLED:
++            return
++        try:
++            mgr = get_default_manager()
++            impl = mgr._resolve_impl(self._op_name)
++            mgr._record_first_use(self._op_name, impl)
++            self._impl = impl
++            self._manager_id = id(mgr)
++            self._manager_epoch = mgr.policy_epoch
++            self._policy_epoch = get_policy_epoch()
++        except Exception:
++            pass
++
++    @torch._dynamo.disable
++    def _resolve_outside_compile(self):
++        mgr = get_default_manager()
++        impl = mgr._resolve_impl(self._op_name)
++        mgr._record_first_use(self._op_name, impl)
++        self._impl = impl
++        self._manager_id = id(mgr)
++        self._manager_epoch = mgr.policy_epoch
++        self._policy_epoch = get_policy_epoch()
++        return impl
++
+     def __call__(self, *args, **kwargs):
++        if torch.compiler.is_compiling() and _OP_FAST_PATH_ENABLED and not self._use_manager_call:
++            impl = self._impl
++            if impl is None:
++                impl = self._resolve_outside_compile()
++            return impl.fn(*args, **kwargs)
++
+         mgr = get_default_manager()
+ 
+         if not _OP_FAST_PATH_ENABLED:
+diff --git a/vllm_fl/dispatch/backends/flaggems/flaggems.py b/vllm_fl/dispatch/backends/flaggems/flaggems.py
+index bc6077a9123ecce8a89577be1bc22b2a827325d0..322fbe6c00957e2f2bd0035ec61c25341cdf0610 100644
+--- a/vllm_fl/dispatch/backends/flaggems/flaggems.py
++++ b/vllm_fl/dispatch/backends/flaggems/flaggems.py
+@@ -176,12 +176,18 @@ class FlagGemsBackend(Backend):
+         if use_sparse:
+             raise ValueError("use_sparse=True requires use_mla=True.")
+ 
++        from vllm.platforms import current_platform
++
++        default_use_flaggems_attn = (
++            "1"
++            if getattr(current_platform, "vendor_name", None) == "iluvatar"
++            else "0"
++        )
+         use_flaggems_attn = os.environ.get(
+-            "VLLM_FL_USE_FLAGGEMS_ATTN", "0"
++            "VLLM_FL_USE_FLAGGEMS_ATTN", default_use_flaggems_attn
+         ).lower() in ("1", "true", "yes")
+ 
+         if use_flaggems_attn:
+-            print("Using FlagGems attention backend.")
+             return "vllm_fl.dispatch.backends.flaggems.impl.attention.AttentionFLBackend"
+ 
+         return AttentionBackendEnum.TRITON_ATTN.get_path()
+diff --git a/vllm_fl/dispatch/backends/flaggems/impl/activation.py b/vllm_fl/dispatch/backends/flaggems/impl/activation.py
+index d8e1492752c2651aa015d01bab180706b248d83f..f9478ef71eb3e00825e53f79f5b4a853258c8c5b 100644
+--- a/vllm_fl/dispatch/backends/flaggems/impl/activation.py
++++ b/vllm_fl/dispatch/backends/flaggems/impl/activation.py
+@@ -7,6 +7,7 @@ FlagGems activation operator implementations.
+ from __future__ import annotations
+ 
+ import torch
++from flag_gems.modules.activation import gems_silu_and_mul_merged
+ 
+ 
+ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
+@@ -20,11 +21,7 @@ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
+     Returns:
+         Output tensor of shape [..., d]
+     """
+-    from flag_gems.modules.activation import gems_silu_and_mul
+-
+-    d = x.shape[-1] // 2
+-    x1, x2 = x[..., :d], x[..., d:]
+-    return gems_silu_and_mul(x1, x2)
++    return gems_silu_and_mul_merged(x)
+ 
+ 
+ def gelu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py b/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
+index 0c7758e5da3ac71b890c63910aa9e740af9ff6eb..369657a4dd592e105c9f6600aa77fc6a9566ddaa 100644
+--- a/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
+@@ -483,4 +483,6 @@ class IluvatarBackend(Backend):
+         # DependencyFinder can hash the kernel without AttributeError on
+         # triton < 3.3.  The kernel itself uses USE_TD=False at runtime, so
+         # the stub is never called.
+-        return AttentionBackendEnum.TRITON_ATTN.get_path()
++        # Prefill/decode-split backend: decode keeps the stock unified attention
++        # (3D split-K), prefill uses the GQA-packed paged prefill kernel.
++        return "vllm_fl.dispatch.backends.vendor.iluvatar.impl.attention.attention_split_backend.SplitAttentionBackend"
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/__init__.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/attention_split_backend.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/attention_split_backend.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bec2d15b1fbd3968b5aa8414ceb10a664221d63
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/attention_split_backend.py
+@@ -0,0 +1,677 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""Prefill/decode-split attention backend for GQA models on Iluvatar GPUs,
++with self-developed I8G16 8-bit group-quantized paged KV cache and native matrix-core decode enabled by default.
++"""
++
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass
++from typing import ClassVar
++
++import numpy as np
++import torch
++
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
++from vllm.v1.attention.backends.triton_attn import (
++    TritonAttentionBackend,
++    TritonAttentionImpl,
++    TritonAttentionMetadata,
++    TritonAttentionMetadataBuilder,
++)
++from vllm.v1.attention.backends.utils import (
++    CommonAttentionMetadata,
++    split_decodes_and_prefills,
++)
++from vllm.v1.attention.ops.triton_unified_attention import unified_attention
++from vllm.v1.kv_cache_interface import KVQuantMode
++
++from .gqa_prefill_attention import gqa_prefill_attention
++from .gqa_decode_attention import (
++    gqa_decode_attention,
++    pick_num_splits,
++    _gqa_decode_combine_kernel,
++)
++from .kv_i8 import (
++    ROW_SLOTS,
++    reshape_and_cache_i8,
++    dequant_kv_pages_i8,
++    dequant_pack_varlen_i8,
++)
++from .gqa_prefill_i8 import gqa_prefill_attention_i8
++from .gqa_decode_i8 import gqa_decode_attention_i8
++from .native_decode import gqa_decode_native, get_module as _get_native_decode_module
++
++try:
++    from ixformer.contrib.vllm_flash_attn.flash_attn_interface import (
++        flash_attn_varlen_func as _ixf_flash_attn_varlen_func,
++    )
++except Exception:  # noqa: BLE001
++    _ixf_flash_attn_varlen_func = None
++
++_DECODE_KERNEL = os.environ.get("VLLM_FL_GQA_DECODE", "packed").lower()
++_DECODE_MAX_SPLITS = 8
++# Production default: K8V5 Asymmetric Split-Bitplane paged KV cache enabled (2.21x KV capacity + ~2.2x decode bandwidth).
++_KV_I8 = os.environ.get("VLLM_FL_KV_I8", "1") == "1"
++_I8_HEAD_SIZE = 128
++_SCRATCH_MB = int(os.environ.get("VLLM_FL_I8_SCRATCH_MB", "128"))
++_scratch = {}
++
++
++def _get_scratch(device, num_kv_heads, head_dim, block_size):
++    """(k_scratch, v_scratch) bf16 [pages, block_size, Hkv, D], allocated once per device."""
++    key = (str(device), num_kv_heads, head_dim, block_size)
++    if key not in _scratch:
++        page_bytes = block_size * num_kv_heads * head_dim * 2
++        pages = max(1, (_SCRATCH_MB << 20) // (2 * page_bytes))
++        k = torch.empty(
++            (pages, block_size, num_kv_heads, head_dim),
++            dtype=torch.bfloat16,
++            device=device,
++        )
++        v = torch.empty_like(k)
++        _scratch[key] = (k, v)
++    return _scratch[key]
++
++
++def kv_i8_enabled(vllm_config) -> bool:
++    if not _KV_I8:
++        return False
++    try:
++        mc = vllm_config.model_config
++        cc = vllm_config.cache_config
++        if cc.cache_dtype not in ("auto", "bfloat16", "float16"):
++            return False
++        if mc.get_head_size() != _I8_HEAD_SIZE:
++            return False
++        if (
++            getattr(mc, "get_sliding_window", None) is not None
++            and mc.get_sliding_window() is not None
++        ):
++            return False
++        nq = mc.get_num_attention_heads(vllm_config.parallel_config)
++        nkv = mc.get_num_kv_heads(vllm_config.parallel_config)
++        if nkv <= 0 or nq % nkv != 0 or nq // nkv > 16:
++            return False
++        if cc.block_size is not None and cc.block_size % 16 != 0:
++            return False
++    except Exception:  # noqa: BLE001
++        return False
++    return True
++
++
++class _DecodeWorkspace:
++    """fp32 split-KV partials, allocated once at the maximum size (graph-capture safe)."""
++
++    def __init__(self, max_num_seqs: int, num_heads: int, head_dim: int, device):
++        cap = max_num_seqs * num_heads * _DECODE_MAX_SPLITS
++        self.acc = torch.zeros((cap, head_dim), dtype=torch.float32, device=device)
++        self.m = torch.full((cap,), float("-inf"), dtype=torch.float32, device=device)
++        self.l = torch.zeros((cap,), dtype=torch.float32, device=device)
++
++    def get(self, num_seqs, num_heads, num_splits, head_dim, device):
++        assert num_seqs * num_heads * num_splits <= self.acc.shape[0]
++        return self.acc, self.m, self.l
++
++
++@dataclass
++class SplitAttentionMetadata(TritonAttentionMetadata):
++    num_decodes: int = 0
++    num_decode_tokens: int = 0
++    num_prefills: int = 0
++    decode_max_seq_len: int = 0
++    decode_num_splits: int = 1
++    decode_workspace: object = None
++    i8_scratch_sp: torch.Tensor | None = None
++    i8_scratch_block_table: torch.Tensor | None = None
++    prefill_q_starts: torch.Tensor | None = None
++    prefill_kv_starts: torch.Tensor | None = None
++    prefill_total_kv: int = 0
++    prefill_max_q: int = 0
++    prefill_max_kv: int = 0
++    prefill_is_initial: bool = False
++
++
++class SplitAttentionMetadataBuilder(TritonAttentionMetadataBuilder):
++    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
++    reorder_batch_threshold: ClassVar[int] = 1
++
++    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
++        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
++        max_num_seqs = max(
++            vllm_config.scheduler_config.max_num_seqs,
++            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
++        )
++        head_dim = vllm_config.model_config.get_head_size()
++        self.decode_workspace = _DecodeWorkspace(
++            max_num_seqs, self.num_heads_q, head_dim, device
++        )
++        self.kv_i8 = kv_i8_enabled(vllm_config)
++        self.i8_block_size = kv_cache_spec.block_size
++        self._prefill_ring = 8
++        self._prefill_slot = 0
++        off_cap = 2 * (max_num_seqs + 1)
++        self._prefill_off_cpu = torch.zeros(
++            (self._prefill_ring, off_cap), dtype=torch.int32, pin_memory=True
++        )
++        self._prefill_off_gpu = torch.zeros(
++            (self._prefill_ring, off_cap), dtype=torch.int32, device=device
++        )
++        # Eagerly compile/load the native matrix-core decode extension before graph capture.
++        if _DECODE_KERNEL == "packed":
++            _get_native_decode_module()
++        if self.kv_i8:
++            self.i8_scratch = _get_scratch(
++                device, self.num_heads_kv, head_dim, self.i8_block_size
++            )
++            max_scratch_pages = int(self.i8_scratch[0].shape[0])
++            max_model_len = vllm_config.model_config.max_model_len
++            max_blocks_per_req = (
++                max_model_len + self.i8_block_size - 1
++            ) // self.i8_block_size
++            sbt_cap = max(max_scratch_pages, max_num_seqs * max_blocks_per_req)
++            self._i8_slot = 0
++            self._i8_ring = 8
++            self._i8_sp_cpu = torch.zeros(
++                (self._i8_ring, max_scratch_pages, 2), dtype=torch.int32, pin_memory=True
++            )
++            self._i8_sp_np = [self._i8_sp_cpu[i].numpy() for i in range(self._i8_ring)]
++            self._i8_sp_gpu = torch.zeros(
++                (self._i8_ring, max_scratch_pages, 2), dtype=torch.int32, device=device
++            )
++            self._i8_sbt_cpu = torch.zeros(
++                (self._i8_ring, sbt_cap), dtype=torch.int32, pin_memory=True
++            )
++            self._i8_sbt_np = [self._i8_sbt_cpu[i].numpy() for i in range(self._i8_ring)]
++            self._i8_sbt_gpu = torch.zeros(
++                (self._i8_ring, sbt_cap), dtype=torch.int32, device=device
++            )
++            self._arange_blocks = np.arange(max_blocks_per_req + 16, dtype=np.int32)
++            self._arange_scratch = np.arange(max_scratch_pages + 16, dtype=np.int32)
++
++    def build(
++        self,
++        common_prefix_len: int,
++        common_attn_metadata: CommonAttentionMetadata,
++        fast_build: bool = False,
++    ) -> SplitAttentionMetadata:
++        base = super().build(common_prefix_len, common_attn_metadata, fast_build)
++        num_reqs = common_attn_metadata.num_reqs
++        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
++            common_attn_metadata, decode_threshold=1
++        )
++        sl_cpu = common_attn_metadata._seq_lens_cpu
++        if sl_cpu is None:
++            sl_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
++        if _DECODE_KERNEL == "packed":
++            decode_max_seq_len = common_attn_metadata.max_seq_len if num_decodes > 0 else 0
++        else:
++            if sl_cpu is None and num_decodes > 0:
++                sl_cpu = common_attn_metadata.seq_lens.to("cpu")
++            decode_max_seq_len = (
++                int(sl_cpu[:num_decodes].max()) if num_decodes > 0 else 0
++            )
++        md = SplitAttentionMetadata(**base.__dict__)
++        md.num_decodes = num_decodes
++        md.num_decode_tokens = num_decode_tokens
++        md.num_prefills = num_prefills
++        md.decode_max_seq_len = decode_max_seq_len
++        md.decode_num_splits = pick_num_splits(
++            max(num_decodes, 1), self.num_heads_kv, self.device, _DECODE_MAX_SPLITS
++        )
++        md.decode_workspace = self.decode_workspace
++        if num_prefills > 0 and not torch.cuda.is_current_stream_capturing():
++            if sl_cpu is None:
++                sl_cpu = common_attn_metadata.seq_lens.to("cpu")
++            q_start_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
++            if q_start_cpu is None:
++                q_start_cpu = common_attn_metadata.query_start_loc.to("cpu")
++            q_cpu = q_start_cpu[num_decodes : num_reqs + 1]
++            pf_q_lens_cpu = q_cpu[1:] - q_cpu[:-1]
++            pf_kv_lens_cpu = sl_cpu[num_decodes:num_reqs]
++            md.prefill_max_q = int(pf_q_lens_cpu.max())
++            md.prefill_max_kv = int(pf_kv_lens_cpu.max())
++            pf_initial = bool(torch.equal(pf_q_lens_cpu, pf_kv_lens_cpu))
++            md.prefill_is_initial = pf_initial
++            if num_decodes == 0:
++                q_gpu = common_attn_metadata.query_start_loc[: num_prefills + 1]
++                md.prefill_q_starts = q_gpu
++                if pf_initial:
++                    md.prefill_kv_starts = q_gpu
++                    md.prefill_total_kv = int(q_cpu[-1])
++                else:
++                    pslot = self._prefill_slot
++                    self._prefill_slot = (pslot + 1) & 7
++                    n_off = num_prefills + 1
++                    kv_cpu = self._prefill_off_cpu[pslot, :n_off]
++                    kv_cpu[0] = 0
++                    torch.cumsum(
++                        pf_kv_lens_cpu, dim=0, dtype=torch.int32, out=kv_cpu[1:]
++                    )
++                    md.prefill_total_kv = int(kv_cpu[-1])
++                    kv_gpu = self._prefill_off_gpu[pslot, :n_off]
++                    kv_gpu.copy_(kv_cpu, non_blocking=True)
++                    md.prefill_kv_starts = kv_gpu
++            else:
++                pslot = self._prefill_slot
++                self._prefill_slot = (pslot + 1) & 7
++                n_off = num_prefills + 1
++                if pf_initial:
++                    q_rel_cpu = self._prefill_off_cpu[pslot, :n_off]
++                    torch.sub(q_cpu, int(q_cpu[0]), out=q_rel_cpu)
++                    md.prefill_total_kv = int(q_rel_cpu[-1])
++                    q_gpu = self._prefill_off_gpu[pslot, :n_off]
++                    q_gpu.copy_(q_rel_cpu, non_blocking=True)
++                    md.prefill_q_starts = q_gpu
++                    md.prefill_kv_starts = q_gpu
++                else:
++                    both_cpu = self._prefill_off_cpu[pslot, : 2 * n_off]
++                    torch.sub(q_cpu, int(q_cpu[0]), out=both_cpu[:n_off])
++                    both_cpu[n_off] = 0
++                    torch.cumsum(
++                        pf_kv_lens_cpu,
++                        dim=0,
++                        dtype=torch.int32,
++                        out=both_cpu[n_off + 1 :],
++                    )
++                    md.prefill_total_kv = int(both_cpu[-1])
++                    both_gpu = self._prefill_off_gpu[pslot, : 2 * n_off]
++                    both_gpu.copy_(both_cpu, non_blocking=True)
++                    md.prefill_q_starts = both_gpu[:n_off]
++                    md.prefill_kv_starts = both_gpu[n_off:]
++
++        if (
++            self.kv_i8
++            and num_prefills > 0
++            and (_ixf_flash_attn_varlen_func is None or md.prefill_q_starts is None)
++        ):
++            if sl_cpu is None:
++                sl_cpu = common_attn_metadata.seq_lens.to("cpu")
++            sl_np = sl_cpu[num_decodes:num_reqs].numpy()
++            n_pages = (sl_np.astype(np.int64) + self.i8_block_size - 1) // self.i8_block_size
++            total = int(n_pages.sum())
++            max_scratch_pages = int(self.i8_scratch[0].shape[0])
++            if 0 < total <= max_scratch_pages:
++                slot = self._i8_slot
++                self._i8_slot = (slot + 1) & 7
++                S = int(num_prefills)
++                max_p = max(int(n_pages.max()), 1)
++                sp_np = self._i8_sp_np[slot]
++                sbt_flat = self._i8_sbt_np[slot][: S * max_p]
++                sbt_flat.fill(0)
++                sbt_2d = sbt_flat.reshape(S, max_p)
++                cur = 0
++                for s in range(S):
++                    n = int(n_pages[s])
++                    if n > 0:
++                        sp_np[cur : cur + n, 0] = s
++                        sp_np[cur : cur + n, 1] = self._arange_blocks[:n]
++                        sbt_2d[s, :n] = self._arange_scratch[cur : cur + n]
++                        cur += n
++                sp_gpu = self._i8_sp_gpu[slot, :total]
++                sp_gpu.copy_(self._i8_sp_cpu[slot, :total], non_blocking=True)
++                sbt_gpu_1d = self._i8_sbt_gpu[slot, : S * max_p]
++                sbt_gpu_1d.copy_(self._i8_sbt_cpu[slot, : S * max_p], non_blocking=True)
++                md.i8_scratch_sp = sp_gpu
++                md.i8_scratch_block_table = sbt_gpu_1d.view(S, max_p)
++        return md
++
++    def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata):
++        md = self.build(0, common_attn_metadata)
++        md.seq_lens.fill_(1)
++        return md
++
++
++class SplitAttentionImpl(TritonAttentionImpl):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.kv_i8 = (
++            _KV_I8
++            and self.attn_type == AttentionType.DECODER
++            and self.head_size == _I8_HEAD_SIZE
++            and self.sliding_window == (-1, -1)
++            and self.alibi_slopes is None
++            and self.logits_soft_cap == 0
++            and self.sinks is None
++            and self._kv_quant_mode == KVQuantMode.NONE
++            and self.num_queries_per_kv <= 16
++        )
++
++    def _packed_prefill_ok(self, attn_metadata) -> bool:
++        return (
++            self.attn_type == AttentionType.DECODER
++            and attn_metadata.num_prefills > 0
++            and not isinstance(attn_metadata.causal, torch.Tensor)
++            and attn_metadata.causal
++            and self.sliding_window == (-1, -1)
++            and self.alibi_slopes is None
++            and self.logits_soft_cap == 0
++            and self.sinks is None
++            and self._kv_quant_mode == KVQuantMode.NONE
++            and attn_metadata.mm_prefix_range_tensor is None
++            and self.chunk_lookback == -1
++            and (self.head_size & (self.head_size - 1)) == 0
++        )
++
++    def _packed_decode_ok(self, attn_metadata) -> bool:
++        return (
++            _DECODE_KERNEL == "packed"
++            and self.attn_type == AttentionType.DECODER
++            and attn_metadata.num_decodes > 0
++            and attn_metadata.num_decode_tokens == attn_metadata.num_decodes
++            and not isinstance(attn_metadata.causal, torch.Tensor)
++            and attn_metadata.causal
++            and self.sliding_window == (-1, -1)
++            and self.alibi_slopes is None
++            and self.logits_soft_cap == 0
++            and self.sinks is None
++            and self._kv_quant_mode == KVQuantMode.NONE
++            and attn_metadata.mm_prefix_range_tensor is None
++            and self.chunk_lookback == -1
++            and self.num_queries_per_kv <= 16
++            and (self.head_size & (self.head_size - 1)) == 0
++        )
++
++    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
++        if not self.kv_i8 or kv_cache.numel() == 0:
++            return super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
++        reshape_and_cache_i8(key, value, kv_cache, slot_mapping)
++
++    def forward(
++        self,
++        layer: torch.nn.Module,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        kv_cache: torch.Tensor,
++        attn_metadata: SplitAttentionMetadata,
++        output: torch.Tensor,
++        output_scale: torch.Tensor | None = None,
++        output_block_scale: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        if attn_metadata is None:
++            return output
++        if self.kv_i8:
++            return self._forward_i8(query, key, value, kv_cache, attn_metadata, output)
++        if output_scale is not None or output_block_scale is not None:
++            return super().forward(
++                layer,
++                query,
++                key,
++                value,
++                kv_cache,
++                attn_metadata,
++                output,
++                output_scale,
++                output_block_scale,
++            )
++        packed_prefill = self._packed_prefill_ok(attn_metadata)
++        packed_decode = self._packed_decode_ok(attn_metadata)
++        if not packed_prefill and not packed_decode:
++            return super().forward(
++                layer,
++                query,
++                key,
++                value,
++                kv_cache,
++                attn_metadata,
++                output,
++                output_scale,
++                output_block_scale,
++            )
++        if not packed_prefill and attn_metadata.num_prefills > 0:
++            return super().forward(
++                layer,
++                query,
++                key,
++                value,
++                kv_cache,
++                attn_metadata,
++                output,
++                output_scale,
++                output_block_scale,
++            )
++
++        num_actual_tokens = attn_metadata.num_actual_tokens
++        num_decodes = attn_metadata.num_decodes
++        num_decode_tokens = attn_metadata.num_decode_tokens
++        key_cache, value_cache = kv_cache.unbind(1)
++
++        if num_decodes > 0 and packed_decode:
++            done = gqa_decode_native(
++                query[:num_decode_tokens],
++                key_cache,
++                value_cache,
++                output[:num_decode_tokens],
++                attn_metadata.seq_lens[:num_decodes],
++                attn_metadata.block_table[:num_decodes],
++                self.scale,
++                _gqa_decode_combine_kernel,
++                attn_metadata.decode_num_splits,
++                attn_metadata.decode_workspace,
++                i8=False,
++            )
++            if not done:
++                gqa_decode_attention(
++                    query[:num_decode_tokens],
++                    key_cache,
++                    value_cache,
++                    output[:num_decode_tokens],
++                    attn_metadata.seq_lens[:num_decodes],
++                    attn_metadata.block_table[:num_decodes],
++                    self.scale,
++                    num_splits=attn_metadata.decode_num_splits,
++                    workspace=attn_metadata.decode_workspace,
++                )
++        elif num_decodes > 0:
++            descale_shape = (num_decodes, key_cache.shape[2])
++            unified_attention(
++                q=query[:num_decode_tokens],
++                k=key_cache,
++                v=value_cache,
++                out=output[:num_decode_tokens],
++                cu_seqlens_q=attn_metadata.query_start_loc[: num_decodes + 1],
++                max_seqlen_q=1,
++                seqused_k=attn_metadata.seq_lens[:num_decodes],
++                max_seqlen_k=attn_metadata.decode_max_seq_len,
++                softmax_scale=self.scale,
++                causal=True,
++                window_size=self.sliding_window,
++                block_table=attn_metadata.block_table[:num_decodes],
++                softcap=self.logits_soft_cap,
++                q_descale=None,
++                k_descale=layer._k_scale.expand(descale_shape),
++                v_descale=layer._v_scale.expand(descale_shape),
++                seq_threshold_3D=attn_metadata.seq_threshold_3D,
++                num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
++                softmax_segm_output=attn_metadata.softmax_segm_output,
++                softmax_segm_max=attn_metadata.softmax_segm_max,
++                softmax_segm_expsum=attn_metadata.softmax_segm_expsum,
++                kv_quant_mode=self._kv_quant_mode,
++                use_td=self.use_td,
++            )
++
++        if attn_metadata.num_prefills == 0:
++            return output
++        if (
++            _ixf_flash_attn_varlen_func is not None
++            and attn_metadata.prefill_is_initial
++            and attn_metadata.prefill_q_starts is not None
++            and key is not None
++            and value is not None
++            and query.stride(-1) == 1
++            and output.stride(-1) == 1
++        ):
++            _ixf_flash_attn_varlen_func(
++                query[num_decode_tokens:num_actual_tokens],
++                key[num_decode_tokens:num_actual_tokens],
++                value[num_decode_tokens:num_actual_tokens],
++                attn_metadata.prefill_q_starts,
++                attn_metadata.prefill_kv_starts,
++                attn_metadata.prefill_max_q,
++                attn_metadata.prefill_max_kv,
++                softmax_scale=self.scale,
++                causal=True,
++                out=output[num_decode_tokens:num_actual_tokens],
++            )
++            return output
++        gqa_prefill_attention(
++            query,
++            key_cache,
++            value_cache,
++            output,
++            attn_metadata.query_start_loc[num_decodes:],
++            attn_metadata.seq_lens[num_decodes:],
++            attn_metadata.block_table[num_decodes:],
++            self.scale,
++            num_prefill_tokens=num_actual_tokens - num_decode_tokens,
++        )
++        return output
++
++    def _forward_i8(self, query, key, value, kv_cache, attn_metadata, output):
++        if attn_metadata.num_prefills > 0 and not self._packed_prefill_ok(attn_metadata):
++            raise RuntimeError("K8V5 KV cache: unsupported prefill attention variant")
++        if (
++            attn_metadata.num_decodes > 0
++            and attn_metadata.num_decode_tokens != attn_metadata.num_decodes
++        ):
++            raise RuntimeError("K8V5 KV cache: multi-token decode is not supported")
++        num_actual_tokens = attn_metadata.num_actual_tokens
++        num_decodes = attn_metadata.num_decodes
++        num_decode_tokens = attn_metadata.num_decode_tokens
++        block_size = kv_cache.shape[2]
++        Hkv = kv_cache.shape[3]
++        if num_decodes > 0:
++            done = gqa_decode_native(
++                query[:num_decode_tokens],
++                kv_cache,
++                kv_cache,
++                output[:num_decode_tokens],
++                attn_metadata.seq_lens[:num_decodes],
++                attn_metadata.block_table[:num_decodes],
++                self.scale,
++                _gqa_decode_combine_kernel,
++                attn_metadata.decode_num_splits,
++                attn_metadata.decode_workspace,
++                i8=True,
++                mode=2,
++            )
++            if not done:
++                gqa_decode_attention_i8(
++                    query[:num_decode_tokens],
++                    kv_cache,
++                    output[:num_decode_tokens],
++                    attn_metadata.seq_lens[:num_decodes],
++                    attn_metadata.block_table[:num_decodes],
++                    self.scale,
++                    _gqa_decode_combine_kernel,
++                    num_splits=attn_metadata.decode_num_splits,
++                    workspace=attn_metadata.decode_workspace,
++                )
++        if attn_metadata.num_prefills == 0:
++            return output
++        if (
++            _ixf_flash_attn_varlen_func is not None
++            and attn_metadata.prefill_q_starts is not None
++            and query.stride(-1) == 1
++            and output.stride(-1) == 1
++        ):
++            q_pf = query[num_decode_tokens:num_actual_tokens]
++            out_pf = output[num_decode_tokens:num_actual_tokens]
++            if (
++                attn_metadata.prefill_is_initial
++                and key is not None
++                and value is not None
++                and key.stride(-1) == 1
++                and value.stride(-1) == 1
++            ):
++                _ixf_flash_attn_varlen_func(
++                    q_pf,
++                    key[num_decode_tokens:num_actual_tokens],
++                    value[num_decode_tokens:num_actual_tokens],
++                    attn_metadata.prefill_q_starts,
++                    attn_metadata.prefill_kv_starts,
++                    attn_metadata.prefill_max_q,
++                    attn_metadata.prefill_max_kv,
++                    softmax_scale=self.scale,
++                    causal=True,
++                    out=out_pf,
++                )
++                return output
++            tot_kv = attn_metadata.prefill_total_kv
++            sk, sv = _get_scratch(query.device, Hkv, self.head_size, block_size)
++            max_tokens = sk.shape[0] * sk.shape[1]
++            if 0 < tot_kv <= max_tokens:
++                sk_flat = sk.view(-1, Hkv, self.head_size)[:tot_kv]
++                sv_flat = sv.view(-1, Hkv, self.head_size)[:tot_kv]
++                dequant_pack_varlen_i8(
++                    kv_cache,
++                    sk_flat,
++                    sv_flat,
++                    attn_metadata.block_table[num_decodes:],
++                    attn_metadata.prefill_kv_starts,
++                    attn_metadata.prefill_max_kv,
++                )
++                _ixf_flash_attn_varlen_func(
++                    q_pf,
++                    sk_flat,
++                    sv_flat,
++                    attn_metadata.prefill_q_starts,
++                    attn_metadata.prefill_kv_starts,
++                    attn_metadata.prefill_max_q,
++                    attn_metadata.prefill_max_kv,
++                    softmax_scale=self.scale,
++                    causal=True,
++                    out=out_pf,
++                )
++                return output
++        if attn_metadata.i8_scratch_sp is not None:
++            sk, sv = _get_scratch(query.device, Hkv, self.head_size, block_size)
++            dequant_kv_pages_i8(
++                kv_cache,
++                sk,
++                sv,
++                attn_metadata.block_table[num_decodes:],
++                attn_metadata.i8_scratch_sp,
++            )
++            gqa_prefill_attention(
++                query,
++                sk,
++                sv,
++                output,
++                attn_metadata.query_start_loc[num_decodes:],
++                attn_metadata.seq_lens[num_decodes:],
++                attn_metadata.i8_scratch_block_table,
++                self.scale,
++                num_prefill_tokens=num_actual_tokens - num_decode_tokens,
++            )
++            return output
++        gqa_prefill_attention_i8(
++            query,
++            kv_cache,
++            output,
++            attn_metadata.query_start_loc[num_decodes:],
++            attn_metadata.seq_lens[num_decodes:],
++            attn_metadata.block_table[num_decodes:],
++            self.scale,
++            num_prefill_tokens=num_actual_tokens - num_decode_tokens,
++        )
++        return output
++
++
++class SplitAttentionBackend(TritonAttentionBackend):
++    @staticmethod
++    def get_name() -> str:
++        return "TRITON_ATTN"
++
++    @staticmethod
++    def get_impl_cls() -> type[SplitAttentionImpl]:
++        return SplitAttentionImpl
++
++    @staticmethod
++    def get_builder_cls() -> type[SplitAttentionMetadataBuilder]:
++        return SplitAttentionMetadataBuilder
++
++    @staticmethod
++    def kv_cache_row_slots(vllm_config) -> int | None:
++        return ROW_SLOTS if kv_i8_enabled(vllm_config) else None
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_decode_attention.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_decode_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7da7e0928588a59c742ef2b17169a0f0d2029581
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_decode_attention.py
+@@ -0,0 +1,223 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""GQA-packed split-KV paged decode attention kernel (Triton)."""
++
++import torch
++import triton
++import triton.language as tl
++
++_SM_COUNT = {}
++_SMEM = {}
++
++
++def _dev_index(device):
++    return device.index if device.index is not None else torch.cuda.current_device()
++
++
++def _num_sms(device):
++    idx = _dev_index(device)
++    if idx not in _SM_COUNT:
++        _SM_COUNT[idx] = torch.cuda.get_device_properties(idx).multi_processor_count
++    return _SM_COUNT[idx]
++
++
++def default_decode_config(device, head_dim=128):
++    return 32, 1
++
++
++def pick_num_splits(num_seqs: int, num_kv_heads: int, device, max_splits: int = 8) -> int:
++    # SM-wave balanced Split-KV: when B * Hkv >= 96 (e.g. B=64, Hkv=2 -> 128 pairs),
++    # 4 splits = 512 warps saturates all 16 SMs (32 warps/SM) in 1 uniform wave without
++    # tail-wave fragmentation or extra combine workspace traffic.
++    if num_seqs * num_kv_heads >= 96:
++        return min(4, int(max_splits))
++    return int(max_splits)
++
++
++@triton.jit
++def _gqa_decode_split_kernel(
++    q_ptr, k_ptr, v_ptr, out_ptr,
++    seq_lens_ptr, block_table_ptr,
++    ws_acc_ptr, ws_m_ptr, ws_l_ptr,
++    scale_log2e,
++    stride_qs, stride_qh, stride_os, stride_oh,
++    stride_kb, stride_ks, stride_kh,
++    stride_vb, stride_vs, stride_vh,
++    stride_bt,
++    NUM_HEADS: tl.constexpr,
++    MAX_SPLITS: tl.constexpr,
++    MIN_TILES: tl.constexpr,
++    G: tl.constexpr,
++    ROWS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    TILE_N: tl.constexpr,
++):
++    seq = tl.program_id(0)
++    kv_head = tl.program_id(1)
++    split = tl.program_id(2)
++
++    offs_r = tl.arange(0, ROWS)
++    offs_d = tl.arange(0, HEAD_DIM)
++    row_ok = offs_r < G
++    hq = kv_head * G + offs_r
++
++    seq_len = tl.load(seq_lens_ptr + seq)
++    if seq_len <= 0:
++        if split == 0:
++            z = tl.zeros([ROWS, HEAD_DIM], dtype=out_ptr.dtype.element_ty)
++            tl.store(out_ptr + seq.to(tl.int64) * stride_os + hq[:, None] * stride_oh + offs_d[None, :],
++                     z, mask=row_ok[:, None])
++        return
++
++    n_tiles = (seq_len + TILE_N - 1) // TILE_N
++    n_splits = tl.minimum(MAX_SPLITS, tl.maximum(1, n_tiles // MIN_TILES))
++    if split >= n_splits:
++        return
++    tps = (n_tiles + n_splits - 1) // n_splits
++    t_begin = split * tps
++    t_end = tl.minimum(t_begin + tps, n_tiles)
++    if t_begin >= t_end:
++        ws_row = (seq.to(tl.int64) * NUM_HEADS + hq) * MAX_SPLITS + split
++        tl.store(ws_acc_ptr + ws_row[:, None] * HEAD_DIM + offs_d[None, :],
++                 tl.zeros([ROWS, HEAD_DIM], dtype=tl.float32), mask=row_ok[:, None])
++        tl.store(ws_m_ptr + ws_row, tl.full([ROWS], float("-inf"), dtype=tl.float32), mask=row_ok)
++        tl.store(ws_l_ptr + ws_row, tl.zeros([ROWS], dtype=tl.float32), mask=row_ok)
++        return
++
++    offs_n = tl.arange(0, TILE_N)
++    head = kv_head * G + tl.minimum(offs_r, G - 1)
++    q = tl.load(q_ptr + seq.to(tl.int64) * stride_qs + head[:, None] * stride_qh + offs_d[None, :],
++                mask=row_ok[:, None], other=0.0)
++
++    m_i = tl.full([ROWS], float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros([ROWS], dtype=tl.float32)
++    acc = tl.zeros([ROWS, HEAD_DIM], dtype=tl.float32)
++    bt_base = block_table_ptr + seq.to(tl.int64) * stride_bt
++    kbase = k_ptr + kv_head * stride_kh
++    vbase = v_ptr + kv_head * stride_vh
++
++    key = t_begin * TILE_N + offs_n
++    blk = tl.load(bt_base + key // BLOCK_SIZE, mask=key < seq_len, other=0).to(tl.int64)
++    for t in range(t_begin, t_end):
++        kmask = key < seq_len
++        slot = key % BLOCK_SIZE
++        k_off = blk * stride_kb + slot * stride_ks
++        v_off = blk * stride_vb + slot * stride_vs
++        key = key + TILE_N
++        blk = tl.load(bt_base + key // BLOCK_SIZE, mask=key < seq_len, other=0).to(tl.int64)
++        k = tl.load(kbase + k_off[:, None] + offs_d[None, :], mask=kmask[:, None], other=0.0)
++        v = tl.load(vbase + v_off[:, None] + offs_d[None, :], mask=kmask[:, None], other=0.0)
++        s = tl.dot(q, tl.trans(k)) * scale_log2e
++        s = tl.where(kmask[None, :], s, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.math.exp2(m_i - m_safe)
++        p = tl.math.exp2(s - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
++        m_i = m_new
++
++    if n_splits == 1:
++        o = acc / tl.maximum(l_i, 1e-30)[:, None]
++        tl.store(out_ptr + seq.to(tl.int64) * stride_os + hq[:, None] * stride_oh + offs_d[None, :],
++                 o.to(out_ptr.dtype.element_ty), mask=row_ok[:, None])
++    else:
++        ws_row = (seq.to(tl.int64) * NUM_HEADS + hq) * MAX_SPLITS + split
++        tl.store(ws_acc_ptr + ws_row[:, None] * HEAD_DIM + offs_d[None, :], acc, mask=row_ok[:, None])
++        tl.store(ws_m_ptr + ws_row, m_i, mask=row_ok)
++        tl.store(ws_l_ptr + ws_row, l_i, mask=row_ok)
++
++
++@triton.jit
++def _gqa_decode_combine_kernel(
++    ws_acc_ptr, ws_m_ptr, ws_l_ptr, out_ptr, seq_lens_ptr,
++    stride_os, stride_oh,
++    NUM_HEADS: tl.constexpr,
++    MAX_SPLITS: tl.constexpr,
++    SPLITS_POW2: tl.constexpr,
++    MIN_TILES: tl.constexpr,
++    TILE_N: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++):
++    seq = tl.program_id(0)
++    head = tl.program_id(1)
++    seq_len = tl.load(seq_lens_ptr + seq)
++    if seq_len <= 0:
++        return  # zeroed directly by split == 0
++    n_tiles = (seq_len + TILE_N - 1) // TILE_N
++    n_splits = tl.minimum(MAX_SPLITS, tl.maximum(1, n_tiles // MIN_TILES))
++    if n_splits == 1:
++        return  # written directly by the split kernel
++    tps = (n_tiles + n_splits - 1) // n_splits
++    active_splits = (n_tiles + tps - 1) // tps
++    offs_s = tl.arange(0, SPLITS_POW2)
++    offs_d = tl.arange(0, HEAD_DIM)
++    smask = offs_s < active_splits
++    base = (seq.to(tl.int64) * NUM_HEADS + head) * MAX_SPLITS
++    m = tl.load(ws_m_ptr + base + offs_s, mask=smask, other=float("-inf"))
++    l = tl.load(ws_l_ptr + base + offs_s, mask=smask, other=0.0)
++    m_all = tl.max(m, 0)
++    m_safe = tl.where(m_all == float("-inf"), 0.0, m_all)
++    w = tl.where(smask, tl.math.exp2(m - m_safe), 0.0)
++    l_all = tl.sum(l * w, 0)
++    acc_mask = smask & (w > 0.0)
++    acc = tl.load(ws_acc_ptr + (base + offs_s)[:, None] * HEAD_DIM + offs_d[None, :],
++                  mask=acc_mask[:, None], other=0.0)
++    o = tl.sum(acc * w[:, None], 0) / tl.maximum(l_all, 1e-30)
++    tl.store(out_ptr + seq.to(tl.int64) * stride_os + head * stride_oh + offs_d,
++             o.to(out_ptr.dtype.element_ty))
++
++
++class _Workspace:
++    def __init__(self):
++        self.acc = None
++        self.m = None
++        self.l = None
++
++    def get(self, num_seqs, num_heads, num_splits, head_dim, device):
++        need = num_seqs * num_heads * num_splits
++        if (self.acc is None or self.acc.shape[0] < need or self.acc.device != device
++                or self.acc.shape[1] != head_dim):
++            cap = max(need, 256 * 16 * 16)
++            self.acc = torch.empty((cap, head_dim), dtype=torch.float32, device=device)
++            self.m = torch.empty((cap,), dtype=torch.float32, device=device)
++            self.l = torch.empty((cap,), dtype=torch.float32, device=device)
++        return self.acc, self.m, self.l
++
++
++_WS = _Workspace()
++
++
++def gqa_decode_attention(q, k_cache, v_cache, out, seq_lens, block_table, softmax_scale,
++                         num_splits=None, tile_n=None, num_warps=2, num_stages=None,
++                         min_tiles=8, workspace=None):
++    S, H, D = q.shape
++    _, block_size, Hkv, _ = k_cache.shape
++    G = H // Hkv
++    assert G <= 16 and H % Hkv == 0
++    if tile_n is None or num_stages is None:
++        d_tile, d_stages = default_decode_config(q.device, D)
++        tile_n = tile_n or d_tile
++        num_stages = num_stages or d_stages
++    if num_splits is None:
++        num_splits = pick_num_splits(S, Hkv, q.device)
++    ws = workspace if workspace is not None else _WS
++    ws_acc, ws_m, ws_l = ws.get(S, H, num_splits, D, q.device)
++    _gqa_decode_split_kernel[(S, Hkv, num_splits)](
++        q, k_cache, v_cache, out, seq_lens, block_table, ws_acc, ws_m, ws_l,
++        softmax_scale * 1.4426950408889634,
++        q.stride(0), q.stride(1), out.stride(0), out.stride(1),
++        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
++        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
++        block_table.stride(0),
++        NUM_HEADS=H, MAX_SPLITS=num_splits, MIN_TILES=min_tiles, G=G, ROWS=16, HEAD_DIM=D,
++        BLOCK_SIZE=block_size, TILE_N=tile_n,
++        num_warps=num_warps, num_stages=num_stages,
++    )
++    if num_splits > 1:
++        _gqa_decode_combine_kernel[(S, H)](
++            ws_acc, ws_m, ws_l, out, seq_lens, out.stride(0), out.stride(1),
++            NUM_HEADS=H, MAX_SPLITS=num_splits, SPLITS_POW2=triton.next_power_of_2(num_splits),
++            MIN_TILES=min_tiles, TILE_N=tile_n, HEAD_DIM=D, num_warps=1,
++        )
++    return out
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_decode_i8.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_decode_i8.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1314754e6934f20c92adbcca4dcc0378447465b
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_decode_i8.py
+@@ -0,0 +1,151 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""GQA-packed split-KV paged decode attention over the K8V5 cache (Triton fallback)."""
++
++import torch
++import triton
++import triton.language as tl
++
++from .kv_i8 import K_ROW_BYTES, ROW_SLOTS, V_ROW_BYTES
++
++
++@triton.jit
++def _gqa_decode_k8v5_split_kernel(
++    q_ptr, kv_u8_ptr, out_ptr,
++    seq_lens_ptr, block_table_ptr,
++    ws_acc_ptr, ws_m_ptr, ws_l_ptr,
++    scale_log2e,
++    stride_qs, stride_qh, stride_os, stride_oh,
++    stride_kb,          # cache block stride in BYTES
++    stride_bt,
++    v_block_off: tl.constexpr,
++    NUM_HEADS: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    MAX_SPLITS: tl.constexpr,
++    MIN_TILES: tl.constexpr,
++    G: tl.constexpr,
++    ROWS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    TILE_N: tl.constexpr,
++):
++    seq = tl.program_id(0)
++    kv_head = tl.program_id(1)
++    split = tl.program_id(2)
++
++    offs_r = tl.arange(0, ROWS)
++    offs_d = tl.arange(0, HEAD_DIM)
++    row_ok = offs_r < G
++    hq = kv_head * G + offs_r
++
++    seq_len = tl.load(seq_lens_ptr + seq)
++    if seq_len <= 0:
++        if split == 0:
++            z = tl.zeros([ROWS, HEAD_DIM], dtype=out_ptr.dtype.element_ty)
++            tl.store(out_ptr + seq.to(tl.int64) * stride_os + hq[:, None] * stride_oh + offs_d[None, :],
++                     z, mask=row_ok[:, None])
++        return
++
++    n_tiles = (seq_len + TILE_N - 1) // TILE_N
++    n_splits = tl.minimum(MAX_SPLITS, tl.maximum(1, n_tiles // MIN_TILES))
++    if split >= n_splits:
++        return
++    tps = (n_tiles + n_splits - 1) // n_splits
++    t_begin = split * tps
++    t_end = tl.minimum(t_begin + tps, n_tiles)
++    if t_begin >= t_end:
++        ws_row = (seq.to(tl.int64) * NUM_HEADS + hq) * MAX_SPLITS + split
++        tl.store(ws_acc_ptr + ws_row[:, None] * HEAD_DIM + offs_d[None, :],
++                 tl.zeros([ROWS, HEAD_DIM], dtype=tl.float32), mask=row_ok[:, None])
++        tl.store(ws_m_ptr + ws_row, tl.full([ROWS], float("-inf"), dtype=tl.float32), mask=row_ok)
++        tl.store(ws_l_ptr + ws_row, tl.zeros([ROWS], dtype=tl.float32), mask=row_ok)
++        return
++
++    offs_n = tl.arange(0, TILE_N)
++    head = kv_head * G + tl.minimum(offs_r, G - 1)
++    q = tl.load(q_ptr + seq.to(tl.int64) * stride_qs + head[:, None] * stride_qh + offs_d[None, :],
++                mask=row_ok[:, None], other=0.0)
++
++    m_i = tl.full([ROWS], float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros([ROWS], dtype=tl.float32)
++    acc = tl.zeros([ROWS, HEAD_DIM], dtype=tl.float32)
++    bt_base = block_table_ptr + seq.to(tl.int64) * stride_bt
++
++    v_lo_idx = offs_d // 2
++    v_lo_sh = (offs_d & 1) * 4
++    v_hi_idx = offs_d // 8
++    v_hi_sh = offs_d & 7
++    v_sc_idx = offs_d // 32
++
++    key = t_begin * TILE_N + offs_n
++    blk = tl.load(bt_base + key // BLOCK_SIZE, mask=key < seq_len, other=0).to(tl.int64)
++    for _ in range(t_begin, t_end):
++        kmask = key < seq_len
++        slot = key % BLOCK_SIZE
++        idx = slot.to(tl.int64) * NUM_KV_HEADS + kv_head.to(tl.int64)
++        blk_off = blk * stride_kb
++        k_off = blk_off + idx * 144
++        v_off = blk_off + v_block_off + idx * 88
++        key = key + TILE_N
++        blk = tl.load(bt_base + key // BLOCK_SIZE, mask=key < seq_len, other=0).to(tl.int64)
++
++        sc_ptr = (kv_u8_ptr + k_off[:, None] + 128).to(tl.pointer_type(tl.bfloat16)) + (offs_d // 16)[None, :]
++        k8 = tl.load(kv_u8_ptr + k_off[:, None] + offs_d[None, :], mask=kmask[:, None], other=0)
++        ks = tl.load(sc_ptr, mask=kmask[:, None], other=0.0)
++        kb = (k8.to(tl.int8, bitcast=True).to(tl.float32) * ks.to(tl.float32)).to(q.dtype)
++        s = tl.dot(q, tl.trans(kb)) * scale_log2e
++        s = tl.where(kmask[None, :], s, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.math.exp2(m_i - m_safe)
++        p = tl.math.exp2(s - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++
++        v_lo = tl.load(kv_u8_ptr + v_off[:, None] + v_lo_idx[None, :], mask=kmask[:, None], other=0).to(tl.int32)
++        v_hi = tl.load(kv_u8_ptr + v_off[:, None] + 64 + v_hi_idx[None, :], mask=kmask[:, None], other=0).to(tl.int32)
++        vs = tl.load(
++            (kv_u8_ptr + v_off[:, None] + 80).to(tl.pointer_type(tl.bfloat16)) + v_sc_idx[None, :],
++            mask=kmask[:, None],
++            other=0.0,
++        ).to(tl.float32)
++        u5 = ((v_lo >> v_lo_sh[None, :]) & 0xF) | (((v_hi >> v_hi_sh[None, :]) & 1) << 4)
++        vb = ((u5 - 16).to(tl.float32) * vs).to(q.dtype)
++        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), vb)
++        m_i = m_new
++
++    if n_splits == 1:
++        o = acc / tl.maximum(l_i, 1e-30)[:, None]
++        tl.store(out_ptr + seq.to(tl.int64) * stride_os + hq[:, None] * stride_oh + offs_d[None, :],
++                 o.to(out_ptr.dtype.element_ty), mask=row_ok[:, None])
++    else:
++        ws_row = (seq.to(tl.int64) * NUM_HEADS + hq) * MAX_SPLITS + split
++        tl.store(ws_acc_ptr + ws_row[:, None] * HEAD_DIM + offs_d[None, :], acc, mask=row_ok[:, None])
++        tl.store(ws_m_ptr + ws_row, m_i, mask=row_ok)
++        tl.store(ws_l_ptr + ws_row, l_i, mask=row_ok)
++
++
++def gqa_decode_attention_i8(q, kv_cache: torch.Tensor, out, seq_lens, block_table, softmax_scale,
++                            combine_kernel, num_splits=8, tile_n=32, num_warps=2, min_tiles=8, workspace=None):
++    S, H, D = q.shape
++    _, two, block_size, Hkv, rs = kv_cache.shape
++    assert two == 2 and rs == ROW_SLOTS and D == 128
++    G = H // Hkv
++    kv_u8 = kv_cache.view(torch.uint8)
++    ws_acc, ws_m, ws_l = workspace.get(S, H, num_splits, D, q.device)
++    _gqa_decode_k8v5_split_kernel[(S, Hkv, num_splits)](
++        q, kv_u8, out, seq_lens, block_table, ws_acc, ws_m, ws_l,
++        softmax_scale * 1.4426950408889634,
++        q.stride(0), q.stride(1), out.stride(0), out.stride(1),
++        kv_u8.stride(0),
++        block_table.stride(0),
++        v_block_off=block_size * Hkv * K_ROW_BYTES,
++        NUM_HEADS=H, NUM_KV_HEADS=Hkv, MAX_SPLITS=num_splits, MIN_TILES=min_tiles,
++        G=G, ROWS=16, HEAD_DIM=D, BLOCK_SIZE=block_size, TILE_N=tile_n,
++        num_warps=num_warps, num_stages=1,
++    )
++    if num_splits > 1:
++        combine_kernel[(S, H)](
++            ws_acc, ws_m, ws_l, out, seq_lens, out.stride(0), out.stride(1),
++            NUM_HEADS=H, MAX_SPLITS=num_splits, SPLITS_POW2=triton.next_power_of_2(num_splits),
++            MIN_TILES=min_tiles, TILE_N=tile_n, HEAD_DIM=D, num_warps=1,
++        )
++    return out
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_prefill_attention.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_prefill_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f096fde636ef7f51c5de08bf4354b8464f1325b8
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_prefill_attention.py
+@@ -0,0 +1,185 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""GQA-packed paged prefill attention kernel (Triton).
++
++Why a dedicated prefill kernel
++------------------------------
++vLLM's Triton "unified attention" kernel serves prefill and decode with one
++code path.  For grouped-query models it packs ``num_queries_per_kv`` query
++heads of one KV head into the rows of a tile, but it fixes the tile height at
++16 rows.  For a GQA ratio of 8 that is only **2 query tokens per program**:
++every K/V tile is re-read from HBM/L2 for every two tokens of a prefill
++chunk, so the kernel is memory-bound even though prefill is compute-bound by
++nature (arithmetic intensity ~ 2 tokens x 8 heads = 16 rows per K/V byte).
++
++This kernel keeps the GQA packing idea but makes the number of query tokens
++per program a tuning parameter (``BLOCK_Q``, default 16 -> 128 rows per
++program), so each K/V tile loaded from the paged cache feeds 8x more MMA work.
++It also splits the KV loop into an unmasked interior part and a masked
++diagonal part so the causal mask is only evaluated where it can be false.
++
++Supported configuration (everything else must use the generic kernel):
++  * causal decoder attention, no sliding window / ALiBi / softcap / sinks
++  * bf16 / fp16 Q, K, V; fp32 accumulation; unquantized KV cache
++  * KV cache layout [num_blocks, block_size, num_kv_heads, head_size]
++    (the layout used by vLLM's Triton backend after ``kv_cache.unbind(1)``)
++  * variable-length batches (cu_seqlens_q), chunked prefill (context prefix
++    already in the cache), head_size a power of two <= 256
++Decode (query_len == 1 for all sequences) is handled better by the split-K
++decode kernel and is not routed here.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _find_seq_idx(cu_seqlens_q_ptr, q_block_global_idx, num_seqs, origin, BLOCK_Q: tl.constexpr):
++    # Binary search for the sequence whose q-block range contains the program id.
++    # cu_seqlens_q may start at a nonzero row offset (``origin``, e.g. when the
++    # decode rows of a mixed batch precede the prefill rows); block ranges are
++    # [(cu[s]-origin) // BLOCK_Q + s, (cu[s+1]-origin) // BLOCK_Q + s + 1).
++    left = 0
++    right = num_seqs
++    while left < right:
++        mid = (left + right) // 2
++        val = (tl.load(cu_seqlens_q_ptr + mid) - origin) // BLOCK_Q + mid
++        if val <= q_block_global_idx:
++            left = mid + 1
++        else:
++            right = mid
++    return left - 1
++
++
++@triton.jit
++def _gqa_prefill_kernel(
++    q_ptr, k_ptr, v_ptr, o_ptr,
++    cu_seqlens_q_ptr, seq_lens_ptr, block_table_ptr,
++    scale_log2e,
++    num_seqs,
++    stride_qt, stride_qh,
++    stride_ot, stride_oh,
++    stride_kb, stride_ks, stride_kh,
++    stride_vb, stride_vs, stride_vh,
++    stride_bt,
++    NUM_KV_HEADS: tl.constexpr,
++    G: tl.constexpr,            # query heads per kv head
++    HEAD_DIM: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,   # kv cache block (page) size
++    BLOCK_Q: tl.constexpr,      # query tokens per program
++    BLOCK_M: tl.constexpr,      # = BLOCK_Q * G rows
++    TILE_N: tl.constexpr,       # keys per inner iteration
++):
++    q_block_global = tl.program_id(0)
++    kv_head = tl.program_id(1)
++
++    q_origin = tl.load(cu_seqlens_q_ptr)
++    seq_idx = _find_seq_idx(cu_seqlens_q_ptr, q_block_global, num_seqs, q_origin, BLOCK_Q)
++    q_start = tl.load(cu_seqlens_q_ptr + seq_idx)
++    q_end = tl.load(cu_seqlens_q_ptr + seq_idx + 1)
++    q_len = q_end - q_start
++    q_block_local = q_block_global - ((q_start - q_origin) // BLOCK_Q + seq_idx)
++    if q_block_local * BLOCK_Q >= q_len:
++        return
++    seq_len = tl.load(seq_lens_ptr + seq_idx)
++    context_len = seq_len - q_len
++
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_d = tl.arange(0, HEAD_DIM)
++    offs_n = tl.arange(0, TILE_N)
++    qpos = q_block_local * BLOCK_Q + offs_m // G          # query position within the chunk
++    head = kv_head * G + offs_m % G
++    q_valid = qpos < q_len
++    qpos_c = tl.minimum(qpos, q_len - 1)  # padded rows re-read a valid row (never out of bounds)
++    q_rows = (q_start + qpos_c).to(tl.int64) * stride_qt + head.to(tl.int64) * stride_qh
++    q = tl.load(q_ptr + q_rows[:, None] + offs_d[None, :], mask=q_valid[:, None], other=0.0)
++
++    # absolute key position attended by each row (inclusive bound)
++    q_abs = context_len + qpos
++    # keys [0, kv_hi) where kv_hi = context_len + min(q_len, (q_block_local+1)*BLOCK_Q)
++    kv_hi = context_len + tl.minimum(q_len, (q_block_local + 1) * BLOCK_Q)
++    # keys below kv_lo_mask never need a causal mask (all rows see them)
++    kv_lo_mask = context_len + q_block_local * BLOCK_Q
++    n_full = kv_lo_mask // TILE_N              # number of tiles that need no mask at all
++    n_tiles = (kv_hi + TILE_N - 1) // TILE_N
++
++    m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
++    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
++
++    bt_base = block_table_ptr + seq_idx.to(tl.int64) * stride_bt
++    k_head_off = kv_head * stride_kh
++    v_head_off = kv_head * stride_vh
++
++    # ---- interior tiles: no masking needed ------------------------------
++    for j in range(0, n_full):
++        key = j * TILE_N + offs_n
++        blk = tl.load(bt_base + key // BLOCK_SIZE).to(tl.int64)
++        k_off = blk * stride_kb + (key % BLOCK_SIZE) * stride_ks + k_head_off
++        v_off = blk * stride_vb + (key % BLOCK_SIZE) * stride_vs + v_head_off
++        k = tl.load(k_ptr + k_off[None, :] + offs_d[:, None])          # [D, TILE_N]
++        v = tl.load(v_ptr + v_off[:, None] + offs_d[None, :])          # [TILE_N, D]
++        s = tl.dot(q, k) * scale_log2e                                  # log2 domain
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        alpha = tl.math.exp2(m_i - m_new)
++        p = tl.math.exp2(s - m_new[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
++        m_i = m_new
++
++    # ---- diagonal tiles: causal + sequence-length masking ---------------
++    for j in range(n_full, n_tiles):
++        key = j * TILE_N + offs_n
++        kmask = key < kv_hi
++        blk = tl.load(bt_base + key // BLOCK_SIZE, mask=kmask, other=0).to(tl.int64)
++        k_off = blk * stride_kb + (key % BLOCK_SIZE) * stride_ks + k_head_off
++        v_off = blk * stride_vb + (key % BLOCK_SIZE) * stride_vs + v_head_off
++        k = tl.load(k_ptr + k_off[None, :] + offs_d[:, None], mask=kmask[None, :], other=0.0)
++        v = tl.load(v_ptr + v_off[:, None] + offs_d[None, :], mask=kmask[:, None], other=0.0)
++        s = tl.dot(q, k) * scale_log2e
++        causal = key[None, :] <= q_abs[:, None]
++        s = tl.where(causal & kmask[None, :], s, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        # rows with no valid key yet (m_new == -inf) must not produce NaN
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.math.exp2(m_i - m_safe)
++        p = tl.math.exp2(s - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
++        m_i = m_new
++
++    out = acc / tl.maximum(l_i[:, None], 1e-30)
++    o_rows = (q_start + qpos_c).to(tl.int64) * stride_ot + head.to(tl.int64) * stride_oh
++    tl.store(o_ptr + o_rows[:, None] + offs_d[None, :], out.to(o_ptr.dtype.element_ty),
++             mask=q_valid[:, None])
++
++
++def gqa_prefill_attention(q, k_cache, v_cache, out, cu_seqlens_q, seq_lens, block_table,
++                          softmax_scale, block_q=32, tile_n=128, num_warps=16, num_stages=2,
++                          num_prefill_tokens=None):
++    """q/out: [T, H, D]; k_cache/v_cache: [num_blocks, block_size, Hkv, D].
++
++    ``cu_seqlens_q`` holds absolute row offsets into ``q``/``out`` (so a suffix
++    of a batch can be attended without copying); ``num_prefill_tokens`` is the
++    number of query rows covered by those sequences (default: all rows of q).
++    """
++    T, H, D = q.shape
++    num_blocks, block_size, Hkv, _ = k_cache.shape
++    G = H // Hkv
++    num_seqs = seq_lens.shape[0]
++    BLOCK_M = block_q * G
++    if num_prefill_tokens is None:
++        num_prefill_tokens = T
++    grid = (num_prefill_tokens // block_q + num_seqs, Hkv)
++    _gqa_prefill_kernel[grid](
++        q, k_cache, v_cache, out, cu_seqlens_q, seq_lens, block_table,
++        softmax_scale * 1.4426950408889634, num_seqs,
++        q.stride(0), q.stride(1), out.stride(0), out.stride(1),
++        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
++        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
++        block_table.stride(0),
++        NUM_KV_HEADS=Hkv, G=G, HEAD_DIM=D, BLOCK_SIZE=block_size,
++        BLOCK_Q=block_q, BLOCK_M=BLOCK_M, TILE_N=tile_n,
++        num_warps=num_warps, num_stages=num_stages,
++    )
++    return out
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_prefill_i8.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_prefill_i8.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0acbe22390517ca6b5fca37c517963ec9ef3f83e
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/gqa_prefill_i8.py
+@@ -0,0 +1,186 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""GQA-packed paged prefill attention over the K8V5 cache (Triton fallback when batch context
++exceeds the shared BF16 scratch pool).
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++from .kv_i8 import K_ROW_BYTES, ROW_SLOTS, V_ROW_BYTES
++
++
++@triton.jit
++def _find_seq_idx(cu_seqlens_q_ptr, q_block_global_idx, num_seqs, origin, BLOCK_Q: tl.constexpr):
++    left = 0
++    right = num_seqs
++    while left < right:
++        mid = (left + right) // 2
++        val = (tl.load(cu_seqlens_q_ptr + mid) - origin) // BLOCK_Q + mid
++        if val <= q_block_global_idx:
++            left = mid + 1
++        else:
++            right = mid
++    return left - 1
++
++
++@triton.jit
++def _dequant_v_group32(vp, g: tl.constexpr, offs_lo, sh_lo, offs_hi, sh_hi, kmask):
++    v_lo = tl.load(vp + (16 * g) + offs_lo[None, :], mask=kmask[:, None], other=0).to(tl.int32)
++    v_hi = tl.load(vp + (64 + 4 * g) + offs_hi[None, :], mask=kmask[:, None], other=0).to(tl.int32)
++    sv = tl.load(
++        (vp + 80).to(tl.pointer_type(tl.bfloat16)) + g,
++        mask=kmask[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    u5 = ((v_lo >> sh_lo[None, :]) & 0xF) | (((v_hi >> sh_hi[None, :]) & 1) << 4)
++    return ((u5 - 16).to(tl.float32) * sv).to(tl.bfloat16)
++
++
++@triton.jit
++def _gqa_prefill_k8v5_kernel(
++    q_ptr, kv_u8_ptr, o_ptr,
++    cu_seqlens_q_ptr, seq_lens_ptr, block_table_ptr,
++    scale_log2e,
++    num_seqs,
++    stride_qt, stride_qh,
++    stride_ot, stride_oh,
++    stride_kb,               # BYTES per block
++    stride_bt,
++    v_block_off: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    G: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    TILE_N: tl.constexpr,
++):
++    q_block_global = tl.program_id(0)
++    kv_head = tl.program_id(1)
++
++    q_origin = tl.load(cu_seqlens_q_ptr)
++    seq_idx = _find_seq_idx(cu_seqlens_q_ptr, q_block_global, num_seqs, q_origin, BLOCK_Q)
++    q_start = tl.load(cu_seqlens_q_ptr + seq_idx)
++    q_end = tl.load(cu_seqlens_q_ptr + seq_idx + 1)
++    q_len = q_end - q_start
++    q_block_local = q_block_global - ((q_start - q_origin) // BLOCK_Q + seq_idx)
++    if q_block_local * BLOCK_Q >= q_len:
++        return
++    seq_len = tl.load(seq_lens_ptr + seq_idx)
++    context_len = seq_len - q_len
++
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_32 = tl.arange(0, 32)
++    offs_half = offs_32 // 16
++    offs_lo = offs_32 // 2
++    sh_lo = (offs_32 & 1) * 4
++    offs_hi = offs_32 // 8
++    sh_hi = offs_32 & 7
++    offs_n = tl.arange(0, TILE_N)
++
++    qpos = q_block_local * BLOCK_Q + offs_m // G
++    head = kv_head * G + offs_m % G
++    q_valid = qpos < q_len
++    qpos_c = tl.minimum(qpos, q_len - 1)
++    q_rows = (q_start + qpos_c).to(tl.int64) * stride_qt + head.to(tl.int64) * stride_qh
++    q0 = (tl.load(q_ptr + q_rows[:, None] + offs_32[None, :], mask=q_valid[:, None], other=0.0).to(tl.float32) * scale_log2e).to(tl.bfloat16)
++    q1 = (tl.load(q_ptr + q_rows[:, None] + 32 + offs_32[None, :], mask=q_valid[:, None], other=0.0).to(tl.float32) * scale_log2e).to(tl.bfloat16)
++    q2 = (tl.load(q_ptr + q_rows[:, None] + 64 + offs_32[None, :], mask=q_valid[:, None], other=0.0).to(tl.float32) * scale_log2e).to(tl.bfloat16)
++    q3 = (tl.load(q_ptr + q_rows[:, None] + 96 + offs_32[None, :], mask=q_valid[:, None], other=0.0).to(tl.float32) * scale_log2e).to(tl.bfloat16)
++
++    q_abs = context_len + qpos
++    kv_hi = context_len + tl.minimum(q_len, (q_block_local + 1) * BLOCK_Q)
++    kv_lo_mask = context_len + q_block_local * BLOCK_Q
++    n_full = kv_lo_mask // TILE_N
++    n_tiles = (kv_hi + TILE_N - 1) // TILE_N
++
++    m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
++    acc0 = tl.zeros([BLOCK_M, 32], dtype=tl.float32)
++    acc1 = tl.zeros([BLOCK_M, 32], dtype=tl.float32)
++    acc2 = tl.zeros([BLOCK_M, 32], dtype=tl.float32)
++    acc3 = tl.zeros([BLOCK_M, 32], dtype=tl.float32)
++
++    bt_base = block_table_ptr + seq_idx.to(tl.int64) * stride_bt
++
++    for j in range(0, n_tiles):
++        key = j * TILE_N + offs_n
++        kmask = key < kv_hi
++        blk = tl.load(bt_base + key // BLOCK_SIZE, mask=kmask, other=0).to(tl.int64)
++        idx = (key % BLOCK_SIZE).to(tl.int64) * NUM_KV_HEADS + kv_head.to(tl.int64)
++        blk_off = blk * stride_kb
++        kp = kv_u8_ptr + (blk_off + idx * 144)[:, None]
++        vp = kv_u8_ptr + (blk_off + v_block_off + idx * 88)[:, None]
++        ksp = (kp + 128).to(tl.pointer_type(tl.bfloat16))
++
++        sk0 = tl.load(ksp + offs_half[None, :], mask=kmask[:, None], other=0.0).to(tl.float32)
++        k0 = (tl.load(kp + offs_32[None, :], mask=kmask[:, None], other=0).to(tl.int8, bitcast=True).to(tl.float32) * sk0).to(tl.bfloat16)
++        s = tl.dot(q0, tl.trans(k0))
++
++        sk1 = tl.load(ksp + (2 + offs_half)[None, :], mask=kmask[:, None], other=0.0).to(tl.float32)
++        k1 = (tl.load(kp + 32 + offs_32[None, :], mask=kmask[:, None], other=0).to(tl.int8, bitcast=True).to(tl.float32) * sk1).to(tl.bfloat16)
++        s += tl.dot(q1, tl.trans(k1))
++
++        sk2 = tl.load(ksp + (4 + offs_half)[None, :], mask=kmask[:, None], other=0.0).to(tl.float32)
++        k2 = (tl.load(kp + 64 + offs_32[None, :], mask=kmask[:, None], other=0).to(tl.int8, bitcast=True).to(tl.float32) * sk2).to(tl.bfloat16)
++        s += tl.dot(q2, tl.trans(k2))
++
++        sk3 = tl.load(ksp + (6 + offs_half)[None, :], mask=kmask[:, None], other=0.0).to(tl.float32)
++        k3 = (tl.load(kp + 96 + offs_32[None, :], mask=kmask[:, None], other=0).to(tl.int8, bitcast=True).to(tl.float32) * sk3).to(tl.bfloat16)
++        s += tl.dot(q3, tl.trans(k3))
++
++        if j >= n_full:
++            causal = key[None, :] <= q_abs[:, None]
++            s = tl.where(causal & kmask[None, :], s, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.math.exp2(m_i - m_safe)
++        p = tl.math.exp2(s - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        p16 = p.to(tl.bfloat16)
++
++        v0 = _dequant_v_group32(vp, 0, offs_lo, sh_lo, offs_hi, sh_hi, kmask)
++        acc0 = acc0 * alpha[:, None] + tl.dot(p16, v0)
++        v1 = _dequant_v_group32(vp, 1, offs_lo, sh_lo, offs_hi, sh_hi, kmask)
++        acc1 = acc1 * alpha[:, None] + tl.dot(p16, v1)
++        v2 = _dequant_v_group32(vp, 2, offs_lo, sh_lo, offs_hi, sh_hi, kmask)
++        acc2 = acc2 * alpha[:, None] + tl.dot(p16, v2)
++        v3 = _dequant_v_group32(vp, 3, offs_lo, sh_lo, offs_hi, sh_hi, kmask)
++        acc3 = acc3 * alpha[:, None] + tl.dot(p16, v3)
++
++        m_i = m_new
++
++    inv = 1.0 / tl.maximum(l_i, 1e-30)
++    o_rows = (q_start + qpos_c).to(tl.int64) * stride_ot + head.to(tl.int64) * stride_oh
++    tl.store(o_ptr + o_rows[:, None] + offs_32[None, :], (acc0 * inv[:, None]).to(o_ptr.dtype.element_ty), mask=q_valid[:, None])
++    tl.store(o_ptr + o_rows[:, None] + 32 + offs_32[None, :], (acc1 * inv[:, None]).to(o_ptr.dtype.element_ty), mask=q_valid[:, None])
++    tl.store(o_ptr + o_rows[:, None] + 64 + offs_32[None, :], (acc2 * inv[:, None]).to(o_ptr.dtype.element_ty), mask=q_valid[:, None])
++    tl.store(o_ptr + o_rows[:, None] + 96 + offs_32[None, :], (acc3 * inv[:, None]).to(o_ptr.dtype.element_ty), mask=q_valid[:, None])
++
++
++def gqa_prefill_attention_i8(q, kv_cache: torch.Tensor, out, cu_seqlens_q, seq_lens, block_table,
++                             softmax_scale, block_q=32, tile_n=128, num_warps=16, num_stages=2,
++                             num_prefill_tokens=None):
++    T, H, D = q.shape
++    _, two, block_size, Hkv, rs = kv_cache.shape
++    assert two == 2 and rs == ROW_SLOTS and D == 128
++    G = H // Hkv
++    num_seqs = seq_lens.shape[0]
++    BLOCK_M = block_q * G
++    if num_prefill_tokens is None:
++        num_prefill_tokens = T
++    kv_u8 = kv_cache.view(torch.uint8)
++    grid = (num_prefill_tokens // block_q + num_seqs, Hkv)
++    _gqa_prefill_k8v5_kernel[grid](
++        q, kv_u8, out, cu_seqlens_q, seq_lens, block_table,
++        softmax_scale * 1.4426950408889634, num_seqs,
++        q.stride(0), q.stride(1), out.stride(0), out.stride(1),
++        kv_u8.stride(0),
++        block_table.stride(0),
++        v_block_off=block_size * Hkv * K_ROW_BYTES,
++        NUM_KV_HEADS=Hkv, G=G, HEAD_DIM=D, BLOCK_SIZE=block_size,
++        BLOCK_Q=block_q, BLOCK_M=BLOCK_M, TILE_N=tile_n,
++        num_warps=num_warps, num_stages=num_stages,
++    )
++    return out
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/kv_i8.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/kv_i8.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..605d21529e0be5db9dce9cca505ae48d0b7f8cd3
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/kv_i8.py
+@@ -0,0 +1,284 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""Self-developed Asymmetric Split-Bitplane Group-Quantized Paged KV Cache ("K8V5"):
++  * Keys (K, I8G16, 144 bytes/row): 8 groups of 16 int8 values + 8 bf16 scales, isolating
++    high/low-frequency NeoX RoPE phase bands 1-to-1 with 16x16x16 WMMA K=16.
++  * Values (V, I5G32, 88 bytes/row): 4 groups of 32 symmetric 5-bit values [-15..+15]
++    (stored as unsigned u = q + 16 in [1..31] split into [64B low-4-bit][16B high-1-bit]
++    + [8B 4xbf16 scales]), exploiting non-RoPE value smoothness and 1/sqrt(L) convex
++    attention averaging while keeping every lane access naturally aligned.
++
++Block layout inside kv_cache [num_blocks, 2, block_size, Hkv, 58] bf16
++(= block_size * Hkv * 232 bytes per block, 7,424 bytes at BS=16, Hkv=2):
++  * [0 .. BS*Hkv*144):                  K[BS, Hkv, 144B]  (16B aligned)
++  * [BS*Hkv*144 .. BS*Hkv*(144+88)):    V[BS, Hkv, 88B]   (8B aligned)
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++K_ROW_BYTES = 144     # 128 int8 + 8 bf16 scales (I8G16)
++V_ROW_BYTES = 88      # 64B lo4 + 16B hi1 + 8B 4xbf16 scales (I5G32)
++PAIR_BYTES = K_ROW_BYTES + V_ROW_BYTES   # 232 bytes per (token, kv_head)
++ROW_SLOTS = PAIR_BYTES // 4              # 58 bf16 slots per {0, 1} half of kv_cache
++ROW_BYTES = K_ROW_BYTES                  # kept for backward-compat constants
++_MIN_SCALE = 2.0 ** -24
++
++
++@triton.jit
++def _quantize_k_i8g16(x):
++    """x: [128] fp32 -> (words [32] int32 = 4xint8 each, scales [8] bf16)."""
++    x2 = tl.reshape(x, [8, 16])
++    amax = tl.max(tl.abs(x2), axis=1)
++    scale16 = tl.maximum(amax / 127.0, 5.9604645e-08).to(tl.bfloat16)
++    inv = 1.0 / scale16.to(tl.float32)
++    q = x2 * inv[:, None]
++    q = q + tl.where(q >= 0, 0.5, -0.5)
++    q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int32)
++    q4 = tl.reshape(q, [32, 4])
++    shift = (tl.arange(0, 4) * 8)[None, :]
++    words = tl.sum((q4 & 0xFF) << shift, axis=1)
++    return words, scale16
++
++
++@triton.jit
++def _quantize_v_i5g32(x):
++    """x: [128] fp32 -> (w_lo [16] int32, w_hi [4] int32, scales [4] bf16)."""
++    x4 = tl.reshape(x, [4, 32])
++    amax = tl.max(tl.abs(x4), axis=1)
++    scale32 = tl.maximum(amax / 15.0, 5.9604645e-08).to(tl.bfloat16)
++    inv = 1.0 / scale32.to(tl.float32)
++    qf = x4 * inv[:, None]
++    qf = qf + tl.where(qf >= 0, 0.5, -0.5)
++    u = tl.minimum(tl.maximum(qf, -15.0), 15.0).to(tl.int32) + 16  # [4, 32] in [1..31]
++    lo = tl.reshape(u & 0xF, [16, 8])
++    shift4 = (tl.arange(0, 8) * 4)[None, :]
++    w_lo = tl.sum(lo << shift4, axis=1)        # [16] int32 = 64 bytes
++    hi = (u >> 4) & 1                          # [4, 32]
++    shift1 = tl.arange(0, 32)[None, :]
++    w_hi = tl.sum(hi << shift1, axis=1)        # [4] int32 = 16 bytes
++    return w_lo, w_hi, scale32
++
++
++@triton.jit
++def _reshape_and_cache_k8v5_kernel(
++    key_ptr, value_ptr, kv_u8_ptr, slot_mapping_ptr,
++    stride_kt, stride_kh, stride_vt, stride_vh,
++    cache_block_stride,      # in BYTES (kv_u8.stride(0))
++    v_block_off: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    tok = tl.program_id(0)
++    slot = tl.load(slot_mapping_ptr + tok).to(tl.int64)
++    if slot < 0:
++        return
++    blk = slot // BLOCK_SIZE
++    pos = slot % BLOCK_SIZE
++    offs_d = tl.arange(0, 128)
++    offs_w32 = tl.arange(0, 32)
++    offs_g8 = tl.arange(0, 8)
++    offs_w16 = tl.arange(0, 16)
++    offs_g4 = tl.arange(0, 4)
++    blk_base = kv_u8_ptr + blk * cache_block_stride
++    for h in tl.static_range(NUM_KV_HEADS):
++        idx = pos * NUM_KV_HEADS + h
++        k_row = blk_base + idx * 144
++        k = tl.load(key_ptr + tok.to(tl.int64) * stride_kt + h * stride_kh + offs_d).to(tl.float32)
++        kw, ks = _quantize_k_i8g16(k)
++        tl.store(k_row.to(tl.pointer_type(tl.int32)) + offs_w32, kw)
++        tl.store((k_row + 128).to(tl.pointer_type(tl.bfloat16)) + offs_g8, ks)
++
++        v_row = blk_base + v_block_off + idx * 88
++        v = tl.load(value_ptr + tok.to(tl.int64) * stride_vt + h * stride_vh + offs_d).to(tl.float32)
++        v_lo, v_hi, vs = _quantize_v_i5g32(v)
++        tl.store(v_row.to(tl.pointer_type(tl.int32)) + offs_w16, v_lo)
++        tl.store((v_row + 64).to(tl.pointer_type(tl.int32)) + offs_g4, v_hi)
++        tl.store((v_row + 80).to(tl.pointer_type(tl.bfloat16)) + offs_g4, vs)
++
++
++def reshape_and_cache_i8(key: torch.Tensor, value: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor):
++    """key/value: [T, Hkv, 128] bf16; kv_cache: [num_blocks, 2, block_size, Hkv, 58] bf16."""
++    T, Hkv, D = key.shape
++    assert D == 128 and kv_cache.shape[-1] == ROW_SLOTS
++    if T == 0:
++        return
++    block_size = kv_cache.shape[2]
++    kv_u8 = kv_cache.view(torch.uint8)
++    _reshape_and_cache_k8v5_kernel[(T,)](
++        key, value, kv_u8, slot_mapping,
++        key.stride(0), key.stride(1), value.stride(0), value.stride(1),
++        kv_u8.stride(0),
++        v_block_off=block_size * Hkv * K_ROW_BYTES,
++        NUM_KV_HEADS=Hkv, BLOCK_SIZE=block_size, num_warps=1,
++    )
++
++
++@triton.jit
++def _dequant_kv_pages_k8v5_kernel(
++    kv_u8_ptr, k_dst_ptr, v_dst_ptr,
++    bt_ptr, sp_ptr,
++    stride_bt,
++    src_block_stride,        # BYTES
++    dst_block_stride, dst_token_stride, dst_head_stride,   # ELEMENTS (bf16)
++    v_block_off: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    kv_head = tl.program_id(1)
++    is_v = tl.program_id(2)
++    seq_idx = tl.load(sp_ptr + 2 * pid).to(tl.int64)
++    page_idx = tl.load(sp_ptr + 2 * pid + 1).to(tl.int64)
++    src_blk = tl.load(bt_ptr + seq_idx * stride_bt + page_idx).to(tl.int64)
++    dst_blk = pid.to(tl.int64)
++    offs_t = tl.arange(0, BLOCK_SIZE)
++    blk_base = kv_u8_ptr + src_blk * src_block_stride
++    idx = offs_t.to(tl.int64) * NUM_KV_HEADS + kv_head.to(tl.int64)
++    if is_v == 0:
++        offs_w = tl.arange(0, 32)
++        k_row = blk_base + idx * 144
++        words = tl.load((k_row[:, None]).to(tl.pointer_type(tl.int32)) + offs_w[None, :])
++        sc = tl.load((k_row[:, None] + 128).to(tl.pointer_type(tl.bfloat16)) + (offs_w // 4)[None, :]).to(tl.float32)
++        drow = k_dst_ptr + dst_blk * dst_block_stride + offs_t * dst_token_stride + kv_head * dst_head_stride
++        for i in tl.static_range(4):
++            vals = ((words << (24 - 8 * i)) >> 24).to(tl.float32) * sc
++            tl.store(drow[:, None] + 4 * offs_w[None, :] + i, vals.to(k_dst_ptr.dtype.element_ty))
++    else:
++        offs_c = tl.arange(0, 16)
++        v_row = blk_base + v_block_off + idx * 88
++        v_lo = tl.load((v_row[:, None]).to(tl.pointer_type(tl.int32)) + offs_c[None, :])
++        v_hi = tl.load(v_row[:, None] + 64 + offs_c[None, :]).to(tl.int32)
++        vs = tl.load((v_row[:, None] + 80).to(tl.pointer_type(tl.bfloat16)) + (offs_c // 4)[None, :]).to(tl.float32)
++        drow = v_dst_ptr + dst_blk * dst_block_stride + offs_t * dst_token_stride + kv_head * dst_head_stride
++        for k in tl.static_range(8):
++            u5 = ((v_lo >> (4 * k)) & 0xF) | (((v_hi >> k) & 1) << 4)
++            vals = (u5 - 16).to(tl.float32) * vs
++            tl.store(drow[:, None] + 8 * offs_c[None, :] + k, vals.to(v_dst_ptr.dtype.element_ty))
++
++
++def dequant_kv_pages_i8(kv_cache: torch.Tensor, k_dst_bf16, v_dst_bf16, prefill_bt_gpu, sp_gpu):
++    """Fused single-launch K8V5 page dequantization indexing block_table directly on GPU."""
++    P = sp_gpu.shape[0]
++    if P == 0:
++        return
++    block_size = kv_cache.shape[2]
++    Hkv = kv_cache.shape[3]
++    kv_u8 = kv_cache.view(torch.uint8)
++    _dequant_kv_pages_k8v5_kernel[(P, Hkv, 2)](
++        kv_u8, k_dst_bf16, v_dst_bf16,
++        prefill_bt_gpu, sp_gpu,
++        prefill_bt_gpu.stride(0),
++        kv_u8.stride(0),
++        k_dst_bf16.stride(0), k_dst_bf16.stride(1), k_dst_bf16.stride(2),
++        v_block_off=block_size * Hkv * K_ROW_BYTES,
++        NUM_KV_HEADS=Hkv, BLOCK_SIZE=block_size, num_warps=2,
++    )
++
++
++@triton.jit
++def _dequant_pack_varlen_k8v5_kernel(
++    kv_u8_ptr, k_dst_ptr, v_dst_ptr,
++    bt_ptr, kv_starts_ptr,
++    stride_bt,
++    src_block_stride,                         # BYTES
++    dst_token_stride, dst_head_stride,        # ELEMENTS (bf16)
++    v_block_off: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    tile_id = tl.program_id(0)
++    seq_idx = tl.program_id(1)
++    kv_head = tl.program_id(2)
++    kv_start = tl.load(kv_starts_ptr + seq_idx).to(tl.int64)
++    kv_len = tl.load(kv_starts_ptr + seq_idx + 1).to(tl.int64) - kv_start
++    pos0 = tile_id.to(tl.int64) * BLOCK_SIZE
++    if pos0 >= kv_len:
++        return
++    src_blk = tl.load(bt_ptr + seq_idx.to(tl.int64) * stride_bt + tile_id).to(tl.int64)
++    offs_t = tl.arange(0, BLOCK_SIZE)
++    live = (pos0 + offs_t) < kv_len
++    blk_base = kv_u8_ptr + src_blk * src_block_stride
++    idx = offs_t.to(tl.int64) * NUM_KV_HEADS + kv_head.to(tl.int64)
++    dst_off = (kv_start + pos0 + offs_t) * dst_token_stride + kv_head.to(tl.int64) * dst_head_stride
++
++    # Dequantize K (I8G16: 144B)
++    offs_w = tl.arange(0, 32)
++    k_row = blk_base + idx * 144
++    kw = tl.load(
++        (k_row[:, None]).to(tl.pointer_type(tl.int32)) + offs_w[None, :],
++        mask=live[:, None],
++        other=0,
++    )
++    ks = tl.load(
++        (k_row[:, None] + 128).to(tl.pointer_type(tl.bfloat16)) + (offs_w // 4)[None, :],
++        mask=live[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    for i in tl.static_range(4):
++        k_vals = ((kw << (24 - 8 * i)) >> 24).to(tl.float32) * ks
++        tl.store(
++            k_dst_ptr + dst_off[:, None] + 4 * offs_w[None, :] + i,
++            k_vals.to(k_dst_ptr.dtype.element_ty),
++            mask=live[:, None],
++        )
++
++    # Dequantize V (I5G32: 88B split bit-plane)
++    offs_c = tl.arange(0, 16)
++    v_row = blk_base + v_block_off + idx * 88
++    v_lo = tl.load(
++        (v_row[:, None]).to(tl.pointer_type(tl.int32)) + offs_c[None, :],
++        mask=live[:, None],
++        other=0,
++    )
++    v_hi = tl.load(
++        v_row[:, None] + 64 + offs_c[None, :],
++        mask=live[:, None],
++        other=0,
++    ).to(tl.int32)
++    vs = tl.load(
++        (v_row[:, None] + 80).to(tl.pointer_type(tl.bfloat16)) + (offs_c // 4)[None, :],
++        mask=live[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    for k in tl.static_range(8):
++        u5 = ((v_lo >> (4 * k)) & 0xF) | (((v_hi >> k) & 1) << 4)
++        v_vals = (u5 - 16).to(tl.float32) * vs
++        tl.store(
++            v_dst_ptr + dst_off[:, None] + 8 * offs_c[None, :] + k,
++            v_vals.to(v_dst_ptr.dtype.element_ty),
++            mask=live[:, None],
++        )
++
++
++def dequant_pack_varlen_i8(
++    kv_cache: torch.Tensor,
++    k_dst_bf16: torch.Tensor,
++    v_dst_bf16: torch.Tensor,
++    prefill_bt_gpu: torch.Tensor,
++    kv_starts_gpu: torch.Tensor,
++    max_kv_len: int,
++):
++    """Fused K8V5 paged KV dequantization + contiguous varlen packing into [total_kv, Hkv, 128]."""
++    block_size = kv_cache.shape[2]
++    Hkv = kv_cache.shape[3]
++    num_tiles = (max_kv_len + block_size - 1) // block_size
++    num_seqs = prefill_bt_gpu.shape[0]
++    if num_tiles <= 0 or num_seqs <= 0:
++        return
++    kv_u8 = kv_cache.view(torch.uint8)
++    _dequant_pack_varlen_k8v5_kernel[(num_tiles, num_seqs, Hkv)](
++        kv_u8,
++        k_dst_bf16,
++        v_dst_bf16,
++        prefill_bt_gpu,
++        kv_starts_gpu,
++        prefill_bt_gpu.stride(0),
++        kv_u8.stride(0),
++        k_dst_bf16.stride(0),
++        k_dst_bf16.stride(1),
++        v_block_off=block_size * Hkv * K_ROW_BYTES,
++        NUM_KV_HEADS=Hkv,
++        BLOCK_SIZE=block_size,
++        num_warps=2,
++    )
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native/gqa_decode_native.cu b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native/gqa_decode_native.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e8d5947ba53f4b63ddd773e4c2b794989b01ff2
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native/gqa_decode_native.cu
+@@ -0,0 +1,463 @@
++// Copyright (c) 2026 BAAI. All rights reserved.
++// GQA-packed paged decode attention on the matrix cores of the targeted accelerator.
++//
++// Supports three cache formats via MODE:
++//   MODE = 0 (BF16) : kc/vc rows of 128 bf16 (vLLM layout [blocks, 16, Hkv, 128])
++//   MODE = 1 (I8G16): kc/vc rows of 144 bytes (128 int8 + 8 bf16 scales)
++//   MODE = 2 (K8V5) : asymmetric split-bitplane block inside kv_cache [blocks, 2, 16, Hkv, 58]:
++//                     K in I8G16 (144B/row) at block+0, V in I5G32 (88B/row: 64B lo4 + 16B hi1 + 8B scales)
++//                     at block + 16*Hkv*144, executed via zero-spill two-phase software pipelining.
++#include <cuda_runtime.h>
++#include <mma.h>
++#include <stdint.h>
++#include <math.h>
++
++using namespace nvcuda;
++
++#define WARP 64
++#define HEAD_DIM 128
++#define PAGE 16
++#define FULL_MASK (~0ULL)
++
++__device__ __forceinline__ float shfl_xor_f(float v, int m) { return __shfl_xor_sync(FULL_MASK, v, m, WARP); }
++__device__ __forceinline__ float shfl_f(float v, int src) { return __shfl_sync(FULL_MASK, v, src, WARP); }
++__device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float(((uint32_t)b) << 16); }
++__device__ __forceinline__ void unpack8(const uint4 u, float* f) {
++    f[0] = __uint_as_float(u.x << 16); f[1] = __uint_as_float(u.x & 0xffff0000u);
++    f[2] = __uint_as_float(u.y << 16); f[3] = __uint_as_float(u.y & 0xffff0000u);
++    f[4] = __uint_as_float(u.z << 16); f[5] = __uint_as_float(u.z & 0xffff0000u);
++    f[6] = __uint_as_float(u.w << 16); f[7] = __uint_as_float(u.w & 0xffff0000u);
++}
++__device__ __forceinline__ void unpack8_i8(const uint2 u, float s, float* f) {
++    f[0] = (float)(int8_t)(u.x & 0xff) * s;         f[1] = (float)(int8_t)((u.x >> 8) & 0xff) * s;
++    f[2] = (float)(int8_t)((u.x >> 16) & 0xff) * s; f[3] = (float)(int8_t)((u.x >> 24) & 0xff) * s;
++    f[4] = (float)(int8_t)(u.y & 0xff) * s;         f[5] = (float)(int8_t)((u.y >> 8) & 0xff) * s;
++    f[6] = (float)(int8_t)((u.y >> 16) & 0xff) * s; f[7] = (float)(int8_t)((u.y >> 24) & 0xff) * s;
++}
++
++__device__ __forceinline__ uint16_t f2bf_bits(float f) {
++    uint32_t u = __float_as_uint(f);
++    u += 0x7fffu + ((u >> 16) & 1u);
++    return (uint16_t)(u >> 16);
++}
++__device__ __forceinline__ uint32_t pack2(float a, float b) { return (uint32_t)f2bf_bits(a) | ((uint32_t)f2bf_bits(b) << 16); }
++
++typedef wmma::fragment<wmma::matrix_a, 16, 16, 16, float, wmma::row_major> FragA;
++typedef wmma::fragment<wmma::matrix_b, 16, 16, 16, float, wmma::row_major> FragB;
++typedef wmma::fragment<wmma::accumulator, 16, 16, 16, float> FragC;
++
++__global__ void __launch_bounds__(WARP)
++gqa_decode_k8v5_pipe_kernel(
++    const uint16_t* __restrict__ q, const uint8_t* __restrict__ kc,
++    uint16_t* __restrict__ out, const int* __restrict__ seq_lens, const int* __restrict__ block_table,
++    float* __restrict__ ws_acc, float* __restrict__ ws_m, float* __restrict__ ws_l,
++    const float scale_log2e, const int H, const int Hkv, const int G, const int bt_stride,
++    const int max_splits, const int min_pages,
++    const long stride_qs, const long stride_qh, const long stride_os, const long stride_oh,
++    const long stride_kb)
++{
++    __shared__ float pbuf[16][17];
++    const int seq = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z;
++    const int lane = threadIdx.x;
++    const int c = lane & 15, r = lane >> 4;
++    const int h0 = kvh * G + r, h1 = h0 + 4;
++    const int L = seq_lens[seq];
++    if (L <= 0) {
++        if (split == 0) {
++            uint16_t* o0 = out + (long)seq * stride_os + (long)h0 * stride_oh;
++            uint16_t* o1 = out + (long)seq * stride_os + (long)h1 * stride_oh;
++            *reinterpret_cast<uint4*>(o0 + 8 * c) = make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(o1 + 8 * c) = make_uint4(0u, 0u, 0u, 0u);
++        }
++        return;
++    }
++    const int n_pages = (L + PAGE - 1) / PAGE;
++    int n_splits = n_pages / min_pages;
++    n_splits = n_splits < 1 ? 1 : (n_splits > max_splits ? max_splits : n_splits);
++    if (split >= n_splits) return;
++    const int pps = (n_pages + n_splits - 1) / n_splits;
++    const int p0 = split * pps;
++    int p1 = p0 + pps; if (p1 > n_pages) p1 = n_pages;
++    if (p0 >= p1) {
++        const long row0 = ((long)seq * H + h0) * max_splits + split;
++        const long row1 = ((long)seq * H + h1) * max_splits + split;
++        float* a0 = ws_acc + row0 * HEAD_DIM;
++        float* a1 = ws_acc + row1 * HEAD_DIM;
++        reinterpret_cast<float4*>(a0 + 8 * c)[0] = make_float4(0.f, 0.f, 0.f, 0.f);
++        reinterpret_cast<float4*>(a0 + 8 * c)[1] = make_float4(0.f, 0.f, 0.f, 0.f);
++        reinterpret_cast<float4*>(a1 + 8 * c)[0] = make_float4(0.f, 0.f, 0.f, 0.f);
++        reinterpret_cast<float4*>(a1 + 8 * c)[1] = make_float4(0.f, 0.f, 0.f, 0.f);
++        if (c == 0) {
++            ws_m[row0] = -INFINITY; ws_l[row0] = 0.f;
++            ws_m[row1] = -INFINITY; ws_l[row1] = 0.f;
++        }
++        return;
++    }
++
++    float qb[8][4];
++    if (c < 8) {
++        const uint16_t* qp = q + (long)seq * stride_qs + (long)(kvh * G + c) * stride_qh;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            float f[8];
++            unpack8(*reinterpret_cast<const uint4*>(qp + 8 * (r + 4 * qq)), f);
++            #pragma unroll
++            for (int ks = 0; ks < 8; ++ks) qb[ks][qq] = f[ks] * scale_log2e;
++        }
++    } else {
++        #pragma unroll
++        for (int ks = 0; ks < 8; ++ks) { qb[ks][0] = 0.f; qb[ks][1] = 0.f; qb[ks][2] = 0.f; qb[ks][3] = 0.f; }
++    }
++    const float head_ok = (c < 8) ? 1.f : 0.f;
++    float m0 = -INFINITY, l0 = 0.f;
++    FragC o[8];
++    #pragma unroll
++    for (int ns = 0; ns < 8; ++ns) wmma::fill_fragment(o[ns], 0.f);
++    const int* bt = block_table + (long)seq * bt_stride;
++    const int kend = (p1 * PAGE < L) ? p1 * PAGE : L;
++    const int v_blk_off = PAGE * Hkv * 144;
++    const int k_grp = c >> 1;
++    const int v_grp = c >> 2;
++    const int hi_sh = 8 * (c & 3);
++
++    uint2 kreg[4];
++    uint16_t ksc_raw[4];
++    long cur_page = bt[p0];
++
++    auto prefetch_k = [&](int tt, long pg) {
++        const uint8_t* kp = kc + pg * stride_kb;
++        const int lim = kend - 1 - tt * PAGE;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            int key = r + 4 * qq;
++            key = key < lim ? key : lim;
++            const int idx = key * Hkv + kvh;
++            const uint8_t* kr = kp + idx * 144;
++            kreg[qq]    = *reinterpret_cast<const uint2*>(kr + 8 * c);
++            ksc_raw[qq] = *reinterpret_cast<const uint16_t*>(kr + 128 + 2 * k_grp);
++        }
++    };
++
++    prefetch_k(p0, cur_page);
++
++    for (int t = p0; t < p1; ++t) {
++        // Phase 1: Prefetch V of current tile t while K is already in registers.
++        const uint8_t* vp = kc + cur_page * stride_kb + v_blk_off;
++        const int lim = kend - 1 - t * PAGE;
++        uint32_t vlo[4];
++        uint32_t vhi_w[4];
++        uint16_t vsc_raw[4];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            int key = r + 4 * qq;
++            key = key < lim ? key : lim;
++            const int idx = key * Hkv + kvh;
++            const uint8_t* vr = vp + idx * 88;
++            vlo[qq]     = *reinterpret_cast<const uint32_t*>(vr + 4 * c);
++            vhi_w[qq]   = *reinterpret_cast<const uint32_t*>(vr + 64 + 4 * v_grp);
++            vsc_raw[qq] = *reinterpret_cast<const uint16_t*>(vr + 80 + 2 * v_grp);
++        }
++
++        // Compute K WMMA (overlapped with V HBM load, zero kf[4][8] array!).
++        float ksc[4];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) ksc[qq] = bf2f(ksc_raw[qq]);
++        FragC s;
++        wmma::fill_fragment(s, 0.f);
++        #pragma unroll
++        for (int ks = 0; ks < 8; ++ks) {
++            FragA a; FragB b;
++            const int sh = (ks & 3) * 8;
++            #pragma unroll
++            for (int qq = 0; qq < 4; ++qq) {
++                uint32_t w32 = (ks < 4) ? kreg[qq].x : kreg[qq].y;
++                a.x[qq] = (float)(int8_t)((w32 >> sh) & 0xffu) * ksc[qq];
++                b.x[qq] = qb[ks][qq];
++            }
++            wmma::mma_sync(s, a, b, s);
++        }
++
++        // Phase 2: kreg is consumed -> prefetch K of next tile t+1 BEFORE Softmax & V WMMA!
++        if (t + 1 < p1) {
++            cur_page = bt[t + 1];
++            prefetch_k(t + 1, cur_page);
++        }
++
++        float sv[4];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) sv[qq] = (t * PAGE + r + 4 * qq < kend) ? s.x[qq] : -INFINITY;
++        float mx = fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3]));
++        mx = fmaxf(mx, shfl_xor_f(mx, 16));
++        mx = fmaxf(mx, shfl_xor_f(mx, 32));
++        const float mn = fmaxf(m0, mx);
++        const float mn_safe = (mn == -INFINITY) ? 0.f : mn;
++        const float al = exp2f(m0 - mn_safe);
++        m0 = mn;
++        float psum = 0.f;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            const float pv = exp2f(sv[qq] - mn_safe) * head_ok;
++            psum += pv;
++            pbuf[r + 4 * qq][c] = pv;
++        }
++        l0 = l0 * al + psum;
++        const float al0 = shfl_f(al, r), al1 = shfl_f(al, r + 4);
++        #pragma unroll
++        for (int ns = 0; ns < 8; ++ns) { o[ns].x[0] *= al0; o[ns].x[1] *= al1; }
++        __syncwarp();
++        FragA pa;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) pa.x[qq] = pbuf[c][r + 4 * qq];
++
++        float vsc[4];
++        uint32_t vhi_b[4];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            vsc[qq]   = bf2f(vsc_raw[qq]);
++            vhi_b[qq] = (vhi_w[qq] >> hi_sh) & 0xffu;
++        }
++        #pragma unroll
++        for (int ns = 0; ns < 8; ++ns) {
++            FragB b;
++            #pragma unroll
++            for (int qq = 0; qq < 4; ++qq) {
++                int u5 = (int)(((vlo[qq] >> (4 * ns)) & 0xfu) | (((vhi_b[qq] >> ns) & 1u) << 4));
++                b.x[qq] = (float)(u5 - 16) * vsc[qq];
++            }
++            wmma::mma_sync(o[ns], pa, b, o[ns]);
++        }
++        __syncwarp();
++    }
++    l0 += shfl_xor_f(l0, 16);
++    l0 += shfl_xor_f(l0, 32);
++    const float inv = 1.f / fmaxf(l0, 1e-30f);
++    const float inv0 = shfl_f(inv, r), inv1 = shfl_f(inv, r + 4);
++    const float mo0 = shfl_f(m0, r), mo1 = shfl_f(m0, r + 4);
++    const float lo0 = shfl_f(l0, r), lo1 = shfl_f(l0, r + 4);
++    if (n_splits == 1) {
++        uint16_t* o0 = out + (long)seq * stride_os + (long)h0 * stride_oh;
++        uint16_t* o1 = out + (long)seq * stride_os + (long)h1 * stride_oh;
++        uint4 pk;
++        pk.x = pack2(o[0].x[0] * inv0, o[1].x[0] * inv0); pk.y = pack2(o[2].x[0] * inv0, o[3].x[0] * inv0);
++        pk.z = pack2(o[4].x[0] * inv0, o[5].x[0] * inv0); pk.w = pack2(o[6].x[0] * inv0, o[7].x[0] * inv0);
++        *reinterpret_cast<uint4*>(o0 + 8 * c) = pk;
++        pk.x = pack2(o[0].x[1] * inv1, o[1].x[1] * inv1); pk.y = pack2(o[2].x[1] * inv1, o[3].x[1] * inv1);
++        pk.z = pack2(o[4].x[1] * inv1, o[5].x[1] * inv1); pk.w = pack2(o[6].x[1] * inv1, o[7].x[1] * inv1);
++        *reinterpret_cast<uint4*>(o1 + 8 * c) = pk;
++    } else {
++        const long row0 = ((long)seq * H + h0) * max_splits + split;
++        const long row1 = ((long)seq * H + h1) * max_splits + split;
++        float* a0 = ws_acc + row0 * HEAD_DIM;
++        float* a1 = ws_acc + row1 * HEAD_DIM;
++        reinterpret_cast<float4*>(a0 + 8 * c)[0] = make_float4(o[0].x[0], o[1].x[0], o[2].x[0], o[3].x[0]);
++        reinterpret_cast<float4*>(a0 + 8 * c)[1] = make_float4(o[4].x[0], o[5].x[0], o[6].x[0], o[7].x[0]);
++        reinterpret_cast<float4*>(a1 + 8 * c)[0] = make_float4(o[0].x[1], o[1].x[1], o[2].x[1], o[3].x[1]);
++        reinterpret_cast<float4*>(a1 + 8 * c)[1] = make_float4(o[4].x[1], o[5].x[1], o[6].x[1], o[7].x[1]);
++        if (c == 0) { ws_m[row0] = mo0; ws_l[row0] = lo0; ws_m[row1] = mo1; ws_l[row1] = lo1; }
++    }
++}
++
++template <int MODE>
++__global__ void __launch_bounds__(WARP)
++gqa_decode_kernel(const uint16_t* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
++                  uint16_t* __restrict__ out, const int* __restrict__ seq_lens, const int* __restrict__ block_table,
++                  float* __restrict__ ws_acc, float* __restrict__ ws_m, float* __restrict__ ws_l,
++                  const float scale_log2e, const int H, const int Hkv, const int G, const int bt_stride,
++                  const int max_splits, const int min_pages,
++                  const long stride_qs, const long stride_qh, const long stride_os, const long stride_oh,
++                  const long stride_kb, const long stride_ks, const long stride_kh)
++{
++    __shared__ float pbuf[16][17];
++    const int seq = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z;
++    const int lane = threadIdx.x;
++    const int c = lane & 15, r = lane >> 4;
++    const int h0 = kvh * G + r, h1 = h0 + 4;
++    const int L = seq_lens[seq];
++    if (L <= 0) {
++        if (split == 0) {
++            uint16_t* o0 = out + (long)seq * stride_os + (long)h0 * stride_oh;
++            uint16_t* o1 = out + (long)seq * stride_os + (long)h1 * stride_oh;
++            *reinterpret_cast<uint4*>(o0 + 8 * c) = make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(o1 + 8 * c) = make_uint4(0u, 0u, 0u, 0u);
++        }
++        return;
++    }
++    const int n_pages = (L + PAGE - 1) / PAGE;
++    int n_splits = n_pages / min_pages;
++    n_splits = n_splits < 1 ? 1 : (n_splits > max_splits ? max_splits : n_splits);
++    if (split >= n_splits) return;
++    const int pps = (n_pages + n_splits - 1) / n_splits;
++    const int p0 = split * pps;
++    int p1 = p0 + pps; if (p1 > n_pages) p1 = n_pages;
++    if (p0 >= p1) {
++        const long row0 = ((long)seq * H + h0) * max_splits + split;
++        const long row1 = ((long)seq * H + h1) * max_splits + split;
++        float* a0 = ws_acc + row0 * HEAD_DIM;
++        float* a1 = ws_acc + row1 * HEAD_DIM;
++        reinterpret_cast<float4*>(a0 + 8 * c)[0] = make_float4(0.f, 0.f, 0.f, 0.f);
++        reinterpret_cast<float4*>(a0 + 8 * c)[1] = make_float4(0.f, 0.f, 0.f, 0.f);
++        reinterpret_cast<float4*>(a1 + 8 * c)[0] = make_float4(0.f, 0.f, 0.f, 0.f);
++        reinterpret_cast<float4*>(a1 + 8 * c)[1] = make_float4(0.f, 0.f, 0.f, 0.f);
++        if (c == 0) {
++            ws_m[row0] = -INFINITY; ws_l[row0] = 0.f;
++            ws_m[row1] = -INFINITY; ws_l[row1] = 0.f;
++        }
++        return;
++    }
++
++    float qb[8][4];
++    if (c < 8) {
++        const uint16_t* qp = q + (long)seq * stride_qs + (long)(kvh * G + c) * stride_qh;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            float f[8];
++            unpack8(*reinterpret_cast<const uint4*>(qp + 8 * (r + 4 * qq)), f);
++            #pragma unroll
++            for (int ks = 0; ks < 8; ++ks) qb[ks][qq] = f[ks] * scale_log2e;
++        }
++    } else {
++        #pragma unroll
++        for (int ks = 0; ks < 8; ++ks) { qb[ks][0] = 0.f; qb[ks][1] = 0.f; qb[ks][2] = 0.f; qb[ks][3] = 0.f; }
++    }
++    const float head_ok = (c < 8) ? 1.f : 0.f;
++    float m0 = -INFINITY, l0 = 0.f;
++    FragC o[8];
++    #pragma unroll
++    for (int ns = 0; ns < 8; ++ns) wmma::fill_fragment(o[ns], 0.f);
++    const int* bt = block_table + (long)seq * bt_stride;
++    const int kend = (p1 * PAGE < L) ? p1 * PAGE : L;
++    const uint8_t* kbase = kc + (long)kvh * stride_kh;
++    const uint8_t* vbase = vc + (long)kvh * stride_kh;
++    const int k_grp = c >> 1;
++
++    uint4 kreg16[4], vreg16[4];
++    uint2 kreg8[4], vreg8[4];
++    uint16_t ksc[4], vsc[4];
++
++    auto load_tile = [&](int tt) {
++        const long page = bt[tt];
++        const uint8_t* kp = kbase + page * stride_kb;
++        const uint8_t* vp = vbase + page * stride_kb;
++        const int lim = kend - 1 - tt * PAGE;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            int key = r + 4 * qq;
++            key = key < lim ? key : lim;
++            const uint8_t* kr = kp + (long)key * stride_ks;
++            const uint8_t* vr = vp + (long)key * stride_ks;
++            if (MODE == 1) {
++                kreg8[qq] = *reinterpret_cast<const uint2*>(kr + 8 * c);
++                ksc[qq]   = *reinterpret_cast<const uint16_t*>(kr + 128 + 2 * k_grp);
++                vreg8[qq] = *reinterpret_cast<const uint2*>(vr + 8 * c);
++                vsc[qq]   = *reinterpret_cast<const uint16_t*>(vr + 128 + 2 * k_grp);
++            } else {
++                kreg16[qq] = *reinterpret_cast<const uint4*>(kr + 16 * c);
++                vreg16[qq] = *reinterpret_cast<const uint4*>(vr + 16 * c);
++            }
++        }
++    };
++
++    load_tile(p0);
++    for (int t = p0; t < p1; ++t) {
++        float kf[4][8];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            if (MODE == 1) unpack8_i8(kreg8[qq], bf2f(ksc[qq]), kf[qq]);
++            else           unpack8(kreg16[qq], kf[qq]);
++        }
++        FragC s;
++        wmma::fill_fragment(s, 0.f);
++        #pragma unroll
++        for (int ks = 0; ks < 8; ++ks) {
++            FragA a; FragB b;
++            a.x[0] = kf[0][ks]; a.x[1] = kf[1][ks]; a.x[2] = kf[2][ks]; a.x[3] = kf[3][ks];
++            b.x[0] = qb[ks][0]; b.x[1] = qb[ks][1]; b.x[2] = qb[ks][2]; b.x[3] = qb[ks][3];
++            wmma::mma_sync(s, a, b, s);
++        }
++        float sv[4];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) sv[qq] = (t * PAGE + r + 4 * qq < kend) ? s.x[qq] : -INFINITY;
++        float mx = fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3]));
++        mx = fmaxf(mx, shfl_xor_f(mx, 16));
++        mx = fmaxf(mx, shfl_xor_f(mx, 32));
++        const float mn = fmaxf(m0, mx);
++        const float mn_safe = (mn == -INFINITY) ? 0.f : mn;
++        const float al = exp2f(m0 - mn_safe);
++        m0 = mn;
++        float psum = 0.f;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            const float pv = exp2f(sv[qq] - mn_safe) * head_ok;
++            psum += pv;
++            pbuf[r + 4 * qq][c] = pv;
++        }
++        l0 = l0 * al + psum;
++        const float al0 = shfl_f(al, r), al1 = shfl_f(al, r + 4);
++        #pragma unroll
++        for (int ns = 0; ns < 8; ++ns) { o[ns].x[0] *= al0; o[ns].x[1] *= al1; }
++        __syncwarp();
++        FragA pa;
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) pa.x[qq] = pbuf[c][r + 4 * qq];
++        float vf[4][8];
++        #pragma unroll
++        for (int qq = 0; qq < 4; ++qq) {
++            if (MODE == 1) unpack8_i8(vreg8[qq], bf2f(vsc[qq]), vf[qq]);
++            else           unpack8(vreg16[qq], vf[qq]);
++        }
++        #pragma unroll
++        for (int ns = 0; ns < 8; ++ns) {
++            FragB b;
++            b.x[0] = vf[0][ns]; b.x[1] = vf[1][ns]; b.x[2] = vf[2][ns]; b.x[3] = vf[3][ns];
++            wmma::mma_sync(o[ns], pa, b, o[ns]);
++        }
++        __syncwarp();
++        if (t + 1 < p1) load_tile(t + 1);
++    }
++    l0 += shfl_xor_f(l0, 16);
++    l0 += shfl_xor_f(l0, 32);
++    const float inv = 1.f / fmaxf(l0, 1e-30f);
++    const float inv0 = shfl_f(inv, r), inv1 = shfl_f(inv, r + 4);
++    const float mo0 = shfl_f(m0, r), mo1 = shfl_f(m0, r + 4);
++    const float lo0 = shfl_f(l0, r), lo1 = shfl_f(l0, r + 4);
++    if (n_splits == 1) {
++        uint16_t* o0 = out + (long)seq * stride_os + (long)h0 * stride_oh;
++        uint16_t* o1 = out + (long)seq * stride_os + (long)h1 * stride_oh;
++        uint4 pk;
++        pk.x = pack2(o[0].x[0] * inv0, o[1].x[0] * inv0); pk.y = pack2(o[2].x[0] * inv0, o[3].x[0] * inv0);
++        pk.z = pack2(o[4].x[0] * inv0, o[5].x[0] * inv0); pk.w = pack2(o[6].x[0] * inv0, o[7].x[0] * inv0);
++        *reinterpret_cast<uint4*>(o0 + 8 * c) = pk;
++        pk.x = pack2(o[0].x[1] * inv1, o[1].x[1] * inv1); pk.y = pack2(o[2].x[1] * inv1, o[3].x[1] * inv1);
++        pk.z = pack2(o[4].x[1] * inv1, o[5].x[1] * inv1); pk.w = pack2(o[6].x[1] * inv1, o[7].x[1] * inv1);
++        *reinterpret_cast<uint4*>(o1 + 8 * c) = pk;
++    } else {
++        const long row0 = ((long)seq * H + h0) * max_splits + split;
++        const long row1 = ((long)seq * H + h1) * max_splits + split;
++        float* a0 = ws_acc + row0 * HEAD_DIM;
++        float* a1 = ws_acc + row1 * HEAD_DIM;
++        reinterpret_cast<float4*>(a0 + 8 * c)[0] = make_float4(o[0].x[0], o[1].x[0], o[2].x[0], o[3].x[0]);
++        reinterpret_cast<float4*>(a0 + 8 * c)[1] = make_float4(o[4].x[0], o[5].x[0], o[6].x[0], o[7].x[0]);
++        reinterpret_cast<float4*>(a1 + 8 * c)[0] = make_float4(o[0].x[1], o[1].x[1], o[2].x[1], o[3].x[1]);
++        reinterpret_cast<float4*>(a1 + 8 * c)[1] = make_float4(o[4].x[1], o[5].x[1], o[6].x[1], o[7].x[1]);
++        if (c == 0) { ws_m[row0] = mo0; ws_l[row0] = lo0; ws_m[row1] = mo1; ws_l[row1] = lo1; }
++    }
++}
++
++extern "C" int gqa_decode_native_launch(int mode, const void* q, const void* kc, const void* vc, void* out,
++                   const int* seq_lens, const int* bt, float* ws_acc, float* ws_m, float* ws_l, float scale_log2e,
++                   int S, int Hkv, int H, int G, int bt_stride, int max_splits, int min_pages,
++                   long sqs, long sqh, long sos, long soh, long skb, long sks, long skh, cudaStream_t stream)
++{
++    if (G != 8) return -1;
++    dim3 grid(S, Hkv, max_splits);
++    if (mode == 2)
++        gqa_decode_k8v5_pipe_kernel<<<grid, WARP, 0, stream>>>((const uint16_t*)q, (const uint8_t*)kc, (uint16_t*)out,
++            seq_lens, bt, ws_acc, ws_m, ws_l, scale_log2e, H, Hkv, G, bt_stride, max_splits, min_pages, sqs, sqh, sos, soh, skb);
++    else if (mode == 1)
++        gqa_decode_kernel<1><<<grid, WARP, 0, stream>>>((const uint16_t*)q, (const uint8_t*)kc, (const uint8_t*)vc, (uint16_t*)out,
++            seq_lens, bt, ws_acc, ws_m, ws_l, scale_log2e, H, Hkv, G, bt_stride, max_splits, min_pages, sqs, sqh, sos, soh, skb, sks, skh);
++    else
++        gqa_decode_kernel<0><<<grid, WARP, 0, stream>>>((const uint16_t*)q, (const uint8_t*)kc, (const uint8_t*)vc, (uint16_t*)out,
++            seq_lens, bt, ws_acc, ws_m, ws_l, scale_log2e, H, Hkv, G, bt_stride, max_splits, min_pages, sqs, sqh, sos, soh, skb, sks, skh);
++    return 0;
++}
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native/gqa_decode_native_binding.cpp b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native/gqa_decode_native_binding.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1632bd1cb253393ce30ac717038fa8b74118da6a
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native/gqa_decode_native_binding.cpp
+@@ -0,0 +1,55 @@
++// Copyright (c) 2026 BAAI. All rights reserved.
++#include <torch/extension.h>
++#include <c10/cuda/CUDAStream.h>
++#include <cuda_runtime.h>
++
++extern "C" int gqa_decode_native_launch(int mode, const void* q, const void* kc, const void* vc, void* out,
++                   const int* seq_lens, const int* bt, float* ws_acc, float* ws_m, float* ws_l, float scale_log2e,
++                   int S, int Hkv, int H, int G, int bt_stride, int max_splits, int min_pages,
++                   long sqs, long sqh, long sos, long soh, long skb, long sks, long skh, cudaStream_t stream);
++
++// mode: 0 = BF16 [blocks, 16, Hkv, 128], 1 = I8G16 uint8 [blocks, 16, Hkv, 144],
++//       2 = K8V5 bf16/uint8 [blocks, 2, 16, Hkv, 58] (k_cache passes full kv_cache).
++void gqa_decode_native(torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache, torch::Tensor out,
++                       torch::Tensor seq_lens, torch::Tensor block_table,
++                       torch::Tensor ws_acc, torch::Tensor ws_m, torch::Tensor ws_l,
++                       double scale_log2e, int64_t max_splits, int64_t min_pages, int64_t mode)
++{
++    TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.size(2) == 128 && q.stride(2) == 1, "q must be bf16 [S, H, 128]");
++    const int S = q.size(0), H = q.size(1);
++    int Hkv = 0;
++    long skb = 0, sks = 0, skh = 0;
++    const void* k_ptr = k_cache.data_ptr();
++    const void* v_ptr = v_cache.data_ptr();
++
++    if (mode == 2) {
++        TORCH_CHECK(k_cache.dim() == 5 && k_cache.size(1) == 2 && k_cache.size(2) == 16 && k_cache.size(4) == 58,
++                    "K8V5 kv_cache must be [blocks, 2, 16, Hkv, 58] bf16");
++        Hkv = k_cache.size(3);
++        skb = k_cache.stride(0) * (long)k_cache.element_size();
++    } else if (mode == 1) {
++        TORCH_CHECK(k_cache.dtype() == torch::kUInt8 && k_cache.size(1) == 16 && k_cache.size(3) == 144,
++                    "I8G16 cache rows must be 144 bytes");
++        Hkv = k_cache.size(2);
++        skb = k_cache.stride(0); sks = k_cache.stride(1); skh = k_cache.stride(2);
++    } else {
++        TORCH_CHECK(k_cache.dtype() == torch::kBFloat16 && k_cache.size(1) == 16 && k_cache.size(3) == 128,
++                    "bf16 cache rows must be 128 elements");
++        Hkv = k_cache.size(2);
++        skb = k_cache.stride(0) * 2; sks = k_cache.stride(1) * 2; skh = k_cache.stride(2) * 2;
++    }
++
++    const int G = H / Hkv;
++    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
++    int rc = gqa_decode_native_launch((int)mode, q.data_ptr(), k_ptr, v_ptr, out.data_ptr(),
++        seq_lens.data_ptr<int>(), block_table.data_ptr<int>(),
++        ws_acc.data_ptr<float>(), ws_m.data_ptr<float>(), ws_l.data_ptr<float>(), (float)scale_log2e,
++        S, Hkv, H, G, (int)block_table.stride(0), (int)max_splits, (int)min_pages,
++        q.stride(0), q.stride(1), out.stride(0), out.stride(1),
++        skb, sks, skh, stream);
++    TORCH_CHECK(rc == 0, "gqa_decode_native_launch failed: ", rc);
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++    m.def("gqa_decode_native", &gqa_decode_native, "GQA paged decode attention on the matrix cores (BF16 / I8G16 / K8V5)");
++}
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native_decode.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native_decode.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..34684cd1d911be2a11eff58cc22462a6af479433
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/attention/native_decode.py
+@@ -0,0 +1,130 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""Loader for the native (matrix-core) decode attention kernel.
++
++The kernel lives in ``native/gqa_decode_native.cu`` next to this file and is compiled once with
++torch's cpp_extension into a per-user build directory, then cached across processes.
++``VLLM_FL_NATIVE_DECODE=0`` disables it; if the build fails for any reason the Triton kernels
++are used instead, so serving never depends on the native build.
++"""
++
++import logging
++import os
++import threading
++
++import torch
++
++logger = logging.getLogger(__name__)
++_ENABLED = os.environ.get("VLLM_FL_NATIVE_DECODE", "1") == "1"
++_lock = threading.Lock()
++_mod = None
++_failed = False
++
++
++def _build():
++    from torch.utils.cpp_extension import load
++
++    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native")
++    build_dir = os.environ.get("VLLM_FL_NATIVE_BUILD_DIR") or os.path.join(
++        os.path.expanduser("~"), ".cache", "vllm_fl_native", "gqa_decode_native_v5"
++    )
++    os.makedirs(build_dir, exist_ok=True)
++    return load(
++        name="vllm_fl_gqa_decode_native_v5",
++        sources=[
++            os.path.join(here, "gqa_decode_native_binding.cpp"),
++            os.path.join(here, "gqa_decode_native.cu"),
++        ],
++        extra_cuda_cflags=["-O3"],
++        build_directory=build_dir,
++        verbose=False,
++    )
++
++
++def get_module():
++    """The compiled extension module, or None when disabled / unavailable."""
++    global _mod, _failed
++    if not _ENABLED or _failed:
++        return None
++    if _mod is not None:
++        return _mod
++    with _lock:
++        if _mod is None and not _failed:
++            try:
++                _mod = _build()
++                logger.info("native GQA decode attention kernel loaded")
++            except Exception as e:  # noqa: BLE001
++                _failed = True
++                logger.warning(
++                    "native GQA decode attention kernel unavailable (%s); using the Triton kernel",
++                    e,
++                )
++    return _mod
++
++
++def gqa_decode_native(
++    q,
++    k_cache,
++    v_cache,
++    out,
++    seq_lens,
++    block_table,
++    softmax_scale,
++    combine_kernel,
++    num_splits,
++    workspace,
++    min_tiles=8,
++    i8=False,
++    mode: int | None = None,
++):
++    """Same contract as the Triton decode kernels; returns False if the native kernel is unavailable."""
++    mod = get_module()
++    if mod is None:
++        return False
++    S, H, D = q.shape
++    eff_mode = int(mode) if mode is not None else (2 if i8 else 0)
++    if eff_mode == 2:
++        if k_cache.dim() != 5 or k_cache.shape[2] != 16:
++            return False
++        Hkv = k_cache.shape[3]
++    else:
++        if k_cache.dim() != 4 or k_cache.shape[1] != 16:
++            return False
++        Hkv = k_cache.shape[2]
++    if Hkv <= 0 or H // Hkv != 8 or D != 128:
++        return False
++    ws_acc, ws_m, ws_l = workspace.get(S, H, num_splits, D, q.device)
++    mod.gqa_decode_native(
++        q,
++        k_cache,
++        v_cache,
++        out,
++        seq_lens,
++        block_table,
++        ws_acc,
++        ws_m,
++        ws_l,
++        softmax_scale * 1.4426950408889634,
++        num_splits,
++        min_tiles,
++        eff_mode,
++    )
++    if num_splits > 1:
++        import triton
++
++        combine_kernel[(S, H)](
++            ws_acc,
++            ws_m,
++            ws_l,
++            out,
++            seq_lens,
++            out.stride(0),
++            out.stride(1),
++            NUM_HEADS=H,
++            MAX_SPLITS=num_splits,
++            SPLITS_POW2=triton.next_power_of_2(num_splits),
++            MIN_TILES=min_tiles,
++            TILE_N=16,
++            HEAD_DIM=D,
++            num_warps=1,
++        )
++    return True
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
+index e031044a933732510736a511701fa20e2b989d3d..53a14466a0b2557e9072ff151d1ab1e554f187cf 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
+@@ -32,11 +32,13 @@ from .utils.fa_utils import (
+ 
+ if is_flash_attn_varlen_func_available():
+     from .utils.fa_utils import (
++        decode_into,
+         flash_attn_supports_sinks,
+         flash_attn_varlen_func,
+         get_scheduler_metadata,
+         reshape_and_cache_flash,
+         flash_attn_with_kvcache,  # used for prefill decode split
++        varlen_into,
+     )
+ from vllm.config import VllmConfig, get_current_vllm_config, get_layers_from_vllm_config
+ from vllm.config.cache import CacheDType
+@@ -247,6 +249,8 @@ class FlashAttentionMetadata:
+     max_num_splits: int = 0
+ 
+     causal: bool = True
++    prefill_cu_seqlens_k: torch.Tensor | None = None
++    prefill_is_initial: bool = False
+ 
+ 
+ def _get_sliding_window_configs(
+@@ -354,6 +358,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+         # Sliding window size to be used with the AOT scheduler will be
+         # populated on first build() call.
+         self.aot_sliding_window: tuple[int, int] | None = None
++        max_seqs = vllm_config.scheduler_config.max_num_seqs
++        self._cu_seqlens_k_cpu = torch.zeros(
++            (8, max_seqs + 1), dtype=torch.int32, device="cpu", pin_memory=True
++        )
++        self._cu_seqlens_k_gpu = torch.zeros(
++            (8, max_seqs + 1), dtype=torch.int32, device=self.device
++        )
++        self._cu_seqlens_k_slot = 0
+ 
+     def build(
+         self,
+@@ -417,9 +429,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+ 
+         # /------------------------  Metax Modification -------------------------\
+         # For handling prefill decode split
++        sl_cpu = common_attn_metadata._seq_lens_cpu
++        if sl_cpu is None:
++            sl_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
++        if sl_cpu is None and (num_decodes > 0 or num_prefills > 0):
++            sl_cpu = common_attn_metadata.seq_lens.to("cpu")
+         if num_decodes > 0:
+             decode_max_seq_len = int(
+-                common_attn_metadata.seq_lens_cpu[:num_decodes].max()
++                sl_cpu[:num_decodes].max()
+             )
+             decode_query_start_loc = common_attn_metadata.query_start_loc[
+                 : num_decodes + 1
+@@ -435,22 +452,49 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+             decode_block_table_tensor = None
+ 
+         if num_prefills > 0:
+-            prefill_max_seq_len = int(
+-                common_attn_metadata.seq_lens_cpu[num_decodes:num_reqs].max()
++            prefill_seq_lens_cpu = sl_cpu[
++                num_decodes:num_reqs
++            ]
++            prefill_max_seq_len = int(prefill_seq_lens_cpu.max())
++            q_start_cpu = common_attn_metadata.query_start_loc_cpu
++            prefill_q_lens_cpu = (
++                q_start_cpu[num_decodes + 1 : num_reqs + 1]
++                - q_start_cpu[num_decodes : num_reqs]
+             )
+-            prefill_query_start_loc = (
+-                common_attn_metadata.query_start_loc[num_decodes : num_reqs + 1]
+-                - common_attn_metadata.query_start_loc[num_decodes]
++            prefill_is_initial = bool(
++                torch.equal(prefill_q_lens_cpu, prefill_seq_lens_cpu)
+             )
++            if num_decodes == 0:
++                prefill_query_start_loc = common_attn_metadata.query_start_loc
++            else:
++                prefill_query_start_loc = (
++                    common_attn_metadata.query_start_loc[num_decodes : num_reqs + 1]
++                    - int(q_start_cpu[num_decodes])
++                )
+             prefill_seq_lens = common_attn_metadata.seq_lens[num_decodes:num_reqs]
+             prefill_block_table_tensor = common_attn_metadata.block_table_tensor[
+                 num_decodes:num_reqs
+             ]
++            if prefill_is_initial:
++                prefill_cu_seqlens_k = prefill_query_start_loc
++            else:
++                slot = self._cu_seqlens_k_slot
++                self._cu_seqlens_k_slot = (slot + 1) & 7
++                cpu_buf = self._cu_seqlens_k_cpu[slot, : num_prefills + 1]
++                gpu_buf = self._cu_seqlens_k_gpu[slot, : num_prefills + 1]
++                cpu_buf[0] = 0
++                torch.cumsum(
++                    prefill_seq_lens_cpu, dim=0, dtype=torch.int32, out=cpu_buf[1:]
++                )
++                gpu_buf.copy_(cpu_buf, non_blocking=True)
++                prefill_cu_seqlens_k = gpu_buf
+         else:
+             prefill_max_seq_len = 0
+             prefill_query_start_loc = None
+             prefill_seq_lens = None
+             prefill_block_table_tensor = None
++            prefill_cu_seqlens_k = None
++            prefill_is_initial = False
+         # \------------------------- Metax Modification -------------------------/
+ 
+         if _bi_mode:
+@@ -599,6 +643,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+             prefix_scheduler_metadata=prefix_scheduler_metadata,
+             max_num_splits=max_num_splits,
+             causal=causal,
++            prefill_cu_seqlens_k=prefill_cu_seqlens_k,
++            prefill_is_initial=prefill_is_initial,
+         )
+         return attn_metadata
+ 
+@@ -798,35 +844,133 @@ class FlashAttentionImpl(AttentionImpl):
+                 # For handling prefill decode split
+                 num_decode_tokens = attn_metadata.num_decode_tokens
+                 if attn_metadata.num_prefills > 0:
+-                    cu_prefix_kv_lens = torch.tensor(
+-                        [0] + attn_metadata.prefill_seq_lens.tolist(),
+-                        device=attn_metadata.prefill_seq_lens.device,
+-                        dtype=torch.int32,
+-                    ).cumsum(dim=0, dtype=torch.int32)
+-                    output[num_decode_tokens:num_actual_tokens] = (
+-                        flash_attn_varlen_func(
+-                            q=query[num_decode_tokens:num_actual_tokens],
+-                            k=key_cache,
+-                            v=value_cache,
+-                            block_table=attn_metadata.prefill_block_table,
+-                            cu_seqlens_q=attn_metadata.prefill_query_start_loc,
+-                            cu_seqlens_k=cu_prefix_kv_lens,
+-                            max_seqlen_q=attn_metadata.max_query_len,
+-                            max_seqlen_k=attn_metadata.prefill_max_seq_len,
+-                            softmax_scale=self.scale,
+-                            causal=attn_metadata.causal,
+-                            window_size=self.sliding_window,
+-                            alibi_slopes=self.alibi_slopes,
+-                            softcap=self.logits_soft_cap,
+-                            s_aux=self.sinks,
+-                        )
++                    cu_prefix_kv_lens = attn_metadata.prefill_cu_seqlens_k
++                    out_prefill = output[num_decode_tokens:num_actual_tokens]
++                    q_prefill = query[num_decode_tokens:num_actual_tokens]
++                    can_varlen_inplace = (
++                        isinstance(attn_metadata.causal, bool)
++                        and self.sliding_window == (-1, -1)
++                        and self.alibi_slopes is None
++                        and not self.logits_soft_cap
++                        and self.sinks is None
++                        and q_prefill.stride(-1) == 1
++                        and out_prefill.is_contiguous()
+                     )
++                    if (
++                        attn_metadata.prefill_is_initial
++                        and key is not None
++                        and value is not None
++                        and not self.kv_cache_dtype.startswith("fp8")
++                    ):
++                        k_prefill = key[num_decode_tokens:num_actual_tokens]
++                        v_prefill = value[num_decode_tokens:num_actual_tokens]
++                        if (
++                            can_varlen_inplace
++                            and k_prefill.stride(-1) == 1
++                            and v_prefill.stride(-1) == 1
++                        ):
++                            varlen_into(
++                                q=q_prefill,
++                                k=k_prefill,
++                                v=v_prefill,
++                                out=out_prefill,
++                                cu_seqlens_q=attn_metadata.prefill_query_start_loc,
++                                cu_seqlens_k=cu_prefix_kv_lens,
++                                max_seqlen_q=attn_metadata.max_query_len,
++                                max_seqlen_k=attn_metadata.prefill_max_seq_len,
++                                scale=self.scale,
++                                causal=attn_metadata.causal,
++                            )
++                        else:
++                            out_prefill.copy_(
++                                flash_attn_varlen_func(
++                                    q=q_prefill,
++                                    k=k_prefill,
++                                    v=v_prefill,
++                                    cu_seqlens_q=attn_metadata.prefill_query_start_loc,
++                                    cu_seqlens_k=cu_prefix_kv_lens,
++                                    max_seqlen_q=attn_metadata.max_query_len,
++                                    max_seqlen_k=attn_metadata.prefill_max_seq_len,
++                                    softmax_scale=self.scale,
++                                    causal=attn_metadata.causal,
++                                    window_size=self.sliding_window,
++                                    alibi_slopes=self.alibi_slopes,
++                                    softcap=self.logits_soft_cap,
++                                    s_aux=self.sinks,
++                                )
++                            )
++                    else:
++                        if cu_prefix_kv_lens is None:
++                            cu_prefix_kv_lens = torch.tensor(
++                                [0] + attn_metadata.prefill_seq_lens.tolist(),
++                                device=attn_metadata.prefill_seq_lens.device,
++                                dtype=torch.int32,
++                            ).cumsum(dim=0, dtype=torch.int32)
++                        if (
++                            can_varlen_inplace
++                            and not self.kv_cache_dtype.startswith("fp8")
++                            and key_cache.stride(-1) == 1
++                            and attn_metadata.prefill_block_table.stride(-1) == 1
++                        ):
++                            varlen_into(
++                                q=q_prefill,
++                                k=key_cache,
++                                v=value_cache,
++                                out=out_prefill,
++                                cu_seqlens_q=attn_metadata.prefill_query_start_loc,
++                                cu_seqlens_k=cu_prefix_kv_lens,
++                                max_seqlen_q=attn_metadata.max_query_len,
++                                max_seqlen_k=attn_metadata.prefill_max_seq_len,
++                                scale=self.scale,
++                                causal=attn_metadata.causal,
++                                block_table=attn_metadata.prefill_block_table,
++                            )
++                        else:
++                            out_prefill.copy_(
++                                flash_attn_varlen_func(
++                                    q=q_prefill,
++                                    k=key_cache,
++                                    v=value_cache,
++                                    block_table=attn_metadata.prefill_block_table,
++                                    cu_seqlens_q=attn_metadata.prefill_query_start_loc,
++                                    cu_seqlens_k=cu_prefix_kv_lens,
++                                    max_seqlen_q=attn_metadata.max_query_len,
++                                    max_seqlen_k=attn_metadata.prefill_max_seq_len,
++                                    softmax_scale=self.scale,
++                                    causal=attn_metadata.causal,
++                                    window_size=self.sliding_window,
++                                    alibi_slopes=self.alibi_slopes,
++                                    softcap=self.logits_soft_cap,
++                                    s_aux=self.sinks,
++                                )
++                            )
+                 if attn_metadata.num_decodes > 0:
+-                    # Use flash_attn_with_kvcache for normal decoding.
++                    # Use decode_into (in-place GQA strided view) when eligible.
+                     decode_query = query[:num_decode_tokens]
+                     decode_query = reshape_query_for_spec_decode(
+                         decode_query, attn_metadata.num_decodes
+                     )
++                    if (
++                        num_decode_tokens == attn_metadata.num_decodes
++                        and not self.kv_cache_dtype.startswith("fp8")
++                        and self.sliding_window == (-1, -1)
++                        and self.sinks is None
++                        and self.alibi_slopes is None
++                        and not self.logits_soft_cap
++                        and decode_query.stride(-1) == 1
++                        and output.is_contiguous()
++                        and attn_metadata.decode_block_table.stride(-1) == 1
++                    ):
++                        decode_into(
++                            decode_query,
++                            key_cache,
++                            value_cache,
++                            attn_metadata.decode_seq_lens,
++                            attn_metadata.decode_block_table,
++                            output[:num_decode_tokens].view_as(decode_query),
++                            self.scale,
++                        )
++                        return output
+                     output_unreshape = flash_attn_with_kvcache(
+                         q=decode_query,
+                         k_cache=key_cache,
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/utils/fa_utils.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/utils/fa_utils.py
+index 02128a6dd1c5cd77a7877900a7119e846ac90380..6fe95d26bbcfda4f4a3dac047404d23e54fbb2eb 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/utils/fa_utils.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/utils/fa_utils.py
+@@ -10,6 +10,7 @@ if current_platform.is_out_of_tree():
+     from vllm import _custom_ops as ops
+     from vllm.logger import init_logger as _init_logger
+     from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache  # noqa: F401
++    from flash_attn.flash_attn_interface import flash_attn_cuda
+ 
+     _logger = _init_logger(__name__)
+ 
+@@ -24,6 +25,80 @@ if current_platform.is_out_of_tree():
+     get_scheduler_metadata = _dummy_ops.get_scheduler_metadata
+     reshape_and_cache_flash = ops.reshape_and_cache_flash
+ 
++    def decode_into(q, k_cache, v_cache, lengths, pages, out, scale):
++        """Write single-token GQA decode directly into ``out`` via grouped strided views."""
++        batch, _, heads, dim = q.shape
++        kv_heads = k_cache.shape[2]
++        grouped_q = q.reshape(batch, kv_heads, heads // kv_heads, dim).transpose(1, 2)
++        target = out.view(batch, kv_heads, heads // kv_heads, dim).transpose(1, 2)
++        result, _ = flash_attn_cuda.fwd_kvcache(
++            grouped_q,
++            k_cache,
++            v_cache,
++            None,
++            None,
++            lengths,
++            None,
++            None,
++            None,
++            None,
++            pages,
++            None,
++            target,
++            scale,
++            False,
++            -1,
++            -1,
++            0.0,
++            True,
++            0,
++            None,
++        )
++        if result.data_ptr() != target.data_ptr():
++            target.copy_(result)
++
++    def varlen_into(
++        q,
++        k,
++        v,
++        out,
++        cu_seqlens_q,
++        cu_seqlens_k,
++        max_seqlen_q,
++        max_seqlen_k,
++        scale,
++        causal,
++        block_table=None,
++    ):
++        """Write varlen prefill attention directly into ``out`` without temporary allocation."""
++        res = flash_attn_cuda.varlen_fwd(
++            q,
++            k,
++            v,
++            out,
++            cu_seqlens_q,
++            cu_seqlens_k,
++            None,
++            None,
++            block_table,
++            None,
++            int(max_seqlen_q),
++            int(max_seqlen_k),
++            0.0,
++            float(scale),
++            False,
++            bool(causal),
++            -1,
++            -1,
++            0.0,
++            False,
++            None,
++            None,
++            False,
++        )
++        if res[0].data_ptr() != out.data_ptr():
++            out.copy_(res[0])
++
+ 
+ def get_flash_attn_version(
+     requires_alibi: bool = False,
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+index 732cb1cf27f17a7dec1f468b0c44440fa1ed2109..83d7c6c10bed0e2cae0d76795a3027470aeb6d3e 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+@@ -10,13 +10,14 @@ import torch
+ import vllm.v1.sample.ops.topk_topp_sampler as topk_topp_sampler
+ 
+ 
+-def _apply_top_k_top_p_no_triton(
+-    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+-) -> torch.Tensor:
+-    if p is None and k is None:
+-        return logits
+-    return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
++from vllm_fl.patches.topk_topp_sampler import patch_vllm_topk_topp_sampler
+ 
++if not patch_vllm_topk_topp_sampler():
++    def _apply_top_k_top_p_no_triton(
++        logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
++    ) -> torch.Tensor:
++        if p is None and k is None:
++            return logits
++        return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
+ 
+-# Replace the dispatch function with one that skips Triton
+-topk_topp_sampler.apply_top_k_top_p = _apply_top_k_top_p_no_triton
++    topk_topp_sampler.apply_top_k_top_p = _apply_top_k_top_p_no_triton
+diff --git a/vllm_fl/dispatch/builtin_ops.py b/vllm_fl/dispatch/builtin_ops.py
+index 47b81930fc549efb8b780973769145ae453a7682..368d5de486d7dd05592ccba9d0901be7036b5d4d 100644
+--- a/vllm_fl/dispatch/builtin_ops.py
++++ b/vllm_fl/dispatch/builtin_ops.py
+@@ -152,6 +152,24 @@ def register_builtins(registry: OpRegistry) -> None:
+     except Exception as e:
+         logger.warning(f"Failed to register Reference operators: {e}")
+ 
++    # Fused top-p sampling op (flagos: FlagGems 2-pass Gumbel tournament, reference: vLLM torch path)
++    try:
++        from vllm_fl.patches.topk_topp_sampler import register_top_p_sampling
++
++        register_top_p_sampling(registry)
++        logger.debug("Registered top_p_sampling operators")
++    except Exception as e:
++        logger.warning(f"Failed to register top_p_sampling operators: {e}")
++
++    # Fused Dual-Accumulator SwiGLU projection op (flagos: FlagGems fused_swiglu_proj, reference: PyTorch)
++    try:
++        from vllm_fl.patches.fused_swiglu_mlp import register_fused_swiglu_proj
++
++        register_fused_swiglu_proj(registry)
++        logger.debug("Registered fused_swiglu_proj operators")
++    except Exception as e:
++        logger.warning(f"Failed to register fused_swiglu_proj operators: {e}")
++
+     # Auto-discover and register VENDOR implementations
+     _register_vendor_backends(registry)
+ 
+diff --git a/vllm_fl/dispatch/config/iluvatar.yaml b/vllm_fl/dispatch/config/iluvatar.yaml
+index becfbdaf0ad086b669c6a91a04034349dc265397..f7f354fc9a891d9deefa75b8cb4b0165b75806ee 100644
+--- a/vllm_fl/dispatch/config/iluvatar.yaml
++++ b/vllm_fl/dispatch/config/iluvatar.yaml
+@@ -29,9 +29,12 @@ strict: false
+ #   - vendor:iluvatar : Iluvatar-specific vendor backend
+ op_backends:
+   # All operators: prioritize FlagGems (Triton), fallback to vendor, then reference
++  # attention: the vendor backend carries the GQA-packed prefill / split-KV decode
++  # Triton kernels (prefill-decode split backend); FlagGems' generic selection
++  # (vLLM unified attention) remains the fallback.
+   attention_backend:
+-    - flagos
+     - vendor:iluvatar
++    - flagos
+     - reference
+   rms_norm:
+     - flagos
+diff --git a/vllm_fl/ops/activation.py b/vllm_fl/ops/activation.py
+index 5b5118a6fa87908e355853d265b9453a51975af3..92694bed12ad8e10da1f771690f136fba0e1256e 100644
+--- a/vllm_fl/ops/activation.py
++++ b/vllm_fl/ops/activation.py
+@@ -11,6 +11,7 @@ _gelu_and_mul = CachedOp("gelu_and_mul")
+ class SiluAndMulFL(SiluAndMul):
+     def __init__(self):
+         super().__init__()
++        _silu_and_mul.pre_resolve()
+ 
+     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
+         return _silu_and_mul(self, x)
+diff --git a/vllm_fl/ops/layernorm.py b/vllm_fl/ops/layernorm.py
+index 3fdac891ca78b210b636cc87d750daca43eede2e..1a394032d53338775e04928dee822d2df28d34dc 100644
+--- a/vllm_fl/ops/layernorm.py
++++ b/vllm_fl/ops/layernorm.py
+@@ -18,6 +18,7 @@ class RMSNormFL(RMSNorm):
+         dtype: Optional[torch.dtype] = None,
+     ) -> None:
+         super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype)
++        _rms_norm.pre_resolve()
+ 
+     def forward_oot(
+         self,
+diff --git a/vllm_fl/ops/rotary_embedding.py b/vllm_fl/ops/rotary_embedding.py
+index a554f246b468b8fa1e7af9ffe56563528724e729..26496c758937e989c93168902f3ac58bc77cbc50 100644
+--- a/vllm_fl/ops/rotary_embedding.py
++++ b/vllm_fl/ops/rotary_embedding.py
+@@ -22,6 +22,27 @@ class RotaryEmbeddingFL(RotaryEmbedding):
+             head_size, rotary_dim, max_position_embeddings, base,
+             is_neox_style, dtype
+         )
++        self._cached_cos: Optional[torch.Tensor] = None
++        self._cached_sin: Optional[torch.Tensor] = None
++        self._cached_device: Optional[torch.device] = None
++        self._cached_src: Optional[torch.Tensor] = None
++        _rotary_embedding.pre_resolve()
++
++    def _get_cos_sin(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
++        if (
++            self._cached_cos is not None
++            and self._cached_device == device
++            and self._cached_src is self.cos_sin_cache
++        ):
++            return self._cached_cos, self._cached_sin
++        if self.cos_sin_cache.device != device:
++            self.cos_sin_cache = self.cos_sin_cache.to(device)
++        cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
++        self._cached_cos = cos.contiguous()
++        self._cached_sin = sin.contiguous()
++        self._cached_device = device
++        self._cached_src = self.cos_sin_cache
++        return self._cached_cos, self._cached_sin
+ 
+     def forward_oot(
+         self,
+@@ -29,22 +50,34 @@ class RotaryEmbeddingFL(RotaryEmbedding):
+         query: torch.Tensor,
+         key: Optional[torch.Tensor] = None,
+     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+-        self.cos_sin_cache: torch.Tensor = self.cos_sin_cache.to(positions.device)
+-        positions = positions.flatten()
+-        num_tokens = positions.shape[0]
++        cos, sin = self._get_cos_sin(positions.device)
++        positions_flat = positions.view(-1)
++        num_tokens = positions_flat.shape[0]
+ 
+         query_shape = query.shape
+         key_shape = key.shape
++
++        if self.rotary_dim == self.head_size:
++            q_view = query.view(num_tokens, -1, self.head_size)
++            k_view = key.view(num_tokens, -1, self.head_size)
++            q_embed, k_embed = _rotary_embedding(
++                self,
++                q_view,
++                k_view,
++                cos,
++                sin,
++                positions_flat,
++                not self.is_neox_style,
++                True,
++            )
++            return q_embed.view(query_shape), k_embed.view(key_shape)
++
+         query = query.view(num_tokens, -1, self.head_size)
+         key = key.view(num_tokens, -1, self.head_size)
+-
+         query_rot = query[..., : self.rotary_dim]
+         key_rot = key[..., : self.rotary_dim]
+-        if self.rotary_dim < self.head_size:
+-            query_pass = query[..., self.rotary_dim:]
+-            key_pass = key[..., self.rotary_dim:]
+-
+-        cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
++        query_pass = query[..., self.rotary_dim :]
++        key_pass = key[..., self.rotary_dim :]
+ 
+         q_embed, k_embed = _rotary_embedding(
+             self,
+@@ -52,18 +85,12 @@ class RotaryEmbeddingFL(RotaryEmbedding):
+             key_rot,
+             cos,
+             sin,
+-            positions,
+-            not self.is_neox_style,  # rotary_interleaved
+-            True,  # inplace
++            positions_flat,
++            not self.is_neox_style,
++            True,
+         )
+-
+-        if self.rotary_dim < self.head_size:
+-            query = torch.cat((q_embed, query_pass), dim=-1).reshape(query_shape)
+-            key = torch.cat((k_embed, key_pass), dim=-1).reshape(key_shape)
+-        else:
+-            query = q_embed.reshape(query_shape)
+-            key = k_embed.reshape(key_shape)
+-
++        query = torch.cat((q_embed, query_pass), dim=-1).reshape(query_shape)
++        key = torch.cat((k_embed, key_pass), dim=-1).reshape(key_shape)
+         return query, key
+ 
+ 
+diff --git a/vllm_fl/patches/fused_swiglu_mlp.py b/vllm_fl/patches/fused_swiglu_mlp.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c10585274ef2cc522482bb81be25c1377f265f3
+--- /dev/null
++++ b/vllm_fl/patches/fused_swiglu_mlp.py
+@@ -0,0 +1,163 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""Route unquantized SwiGLU MLP (gate_up_proj + SiluAndMul) through FlagOS
++Fused Dual-Accumulator SwiGLU custom operator.
++
++Registered in FlagOS OpRegistry under ``fused_swiglu_proj``:
++  * ``default.flagos`` -> ``flag_gems.fused.fused_swiglu_proj`` (microarchitecture-aware
++    dual-accumulator Triton kernel; eliminates [M, 2*I] HBM round-trip).
++  * ``reference.torch`` -> PyTorch ``F.linear`` + ``F.silu`` * up fallback.
++
++Wrapped in ``@torch.library.custom_op("vllm_fl::fused_swiglu_proj")`` so ``torch.compile``
++and CUDA Graph capture trace it with zero graph breaks.
++"""
++
++from __future__ import annotations
++
++import functools
++import logging
++import os
++
++import torch
++import torch.nn.functional as F
++
++from vllm_fl.dispatch import CachedOp
++from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
++
++logger = logging.getLogger(__name__)
++
++_MODE = os.environ.get("VLLM_FL_FUSED_SWIGLU", "auto").strip().lower()
++
++
++def _flagos_swiglu_available() -> bool:
++    try:
++        from flag_gems.fused import fused_swiglu_proj  # noqa: F401
++
++        return True
++    except ImportError:
++        return False
++
++
++def _torch_available() -> bool:
++    return True
++
++
++def _bind(fn, avail):
++    @functools.wraps(fn)
++    def wrapper(*args, **kwargs):
++        return fn(*args, **kwargs)
++
++    wrapper._is_available = avail
++    return wrapper
++
++
++def fused_swiglu_proj_flagos(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    from flag_gems.fused.fused_swiglu_proj import fused_swiglu_proj
++
++    return fused_swiglu_proj(x, weight)
++
++
++def fused_swiglu_proj_reference(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    gu = F.linear(x, weight)
++    d = gu.shape[-1] // 2
++    return F.silu(gu[..., :d]) * gu[..., d:]
++
++
++def register_fused_swiglu_proj(registry) -> None:
++    registry.register_many(
++        [
++            OpImpl(
++                op_name="fused_swiglu_proj",
++                impl_id="default.flagos",
++                kind=BackendImplKind.DEFAULT,
++                fn=_bind(fused_swiglu_proj_flagos, _flagos_swiglu_available),
++                priority=BackendPriority.DEFAULT,
++            ),
++            OpImpl(
++                op_name="fused_swiglu_proj",
++                impl_id="reference.torch",
++                kind=BackendImplKind.REFERENCE,
++                fn=_bind(fused_swiglu_proj_reference, _torch_available),
++                priority=BackendPriority.REFERENCE,
++            ),
++        ]
++    )
++
++
++_fused_swiglu_op = CachedOp("fused_swiglu_proj")
++
++
++@torch.library.custom_op("vllm_fl::fused_swiglu_proj", mutates_args=())
++def _fused_swiglu_custom(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return _fused_swiglu_op(x, weight)
++
++
++@_fused_swiglu_custom.register_fake
++def _fused_swiglu_custom_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], weight.shape[0] // 2))
++
++
++def patch_vllm_fused_swiglu_mlp() -> bool:
++    if _MODE in ("0", "false", "no", "off"):
++        return False
++    if _MODE == "auto":
++        try:
++            from vllm_fl.platform import PlatformFL
++
++            # Dual-accumulator fusion wins across all M on >=128 KiB SRAM architectures (e.g. Iluvatar BI-V150);
++            # on 64 KiB SRAM architectures (MetaX C500), 128-wide cpasync linear + vectorized SiluAndMul avoids tile halving.
++            if PlatformFL.vendor_name != "iluvatar":
++                return False
++        except Exception:  # noqa: BLE001
++            return False
++    try:
++        from vllm.model_executor.layers.activation import SiluAndMul
++        from vllm.model_executor.layers.linear import (
++            MergedColumnParallelLinear,
++            UnquantizedLinearMethod,
++        )
++        from vllm.model_executor.models.llama import LlamaMLP
++    except Exception as exc:  # noqa: BLE001
++        logger.debug("LlamaMLP unavailable for fused SwiGLU patch: %s", exc)
++        return False
++
++    if getattr(LlamaMLP, "_vllm_fl_fused_swiglu_patched", False):
++        return True
++
++    orig_init = LlamaMLP.__init__
++    orig_forward = LlamaMLP.forward
++
++    @functools.wraps(orig_init)
++    def _fused_llama_mlp_init(self, *args, **kwargs):
++        orig_init(self, *args, **kwargs)
++        gu_proj = getattr(self, "gate_up_proj", None)
++        ok = (
++            type(gu_proj) is MergedColumnParallelLinear
++            and getattr(gu_proj, "tp_size", 1) == 1
++            and type(getattr(gu_proj, "quant_method", None)) is UnquantizedLinearMethod
++            and getattr(gu_proj, "bias", None) is None
++            and isinstance(getattr(gu_proj, "weight", None), torch.Tensor)
++            and gu_proj.weight.ndim == 2
++            and gu_proj.weight.shape[0] % 2 == 0
++            and isinstance(getattr(self, "act_fn", None), SiluAndMul)
++        )
++        self._vllm_fl_swiglu_ok = bool(ok)
++        if ok:
++            _fused_swiglu_op.pre_resolve()
++
++    def _fused_llama_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
++        if (
++            self._vllm_fl_swiglu_ok
++            and type(self.gate_up_proj) is MergedColumnParallelLinear
++            and x.is_cuda
++            and x.dtype in (torch.bfloat16, torch.float16)
++            and self.gate_up_proj.weight.dtype == x.dtype
++        ):
++            act = torch.ops.vllm_fl.fused_swiglu_proj(x, self.gate_up_proj.weight)
++            out, _ = self.down_proj(act)
++            return out
++        return orig_forward(self, x)
++
++    LlamaMLP.__init__ = _fused_llama_mlp_init
++    LlamaMLP.forward = _fused_llama_mlp_forward
++    LlamaMLP._vllm_fl_fused_swiglu_patched = True
++    return True
+diff --git a/vllm_fl/patches/scheduler_batching.py b/vllm_fl/patches/scheduler_batching.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5467d575205747c3d18d7d29bfadf18b43fcf119
+--- /dev/null
++++ b/vllm_fl/patches/scheduler_batching.py
+@@ -0,0 +1,106 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""Domino-Free Exact Decode-Slack Dynamic Batching for vLLM V1 Scheduler.
++
++When PlatformFL elevates ``max_num_batched_tokens`` to ``Q_prefill + max_num_seqs``
++(reserving slack for active decodes alongside a power-of-two prefill quantum),
++a static budget lets the greedy waiting-queue loop nibble ``max_num_seqs - n_dec``
++tokens off the *next* waiting prompt whenever ``n_dec < max_num_seqs``, causing
++a partial-chunk domino cascade that breaks ``prefill_is_initial`` across the wave.
++
++This hook dynamically tightens each step's token budget to::
++
++    T_step = min(T_max, n_active_decodes + Q_prefill_step)
++
++so active decodes run at full concurrency while waiting prompts always receive an
++exact ``Q_prefill`` quantum with zero tail-sliver nibbling.
++"""
++
++from __future__ import annotations
++
++import functools
++import logging
++import os
++
++logger = logging.getLogger(__name__)
++
++
++def patch_vllm_scheduler_batching() -> bool:
++    if os.environ.get("VLLM_FL_AUTO_BATCH_TOKENS", "1") != "1":
++        return False
++    try:
++        from vllm.v1.core.sched.scheduler import Scheduler
++    except Exception as exc:  # noqa: BLE001
++        logger.debug("vLLM V1 Scheduler unavailable for batching patch: %s", exc)
++        return False
++
++    if getattr(Scheduler, "_vllm_fl_domino_free_patched", False):
++        return True
++
++    orig_init = Scheduler.__init__
++    orig_schedule = Scheduler.schedule
++
++    @functools.wraps(orig_init)
++    def _fl_scheduler_init(self, *args, **kwargs):
++        orig_init(self, *args, **kwargs)
++        quantum = 0
++        try:
++            max_seqs = int(getattr(self, "max_num_running_reqs", 128) or 128)
++            expected_slack = ((max_seqs + 63) // 64) * 64
++            cand_q = int(self.max_num_scheduled_tokens) - expected_slack
++            if cand_q >= 2048 and (cand_q & (cand_q - 1)) == 0:
++                quantum = cand_q
++        except Exception:  # noqa: BLE001
++            quantum = 0
++        self._fl_prefill_quantum = quantum
++        if quantum > 0:
++            logger.info(
++                "Scheduler: Domino-Free Decode-Slack dynamic batching active "
++                "(prefill_quantum=%d, max_scheduled_tokens=%d).",
++                quantum,
++                self.max_num_scheduled_tokens,
++            )
++
++    @functools.wraps(orig_schedule)
++    def _fl_scheduler_schedule(self, *args, **kwargs):
++        quantum = getattr(self, "_fl_prefill_quantum", 0)
++        if quantum > 0 and (
++            self.waiting
++            or getattr(self, "skipped_waiting", None)
++            or any(r.is_prefill_chunk for r in self.running)
++        ):
++            orig_max = self.max_num_scheduled_tokens
++            next_step = self.current_step + 1
++            n_dec = 0
++            pf_rem = 0
++            for r in self.running:
++                if (
++                    r.num_output_placeholders > 0
++                    and r.num_computed_tokens + 2 - r.num_output_placeholders
++                    >= r.num_prompt_tokens + r.max_tokens
++                ):
++                    continue
++                if next_step < getattr(r, "next_decode_eligible_step", 0):
++                    continue
++                rem = (
++                    r.num_tokens_with_spec
++                    + r.num_output_placeholders
++                    - r.num_computed_tokens
++                )
++                if rem <= 0:
++                    continue
++                if r.is_prefill_chunk or rem > 1:
++                    pf_rem += rem
++                else:
++                    n_dec += 1
++            pf_budget = pf_rem if (0 < pf_rem < quantum) else quantum
++            self.max_num_scheduled_tokens = min(orig_max, max(1, n_dec + pf_budget))
++            try:
++                return orig_schedule(self, *args, **kwargs)
++            finally:
++                self.max_num_scheduled_tokens = orig_max
++        return orig_schedule(self, *args, **kwargs)
++
++    Scheduler.__init__ = _fl_scheduler_init
++    Scheduler.schedule = _fl_scheduler_schedule
++    Scheduler._vllm_fl_domino_free_patched = True
++    return True
+diff --git a/vllm_fl/patches/topk_topp_sampler.py b/vllm_fl/patches/topk_topp_sampler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0762f9a748632fc3ba94881bbe8d052c7492609
+--- /dev/null
++++ b/vllm_fl/patches/topk_topp_sampler.py
+@@ -0,0 +1,164 @@
++# Copyright (c) 2026 BAAI. All rights reserved.
++"""Route vLLM Top-K / Top-P sampling through FlagGems fused sort-free Triton kernels.
++
++Dual-path fused sampling architecture:
++  * Nucleus-only (``p is not None and k is None``): routed through FlagOS dispatch op
++    ``top_p_sampling`` -> FlagGems 2-Pass Candidate-First Gumbel Tournament kernel
++    (``top_p_sampling_from_logits``, 2 streaming passes over logits, ~0.82 ms at [64, 130k]).
++  * Top-K / Joint Top-K + Top-P / Pure Gumbel-Max (``k is not None or p is None``): routed
++    through FlagGems 8-Pivot IEEE-754 Radix + Philox Gumbel-Max kernel
++    (``topk_topp_random_sample``).
++  * In-place logit masking (when per-request generators or processed logprobs are requested):
++    routed through FlagGems multi-pivot ``apply_top_k_top_p``.
++"""
++
++from __future__ import annotations
++
++import functools
++import logging
++from types import ModuleType
++
++import torch
++
++from vllm_fl.dispatch import CachedOp
++from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
++
++logger = logging.getLogger(__name__)
++
++
++def _flagos_top_p_available() -> bool:
++    try:
++        import flag_gems
++
++        return hasattr(flag_gems, "top_p_sampling_from_logits")
++    except ImportError:
++        return False
++
++
++def _torch_available() -> bool:
++    return True
++
++
++def _bind(fn, avail):
++    @functools.wraps(fn)
++    def wrapper(*args, **kwargs):
++        return fn(*args, **kwargs)
++
++    wrapper._is_available = avail
++    return wrapper
++
++
++def top_p_sampling_flagos(logits: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
++    from flag_gems.fused.top_p_sampling import top_p_sampling_from_logits
++
++    return top_p_sampling_from_logits(logits, p)
++
++
++def top_p_sampling_reference(logits: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
++    from vllm.v1.sample.ops.topk_topp_sampler import (
++        apply_top_k_top_p_pytorch,
++        random_sample,
++    )
++
++    logits = apply_top_k_top_p_pytorch(logits, None, p)
++    probs = logits.softmax(dim=-1, dtype=torch.float32)
++    return random_sample(probs, {}, False)
++
++
++def register_top_p_sampling(registry) -> None:
++    registry.register_many(
++        [
++            OpImpl(
++                op_name="top_p_sampling",
++                impl_id="default.flagos",
++                kind=BackendImplKind.DEFAULT,
++                fn=_bind(top_p_sampling_flagos, _flagos_top_p_available),
++                vendor=None,
++                priority=BackendPriority.DEFAULT,
++            ),
++            OpImpl(
++                op_name="top_p_sampling",
++                impl_id="reference.torch",
++                kind=BackendImplKind.REFERENCE,
++                fn=_bind(top_p_sampling_reference, _torch_available),
++                vendor=None,
++                priority=BackendPriority.REFERENCE,
++            ),
++        ]
++    )
++
++
++_top_p_sampling = CachedOp("top_p_sampling")
++
++
++def patch_vllm_topk_topp_sampler(sampler_module: ModuleType | None = None) -> bool:
++    """Patch ``vllm.v1.sample.ops.topk_topp_sampler`` with FlagGems dual-path fused kernels."""
++    try:
++        from flag_gems.fused.topk_topp_sampler import (
++            apply_top_k_top_p as gems_apply_top_k_top_p,
++            topk_topp_random_sample as gems_topk_topp_random_sample,
++        )
++    except ImportError as exc:
++        logger.debug("FlagGems topk_topp_sampler unavailable: %s", exc)
++        return False
++
++    if sampler_module is None:
++        import vllm.v1.sample.ops.topk_topp_sampler as sampler_module
++
++    if getattr(sampler_module, "_vllm_fl_topk_topp_patched", False):
++        return False
++
++    _top_p_sampling.pre_resolve()
++    orig_apply = sampler_module.apply_top_k_top_p
++    orig_forward_native = sampler_module.TopKTopPSampler.forward_native
++
++    def apply_top_k_top_p_flagos(
++        logits: torch.Tensor,
++        k: torch.Tensor | None,
++        p: torch.Tensor | None,
++    ) -> torch.Tensor:
++        if p is None and k is None:
++            return logits
++        if logits.is_cuda:
++            return gems_apply_top_k_top_p(logits, k, p)
++        return orig_apply(logits, k, p)
++
++    def forward_native_flagos(
++        self,
++        logits: torch.Tensor,
++        generators: dict[int, torch.Generator],
++        k: torch.Tensor | None,
++        p: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        if (
++            logits.is_cuda
++            and self.logprobs_mode not in ("processed_logits", "processed_logprobs")
++            and not generators
++            and not self.use_fp64_gumbel
++        ):
++            if p is not None and k is None:
++                return _top_p_sampling(logits, p), None
++            return gems_topk_topp_random_sample(logits, k, p), None
++
++        logits = apply_top_k_top_p_flagos(logits, k, p)
++        logits_to_return = None
++        if self.logprobs_mode == "processed_logits":
++            logits_to_return = logits
++        elif self.logprobs_mode == "processed_logprobs":
++            logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
++        probs = logits.softmax(dim=-1, dtype=torch.float32)
++        return (
++            sampler_module.random_sample(probs, generators, self.use_fp64_gumbel),
++            logits_to_return,
++        )
++
++    sampler_module.apply_top_k_top_p = apply_top_k_top_p_flagos
++    sampler_module.TopKTopPSampler.forward_native = forward_native_flagos
++    sampler_module._vllm_fl_topk_topp_patched = True
++    sampler_module._vllm_fl_orig_apply_top_k_top_p = orig_apply
++    sampler_module._vllm_fl_orig_forward_native = orig_forward_native
++    logger.info("Bridged vLLM TopKTopPSampler -> FlagGems dual-path fused sampler")
++    return True
++
++
++__all__ = ["patch_vllm_topk_topp_sampler", "register_top_p_sampling"]
+diff --git a/vllm_fl/platform.py b/vllm_fl/platform.py
+index 86bd70b1247f61cf8cf521aa34a5d4cd1cadecb2..e604f8057a02663d64fdc6bfe52223d25fec092a 100644
+--- a/vllm_fl/platform.py
++++ b/vllm_fl/platform.py
+@@ -249,6 +249,70 @@ class PlatformFL(Platform):
+             )
+             compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+ 
++        scheduler_config = vllm_config.scheduler_config
++        if (
++            scheduler_config is not None
++            and compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
++            and vllm_config.speculative_config is None
++        ):
++            max_decode_tokens = scheduler_config.max_num_seqs
++            if (
++                compilation_config.max_cudagraph_capture_size is None
++                or compilation_config.max_cudagraph_capture_size > max_decode_tokens
++            ):
++                compilation_config.max_cudagraph_capture_size = max_decode_tokens
++            if compilation_config.cudagraph_capture_sizes:
++                compilation_config.cudagraph_capture_sizes = [
++                    s
++                    for s in compilation_config.cudagraph_capture_sizes
++                    if s <= max_decode_tokens
++                ]
++
++        # Hardware-aware Roofline Decode-Slack Token-Budget Orchestration:
++        # When max_num_batched_tokens is at vLLM's online default (2048), reserve
++        # prefill_quantum + max_num_seqs so incoming prompts coalesce into single-step
++        # contiguous initial prefills alongside active decode tokens without breaking
++        # CUDAGraphs across 8-9 partial-chunk steps.
++        if (
++            os.environ.get("VLLM_FL_AUTO_BATCH_TOKENS", "1") == "1"
++            and scheduler_config is not None
++            and scheduler_config.max_num_batched_tokens in (None, 2048)
++            and model_config is not None
++            and not getattr(model_config, "is_encoder_decoder", False)
++            and parallel_config.pipeline_parallel_size == 1
++        ):
++            try:
++                total_mem = cls.get_device_total_memory(0)
++                max_seqs = int(scheduler_config.max_num_seqs or 128)
++                max_len = int(model_config.max_model_len or 131072)
++                target_quantum = int(os.environ.get("VLLM_FL_PREFILL_QUANTUM", "0"))
++                if target_quantum <= 0:
++                    if cls.vendor_name == "metax" and total_mem >= (48 << 30):
++                        target_quantum = min(8192, max_len)
++                    elif cls.vendor_name == "iluvatar" and total_mem >= (28 << 30):
++                        target_quantum = min(4096, max_len)
++                if target_quantum > 0:
++                    slack = ((max_seqs + 63) // 64) * 64
++                    target_tokens = min(max_len, target_quantum + slack)
++                    cur_tokens = int(scheduler_config.max_num_batched_tokens or 0)
++                    if target_tokens > cur_tokens:
++                        logger.info(
++                            "PlatformFL: elevating max_num_batched_tokens %s -> %d "
++                            "(Roofline prefill quantum %d + decode slack %d).",
++                            scheduler_config.max_num_batched_tokens,
++                            target_tokens,
++                            target_quantum,
++                            slack,
++                        )
++                        scheduler_config.max_num_batched_tokens = target_tokens
++                from vllm_fl.patches.scheduler_batching import (
++                    patch_vllm_scheduler_batching,
++                )
++
++                patch_vllm_scheduler_batching()
++            except Exception as exc:  # noqa: BLE001
++                logger.debug("Auto batch token sizing skipped: %s", exc)
++
+         # --------------------------------------------------------
+         # maca specific config updates
+         if cls.vendor_name == "metax":
+diff --git a/vllm_fl/worker/model_runner.py b/vllm_fl/worker/model_runner.py
+index 343dfdd45d176d38ee28a6a8e4b53a73be206062..2edc52a1851bb577783bdcef02817b8b3cc8486a 100644
+--- a/vllm_fl/worker/model_runner.py
++++ b/vllm_fl/worker/model_runner.py
+@@ -919,6 +919,11 @@ class ModelRunnerFL(
+             device="cpu",
+             pin_memory=self.pin_memory,
+         )
++        self._dummy_chunked_sampled_ids = torch.zeros(
++            (self.max_num_reqs, 1),
++            dtype=sampled_ids_dtype,
++            device=self.device,
++        )
+ 
+         # Pre-allocated tensor for copying valid sampled token counts to CPU,
+         # with dedicated stream for overlapping and event for coordination.
+@@ -3703,10 +3708,11 @@ class ModelRunnerFL(
+         discard_sampled_tokens_req_indices = np.nonzero(
+             self.discard_request_mask.np[:num_reqs]
+         )[0]
+-        for i in discard_sampled_tokens_req_indices:
+-            gen = self.input_batch.generators.get(int(i))
+-            if gen is not None:
+-                gen.set_offset(gen.get_offset() - 4)
++        if logits is not None:
++            for i in discard_sampled_tokens_req_indices:
++                gen = self.input_batch.generators.get(int(i))
++                if gen is not None:
++                    gen.set_offset(gen.get_offset() - 4)
+ 
+         # Copy some objects so they don't get modified after returning.
+         # This is important when using async scheduling.
+@@ -4432,8 +4438,17 @@ class ModelRunnerFL(
+                         kv_connector_output,
+                     )
+ 
+-                sample_hidden_states = hidden_states[logits_indices]
+-                logits = self.model.compute_logits(sample_hidden_states)
++                if (
++                    self._is_all_reqs_chunked_prefill()
++                    and not self.num_prompt_logprobs
++                    and self.speculative_config is None
++                    and not envs.VLLM_COMPUTE_NANS_IN_LOGITS
++                ):
++                    sample_hidden_states = hidden_states[:0]
++                    logits = None
++                else:
++                    sample_hidden_states = hidden_states[logits_indices]
++                    logits = self.model.compute_logits(sample_hidden_states)
+             else:
+                 # Rare case.
+                 assert not self.is_pooling_model
+@@ -4532,13 +4547,22 @@ class ModelRunnerFL(
+         self.execute_model_state = None
+ 
+         # Apply structured output bitmasks if present.
+-        if grammar_output is not None:
++        if grammar_output is not None and logits is not None:
+             apply_grammar_bitmask(
+                 scheduler_output, grammar_output, self.input_batch, logits
+             )
+ 
+         with record_function_or_nullcontext("gpu_model_runner: sample"):
+-            sampler_output = self._sample(logits, spec_decode_metadata)
++            if logits is None and spec_decode_metadata is None:
++                self.input_batch.update_async_output_token_ids()
++                sampler_output = SamplerOutput(
++                    sampled_token_ids=self._dummy_chunked_sampled_ids[
++                        : self.input_batch.num_reqs
++                    ],
++                    logprobs_tensors=None,
++                )
++            else:
++                sampler_output = self._sample(logits, spec_decode_metadata)
+ 
+         self._update_states_after_model_execute(
+             sampler_output.sampled_token_ids, scheduler_output
+@@ -7577,6 +7601,15 @@ class ModelRunnerFL(
+                     with set_current_vllm_config(self.vllm_config):
+                         indexes = backend.indexes_kv_by_block_stride()
+                     spec = replace(spec, indexes_kv_by_block_stride=indexes)
++                    # Backends with a compact cache row (e.g. I8G32 8-bit paged KV cache) report
++                    # the row width they want allocated per (token, head), in cache-dtype slots.
++                    row_slots_fn = getattr(backend, "kv_cache_row_slots", None)
++                    if row_slots_fn is not None:
++                        row_slots = row_slots_fn(self.vllm_config)
++                        if row_slots is not None and row_slots != spec.head_size:
++                            spec = replace(
++                                spec, head_size=row_slots, head_size_v=row_slots
++                            )
+                 kv_cache_spec[layer_name] = spec
+ 
+         return kv_cache_spec

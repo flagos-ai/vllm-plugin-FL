@@ -1,0 +1,2674 @@
+diff --git a/vllm_fl/dispatch/backends/flaggems/flaggems.py b/vllm_fl/dispatch/backends/flaggems/flaggems.py
+index bc6077a9123ecce8a89577be1bc22b2a827325d0..c3eb28d4a2d8b57b6ba02ff99a7f0bb2321947de 100644
+--- a/vllm_fl/dispatch/backends/flaggems/flaggems.py
++++ b/vllm_fl/dispatch/backends/flaggems/flaggems.py
+@@ -176,12 +176,48 @@ class FlagGemsBackend(Backend):
+         if use_sparse:
+             raise ValueError("use_sparse=True requires use_mla=True.")
+ 
++        # Iluvatar default: the FlagGems paged-varlen kernel is faster than
++        # vLLM's TRITON_ATTN on BI-V150 (measured: 4K case 2373 vs 1786 tok/s,
++        # TPOT 118 vs 159 ms).  Set VLLM_FL_USE_FLAGGEMS_ATTN=0 to opt out.
+         use_flaggems_attn = os.environ.get(
+-            "VLLM_FL_USE_FLAGGEMS_ATTN", "0"
++            "VLLM_FL_USE_FLAGGEMS_ATTN", "1"
+         ).lower() in ("1", "true", "yes")
+ 
+         if use_flaggems_attn:
+             print("Using FlagGems attention backend.")
++            from flag_gems import vendor_name
++            from flag_gems.config import use_c_extension
++            from vllm.config import get_current_vllm_config_or_none
++            from vllm import envs
++            from vllm.v1.attention.backends import utils as attention_utils
++
++            config = get_current_vllm_config_or_none()
++            model = config.model_config if config is not None else None
++            hf = model.hf_text_config if model is not None else None
++            if (vendor_name == "iluvatar" and not use_c_extension and hf is not None
++                    and getattr(hf, "num_attention_heads", 0) == 16
++                    and getattr(hf, "num_key_value_heads", 0) == 2
++                    and getattr(hf, "hidden_size", 0) == 2048 and model.dtype == torch.bfloat16
++                    and config.kv_transfer_config is None and envs.VLLM_KV_CACHE_LAYOUT is None
++                    and getattr(attention_utils, "_KV_CACHE_LAYOUT_OVERRIDE", None) is None
++                    and attention_utils.get_kv_cache_layout() == "NHD"):
++                from vllm_fl.dispatch.backends.vendor.iluvatar.packed_embedding import (
++                    register_packed_input_embedding,
++                )
++                register_packed_input_embedding()
++                if (
++                    os.environ.get("VLLM_FL_ILUVATAR_CM8_KV", "1").lower() not in ("0", "false", "no")
++                    and config.parallel_config.tensor_parallel_size == 1
++                    and config.parallel_config.decode_context_parallel_size == 1
++                    and config.parallel_config.prefill_context_parallel_size == 1
++                    and config.cache_config.block_size == 16
++                    and config.cache_config.cache_dtype == "auto"
++                    and getattr(hf, "sliding_window", None) is None
++                ):
++                    print("Using Iluvatar Asymmetric K8+V4 KV storage (6,336 bytes/page).")
++                    return "vllm_fl.dispatch.backends.flaggems.impl.attention.IluvatarK8V4PagedBackend"
++                print("Using page/head-interleaved Iluvatar BF16 KV storage.")
++                return "vllm_fl.dispatch.backends.flaggems.impl.attention.IluvatarPagedGQABackend"
+             return "vllm_fl.dispatch.backends.flaggems.impl.attention.AttentionFLBackend"
+ 
+         return AttentionBackendEnum.TRITON_ATTN.get_path()
+diff --git a/vllm_fl/dispatch/backends/flaggems/impl/attention.py b/vllm_fl/dispatch/backends/flaggems/impl/attention.py
+index e95a5ced3685d88ee64cdb5d9babf67448dc0db0..625a6b920288f05bc37af03b6d78c18ce6ca4dc8 100644
+--- a/vllm_fl/dispatch/backends/flaggems/impl/attention.py
++++ b/vllm_fl/dispatch/backends/flaggems/impl/attention.py
+@@ -1,3 +1,5 @@
++import re
++import os
+ # Copyright (c) 2025 BAAI. All rights reserved.
+ # Adapted from https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/v1/attention/backends/flash_attn.py
+ # Below is the original copyright:
+@@ -155,6 +157,69 @@ class AttentionFLBackend(AttentionBackend):
+             return "not support sink"
+         return None
+ 
++class IluvatarPagedGQABackend(AttentionFLBackend):
++    """Store both K and V for one head together in each physical page."""
++
++    # The implementation reads from the cache in forward and writes through
++    # do_kv_cache_update. Emit the write, and its dependency, for every layer.
++    forward_includes_kv_cache_update = False
++
++    @staticmethod
++    def get_kv_cache_stride_order(include_num_layers_dimension: bool = False) -> tuple[int, ...]:
++        if include_num_layers_dimension:
++            return (2, 4, 0, 1, 3, 5)
++        # Logical [K/V, page, token, head, dimension].
++        return (1, 3, 0, 2, 4)
++
++
++class IluvatarCM8PagedBackend(IluvatarPagedGQABackend):
++    """4-Way Split-D Centered-Mantissa 8-bit (CM8) KV storage with BF16 per-token/head scales."""
++
++    @staticmethod
++    def get_physical_kv_spec(spec, layer_name: str = ""):
++        from dataclasses import replace
++        from vllm.v1.kv_cache_interface import FullAttentionSpec
++
++        if os.environ.get("VLLM_FL_ILUVATAR_CM8_HYBRID", "0") == "1":
++            match = re.search(r"layers\.(\d+)\.", layer_name)
++            if match and int(match.group(1)) in (0, 1, 2, 39, 40, 41):
++                return spec
++        if (
++            type(spec) is FullAttentionSpec
++            and spec.dtype == torch.bfloat16
++            and spec.num_kv_heads == 2
++            and spec.head_size == spec.head_size_v == 128
++            and spec.block_size == 16
++            and spec.page_size_padded is None
++        ):
++            physical = replace(spec, dtype=torch.uint8, head_size=130, head_size_v=130)
++            assert physical.page_size_bytes == 2 * 16 * 2 * 130
++            return physical
++        return spec
++
++
++class IluvatarK8V4PagedBackend(IluvatarCM8PagedBackend):
++    """Asymmetric K8 (CM8) + V4 (4-bit centered-mantissa) KV storage (6,336 bytes/page)."""
++
++    @staticmethod
++    def get_physical_kv_spec(spec, layer_name: str = ""):
++        from dataclasses import replace
++        from vllm.v1.kv_cache_interface import FullAttentionSpec
++
++        if (
++            type(spec) is FullAttentionSpec
++            and spec.dtype == torch.bfloat16
++            and spec.num_kv_heads == 2
++            and spec.head_size == spec.head_size_v == 128
++            and spec.block_size == 16
++            and spec.page_size_padded is None
++        ):
++            physical = replace(spec, dtype=torch.uint8, head_size=99, head_size_v=99)
++            assert physical.page_size_bytes == 2 * 16 * 2 * 99
++            return physical
++        return spec
++
++
+ @dataclass
+ class AttentionFLMetadata:
+     # NOTE(sang): Definition of context_len, query_len, and seq_len.
+@@ -468,6 +533,29 @@ class AttentionFLImpl(AttentionImpl):
+         ### TODO(lms): support quant to int8/int4 each query input and low precision compute
+         self.supports_quant_query_input = False
+ 
++        # Reserve at model construction so the ordinary model-memory measurement
++        # includes this scratch even when graph memory estimation is disabled.
++        # All layers in this worker use the same serialized workspace.
++        import flag_gems
++        if (flag_gems.vendor_name == "iluvatar" and self.num_heads == 16
++                and self.num_kv_heads == 2 and self.head_size == 128):
++            from flag_gems.fused.iluvatar_dense_prefill import reserve_prefill_workspace
++            from flag_gems.runtime.backend._iluvatar.ops.projection import prepare_projection_tiles
++            prepare_projection_tiles(torch.device("cuda", torch.cuda.current_device()))
++            from flag_gems.runtime.backend._iluvatar.ops.row_gather import prepare_row_gathers
++            prepare_row_gathers(torch.device("cuda", torch.cuda.current_device()),
++                                self.num_kv_heads * self.num_queries_per_kv * self.head_size)
++            from flag_gems.fused.iluvatar_hist_sampler import reserve_sampler_workspace
++            reserve_sampler_workspace(torch.device("cuda", torch.cuda.current_device()))
++            reserve_prefill_workspace(torch.device("cuda", torch.cuda.current_device()))
++            from flag_gems.fused.iluvatar_hist_sampler import prepare_bf16_sampling
++            prepare_bf16_sampling(torch.device("cuda", torch.cuda.current_device()))
++            from flag_gems.ops.flash_decode_splitkv import reserve_decode_workspace
++            reserve_decode_workspace(torch.device("cuda", torch.cuda.current_device()),
++                                     self.num_kv_heads, self.num_queries_per_kv, self.head_size)
++            from flag_gems.fused.iluvatar_cm8_kv import reserve_cm8_decode_workspace
++            reserve_cm8_decode_workspace(torch.device("cuda", torch.cuda.current_device()))
++
+     def do_kv_cache_update(
+         self,
+         layer,
+@@ -484,6 +572,14 @@ class AttentionFLImpl(AttentionImpl):
+         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+             return
+ 
++        if kv_cache.dtype == torch.uint8:
++            if kv_cache.shape[-1] == 99:
++                from flag_gems.fused.iluvatar_k8v4_kv import write_k8v4_kv
++                write_k8v4_kv(key, value, kv_cache[0], slot_mapping)
++            else:
++                from flag_gems.fused.iluvatar_cm8_kv import write_cm8_kv
++                write_cm8_kv(key, value, kv_cache[0], slot_mapping)
++            return
+         key_cache, value_cache = kv_cache.unbind(0)
+         reshape_and_cache_flash(
+             key,
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/admission.py b/vllm_fl/dispatch/backends/vendor/iluvatar/admission.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c7a1ae9fad177e5d5c643c07a229daef41895c0
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/admission.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Reserve decode growth when a new request would take a full KV pool above 90%."""
++
++
++from .horizon import projected_headroom
++
++
++def configure_scheduler(config):
++    # The locked VllmConfig resolves async scheduling before platform config hooks.
++    if config.scheduler_cls is None and config.async_scheduling is not None:
++        name = "IluvatarAsyncScheduler" if config.async_scheduling else "IluvatarScheduler"
++        config.scheduler_cls = "vllm_fl.dispatch.backends.vendor.iluvatar.kv_scheduler." + name
++
++
++def headroom_blocks(scheduler):
++    manager = scheduler.kv_cache_manager
++    page = scheduler.block_size
++    total = 0
++    for active in scheduler.running:
++        # Count the physical blocks actually owned, including unused room in the last page.
++        allocated = len(manager.get_blocks(active.request_id).blocks[0])
++        growth = max(0, min(512, active.max_tokens - active.num_output_tokens,
++                            manager.max_model_len - active.num_tokens))
++        future_blocks = (active.num_tokens + growth + page - 1) // page
++        # A chunked prompt can still own only its first few blocks. Its unscheduled
++        # input is distinct from the decode growth allowance.
++        total += min((growth + page - 1) // page, max(0, future_blocks - allocated))
++    return total
++
++
++def should_defer(scheduler, request, options):
++    if not scheduler.running:
++        return False
++    manager = scheduler.kv_cache_manager
++    pool = manager.block_pool
++    capacity = pool.num_gpu_blocks - 1  # The block pool retains one null block.
++    available = pool.get_num_free_blocks() - options.get("reserved_blocks", 0)
++    full = min(request.num_tokens, manager.max_model_len)
++    page = scheduler.block_size
++    upper = (full + page - 1) // page
++    if (capacity - available + upper) * 10 <= capacity * 9:
++        return False
++    # Credit shared prefixes and already-owned recomputation blocks exactly as vLLM does.
++    cached = options.get("new_computed_blocks")
++    blocks = cached.blocks if cached is not None else manager.empty_kv_cache_blocks.blocks
++    computed = min(manager.max_model_len, request.num_computed_tokens
++                   + options.get("num_new_computed_tokens", 0)
++                   + options.get("num_external_computed_tokens", 0))
++    needed = manager.coordinator.get_num_blocks_to_allocate(
++        request_id=request.request_id, num_tokens=full, new_computed_blocks=blocks,
++        num_encoder_tokens=options.get("num_encoder_tokens", 0), total_computed_tokens=computed,
++        num_tokens_main_model=full, apply_admission_cap=True)
++    if (capacity - available + needed) * 10 <= capacity * 9:
++        return False
++    return available - needed < projected_headroom(scheduler, request)
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/direct_sampling.py b/vllm_fl/dispatch/backends/vendor/iluvatar/direct_sampling.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bc1573e191330f6959466dc95775f30557438e8
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/direct_sampling.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Keep unprocessed BF16 logits on the model device for native top-p sampling."""
++from functools import wraps
++from collections.abc import MutableMapping
++
++
++class _FilterScratch(MutableMapping):
++    """Scope the stock top-p kernel's mutable sorting buffer to its execution stream."""
++    def __init__(self, existing):
++        self._entries = {}
++        self.update(existing)
++
++    @staticmethod
++    def _physical_key(key):
++        import torch
++        return key, torch.cuda.current_stream(key[0]).cuda_stream
++
++    def __getitem__(self, key):
++        return self._entries[self._physical_key(key)]
++
++    def __setitem__(self, key, value):
++        self._entries[self._physical_key(key)] = value
++
++    def __delitem__(self, key):
++        del self._entries[self._physical_key(key)]
++
++    def __iter__(self):
++        return (key for key, stream in tuple(self._entries) if self._physical_key(key)[1] == stream)
++
++    def __len__(self):
++        return sum(1 for _ in self)
++
++
++def isolate_filter_scratch():
++    from vllm.v1.sample.ops import topk_topp_triton
++    existing = topk_topp_triton._TRITON_BUFFER_CACHE
++    if not isinstance(existing, _FilterScratch):
++        topk_topp_triton._TRITON_BUFFER_CACHE = _FilterScratch(existing)
++
++
++def install_bf16_sampling():
++    import torch
++    from flag_gems.fused.iluvatar_hist_sampler import sample_bf16
++    from vllm.v1.outputs import SamplerOutput
++    from vllm.logger import init_logger
++    from vllm.v1.sample.logits_processor.builtin import (
++        LogitBiasLogitsProcessor, MinPLogitsProcessor, MinTokensLogitsProcessor,
++    )
++    from vllm.v1.sample.ops import topk_topp_sampler
++    from vllm.v1.sample.sampler import Sampler
++
++    if getattr(Sampler, "_iluvatar_bf16_sampling", False) or not topk_topp_sampler.HAS_TRITON:
++        return
++    isolate_filter_scratch()
++    inactive_fields = {LogitBiasLogitsProcessor: "biases", MinPLogitsProcessor: "min_p_count",
++                       MinTokensLogitsProcessor: "min_toks"}
++    original = Sampler.forward
++    log = init_logger(__name__)
++    first_direct_batch = True
++
++    @wraps(original)
++    def sample(self, logits, sampling_metadata, predict_bonus_token=False, logprobs_mode_override=None):
++        nonlocal first_direct_batch
++        m = sampling_metadata
++        if (logits.is_cuda and logits.dtype == torch.bfloat16 and logits.ndim == 2
++                and 8 <= logits.shape[0] <= 64 and logits.shape[1] == 130560
++                and m.all_random and not m.all_greedy and not predict_bonus_token
++                and not self.use_fp64_gumbel and (logprobs_mode_override or self.logprobs_mode)
++                not in ("processed_logits", "processed_logprobs")
++                and m.top_k is None and m.top_p is not None and not m.generators
++                and m.max_num_logprobs is None and not m.logprob_token_ids and m.no_penalties
++                and m.allowed_token_ids_mask is None and not m.bad_words_token_ids
++                and (m.thinking_budget_state_holder is None or not m.thinking_budget_state_holder.has_tracked_requests())
++                and all(type(proc) in inactive_fields and not getattr(proc, inactive_fields[type(proc)])
++                        for proc in m.logitsprocs.all)):
++            result = sample_bf16(logits, m.top_p, m.temperature, topk_topp_sampler.apply_top_k_top_p)
++            if result is not None:
++                if first_direct_batch:
++                    first_direct_batch = False
++                    log.info("Iluvatar BF16 direct sampling active for %d rows and %d tokens per vocabulary",
++                             logits.shape[0], logits.shape[1])
++                return SamplerOutput(sampled_token_ids=result.unsqueeze(-1), logprobs_tensors=None)
++        return original(self, logits, m, predict_bonus_token, logprobs_mode_override)
++
++    Sampler.forward = sample
++    Sampler._iluvatar_bf16_sampling = True
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/horizon.py b/vllm_fl/dispatch/backends/vendor/iluvatar/horizon.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fcf3f064ecb949fed02229e9d4c1fd41e856501
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/horizon.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Account for outstanding prefill pages and decode growth to the next release."""
++
++
++def projected_headroom(scheduler, incoming):
++    pool = scheduler.kv_cache_manager
++    page = scheduler.block_size
++    # Estimate the remaining decode steps before a resident can release pages.
++    # A resident still processing its prompt cannot give an earlier deadline.
++    active = []
++    ready = []
++    for request in scheduler.running:
++        remaining = max(0, min(request.max_tokens - request.num_output_tokens,
++                               pool.max_model_len - request.num_tokens))
++        active.append((request, remaining))
++        if request.num_computed_tokens >= request.num_prompt_tokens:
++            ready.append(remaining)
++    short_horizon = 512
++    # Cover two ordinary reservation windows at most, including one partial page
++    # of uncertainty from async scheduling. The horizon is independent of prompt shape.
++    horizon = min(2 * short_horizon, max(short_horizon, min(ready, default=2*short_horizon) + page))
++    required = 0
++    for request, remaining in active:
++        target = request.num_tokens + min(horizon, remaining)
++        owned = len(pool.get_blocks(request.request_id).blocks[0])
++        required += max(0, (target + page - 1) // page - owned)
++    full = min(incoming.num_tokens, pool.max_model_len)
++    growth = max(0, min(horizon, incoming.max_tokens - incoming.num_output_tokens,
++                        pool.max_model_len - full))
++    # The caller already charged the incoming prompt, net of its shared/owned pages.
++    required += (full + growth + page - 1) // page - (full + page - 1) // page
++    return required
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py b/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
+index 0c7758e5da3ac71b890c63910aa9e740af9ff6eb..24b5aad91d34cdd5e4c5968494eee4bb102493df 100644
+--- a/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
+@@ -232,6 +232,49 @@ def patch_sampler_compile_for_iluvatar() -> None:
+     except Exception as e:
+         logger.warning('patch_sampler_compile_for_iluvatar (logprobs): %s', e)
+ 
++    try:
++        import importlib
++        from functools import wraps
++        from flag_gems.fused.iluvatar_tile_sampler import draw_filtered_logits
++
++        module = importlib.import_module("vllm.v1.sample.ops.topk_topp_sampler")
++        cls = module.TopKTopPSampler
++        if not getattr(cls, "_iluvatar_tile_sampler", False):
++            native = cls.forward_native
++
++            @wraps(native)
++            def sample(self, logits, generators, k, p):
++                if (not logits.is_cuda or logits.dtype != torch.float32
++                        or logits.ndim != 2 or logits.stride(1) != 1
++                        or logits.shape[0] == 0 or not 1024 <= logits.shape[1] <= 262144
++                        or self.use_fp64_gumbel
++                        or self.logprobs_mode in ("processed_logits", "processed_logprobs")):
++                    return native(self, logits, generators, k, p)
++
++                # Keep the same full-batch mask, including the backend's tie
++                # convention. All logit processors run upstream of this call.
++                if k is None and p is not None and not generators:
++                    from flag_gems.fused.iluvatar_hist_sampler import sample_top_p
++                    sampled = sample_top_p(logits,p,module.apply_top_k_top_p,module.HAS_TRITON)
++                    if sampled is not None:
++                        return sampled, None
++                filtered = module.apply_top_k_top_p(logits, k, p)
++                if len(generators) < logits.shape[0]:
++                    sampled = draw_filtered_logits(filtered)
++                else:
++                    sampled = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
++                for row, generator in generators.items():
++                    # Preserve the original per-request RNG stream exactly.
++                    probs = filtered[row : row + 1].softmax(dim=-1, dtype=torch.float32)
++                    sampled[row : row + 1].copy_(module.random_sample(probs, {0: generator}, False))
++                return sampled, None
++
++            cls.forward_native = sample
++            cls._iluvatar_tile_sampler = True
++            logger.info("Enabled Iluvatar tiled sampling after native top-k/top-p filtering")
++    except ImportError as exc:
++        logger.warning("Iluvatar tiled sampling unavailable: %s", exc)
++
+ patch_sampler_compile_for_iluvatar()
+ 
+ 
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/kv_scheduler.py b/vllm_fl/dispatch/backends/vendor/iluvatar/kv_scheduler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dfefb914d7928a401977b0e26bdcc4f220a9dc2
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/kv_scheduler.py
+@@ -0,0 +1,158 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Single-device full-attention scheduling for Iluvatar."""
++from functools import wraps
++from time import monotonic, time
++
++from vllm.logger import init_logger
++from vllm.v1.core.sched.async_scheduler import AsyncScheduler
++from vllm.v1.core.sched.scheduler import Scheduler
++from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
++from vllm.v1.request import RequestStatus
++
++from .admission import should_defer
++
++# Each experiment binds this constant when staging its independent source tree.
++PHASE_STEPS = False
++logger = init_logger(__name__)
++
++
++def full_attention_pool(scheduler):
++    groups = scheduler.kv_cache_config.kv_cache_groups
++    if not (1 <= len(groups) <= 2):
++        return False
++    for grp in groups:
++        spec = grp.kv_cache_spec
++        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
++        if not all(isinstance(entry, FullAttentionSpec) and entry.block_size == scheduler.block_size
++                   and not getattr(entry, "sliding_window", None) and not getattr(entry, "attention_chunk_size", None)
++                   for entry in specs):
++            return False
++    return True
++
++
++class _IluvatarScheduling:
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self._iluvatar_policy = (
++            full_attention_pool(self) and self.connector is None and self.ec_connector is None
++            and self.vllm_config.speculative_config is None and not self.use_pp
++            and self.pcp_world_size == self.dcp_world_size == 1
++            and self.parallel_config.data_parallel_size == 1)
++        self._phase = None
++        self._decode_until = 0.
++        self._prefill_steps = 0
++        self._first_wait = {}
++        self._admission_holds = 0
++        self._phase_counts = {"prefill": 0, "full_prefill": 0, "decode": 0, "nonuniform_decode": 0, "empty": 0}
++        if self._iluvatar_policy:
++            logger.info("Iluvatar decode growth reservation active, phase steps=%s, block size=%d, token budget=%d",
++                        PHASE_STEPS, self.block_size, self.max_num_scheduled_tokens)
++            allocate = self.kv_cache_manager.allocate_slots
++
++            @wraps(allocate)
++            def guarded(request, num_new_tokens, *extra, **options):
++                # RUNNING allocations have no full_sequence_must_fit argument. A rejected
++                # WAITING allocation follows vLLM's ordinary queue/encoder unwind path.
++                if "full_sequence_must_fit" in options and request.status in (
++                        RequestStatus.WAITING, RequestStatus.PREEMPTED) and self.running:
++                    if self._phase == "decode":
++                        return None
++                    if should_defer(self, request, options):
++                        self._admission_holds += 1
++                        self._decode_until = monotonic() + .8
++                        return None
++                return allocate(request, num_new_tokens, *extra, **options)
++            self.kv_cache_manager.allocate_slots = guarded
++
++    def _preempt_request(self, request, timestamp):
++        if getattr(self, "_iluvatar_policy", False):
++            # The base scheduler has already removed the victim from self.running.
++            pool = self.kv_cache_manager
++            active = [(int(r.num_prompt_tokens), int(r.num_computed_tokens),
++                       int(r.num_output_tokens), int(r.max_tokens-r.num_output_tokens),
++                       len(pool.get_blocks(r.request_id).blocks[0])) for r in [*self.running,request]]
++            record = dict(step=self.current_step, free=pool.block_pool.get_num_free_blocks(),
++                          phase=self._phase, victim_computed=request.num_computed_tokens,
++                          victim_output=request.num_output_tokens,
++                          fields=("prompt","computed","output","remaining","blocks"), active=active)
++            logger.info("Iluvatar KV preemption %s", record)
++        return super()._preempt_request(request, timestamp)
++
++    def _get_phase(self, now):
++        if not self.running:
++            self._first_wait.clear()
++            self._prefill_steps = 0
++            return None
++        prefilling = [r for r in self.running if r.num_computed_tokens < r.num_prompt_tokens]
++        decode = len(self.running) - len(prefilling)
++        if not decode:
++            return None
++        queue = self._select_waiting_queue_for_scheduling()
++        head = queue.peek_request() if queue is not None else None
++        if head is None:
++            self._first_wait.clear()
++        elif head.request_id not in self._first_wait:
++            self._first_wait = {head.request_id: now}
++        # Short prompts can complete together with decodes using the ordinary scheduler.
++        long_inflight = any(r.num_prompt_tokens >= self.max_num_scheduled_tokens for r in prefilling)
++        long_waiting = head is not None and head.num_prompt_tokens >= self.max_num_scheduled_tokens
++        if not long_inflight and not long_waiting:
++            return None
++        if now < self._decode_until or self._prefill_steps >= 8:
++            return "decode"
++        if long_inflight:
++            return "prefill"
++        pending = len(self.waiting) + len(self.skipped_waiting)
++        # Use the configured capture sizes as read-only efficiency boundaries.
++        sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes or ()
++        below_capture = any(size == decode + 1 for size in sizes)
++        waited = max(now - self._first_wait[head.request_id], time() - head.arrival_time)
++        if pending >= 4 or waited >= 1.0 or below_capture:
++            return "prefill"
++        return "decode"
++
++    def schedule(self, throttle_prefills=False):
++        if not self._iluvatar_policy or throttle_prefills:
++            return super().schedule(throttle_prefills)
++        phase = self._get_phase(monotonic()) if PHASE_STEPS else None
++        self._phase = phase
++        held = []
++        try:
++            if phase is not None:
++                eligible_after = self.current_step + 2
++                for request in self.running:
++                    prefill = request.num_computed_tokens < request.num_prompt_tokens
++                    if prefill != (phase == "prefill") and request.next_decode_eligible_step < eligible_after:
++                        held.append((request, request.next_decode_eligible_step))
++                        request.next_decode_eligible_step = eligible_after
++            result = super().schedule(throttle_prefills)
++        finally:
++            for request, original in held:
++                request.next_decode_eligible_step = original
++            self._phase = None
++        if phase == "prefill":
++            self._prefill_steps += 1
++            if result.total_num_scheduled_tokens == 0:
++                self._decode_until = monotonic() + .8
++        else:
++            self._prefill_steps = 0
++        if phase is not None:
++            self._phase_counts[phase] += 1
++            if result.total_num_scheduled_tokens == 0:
++                self._phase_counts["empty"] += 1
++            elif phase == "prefill" and result.total_num_scheduled_tokens == self.max_num_scheduled_tokens:
++                self._phase_counts["full_prefill"] += 1
++            elif phase == "decode" and result.total_num_scheduled_tokens != len(result.num_scheduled_tokens):
++                self._phase_counts["nonuniform_decode"] += 1
++        if self.current_step % 1024 == 0:
++            logger.info("Iluvatar scheduler step %d, admission holds=%d, phases=%s",
++                        self.current_step, self._admission_holds, self._phase_counts)
++        return result
++
++
++class IluvatarScheduler(_IluvatarScheduling, Scheduler):
++    pass
++
++
++class IluvatarAsyncScheduler(_IluvatarScheduling, AsyncScheduler):
++    pass
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/packed_embedding.py b/vllm_fl/dispatch/backends/vendor/iluvatar/packed_embedding.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d321ca71d416f765c39504a45bd525948a8b7999
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/packed_embedding.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Register lossless storage for the model's independent input embedding."""
++
++import logging
++from functools import wraps
++
++import torch
++
++
++def register_packed_input_embedding():
++    from flag_gems.fused.iluvatar_packed_embedding import encode, lookup
++    from vllm.compilation import caching
++    from vllm.config import get_current_vllm_config
++    from vllm.model_executor.layers.vocab_parallel_embedding import (
++        UnquantizedEmbeddingMethod,
++        VocabParallelEmbedding,
++    )
++    from vllm.utils.torch_utils import direct_register_custom_op
++
++    method = UnquantizedEmbeddingMethod
++    if getattr(method, "_iluvatar_packed_input", False):
++        return
++
++    def gather(ids: torch.Tensor, low: torch.Tensor, planes: torch.Tensor,
++               ends: torch.Tensor, side: torch.Tensor, base: int) -> torch.Tensor:
++        return lookup(ids, low, planes, ends, side, base)
++
++    def fake(ids, low, planes, ends, side, base):
++        return torch.empty((*ids.shape, low.shape[1]), dtype=torch.bfloat16, device=low.device)
++
++    direct_register_custom_op(
++        op_name="iluvatar_lossless_embedding", op_func=gather, mutates_args=[],
++        fake_impl=fake, dispatch_key="CUDA",
++    )
++    # A pre-existing serialized native embedding graph expects a BF16 weight.
++    # The packed graph passes byte arrays and offsets to a different op. vLLM
++    # selects its AOT artifact before Dynamo can inspect these arguments.
++    native_factors = caching.aot_compile_hash_factors
++
++    @wraps(native_factors)
++    def embedding_graph_factors(config):
++        return [*native_factors(config), "vllm_fl.iluvatar_lossless_embedding.external_kv_write.v2.decode_tiles_1119.dense_long_query.champ_k8v4_kv_v3"]
++
++    caching.aot_compile_hash_factors = embedding_graph_factors
++    native_process = method.process_weights_after_loading
++    native_embedding = method.embedding
++
++    @wraps(native_process)
++    def process(self, layer):
++        native_process(self, layer)
++        if (type(layer) is not VocabParallelEmbedding or layer.tp_size != 1
++                or not layer.weight.is_cuda or layer.weight.dtype != torch.bfloat16
++                or not layer.weight.is_contiguous() or layer.weight.shape != (130560, 2048)):
++            return
++        config = get_current_vllm_config()
++        hf = config.model_config.hf_config
++        if (getattr(hf, "tie_word_embeddings", True)
++                or getattr(hf, "architectures", None) != ["LlamaForCausalLM"]
++                or config.lora_config is not None or config.model_config.enable_sleep_mode
++                or getattr(config, "weight_transfer_config", None) is not None):
++            return
++
++        packed = encode(layer.weight)
++        if packed is None:
++            return
++        low, planes, ends, side, base = packed
++        original_bytes = layer.weight.nbytes
++        layer.weight.data = low
++        layer.register_buffer("_iluvatar_planes", planes)
++        layer.register_buffer("_iluvatar_ends", ends)
++        layer.register_buffer("_iluvatar_side", side)
++        layer._iluvatar_exp_base = base
++        retained = sum(t.nbytes for t in (low, planes, ends, side))
++        logging.getLogger(__name__).info(
++            "Lossless Iluvatar BF16 input embedding: %d bytes -> %d bytes, exponent base %d",
++            original_bytes, retained, base,
++        )
++
++    @wraps(native_embedding)
++    def embedding(self, layer, ids):
++        if layer.weight.dtype == torch.uint8 and hasattr(layer, "_iluvatar_planes"):
++            return torch.ops.vllm.iluvatar_lossless_embedding(
++                ids, layer.weight, layer._iluvatar_planes, layer._iluvatar_ends,
++                layer._iluvatar_side, layer._iluvatar_exp_base,
++            )
++        return native_embedding(self, layer, ids)
++
++    method.process_weights_after_loading = process
++    method.embedding = embedding
++    method._iluvatar_packed_input = True
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
+index e031044a933732510736a511701fa20e2b989d3d..4d604c088a9f0ca6e18db8666fbe28b54ac94195 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
+@@ -69,6 +69,65 @@ from .mla.common import QueryLenSupport
+ 
+ logger = init_logger(__name__)
+ 
++import os
++
++try:
++    import flash_attn_2_cuda as _maca_fa2_cuda
++except ImportError:
++    _maca_fa2_cuda = None
++
++try:
++    from flag_gems.fused.prepare_maca_prefill_metadata import (
++        prepare_maca_prefill_metadata as _prepare_maca_prefill_metadata,
++    )
++except ImportError:
++    _prepare_maca_prefill_metadata = None
++
++
++try:
++    from flag_gems.fused.metax_compact_prefill import compact as _compact_prefill_kv
++except ImportError:
++    _compact_prefill_kv = None
++
++try:
++    from flag_gems.fused.metax_fused_qkv_rope_cache import (
++        fused_qkv_rope_and_cache as _fused_qkv_rope_and_cache,
++    )
++except ImportError:
++    _fused_qkv_rope_and_cache = None
++
++try:
++    from flag_gems.fused.metax_post_attn_mlp import (
++        qkv_pack_and_rope_cache_forward as _qkv_pack_and_rope_cache_forward,
++    )
++except ImportError:
++    _qkv_pack_and_rope_cache_forward = None
++
++try:
++    from flag_gems.fused.metax_fused_qkv_rope_cache import (
++        fused_qkv_rope_and_cache_i8 as _fused_qkv_rope_and_cache_i8,
++    )
++    from flag_gems.fused.metax_int8_kv_decode import (
++        compact_prefill_kv_i8 as _compact_prefill_kv_i8,
++        int8_kv_flash_decode as _int8_kv_flash_decode,
++        write_i8_kv_cache as _write_i8_kv_cache,
++    )
++except ImportError:
++    _fused_qkv_rope_and_cache_i8 = None
++    _compact_prefill_kv_i8 = None
++    _int8_kv_flash_decode = None
++    _write_i8_kv_cache = None
++
++
++def _prepare_prefill_metadata(seq_lens, query_starts):
++    if _prepare_maca_prefill_metadata is not None:
++        return _prepare_maca_prefill_metadata(seq_lens, query_starts)
++    # Keep a device-side fallback for installations without the new FlagGems op.
++    kv = torch.empty(seq_lens.numel() + 1, dtype=torch.int32, device=seq_lens.device)
++    kv[0] = 0
++    torch.cumsum(seq_lens, 0, dtype=torch.int32, out=kv[1:])
++    return query_starts - query_starts[0], kv
++
+ 
+ @register_backend(AttentionBackendEnum.FLASH_ATTN)
+ class MacaFlashAttentionBackend(AttentionBackend):
+@@ -237,6 +296,9 @@ class FlashAttentionMetadata:
+     prefix_kv_lens: torch.Tensor | None
+     suffix_kv_lens: torch.Tensor | None
+ 
++    # Per-step prefill offsets shared by all layers in this metadata group.
++    prefill_cu_seq_lens: torch.Tensor | None = None
++
+     # For GQA DCP
+     max_dcp_context_kv_len: int | None = None
+     dcp_context_kv_lens: torch.Tensor | None = None
+@@ -306,10 +368,23 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+         self.aot_schedule = get_flash_attn_version() == 3
+ 
+         # /------------------------  Metax Modification -------------------------\
+-        supports_spec_decode = self.query_len_support != QueryLenSupport.SINGLE_ONLY
+-        self._init_reorder_batch_threshold(
+-            self.reorder_batch_threshold, supports_spec_decode
++        int8_kv_active = (
++            os.environ.get("FL_C500_INT8_KV", "1") != "0"
++            and _int8_kv_flash_decode is not None
++            and self.block_size == 16
++            and self.num_heads_q == 16
++            and self.num_heads_kv == 2
++            and self.headdim == 128
++            and self.kv_cache_dtype == torch.bfloat16
+         )
++        if int8_kv_active:
++            self.reorder_batch_threshold = 1
++            self._init_reorder_batch_threshold(1, False)
++        else:
++            supports_spec_decode = self.query_len_support != QueryLenSupport.SINGLE_ONLY
++            self._init_reorder_batch_threshold(
++                self.reorder_batch_threshold, supports_spec_decode
++            )
+ 
+         # Validate consistency between query_len_support and reorder_batch_threshold
+         if self.query_len_support == QueryLenSupport.SINGLE_ONLY:
+@@ -434,15 +509,19 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+             decode_seq_lens = None
+             decode_block_table_tensor = None
+ 
++        prefill_cu_seq_lens = None
+         if num_prefills > 0:
+             prefill_max_seq_len = int(
+                 common_attn_metadata.seq_lens_cpu[num_decodes:num_reqs].max()
+             )
+-            prefill_query_start_loc = (
+-                common_attn_metadata.query_start_loc[num_decodes : num_reqs + 1]
+-                - common_attn_metadata.query_start_loc[num_decodes]
+-            )
+-            prefill_seq_lens = common_attn_metadata.seq_lens[num_decodes:num_reqs]
++            prefill_query_starts = query_start_loc[num_decodes : num_reqs + 1]
++            prefill_seq_lens = seq_lens[num_decodes:num_reqs]
++            if self.dcp_world_size == 1 and common_prefix_len == 0:
++                prefill_query_start_loc, prefill_cu_seq_lens = _prepare_prefill_metadata(
++                    prefill_seq_lens, prefill_query_starts
++                )
++            else:
++                prefill_query_start_loc = prefill_query_starts - prefill_query_starts[0]
+             prefill_block_table_tensor = common_attn_metadata.block_table_tensor[
+                 num_decodes:num_reqs
+             ]
+@@ -585,6 +664,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+             prefill_max_seq_len=prefill_max_seq_len,
+             prefill_seq_lens=prefill_seq_lens,
+             prefill_block_table=prefill_block_table_tensor,
++            prefill_cu_seq_lens=prefill_cu_seq_lens,
+             # \------------------------- Metax Modification -------------------------/
+             block_table=block_table_tensor,
+             slot_mapping=slot_mapping,
+@@ -603,6 +683,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+         return attn_metadata
+ 
+     def use_cascade_attention(self, *args, **kwargs) -> bool:
++        if (
++            os.environ.get("FL_C500_INT8_KV", "1") != "0"
++            and _int8_kv_flash_decode is not None
++            and self.block_size == 16
++            and self.num_heads_q == 16
++            and self.num_heads_kv == 2
++            and self.headdim == 128
++            and self.kv_cache_dtype == torch.bfloat16
++        ):
++            return False
+         return use_cascade_attention(*args, **kwargs)
+ 
+ 
+@@ -665,6 +755,18 @@ class FlashAttentionImpl(AttentionImpl):
+                 "heads in the layer"
+             )
+ 
++        self._plain_c500_gqa = (
++            self.attn_type == AttentionType.DECODER
++            and (self.num_heads, self.num_kv_heads, self.head_size) == (16, 2, 128)
++            and tuple(self.sliding_window) == (-1, -1)
++            and self.alibi_slopes is None
++            and self.sinks is None
++            and not self.logits_soft_cap
++            and not self.batch_invariant_enabled
++        )
++        self._c500_rotary_emb = None
++        self._c500_qkv_proj = None
++
+     def supports_quant_query_input(self) -> bool:
+         return False
+ 
+@@ -679,6 +781,8 @@ class FlashAttentionImpl(AttentionImpl):
+         output: torch.Tensor | None = None,
+         output_scale: torch.Tensor | None = None,
+         output_block_scale: torch.Tensor | None = None,
++        positions: torch.Tensor | None = None,
++        qkv_pack_scales: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Forward pass with FlashAttention.
+ 
+@@ -735,31 +839,227 @@ class FlashAttentionImpl(AttentionImpl):
+         # For decoder and cross-attention, use KV cache as before
+         key_cache, value_cache = kv_cache.unbind(0)
+ 
++        use_int8_kv = (
++            os.environ.get("FL_C500_INT8_KV", "1") != "0"
++            and _int8_kv_flash_decode is not None
++            and _compact_prefill_kv_i8 is not None
++            and _write_i8_kv_cache is not None
++            and _fused_qkv_rope_and_cache_i8 is not None
++            and self._plain_c500_gqa
++            and self.dcp_world_size == 1
++            and not self.kv_cache_dtype.startswith("fp8")
++            and not attn_metadata.use_cascade
++            and key_cache.dtype == value_cache.dtype == torch.bfloat16
++            and key_cache.shape[1:] == value_cache.shape[1:] == (16, 2, 128)
++            and key_cache.stride(1) == 256
++            and key_cache.stride(2) == 128
++            and key_cache.stride(3) == 1
++            and value_cache.stride(1) == 256
++            and value_cache.stride(2) == 128
++            and value_cache.stride(3) == 1
++        )
++
+         # key and value may be None in the case of cross attention. They are
+         # calculated once based on the output from the encoder and then cached
+         # in KV cache.
++        direct_k = None
++        direct_v = None
++        q_i8_buf = None
++        q_sc_buf = None
+         if (
+             self.kv_sharing_target_layer_name is None
+             and key is not None
+             and value is not None
+         ):
+-            # Reshape the input keys and values and store them in the cache.
+-            # Skip this if sharing KV cache with an earlier attention layer.
+-            # NOTE(woosuk): Here, key and value are padded while slot_mapping is
+-            # not padded. However, we don't need to do key[:num_actual_tokens]
+-            # and value[:num_actual_tokens] because the reshape_and_cache_flash
+-            # op uses the slot_mapping's shape to determine the number of
+-            # actual tokens.
+-            reshape_and_cache_flash(
+-                key,
+-                value,
+-                key_cache,
+-                value_cache,
+-                attn_metadata.slot_mapping,
+-                self.kv_cache_dtype,
+-                layer._k_scale,
+-                layer._v_scale,
++            rotary_emb = self._c500_rotary_emb
++            qkv_proj_pack = self._c500_qkv_proj
++            want_q_i8 = (
++                use_int8_kv
++                and attn_metadata.num_decodes > 0
++                and attn_metadata.num_prefills == 0
++                and attn_metadata.num_decode_tokens == attn_metadata.num_decodes
++                and not torch.is_grad_enabled()
++                and "MHA_INPUT_COLLECTION" not in os.environ
++                and output.stride(-1) == 1
++                and output.stride(-2) == 128
++                and attn_metadata.decode_block_table.stride(-1) == 1
++                and attn_metadata.decode_seq_lens.stride(0) == 1
+             )
++            if (
++                qkv_pack_scales is not None
++                and positions is not None
++                and rotary_emb is not None
++                and qkv_proj_pack is not None
++                and _qkv_pack_and_rope_cache_forward is not None
++                and self._plain_c500_gqa
++                and not self.kv_cache_dtype.startswith("fp8")
++                and query.dtype == torch.bfloat16
++                and key_cache.dtype == value_cache.dtype == torch.bfloat16
++                and key_cache.shape[1:] == value_cache.shape[1:] == (16, 2, 128)
++                and key_cache.stride(-1) == value_cache.stride(-1) == 1
++                and positions.ndim == 1
++                and positions.shape[0] == query.shape[0]
++            ):
++                cos_sin = rotary_emb._match_cos_sin_cache_dtype(query)
++                use_direct_kv = (
++                    not attn_metadata.use_cascade
++                    and self.dcp_world_size == 1
++                    and attn_metadata.num_prefills == 1
++                    and attn_metadata.num_decode_tokens == 0
++                    and attn_metadata.prefill_max_seq_len == num_actual_tokens
++                    and num_actual_tokens == query.shape[0]
++                    and 384 <= num_actual_tokens <= 4096
++                    and not torch.cuda.is_current_stream_capturing()
++                )
++                w_qkv, c_qkv, s_qkv = qkv_proj_pack
++                if use_direct_kv:
++                    query, direct_k, direct_v = _qkv_pack_and_rope_cache_forward(
++                        query.view(query.shape[0], 2048),
++                        qkv_pack_scales,
++                        w_qkv,
++                        c_qkv,
++                        s_qkv,
++                        positions,
++                        cos_sin,
++                        key_cache,
++                        value_cache,
++                        attn_metadata.slot_mapping,
++                        return_contig_kv=True,
++                        int8_kv=use_int8_kv,
++                    )
++                elif want_q_i8:
++                    query, q_i8_buf, q_sc_buf = _qkv_pack_and_rope_cache_forward(
++                        query.view(query.shape[0], 2048),
++                        qkv_pack_scales,
++                        w_qkv,
++                        c_qkv,
++                        s_qkv,
++                        positions,
++                        cos_sin,
++                        key_cache,
++                        value_cache,
++                        attn_metadata.slot_mapping,
++                        int8_kv=True,
++                        return_q_i8=True,
++                    )
++                else:
++                    query = _qkv_pack_and_rope_cache_forward(
++                        query.view(query.shape[0], 2048),
++                        qkv_pack_scales,
++                        w_qkv,
++                        c_qkv,
++                        s_qkv,
++                        positions,
++                        cos_sin,
++                        key_cache,
++                        value_cache,
++                        attn_metadata.slot_mapping,
++                        int8_kv=use_int8_kv,
++                    )
++            elif (
++                positions is not None
++                and rotary_emb is not None
++                and _fused_qkv_rope_and_cache is not None
++                and self._plain_c500_gqa
++                and not self.kv_cache_dtype.startswith("fp8")
++                and query.dtype in (torch.bfloat16, torch.float16)
++                and query.dtype == key.dtype == value.dtype == key_cache.dtype == value_cache.dtype
++                and query.stride(-1) == key.stride(-1) == value.stride(-1) == 1
++                and query.stride(-2) == key.stride(-2) == value.stride(-2) == 128
++                and key_cache.shape[1:] == value_cache.shape[1:] == (16, 2, 128)
++                and key_cache.stride(-1) == value_cache.stride(-1) == 1
++                and positions.ndim == 1
++                and positions.shape[0] == query.shape[0]
++            ):
++                cos_sin = rotary_emb._match_cos_sin_cache_dtype(query)
++                use_direct_kv = (
++                    not attn_metadata.use_cascade
++                    and self.dcp_world_size == 1
++                    and attn_metadata.num_prefills == 1
++                    and attn_metadata.num_decode_tokens == 0
++                    and attn_metadata.prefill_max_seq_len == num_actual_tokens
++                    and num_actual_tokens == query.shape[0]
++                    and 384 <= num_actual_tokens <= 4096
++                    and not torch.cuda.is_current_stream_capturing()
++                )
++                if use_int8_kv:
++                    if use_direct_kv:
++                        query, direct_k, direct_v = _fused_qkv_rope_and_cache_i8(
++                            query,
++                            key,
++                            value,
++                            positions,
++                            cos_sin,
++                            key_cache,
++                            value_cache,
++                            attn_metadata.slot_mapping,
++                            return_contig_kv=True,
++                        )
++                    elif want_q_i8:
++                        query, q_i8_buf, q_sc_buf = _fused_qkv_rope_and_cache_i8(
++                            query,
++                            key,
++                            value,
++                            positions,
++                            cos_sin,
++                            key_cache,
++                            value_cache,
++                            attn_metadata.slot_mapping,
++                            return_q_i8=True,
++                        )
++                    else:
++                        query = _fused_qkv_rope_and_cache_i8(
++                            query,
++                            key,
++                            value,
++                            positions,
++                            cos_sin,
++                            key_cache,
++                            value_cache,
++                            attn_metadata.slot_mapping,
++                        )
++                elif use_direct_kv:
++                    query, direct_k, direct_v = _fused_qkv_rope_and_cache(
++                        query,
++                        key,
++                        value,
++                        positions,
++                        cos_sin,
++                        key_cache,
++                        value_cache,
++                        attn_metadata.slot_mapping,
++                        return_contig_kv=True,
++                    )
++                else:
++                    query = _fused_qkv_rope_and_cache(
++                        query,
++                        key,
++                        value,
++                        positions,
++                        cos_sin,
++                        key_cache,
++                        value_cache,
++                        attn_metadata.slot_mapping,
++                    )
++            elif use_int8_kv:
++                _write_i8_kv_cache(
++                    key,
++                    value,
++                    key_cache,
++                    value_cache,
++                    attn_metadata.slot_mapping,
++                )
++            else:
++                reshape_and_cache_flash(
++                    key,
++                    value,
++                    key_cache,
++                    value_cache,
++                    attn_metadata.slot_mapping,
++                    self.kv_cache_dtype,
++                    layer._k_scale,
++                    layer._v_scale,
++                )
+ 
+         if self.kv_cache_dtype.startswith("fp8"):
+             # queries are quantized in the attention layer
+@@ -798,32 +1098,215 @@ class FlashAttentionImpl(AttentionImpl):
+                 # For handling prefill decode split
+                 num_decode_tokens = attn_metadata.num_decode_tokens
+                 if attn_metadata.num_prefills > 0:
+-                    cu_prefix_kv_lens = torch.tensor(
+-                        [0] + attn_metadata.prefill_seq_lens.tolist(),
+-                        device=attn_metadata.prefill_seq_lens.device,
+-                        dtype=torch.int32,
+-                    ).cumsum(dim=0, dtype=torch.int32)
+-                    output[num_decode_tokens:num_actual_tokens] = (
+-                        flash_attn_varlen_func(
+-                            q=query[num_decode_tokens:num_actual_tokens],
+-                            k=key_cache,
+-                            v=value_cache,
+-                            block_table=attn_metadata.prefill_block_table,
+-                            cu_seqlens_q=attn_metadata.prefill_query_start_loc,
+-                            cu_seqlens_k=cu_prefix_kv_lens,
+-                            max_seqlen_q=attn_metadata.max_query_len,
+-                            max_seqlen_k=attn_metadata.prefill_max_seq_len,
+-                            softmax_scale=self.scale,
+-                            causal=attn_metadata.causal,
+-                            window_size=self.sliding_window,
+-                            alibi_slopes=self.alibi_slopes,
+-                            softcap=self.logits_soft_cap,
+-                            s_aux=self.sinks,
++                    cu_prefix_kv_lens = attn_metadata.prefill_cu_seq_lens
++                    if cu_prefix_kv_lens is None:
++                        # Externally constructed metadata may be reused/mutated.
++                        # Do not cache its fallback across calls. The normal builder
++                        # computes step-scoped offsets once before the layer loop.
++                        _, cu_prefix_kv_lens = _prepare_prefill_metadata(
++                            attn_metadata.prefill_seq_lens,
++                            attn_metadata.prefill_query_start_loc,
++                        )
++                    prefill_q = query[num_decode_tokens:num_actual_tokens]
++                    prefill_out = output[num_decode_tokens:num_actual_tokens]
++                    if (
++                        _maca_fa2_cuda is not None
++                        and not torch.is_grad_enabled()
++                        and "MHA_INPUT_COLLECTION" not in os.environ
++                        and prefill_out.is_contiguous()
++                    ):
++                        q_in = prefill_q if prefill_q.stride(-1) == 1 else prefill_q.contiguous()
++                        k_in = key_cache if key_cache.stride(-1) == 1 else key_cache.contiguous()
++                        v_in = value_cache if value_cache.stride(-1) == 1 else value_cache.contiguous()
++                        prefill_table = attn_metadata.prefill_block_table
++                        min_prefill_q = 384 if attn_metadata.prefill_max_seq_len >= 2048 else 1024
++                        if direct_k is not None and direct_v is not None:
++                            k_in = direct_k
++                            v_in = direct_v
++                            prefill_table = None
++                        elif use_int8_kv:
++                            # Dequantize paged INT8 KV into contiguous BF16 for prefill FA2 (zero host sync!)
++                            max_k_len = attn_metadata.prefill_max_seq_len
++                            total_k_bound = attn_metadata.num_prefills * max_k_len
++                            k_in, v_in = _compact_prefill_kv_i8(
++                                key_cache,
++                                value_cache,
++                                prefill_table,
++                                cu_prefix_kv_lens,
++                                max_k_len,
++                                total_k_bound,
++                            )
++                            prefill_table = None
++                        elif (
++                            _compact_prefill_kv is not None
++                            and self._plain_c500_gqa
++                            and attn_metadata.num_prefills == 1
++                            and min_prefill_q <= prefill_q.shape[0] <= 4096
++                            and prefill_q.dtype in (torch.bfloat16, torch.float16)
++                            and k_in.dtype == v_in.dtype == prefill_q.dtype
++                            and k_in.shape[1:] == v_in.shape[1:] == (16, 2, 128)
++                            and prefill_table.dtype == cu_prefix_kv_lens.dtype == torch.int32
++                            and prefill_table.stride(1) == cu_prefix_kv_lens.stride(0) == 1
++                            and 0 < attn_metadata.prefill_max_seq_len <= 32768
++                            and not torch.cuda.is_current_stream_capturing()
++                        ):
++                            # For one request its maximum sequence length is also
++                            # a bound on the total number of packed K/V tokens.
++                            length = attn_metadata.prefill_max_seq_len
++                            k_in, v_in = _compact_prefill_kv(
++                                k_in, v_in, prefill_table, cu_prefix_kv_lens, length, length
++                            )
++                            prefill_table = None
++                        _maca_fa2_cuda.varlen_fwd(
++                            q_in,
++                            k_in,
++                            v_in,
++                            prefill_out,
++                            attn_metadata.prefill_query_start_loc,
++                            cu_prefix_kv_lens,
++                            None,
++                            None,
++                            prefill_table,
++                            self.alibi_slopes,
++                            attn_metadata.max_query_len,
++                            attn_metadata.prefill_max_seq_len,
++                            0.0,
++                            self.scale,
++                            False,
++                            attn_metadata.causal,
++                            self.sliding_window[0],
++                            self.sliding_window[1],
++                            self.logits_soft_cap,
++                            False,
++                            None,
++                            self.sinks,
++                            False,
++                        )
++                    else:
++                        if use_int8_kv:
++                            if direct_k is not None and direct_v is not None:
++                                fb_k, fb_v, fb_bt = direct_k, direct_v, None
++                            else:
++                                max_k_len = attn_metadata.prefill_max_seq_len
++                                total_k_bound = attn_metadata.num_prefills * max_k_len
++                                fb_k, fb_v = _compact_prefill_kv_i8(
++                                    key_cache,
++                                    value_cache,
++                                    attn_metadata.prefill_block_table,
++                                    cu_prefix_kv_lens,
++                                    max_k_len,
++                                    total_k_bound,
++                                )
++                                fb_bt = None
++                        else:
++                            fb_k, fb_v, fb_bt = key_cache, value_cache, attn_metadata.prefill_block_table
++                        prefill_out.copy_(
++                            flash_attn_varlen_func(
++                                q=prefill_q,
++                                k=fb_k,
++                                v=fb_v,
++                                block_table=fb_bt,
++                                cu_seqlens_q=attn_metadata.prefill_query_start_loc,
++                                cu_seqlens_k=cu_prefix_kv_lens,
++                                max_seqlen_q=attn_metadata.max_query_len,
++                                max_seqlen_k=attn_metadata.prefill_max_seq_len,
++                                softmax_scale=self.scale,
++                                causal=attn_metadata.causal,
++                                window_size=self.sliding_window,
++                                alibi_slopes=self.alibi_slopes,
++                                softcap=self.logits_soft_cap,
++                                s_aux=self.sinks,
++                            )
+                         )
+-                    )
+                 if attn_metadata.num_decodes > 0:
+-                    # Use flash_attn_with_kvcache for normal decoding.
++                    # Use FlagGems INT8 KV Flash-Decoding when in-place INT8 KV cache is active.
+                     decode_query = query[:num_decode_tokens]
++                    if (
++                        use_int8_kv
++                        and num_decode_tokens == attn_metadata.num_decodes
++                        and not torch.is_grad_enabled()
++                        and "MHA_INPUT_COLLECTION" not in os.environ
++                        and decode_query.stride(-1) == output.stride(-1) == 1
++                        and decode_query.stride(-2) == output.stride(-2) == 128
++                        and attn_metadata.decode_block_table.stride(-1) == 1
++                        and attn_metadata.decode_seq_lens.stride(0) == 1
++                    ):
++                        decode_q_i8 = q_i8_buf[:num_decode_tokens] if q_i8_buf is not None else None
++                        decode_q_sc = q_sc_buf[:num_decode_tokens] if q_sc_buf is not None else None
++                        _int8_kv_flash_decode(
++                            decode_query,
++                            key_cache,
++                            value_cache,
++                            attn_metadata.decode_block_table,
++                            attn_metadata.decode_seq_lens,
++                            output[:num_decode_tokens],
++                            self.scale,
++                            q_i8=decode_q_i8,
++                            q_sc=decode_q_sc,
++                            max_seq_len_hint=attn_metadata.decode_max_seq_len,
++                        )
++                        return output
++                    if (
++                        _maca_fa2_cuda is not None
++                        and self._plain_c500_gqa
++                        and 1 <= num_decode_tokens == attn_metadata.num_decodes <= 64
++                        and not torch.is_grad_enabled()
++                        and "MHA_INPUT_COLLECTION" not in os.environ
++                        and query.dtype in (torch.float16, torch.bfloat16)
++                        and query.dtype == key_cache.dtype == value_cache.dtype == output.dtype
++                        and decode_query.stride(-1) == output.stride(-1) == 1
++                        and decode_query.stride(-2) == output.stride(-2) == 128
++                        and key_cache.stride(-1) == value_cache.stride(-1) == 1
++                        and attn_metadata.decode_block_table.stride(-1) == 1
++                        and attn_metadata.decode_seq_lens.stride(0) == 1
++                    ):
++                        # Eight independent queries see the same complete prefix.
++                        # The ABI takes [batch, query, KV head, dim] for both Q and out.
++                        folded_q = decode_query.view(num_decode_tokens, 2, 8, 128).transpose(1, 2)
++                        folded_out = output[:num_decode_tokens].view(num_decode_tokens, 2, 8, 128).transpose(1, 2)
++                        _maca_fa2_cuda.fwd_kvcache(
++                            folded_q, key_cache, value_cache, None, None,
++                            attn_metadata.decode_seq_lens, None, None, None, None,
++                            attn_metadata.decode_block_table, None, folded_out,
++                            self.scale, False, -1, -1, 0.0, True, 0, None,
++                        )
++                        return output
++                    if use_int8_kv:
++                        _, cu_dec_kv = _prepare_prefill_metadata(
++                            attn_metadata.decode_seq_lens,
++                            attn_metadata.decode_query_start_loc,
++                        )
++                        max_dec_k = attn_metadata.decode_max_seq_len
++                        dec_k, dec_v = _compact_prefill_kv_i8(
++                            key_cache,
++                            value_cache,
++                            attn_metadata.decode_block_table,
++                            cu_dec_kv,
++                            max_dec_k,
++                            attn_metadata.num_decodes * max_dec_k,
++                        )
++                        max_dec_q = max(1, num_decode_tokens // max(1, attn_metadata.num_decodes))
++                        output[:num_decode_tokens].copy_(
++                            flash_attn_varlen_func(
++                                q=decode_query if decode_query.is_contiguous() else decode_query.contiguous(),
++                                k=dec_k,
++                                v=dec_v,
++                                block_table=None,
++                                cu_seqlens_q=attn_metadata.decode_query_start_loc,
++                                cu_seqlens_k=cu_dec_kv,
++                                max_seqlen_q=max_dec_q,
++                                max_seqlen_k=max_dec_k,
++                                softmax_scale=self.scale,
++                                causal=True,
++                                window_size=self.sliding_window,
++                                alibi_slopes=self.alibi_slopes,
++                                softcap=self.logits_soft_cap,
++                                s_aux=self.sinks,
++                            )
++                        )
++                        return output
++                    if not decode_query.is_contiguous() and num_decode_tokens != attn_metadata.num_decodes:
++                        decode_query = decode_query.contiguous()
+                     decode_query = reshape_query_for_spec_decode(
+                         decode_query, attn_metadata.num_decodes
+                     )
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py b/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py
+index 98085caa8105e72dcd083cf4cd3c10d0586c98c3..343e217cdfe6f153ced842ea675f39915187e93f 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py
+@@ -15,3 +15,6 @@ from . import gdn_linear_attn  # noqa: F401 — register MacaGatedDeltaNetAttent
+ # TODO: remove when MetaX Triton support is available.
+ import vllm.utils.import_utils as iu
+ iu.has_triton_kernels = lambda: False
++
++from . import ffn_projection  # noqa: F401
++from . import scheduler_opt  # noqa: F401
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/ffn_projection.py b/vllm_fl/dispatch/backends/vendor/metax/patches/ffn_projection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..312b295d54cc8aa31042d7537f2c3a766e33dd17
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/ffn_projection.py
+@@ -0,0 +1,876 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Select row-scaled C500 kernels and cross-layer fused decoder chains for compatible unquantized projections."""
++
++import os
++import torch
++from torch.nn import functional as F
++from vllm import envs
++from vllm.logger import init_logger
++from vllm.utils.torch_utils import (
++    _encode_layer_name,
++    _resolve_layer_name,
++    direct_register_custom_op,
++    vllm_lib,
++)
++
++from flag_gems.fused.metax_kcontig_mm import try_metax_kcontig_nt_mm
++from flag_gems.fused.metax_post_attn_mlp import (
++    input_norm_pack_forward,
++    input_norm_qkv_forward,
++    post_attn_mlp_final_norm_forward,
++    post_attn_mlp_forward,
++    post_attn_mlp_next_norm_pack_forward,
++)
++from flag_gems.fused.metax_rowwise_int8 import project, quantize_rows
++
++
++logger = init_logger(__name__)
++
++_USE_I8_LM_HEAD = True
++_USE_I8_ATTN_PREFILL = True
++_LINEAR_HOOK_INSTALLED = False
++_HOOKS_INSTALLED = False
++
++
++def c500_ffn_project(x: torch.Tensor, weight: torch.Tensor,
++                     codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
++    rows = x.shape[0]
++    minimum = 16 if weight.shape[0] == 12288 else 512
++    if x.stride(1) != 1 or x.stride(0) < x.shape[1] or not 1 <= rows <= 4096:
++        return F.linear(x, weight)
++    if rows < minimum:
++        out = x.new_empty((rows, weight.shape[0]))
++        if try_metax_kcontig_nt_mm(x, weight, out):
++            return out
++        return F.linear(x, weight)
++    return project(x, codes, scales)
++
++
++def _fake(x, weight, codes, scales):
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++direct_register_custom_op("c500_ffn_project", c500_ffn_project, fake_impl=_fake,
++                          dispatch_key="CUDA")
++
++
++def c500_input_norm_pack(
++    hidden_states: torch.Tensor,
++    w_inorm: torch.Tensor,
++    eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    return input_norm_pack_forward(hidden_states, w_inorm, eps=eps)
++
++
++def _fake_input_norm_pack(
++    hidden_states: torch.Tensor,
++    w_inorm: torch.Tensor,
++    eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    rows = hidden_states.shape[0]
++    return (
++        hidden_states.new_empty((rows, 2048)),
++        hidden_states.new_empty((rows,), dtype=torch.float32),
++        hidden_states.new_empty((rows, 2048)),
++    )
++
++
++direct_register_custom_op(
++    "c500_input_norm_pack",
++    c500_input_norm_pack,
++    fake_impl=_fake_input_norm_pack,
++    dispatch_key="CUDA",
++)
++
++
++def c500_post_attn_mlp_next_norm_pack(
++    attn_out: torch.Tensor,
++    residual: torch.Tensor,
++    w_o: torch.Tensor,
++    w_pnorm: torch.Tensor,
++    w_gu: torch.Tensor,
++    c_gu: torch.Tensor,
++    s_gu: torch.Tensor,
++    w_down: torch.Tensor,
++    c_down: torch.Tensor,
++    s_down: torch.Tensor,
++    eps_pnorm: float,
++    w_next_inorm: torch.Tensor,
++    eps_next_inorm: float,
++    c_o: torch.Tensor | None = None,
++    s_o: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    return post_attn_mlp_next_norm_pack_forward(
++        attn_out,
++        residual,
++        w_o,
++        c_o,
++        s_o,
++        w_pnorm,
++        w_gu,
++        c_gu,
++        s_gu,
++        w_down,
++        c_down,
++        s_down,
++        eps_pnorm=eps_pnorm,
++        w_next_inorm=w_next_inorm,
++        eps_next_inorm=eps_next_inorm,
++        use_i8_o_prefill=_USE_I8_ATTN_PREFILL,
++    )
++
++
++def _fake_post_attn_mlp_next_norm_pack(
++    attn_out: torch.Tensor,
++    residual: torch.Tensor,
++    w_o: torch.Tensor,
++    w_pnorm: torch.Tensor,
++    w_gu: torch.Tensor,
++    c_gu: torch.Tensor,
++    s_gu: torch.Tensor,
++    w_down: torch.Tensor,
++    c_down: torch.Tensor,
++    s_down: torch.Tensor,
++    eps_pnorm: float,
++    w_next_inorm: torch.Tensor,
++    eps_next_inorm: float,
++    c_o: torch.Tensor | None = None,
++    s_o: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    rows = attn_out.shape[0]
++    return (
++        attn_out.new_empty((rows, 2048)),
++        attn_out.new_empty((rows,), dtype=torch.float32),
++        residual.new_empty((rows, 2048)),
++    )
++
++
++direct_register_custom_op(
++    "c500_post_attn_mlp_next_norm_pack",
++    c500_post_attn_mlp_next_norm_pack,
++    fake_impl=_fake_post_attn_mlp_next_norm_pack,
++    dispatch_key="CUDA",
++)
++
++
++def c500_post_attn_mlp_final_norm(
++    attn_out: torch.Tensor,
++    residual: torch.Tensor,
++    w_o: torch.Tensor,
++    w_pnorm: torch.Tensor,
++    w_gu: torch.Tensor,
++    c_gu: torch.Tensor,
++    s_gu: torch.Tensor,
++    w_down: torch.Tensor,
++    c_down: torch.Tensor,
++    s_down: torch.Tensor,
++    eps_pnorm: float,
++    w_final_norm: torch.Tensor,
++    eps_final_norm: float,
++    c_o: torch.Tensor | None = None,
++    s_o: torch.Tensor | None = None,
++) -> torch.Tensor:
++    return post_attn_mlp_final_norm_forward(
++        attn_out,
++        residual,
++        w_o,
++        c_o,
++        s_o,
++        w_pnorm,
++        w_gu,
++        c_gu,
++        s_gu,
++        w_down,
++        c_down,
++        s_down,
++        eps_pnorm=eps_pnorm,
++        w_final_norm=w_final_norm,
++        eps_final_norm=eps_final_norm,
++        use_i8_o_prefill=_USE_I8_ATTN_PREFILL,
++    )
++
++
++def _fake_post_attn_mlp_final_norm(
++    attn_out: torch.Tensor,
++    residual: torch.Tensor,
++    w_o: torch.Tensor,
++    w_pnorm: torch.Tensor,
++    w_gu: torch.Tensor,
++    c_gu: torch.Tensor,
++    s_gu: torch.Tensor,
++    w_down: torch.Tensor,
++    c_down: torch.Tensor,
++    s_down: torch.Tensor,
++    eps_pnorm: float,
++    w_final_norm: torch.Tensor,
++    eps_final_norm: float,
++    c_o: torch.Tensor | None = None,
++    s_o: torch.Tensor | None = None,
++) -> torch.Tensor:
++    return attn_out.new_empty((attn_out.shape[0], 2048))
++
++
++direct_register_custom_op(
++    "c500_post_attn_mlp_final_norm",
++    c500_post_attn_mlp_final_norm,
++    fake_impl=_fake_post_attn_mlp_final_norm,
++    dispatch_key="CUDA",
++)
++
++
++def c500_post_attn_mlp(
++    attn_out: torch.Tensor,
++    residual: torch.Tensor,
++    w_o: torch.Tensor,
++    w_pnorm: torch.Tensor,
++    w_gu: torch.Tensor,
++    c_gu: torch.Tensor,
++    s_gu: torch.Tensor,
++    w_down: torch.Tensor,
++    c_down: torch.Tensor,
++    s_down: torch.Tensor,
++    eps: float,
++    c_o: torch.Tensor | None = None,
++    s_o: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    return post_attn_mlp_forward(
++        attn_out,
++        residual,
++        w_o,
++        c_o,
++        s_o,
++        w_pnorm,
++        w_gu,
++        c_gu,
++        s_gu,
++        w_down,
++        c_down,
++        s_down,
++        eps=eps,
++        use_i8_o_prefill=_USE_I8_ATTN_PREFILL,
++    )
++
++
++def _fake_post_attn_mlp(
++    attn_out: torch.Tensor,
++    residual: torch.Tensor,
++    w_o: torch.Tensor,
++    w_pnorm: torch.Tensor,
++    w_gu: torch.Tensor,
++    c_gu: torch.Tensor,
++    s_gu: torch.Tensor,
++    w_down: torch.Tensor,
++    c_down: torch.Tensor,
++    s_down: torch.Tensor,
++    eps: float,
++    c_o: torch.Tensor | None = None,
++    s_o: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    return attn_out.new_empty((attn_out.shape[0], 2048)), residual.new_empty((residual.shape[0], 2048))
++
++
++direct_register_custom_op(
++    "c500_post_attn_mlp",
++    c500_post_attn_mlp,
++    fake_impl=_fake_post_attn_mlp,
++    dispatch_key="CUDA",
++)
++
++
++def c500_input_norm_qkv(
++    hidden_states: torch.Tensor,
++    residual: torch.Tensor | None,
++    w_inorm: torch.Tensor,
++    w_qkv: torch.Tensor,
++    eps: float,
++    c_qkv: torch.Tensor | None = None,
++    s_qkv: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    return input_norm_qkv_forward(
++        hidden_states,
++        residual,
++        w_inorm,
++        w_qkv,
++        c_qkv,
++        s_qkv,
++        eps=eps,
++        use_i8_qkv_prefill=_USE_I8_ATTN_PREFILL,
++    )
++
++
++def _fake_input_norm_qkv(
++    hidden_states: torch.Tensor,
++    residual: torch.Tensor | None,
++    w_inorm: torch.Tensor,
++    w_qkv: torch.Tensor,
++    eps: float,
++    c_qkv: torch.Tensor | None = None,
++    s_qkv: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    rows = hidden_states.shape[0]
++    return hidden_states.new_empty((rows, 2560)), hidden_states.new_empty((rows, 2048))
++
++
++direct_register_custom_op(
++    "c500_input_norm_qkv",
++    c500_input_norm_qkv,
++    fake_impl=_fake_input_norm_qkv,
++    dispatch_key="CUDA",
++)
++
++
++def c500_lm_head_project(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    codes: torch.Tensor,
++    scales: torch.Tensor,
++) -> torch.Tensor:
++    rows = x.shape[0]
++    if x.stride(1) != 1 or x.stride(0) < x.shape[1] or not 1 <= rows <= 4096:
++        return F.linear(x, weight)
++    if rows < 8:
++        out = x.new_empty((rows, weight.shape[0]))
++        if try_metax_kcontig_nt_mm(x, weight, out):
++            return out
++        return F.linear(x, weight)
++    return project(x, codes, scales)
++
++
++direct_register_custom_op(
++    "c500_lm_head_project",
++    c500_lm_head_project,
++    fake_impl=_fake,
++    dispatch_key="CUDA",
++)
++
++
++def _bind_c500_decoder_layer_eager(layer) -> bool:
++    ok = False
++    try:
++        sa = getattr(layer, "self_attn", None)
++        mlp = getattr(layer, "mlp", None)
++        inorm = getattr(layer, "input_layernorm", None)
++        pnorm = getattr(layer, "post_attention_layernorm", None)
++        rot = getattr(sa, "rotary_emb", None) if sa is not None else None
++        attn = getattr(sa, "attn", None) if sa is not None else None
++        impl = getattr(attn, "impl", None) if attn is not None else None
++        o_proj = getattr(sa, "o_proj", None) if sa is not None else None
++        qkv_proj = getattr(sa, "qkv_proj", None) if sa is not None else None
++        gu_proj = getattr(mlp, "gate_up_proj", None) if mlp is not None else None
++        down_proj = getattr(mlp, "down_proj", None) if mlp is not None else None
++
++        if (
++            not envs.VLLM_BATCH_INVARIANT
++            and getattr(layer, "hidden_size", None) == 2048
++            and sa is not None
++            and (getattr(sa, "q_size", 0), getattr(sa, "kv_size", 0), getattr(sa, "head_dim", 0)) == (2048, 256, 128)
++            and qkv_proj is not None
++            and type(qkv_proj).__name__ == "QKVParallelLinear"
++            and getattr(qkv_proj, "bias", None) is None
++            and getattr(qkv_proj, "tp_size", 1) == 1
++            and tuple(qkv_proj.weight.shape) == (2560, 2048)
++            and qkv_proj.weight.dtype == torch.bfloat16
++            and qkv_proj.weight.stride(1) == 1
++            and o_proj is not None
++            and type(o_proj).__name__ == "RowParallelLinear"
++            and getattr(o_proj, "bias", None) is None
++            and getattr(o_proj, "tp_size", 1) == 1
++            and tuple(o_proj.weight.shape) == (2048, 2048)
++            and o_proj.weight.is_cuda
++            and o_proj.weight.dtype == torch.bfloat16
++            and o_proj.weight.stride(1) == 1
++            and "C500" in torch.cuda.get_device_name(o_proj.weight.device)
++            and rot is not None
++            and getattr(rot, "is_neox_style", False) is True
++            and getattr(rot, "head_size", 0) == 128
++            and getattr(rot, "rotary_dim", 0) == 128
++            and getattr(getattr(rot, "cos_sin_cache", None), "shape", (0, 0))[-1] == 128
++            and not getattr(getattr(rot, "apply_rotary_emb", None), "enable_fp32_compute", False)
++            and attn is not None
++            and not getattr(attn, "calculate_kv_scales", False)
++            and getattr(attn, "query_quant", None) is None
++            and not getattr(attn, "use_direct_call", False)
++            and getattr(attn, "kv_sharing_target_layer_name", None) is None
++            and impl is not None
++            and getattr(impl, "_plain_c500_gqa", False) is True
++            and inorm is not None
++            and getattr(inorm, "has_weight", False) is True
++            and getattr(inorm, "variance_size_override", None) is None
++            and tuple(inorm.weight.shape) == (2048,)
++            and inorm.weight.dtype == torch.bfloat16
++            and pnorm is not None
++            and getattr(pnorm, "has_weight", False) is True
++            and getattr(pnorm, "variance_size_override", None) is None
++            and tuple(pnorm.weight.shape) == (2048,)
++            and pnorm.weight.dtype == torch.bfloat16
++            and gu_proj is not None
++            and type(gu_proj).__name__ == "MergedColumnParallelLinear"
++            and hasattr(gu_proj, "_c500_weight_codes")
++            and down_proj is not None
++            and type(down_proj).__name__ == "RowParallelLinear"
++            and hasattr(down_proj, "_c500_weight_codes")
++            and hasattr(o_proj, "_c500_weight_codes")
++            and hasattr(qkv_proj, "_c500_weight_codes")
++        ):
++            impl._c500_rotary_emb = rot
++            impl._c500_qkv_proj = (
++                qkv_proj.weight,
++                qkv_proj._c500_weight_codes,
++                qkv_proj._c500_weight_scales,
++            )
++            ok = True
++    except Exception as exc:
++        logger.warning("C500 decoder fusion eligibility check skipped: %s", exc)
++        ok = False
++
++    layer._c500_fused_ok = ok
++    return ok
++
++
++def _bind_c500_model_chain(model) -> None:
++    from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaModel
++
++    bound_count = 0
++    for mod in model.modules():
++        if isinstance(mod, LlamaDecoderLayer):
++            if _bind_c500_decoder_layer_eager(mod):
++                bound_count += 1
++
++    chained_models = 0
++    for mod in model.modules():
++        if isinstance(mod, LlamaModel):
++            layers = list(mod.layers[mod.start_layer : mod.end_layer])
++            norm = getattr(mod, "norm", None)
++            chain_ok = (
++                len(layers) >= 1
++                and all(isinstance(l, LlamaDecoderLayer) and getattr(l, "_c500_fused_ok", False) for l in layers)
++                and norm is not None
++                and getattr(norm, "has_weight", False) is True
++                and getattr(norm, "variance_size_override", None) is None
++                and tuple(norm.weight.shape) == (2048,)
++                and norm.weight.dtype == torch.bfloat16
++                and not getattr(mod, "aux_hidden_state_layers", None)
++            )
++            mod._c500_chain_ok = chain_ok
++            if chain_ok:
++                chained_models += 1
++
++    if bound_count:
++        logger.info_once(
++            "C500 bound cross-layer fused chain (%d models, %d decoder layers)",
++            chained_models,
++            bound_count,
++        )
++
++
++def _install_c500_model_hooks():
++    global _HOOKS_INSTALLED
++    if _HOOKS_INSTALLED:
++        return
++
++    import vllm.model_executor.layers.attention.attention as attn_mod
++    import vllm.model_executor.model_loader.utils as loader_utils
++    from vllm.distributed import get_pp_group
++    from vllm.model_executor.layers.vocab_parallel_embedding import (
++        ParallelLMHead,
++        UnquantizedEmbeddingMethod,
++    )
++    from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaModel
++
++    orig_pwal = loader_utils.process_weights_after_loading
++
++    def _c500_process_weights_after_loading(model, model_config, target_device):
++        orig_pwal(model, model_config, target_device)
++        _bind_c500_model_chain(model)
++
++    loader_utils.process_weights_after_loading = _c500_process_weights_after_loading
++    try:
++        import vllm.model_executor.model_loader.base_loader as base_loader
++        if getattr(base_loader, "process_weights_after_loading", None) is orig_pwal:
++            base_loader.process_weights_after_loading = _c500_process_weights_after_loading
++    except Exception:
++        pass
++
++    orig_emb_load = UnquantizedEmbeddingMethod.process_weights_after_loading
++
++    class _C500LMHeadMethod(UnquantizedEmbeddingMethod):
++        def apply(self, layer, x, bias=None):
++            if (
++                not _USE_I8_LM_HEAD
++                or bias is not None
++                or x.dtype != torch.bfloat16
++                or x.device != layer.weight.device
++                or x.shape[-1] != 2048
++                or torch.is_grad_enabled()
++            ):
++                return super().apply(layer, x, bias)
++            batch_dims = x.shape[:-1]
++            x_flat = x.reshape(-1, 2048)
++            if not 1 <= x_flat.shape[0] <= 4096:
++                return super().apply(layer, x, bias)
++            out = torch.ops.vllm.c500_lm_head_project(
++                x_flat, layer.weight, layer._c500_lm_codes, layer._c500_lm_scales
++            )
++            return out.view(*batch_dims, layer.weight.shape[0])
++
++    def _load_emb(self, layer):
++        orig_emb_load(self, layer)
++        if type(self) not in (UnquantizedEmbeddingMethod, _C500LMHeadMethod):
++            return
++        weight = getattr(layer, "weight", None)
++        if (
++            not _USE_I8_LM_HEAD
++            or not isinstance(layer, ParallelLMHead)
++            or weight is None
++            or tuple(weight.shape) != (130560, 2048)
++            or not weight.is_cuda
++            or weight.dtype != torch.bfloat16
++            or weight.stride(1) != 1
++            or weight.stride(0) < 2048
++            or getattr(layer, "bias", None) is not None
++            or getattr(layer, "tp_size", 1) != 1
++            or envs.VLLM_BATCH_INVARIANT
++            or "C500" not in torch.cuda.get_device_name(weight.device)
++        ):
++            for name in ("_c500_lm_codes", "_c500_lm_scales"):
++                if name in layer._buffers:
++                    delattr(layer, name)
++            if type(self) is _C500LMHeadMethod:
++                layer.quant_method = UnquantizedEmbeddingMethod()
++            return
++
++        with torch.cuda.device(weight.device), torch.no_grad():
++            codes, scales = quantize_rows(weight)
++        layer.register_buffer("_c500_lm_codes", codes, persistent=False)
++        layer.register_buffer("_c500_lm_scales", scales, persistent=False)
++        if type(self) is not _C500LMHeadMethod:
++            layer.quant_method = _C500LMHeadMethod()
++        logger.info_once("C500 row-scaled INT8 packed lm_head weights of shape %s", tuple(weight.shape))
++
++    UnquantizedEmbeddingMethod.process_weights_after_loading = _load_emb
++
++    get_attn_ctx = attn_mod.get_attention_context
++
++    def _c500_unified_attention_with_output(
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        output: torch.Tensor,
++        layer_name,
++        output_scale: torch.Tensor | None = None,
++        output_block_scale: torch.Tensor | None = None,
++        kv_cache_dummy_dep: torch.Tensor | None = None,
++    ) -> None:
++        resolved = _resolve_layer_name(layer_name)
++        attn_metadata, attn_layer, kv_cache, _ = get_attn_ctx(resolved)
++        if (
++            kv_cache_dummy_dep is not None
++            and kv_cache_dummy_dep.dtype in (torch.int32, torch.int64)
++            and getattr(attn_layer.impl, "_c500_rotary_emb", None) is not None
++        ):
++            if (
++                output_scale is not None
++                and output_scale.ndim == 1
++                and output_scale.dtype == torch.float32
++                and output_scale.shape[0] == query.shape[0]
++                and getattr(attn_layer.impl, "_c500_qkv_proj", None) is not None
++            ):
++                attn_layer.impl.forward(
++                    attn_layer,
++                    query,
++                    key,
++                    value,
++                    kv_cache,
++                    attn_metadata,
++                    output=output,
++                    output_scale=None,
++                    output_block_scale=output_block_scale,
++                    positions=kv_cache_dummy_dep,
++                    qkv_pack_scales=output_scale,
++                )
++                return
++            attn_layer.impl.forward(
++                attn_layer,
++                query,
++                key,
++                value,
++                kv_cache,
++                attn_metadata,
++                output=output,
++                output_scale=output_scale,
++                output_block_scale=output_block_scale,
++                positions=kv_cache_dummy_dep,
++            )
++            return
++        attn_layer.impl.forward(
++            attn_layer,
++            query,
++            key,
++            value,
++            kv_cache,
++            attn_metadata,
++            output=output,
++            output_scale=output_scale,
++            output_block_scale=output_block_scale,
++        )
++
++    vllm_lib.impl(
++        "unified_attention_with_output",
++        _c500_unified_attention_with_output,
++        dispatch_key="CUDA",
++        allow_override=True,
++    )
++    attn_mod.unified_attention_with_output = _c500_unified_attention_with_output
++
++    orig_layer_forward = LlamaDecoderLayer.forward
++
++    def _c500_decoder_layer_forward(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if (
++            torch.is_grad_enabled()
++            or hidden_states.dtype != torch.bfloat16
++            or not getattr(self, "_c500_fused_ok", False)
++        ):
++            return orig_layer_forward(self, positions, hidden_states, residual)
++
++        sa = self.self_attn
++        qkv_proj = sa.qkv_proj
++        c_qkv = qkv_proj._c500_weight_codes if _USE_I8_ATTN_PREFILL else None
++        s_qkv = qkv_proj._c500_weight_scales if _USE_I8_ATTN_PREFILL else None
++        qkv, residual = torch.ops.vllm.c500_input_norm_qkv(
++            hidden_states,
++            residual,
++            self.input_layernorm.weight,
++            qkv_proj.weight,
++            self.input_layernorm.variance_epsilon,
++            c_qkv,
++            s_qkv,
++        )
++        q, k, v = qkv.split([2048, 256, 256], dim=-1)
++        n_tok = q.shape[0]
++        attn_out = torch.empty((n_tok, 16, 128), dtype=q.dtype, device=q.device)
++        encoded = _encode_layer_name(sa.attn.layer_name)
++        torch.ops.vllm.unified_attention_with_output(
++            q.view(n_tok, 16, 128),
++            k.view(n_tok, 2, 128),
++            v.view(n_tok, 2, 128),
++            attn_out,
++            encoded,
++            kv_cache_dummy_dep=positions.flatten(),
++        )
++
++        o_proj = sa.o_proj
++        c_o = o_proj._c500_weight_codes if _USE_I8_ATTN_PREFILL else None
++        s_o = o_proj._c500_weight_scales if _USE_I8_ATTN_PREFILL else None
++        gu_proj = self.mlp.gate_up_proj
++        down_proj = self.mlp.down_proj
++        hidden_states, residual = torch.ops.vllm.c500_post_attn_mlp(
++            attn_out.view(n_tok, 2048),
++            residual,
++            o_proj.weight,
++            self.post_attention_layernorm.weight,
++            gu_proj.weight,
++            gu_proj._c500_weight_codes,
++            gu_proj._c500_weight_scales,
++            down_proj.weight,
++            down_proj._c500_weight_codes,
++            down_proj._c500_weight_scales,
++            self.post_attention_layernorm.variance_epsilon,
++            c_o,
++            s_o,
++        )
++        return hidden_states, residual
++
++    LlamaDecoderLayer.forward = _c500_decoder_layer_forward
++
++    orig_model_forward = LlamaModel.forward
++
++    def _c500_llama_model_forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        intermediate_tensors,
++        inputs_embeds: torch.Tensor | None = None,
++        **extra_layer_kwargs,
++    ):
++        if (
++            torch.is_grad_enabled()
++            or extra_layer_kwargs
++            or not getattr(self, "_c500_chain_ok", False)
++            or not get_pp_group().is_first_rank
++            or not get_pp_group().is_last_rank
++            or getattr(self, "aux_hidden_state_layers", None)
++        ):
++            return orig_model_forward(
++                self, input_ids, positions, intermediate_tensors, inputs_embeds=inputs_embeds, **extra_layer_kwargs
++            )
++
++        if inputs_embeds is not None:
++            hidden_states = inputs_embeds
++        else:
++            hidden_states = self.embed_input_ids(input_ids)
++
++        if hidden_states.dtype != torch.bfloat16:
++            return orig_model_forward(
++                self, input_ids, positions, intermediate_tensors, inputs_embeds=hidden_states, **extra_layer_kwargs
++            )
++
++        layers = self.layers[self.start_layer : self.end_layer]
++        n_layers = len(layers)
++        n_tok = hidden_states.shape[0]
++        pos_flat = positions.flatten()
++
++        layer0 = layers[0]
++        x_pack, s_pack, residual = torch.ops.vllm.c500_input_norm_pack(
++            hidden_states,
++            layer0.input_layernorm.weight,
++            layer0.input_layernorm.variance_epsilon,
++        )
++
++        for idx in range(n_layers):
++            layer = layers[idx]
++            sa = layer.self_attn
++            attn_out = torch.empty((n_tok, 16, 128), dtype=torch.bfloat16, device=hidden_states.device)
++            encoded = _encode_layer_name(sa.attn.layer_name)
++            kv_dummy = x_pack[:, :256].view(n_tok, 2, 128)
++            torch.ops.vllm.unified_attention_with_output(
++                x_pack.view(n_tok, 16, 128),
++                kv_dummy,
++                kv_dummy,
++                attn_out,
++                encoded,
++                output_scale=s_pack,
++                kv_cache_dummy_dep=pos_flat,
++            )
++
++            o_proj = sa.o_proj
++            gu_proj = layer.mlp.gate_up_proj
++            down_proj = layer.mlp.down_proj
++            if idx + 1 < n_layers:
++                next_layer = layers[idx + 1]
++                x_pack, s_pack, residual = torch.ops.vllm.c500_post_attn_mlp_next_norm_pack(
++                    attn_out.view(n_tok, 2048),
++                    residual,
++                    o_proj.weight,
++                    layer.post_attention_layernorm.weight,
++                    gu_proj.weight,
++                    gu_proj._c500_weight_codes,
++                    gu_proj._c500_weight_scales,
++                    down_proj.weight,
++                    down_proj._c500_weight_codes,
++                    down_proj._c500_weight_scales,
++                    layer.post_attention_layernorm.variance_epsilon,
++                    next_layer.input_layernorm.weight,
++                    next_layer.input_layernorm.variance_epsilon,
++                    o_proj._c500_weight_codes,
++                    o_proj._c500_weight_scales,
++                )
++            else:
++                hidden_states = torch.ops.vllm.c500_post_attn_mlp_final_norm(
++                    attn_out.view(n_tok, 2048),
++                    residual,
++                    o_proj.weight,
++                    layer.post_attention_layernorm.weight,
++                    gu_proj.weight,
++                    gu_proj._c500_weight_codes,
++                    gu_proj._c500_weight_scales,
++                    down_proj.weight,
++                    down_proj._c500_weight_codes,
++                    down_proj._c500_weight_scales,
++                    layer.post_attention_layernorm.variance_epsilon,
++                    self.norm.weight,
++                    self.norm.variance_epsilon,
++                    o_proj._c500_weight_codes,
++                    o_proj._c500_weight_scales,
++                )
++        return hidden_states
++
++    LlamaModel.forward = _c500_llama_model_forward
++    _HOOKS_INSTALLED = True
++    logger.info_once("Installed C500 cross-layer fused QKV-RoPE-Cache + Post-Attn-MLP-NextNorm chain hooks")
++
++
++def _ensure_linear_hook_installed():
++    global _LINEAR_HOOK_INSTALLED
++    if _LINEAR_HOOK_INSTALLED:
++        return
++    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++    from vllm.model_executor.model_loader.base_loader import BaseModelLoader
++
++    orig_base_load_model = BaseModelLoader.load_model
++
++    def _c500_base_load_model(self, *args, **kwargs):
++        _install_c500_model_hooks()
++        model = orig_base_load_model(self, *args, **kwargs)
++        if _HOOKS_INSTALLED:
++            _bind_c500_model_chain(model)
++        return model
++
++    BaseModelLoader.load_model = _c500_base_load_model
++
++    original_load = UnquantizedLinearMethod.process_weights_after_loading
++
++    class _C500FeedForwardMethod(UnquantizedLinearMethod):
++        def apply(self, layer, x, bias=None):
++            if (bias is not None or x.ndim != 2 or x.dtype != torch.bfloat16
++                    or x.device != layer.weight.device or x.shape[-1] != layer.weight.shape[-1]
++                    or torch.is_grad_enabled()):
++                return super().apply(layer, x, bias)
++            return torch.ops.vllm.c500_ffn_project(
++                x, layer.weight, layer._c500_weight_codes, layer._c500_weight_scales
++            )
++
++    def _load(self, layer):
++        original_load(self, layer)
++        if type(self) not in (UnquantizedLinearMethod, _C500FeedForwardMethod):
++            return
++        weight = getattr(layer, "weight", None)
++        role = getattr(layer, "prefix", "").rsplit(".", 1)[-1]
++        expected = {"gate_up_proj": (12288, 2048), "down_proj": (2048, 6144)}
++        if _USE_I8_ATTN_PREFILL:
++            expected["o_proj"] = (2048, 2048)
++            expected["qkv_proj"] = (2560, 2048)
++
++        if (weight is None or role not in expected
++                or tuple(weight.shape) != expected[role] or not weight.is_cuda
++                or weight.dtype != torch.bfloat16 or weight.stride(1) != 1
++                or weight.stride(0) < weight.shape[1] or getattr(layer, "bias", None) is not None
++                or getattr(layer, "tp_size", 1) != 1 or envs.VLLM_BATCH_INVARIANT
++                or "C500" not in torch.cuda.get_device_name(weight.device)):
++            for name in ("_c500_weight_codes", "_c500_weight_scales"):
++                if name in layer._buffers:
++                    delattr(layer, name)
++            if type(self) is _C500FeedForwardMethod:
++                layer.quant_method = UnquantizedLinearMethod()
++            return
++
++        with torch.cuda.device(weight.device), torch.no_grad():
++            codes, scales = quantize_rows(weight)
++        layer.register_buffer("_c500_weight_codes", codes, persistent=False)
++        layer.register_buffer("_c500_weight_scales", scales, persistent=False)
++        if role in ("gate_up_proj", "down_proj") and type(self) is not _C500FeedForwardMethod:
++            layer.quant_method = _C500FeedForwardMethod()
++        logger.info_once("C500 row-scaled INT8 packed %s weights of shape %s", role, tuple(weight.shape))
++        _install_c500_model_hooks()
++
++    UnquantizedLinearMethod.process_weights_after_loading = _load
++    _LINEAR_HOOK_INSTALLED = True
++
++
++try:
++    _ensure_linear_hook_installed()
++except ImportError:
++    from vllm.model_executor import custom_op as _co
++
++    _orig_co_init = _co.CustomOp.__init__
++
++    def _deferred_co_init(self, *args, **kwargs):
++        _ensure_linear_hook_installed()
++        _co.CustomOp.__init__ = _orig_co_init
++        return _orig_co_init(self, *args, **kwargs)
++
++    _co.CustomOp.__init__ = _deferred_co_init
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/scheduler_opt.py b/vllm_fl/dispatch/backends/vendor/metax/patches/scheduler_opt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2a7405c23a4130dc277258eb709af0846df09e0
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/scheduler_opt.py
+@@ -0,0 +1,145 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Phase-coalesced pure-step dynamic batching for MetaX C500.
++
++Separates prefill steps and decode steps so that:
++  1. Chunked prefills execute at full token budget without mixed-batch fragmentation
++     or tail chunks caused by interleaved decode tokens.
++  2. Decode batches execute as pure FULL CUDAGraph steps at maximum concurrency.
++  3. Periodic pure decode steps between prefill cohorts prevent starvation and
++     stagger multi-wave completions to keep Mean TTFT well within latency budgets.
++"""
++from __future__ import annotations
++
++import os
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_SCHED_PATCHED = False
++
++
++def _populate_resumed_token_ids(sched, out, prev_sched: set[str]) -> None:
++    """Ensure V1 model_runner receives output tokens for any cached req absent from prev step."""
++    cached = out.scheduled_cached_reqs
++    if cached is not None and cached.req_ids:
++        for i, rid in enumerate(cached.req_ids):
++            if rid not in prev_sched and rid not in cached.all_token_ids:
++                num_out = cached.num_output_tokens[i]
++                if num_out > 0:
++                    req_obj = sched.requests.get(rid)
++                    if req_obj is not None:
++                        # model_runner only slices resumed_token_ids[-num_output_tokens:].
++                        # Sending only output_token_ids avoids copying/pickling 16K prompt tokens.
++                        cached.all_token_ids[rid] = req_obj.output_token_ids[-num_out:]
++
++
++def _count_finished_prefills(sched, out) -> int:
++    count = 0
++    for req_id in out.num_scheduled_tokens:
++        r = sched.requests.get(req_id)
++        if r is not None and not r.is_prefill_chunk and r.num_computed_tokens >= r.num_prompt_tokens:
++            count += 1
++    return count
++
++
++def _install_c500_scheduler_patch() -> None:
++    global _SCHED_PATCHED
++    if _SCHED_PATCHED:
++        return
++
++    from vllm.v1.core.sched.scheduler import Scheduler
++
++    orig_schedule = Scheduler.schedule
++
++    def _c500_phase_coalesced_schedule(self, throttle_prefills: bool = False):
++        prev_sched: set[str] = getattr(self, "_c500_prev_sched_ids", set())
++        cohort = int(os.environ.get("FL_C500_PREFILL_COHORT", "2"))
++
++        def _finish(out, count_pf: bool = False, reset_pf: bool = False):
++            _populate_resumed_token_ids(self, out, prev_sched)
++            self._c500_prev_sched_ids = set(out.num_scheduled_tokens.keys())
++            if reset_pf:
++                self._c500_pf_completed = 0
++            elif count_pf:
++                self._c500_pf_completed = getattr(self, "_c500_pf_completed", 0) + _count_finished_prefills(self, out)
++            return out
++
++        if cohort <= 0 or throttle_prefills:
++            return _finish(orig_schedule(self, throttle_prefills=throttle_prefills))
++
++        if self.connector is not None or self.ec_connector is not None:
++            return _finish(orig_schedule(self, throttle_prefills=throttle_prefills))
++
++        running = self.running
++        if not running and not self.waiting and not self.skipped_waiting:
++            return _finish(orig_schedule(self, throttle_prefills=throttle_prefills), reset_pf=True)
++
++        has_running_prefill = False
++        has_running_decode = False
++        has_deferred_with_placeholder = False
++        for r in running:
++            if r.is_prefill_chunk or r.num_computed_tokens < r.num_prompt_tokens:
++                has_running_prefill = True
++            else:
++                has_running_decode = True
++                if r.request_id not in prev_sched and r.num_output_placeholders > 0:
++                    has_deferred_with_placeholder = True
++
++        has_waiting_room = (
++            bool(self.waiting or self.skipped_waiting)
++            and len(running) < self.max_num_running_reqs
++        )
++
++        # Pure decode already (no prefills running or waiting) -> normal fast path.
++        if not has_running_prefill and not has_waiting_room:
++            return _finish(orig_schedule(self, throttle_prefills=throttle_prefills), reset_pf=True)
++
++        # Pure prefill already (no running decodes to mix with) -> normal fast path.
++        if not has_running_decode:
++            return _finish(orig_schedule(self, throttle_prefills=throttle_prefills), count_pf=True)
++
++        pf_done = getattr(self, "_c500_pf_completed", 0)
++
++        # Between prefill requests: after completing `cohort` prefill requests, run 1 pure decode step
++        # (unless a deferred decode still has an unresolved async placeholder).
++        if not has_running_prefill and pf_done >= cohort and not has_deferred_with_placeholder:
++            saved_bound = self.prefill_capacity_bound
++            self.prefill_capacity_bound = False
++            try:
++                out = orig_schedule(self, throttle_prefills=True)
++            finally:
++                self.prefill_capacity_bound = saved_bound
++            if out.total_num_scheduled_tokens > 0:
++                return _finish(out, reset_pf=True)
++            self.current_step -= 1
++            return _finish(orig_schedule(self, throttle_prefills=throttle_prefills))
++
++        # Run a PURE PREFILL step by deferring running decodes for this single step.
++        step_inside = self.current_step + 1
++        defer_until = step_inside + 1
++        saved_steps: list[tuple[object, int]] = []
++        for r in running:
++            if not (r.is_prefill_chunk or r.num_computed_tokens < r.num_prompt_tokens):
++                saved_steps.append((r, r.next_decode_eligible_step))
++                if r.next_decode_eligible_step < defer_until:
++                    r.next_decode_eligible_step = defer_until
++
++        out = orig_schedule(self, throttle_prefills=throttle_prefills)
++        if out.total_num_scheduled_tokens > 0:
++            return _finish(out, count_pf=True)
++
++        # Safety fallback: waiting prefill could not be admitted (e.g., KV cache full).
++        self.current_step -= 1
++        for r, old_step in saved_steps:
++            r.next_decode_eligible_step = old_step
++        return _finish(orig_schedule(self, throttle_prefills=throttle_prefills), reset_pf=True)
++
++    Scheduler.schedule = _c500_phase_coalesced_schedule
++    _SCHED_PATCHED = True
++    logger.info_once("Installed C500 phase-coalesced pure-step scheduler optimization")
++
++
++try:
++    _install_c500_scheduler_patch()
++except Exception as exc:
++    logger.warning("Failed to install C500 scheduler patch: %s", exc)
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+index 732cb1cf27f17a7dec1f468b0c44440fa1ed2109..79ad3332b5da4aa7a3163962fffc58d3c1009abb 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+@@ -1,22 +1,219 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+-
+-# vLLM's Triton topk_topp kernel fails to compile on MetaX
+-# (PassManager::run failed in ttgir stage). Patch apply_top_k_top_p
+-# to always use the PyTorch fallback.
+-# TODO: remove once FlagGems provides a MetaX-compatible topk_topp kernel.
+-
++"""MetaX sampler dispatch with zero-sync BF16 sampling and exact BF16 histogram top-p."""
++import os
+ import torch
+ import vllm.v1.sample.ops.topk_topp_sampler as topk_topp_sampler
+ 
++try:
++    from flag_gems.fused.metax_exact_top_p import apply_exact_top_p_
++except ImportError:
++    apply_exact_top_p_ = None
++
++try:
++    from flag_gems.fused.top_p_bf16_histogram import VOCAB_WIDTH, apply_top_p_bf16_histogram_
++except ImportError:
++    VOCAB_WIDTH = 130560
++    apply_top_p_bf16_histogram_ = None
++
++try:
++    from flag_gems.fused.top_p_pivot import apply_top_p_pivot_
++except ImportError:
++    apply_top_p_pivot_ = None
++
++try:
++    from flag_gems.fused.metax_sample_with_noise import metax_sample_with_noise
++except ImportError:
++    metax_sample_with_noise = None
+ 
+-def _apply_top_k_top_p_no_triton(
+-    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+-) -> torch.Tensor:
++try:
++    from flag_gems.fused.metax_fused_sampler import metax_fused_bf16_top_p_sample
++except ImportError:
++    metax_fused_bf16_top_p_sample = None
++
++_ENABLE_FUSED_BF16_SAMPLER = os.environ.get("FL_METAX_FUSED_SAMPLER", "1") != "0"
++
++
++def _apply_top_k_top_p_metax(logits: torch.Tensor, k, p):
+     if p is None and k is None:
+         return logits
++
++    if (
++        k is None
++        and p is not None
++        and logits.ndim == 2
++        and logits.dtype == torch.float32
++        and logits.is_cuda
++        and logits.stride(-1) == 1
++        and logits.stride(0) >= logits.shape[1]
++        and p.ndim == 1
++        and p.shape[0] == logits.shape[0]
++        and p.dtype == torch.float32
++        and p.device == logits.device
++        and p.stride(0) == 1
++    ):
++        batch, width = logits.shape
++        if apply_top_p_bf16_histogram_ is not None and 1 <= batch <= 64 and width == VOCAB_WIDTH:
++            if apply_exact_top_p_ is not None and batch >= 64:
++                return apply_exact_top_p_(logits, p)
++            return apply_top_p_bf16_histogram_(logits, p)
++        # Short-vocabulary reference sorts can permute ties.
++        if apply_top_p_pivot_ is not None and batch >= 8 and 4096 < width <= 131072:
++            return apply_top_p_pivot_(logits, p)
++
+     return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
+ 
+ 
+-# Replace the dispatch function with one that skips Triton
+-topk_topp_sampler.apply_top_k_top_p = _apply_top_k_top_p_no_triton
++topk_topp_sampler.apply_top_k_top_p = _apply_top_k_top_p_metax
++
++
++_native_forward = topk_topp_sampler.TopKTopPSampler.forward_native
++
++
++def _metax_forward(self, logits, generators, k, p):
++    if (
++        metax_sample_with_noise is None
++        or k is not None
++        or p is None
++        or generators
++        or self.use_fp64_gumbel
++        or self.logprobs_mode in ("processed_logits", "processed_logprobs")
++        or not logits.is_cuda
++        or logits.dtype != torch.float32
++        or logits.ndim != 2
++        or not 1 <= logits.shape[0] <= 64
++        or logits.shape[1] != VOCAB_WIDTH
++    ):
++        return _native_forward(self, logits, generators, k, p)
++
++    filtered = topk_topp_sampler.apply_top_k_top_p(logits, k, p)
++    probs = filtered.softmax(dim=-1, dtype=torch.float32)
++    noise = topk_topp_sampler.empty_exponential_noise_like(probs, False)
++    noise.exponential_()
++    if not probs.is_contiguous():
++        return topk_topp_sampler.sample_with_exponential_noise(probs, noise), None
++    return metax_sample_with_noise(probs, noise), None
++
++
++if metax_sample_with_noise is not None:
++    topk_topp_sampler.TopKTopPSampler.forward_native = _metax_forward
++
++
++_SAMPLER_PATCHED = False
++_orig_sampler_forward = None
++_SamplerOutput = None
++_MinTokensLP = None
++_LogitBiasLP = None
++_MinPLP = None
++
++
++def _logitsprocs_all_inactive(logitsprocs) -> bool:
++    for proc in logitsprocs.non_argmax_invariant:
++        if isinstance(proc, _MinTokensLP):
++            if proc.min_toks:
++                return False
++        elif isinstance(proc, _LogitBiasLP):
++            if proc.biases:
++                return False
++        else:
++            return False
++    for proc in logitsprocs.argmax_invariant:
++        if isinstance(proc, _MinPLP):
++            if proc.min_p_count:
++                return False
++        else:
++            return False
++    return True
++
++
++def _sampler_forward_metax(
++    self,
++    logits: torch.Tensor,
++    sampling_metadata,
++    predict_bonus_token: bool = False,
++    logprobs_mode_override=None,
++):
++    if _ENABLE_FUSED_BF16_SAMPLER and metax_fused_bf16_top_p_sample is not None:
++        logprobs_mode = logprobs_mode_override or self.logprobs_mode
++        holder = getattr(sampling_metadata, "thinking_budget_state_holder", None)
++        if (
++            sampling_metadata.max_num_logprobs is None
++            and not sampling_metadata.logprob_token_ids
++            and logprobs_mode not in ("processed_logits", "processed_logprobs")
++            and not self.use_fp64_gumbel
++            and sampling_metadata.allowed_token_ids_mask is None
++            and not sampling_metadata.bad_words_token_ids
++            and _logitsprocs_all_inactive(sampling_metadata.logitsprocs)
++            and sampling_metadata.no_penalties
++            and (holder is None or not holder.has_tracked_requests())
++            and sampling_metadata.all_random
++            and sampling_metadata.top_k is None
++            and sampling_metadata.top_p is not None
++            and sampling_metadata.temperature is not None
++            and not sampling_metadata.generators
++            and logits.ndim == 2
++            and logits.is_cuda
++            and logits.dtype == torch.bfloat16
++            and logits.stride(1) == 1
++            and logits.stride(0) >= logits.shape[1]
++            and 1 <= logits.shape[0] <= 256
++            and logits.shape[1] == VOCAB_WIDTH
++            and sampling_metadata.top_p.ndim == 1
++            and sampling_metadata.top_p.shape[0] == logits.shape[0]
++            and sampling_metadata.top_p.dtype == torch.float32
++            and sampling_metadata.top_p.stride(0) == 1
++            and sampling_metadata.top_p.device == logits.device
++            and sampling_metadata.temperature.ndim == 1
++            and sampling_metadata.temperature.shape[0] == logits.shape[0]
++            and sampling_metadata.temperature.dtype == torch.float32
++            and sampling_metadata.temperature.stride(0) == 1
++            and sampling_metadata.temperature.device == logits.device
++        ):
++            sampled = metax_fused_bf16_top_p_sample(
++                logits,
++                sampling_metadata.temperature,
++                sampling_metadata.top_p,
++            )
++            return _SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None)
++
++    return _orig_sampler_forward(
++        self,
++        logits,
++        sampling_metadata,
++        predict_bonus_token=predict_bonus_token,
++        logprobs_mode_override=logprobs_mode_override,
++    )
++
++
++def _ensure_sampler_patched():
++    global _SAMPLER_PATCHED, _orig_sampler_forward, _SamplerOutput, _MinTokensLP, _LogitBiasLP, _MinPLP
++    if _SAMPLER_PATCHED or metax_fused_bf16_top_p_sample is None:
++        return
++    from vllm.v1.outputs import SamplerOutput
++    from vllm.v1.sample.logits_processor.builtin import (
++        LogitBiasLogitsProcessor,
++        MinPLogitsProcessor,
++        MinTokensLogitsProcessor,
++    )
++    from vllm.v1.sample.sampler import Sampler
++
++    _SamplerOutput = SamplerOutput
++    _MinTokensLP = MinTokensLogitsProcessor
++    _LogitBiasLP = LogitBiasLogitsProcessor
++    _MinPLP = MinPLogitsProcessor
++    if Sampler.forward is not _sampler_forward_metax:
++        _orig_sampler_forward = Sampler.forward
++        Sampler.forward = _sampler_forward_metax
++    _SAMPLER_PATCHED = True
++
++
++_orig_tts_init = topk_topp_sampler.TopKTopPSampler.__init__
++
++
++def _metax_tts_init(self, *args, **kwargs):
++    _orig_tts_init(self, *args, **kwargs)
++    _ensure_sampler_patched()
++
++
++if metax_fused_bf16_top_p_sample is not None:
++    topk_topp_sampler.TopKTopPSampler.__init__ = _metax_tts_init
+diff --git a/vllm_fl/platform.py b/vllm_fl/platform.py
+index 86bd70b1247f61cf8cf521aa34a5d4cd1cadecb2..fa96d075529fb81877eee7b076d27b8971274a46 100644
+--- a/vllm_fl/platform.py
++++ b/vllm_fl/platform.py
+@@ -174,6 +174,9 @@ class PlatformFL(Platform):
+ 
+     @classmethod
+     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
++        if cls.vendor_name == "iluvatar":
++            from vllm_fl.dispatch.backends.vendor.iluvatar.admission import configure_scheduler
++            configure_scheduler(vllm_config.scheduler_config)
+         parallel_config = vllm_config.parallel_config
+         model_config = vllm_config.model_config
+ 
+diff --git a/vllm_fl/worker/model_runner.py b/vllm_fl/worker/model_runner.py
+index 343dfdd45d176d38ee28a6a8e4b53a73be206062..81022a195acbf7207ebe2beecd9894db46e2abc6 100644
+--- a/vllm_fl/worker/model_runner.py
++++ b/vllm_fl/worker/model_runner.py
+@@ -7572,6 +7572,9 @@ class ModelRunnerFL(
+             if spec := attn_module.get_kv_cache_spec(self.vllm_config):
+                 if isinstance(spec, AttentionSpec):
+                     backend = attn_module.get_attn_backend()
++                    physical_spec = getattr(backend, "get_physical_kv_spec", None)
++                    if physical_spec is not None:
++                        spec = physical_spec(spec, layer_name)
+                     # indexes_kv_by_block_stride() -> get_kv_cache_stride_order()
+                     # -> get_kv_cache_layout() needs the current vLLM config.
+                     with set_current_vllm_config(self.vllm_config):
+diff --git a/vllm_fl/worker/worker.py b/vllm_fl/worker/worker.py
+index 24b9808db8bfe9f59559eff325efe644ca19c3e2..d0ce7c6cb3ad92abbe8222c59914f9dc8ed2f32e 100644
+--- a/vllm_fl/worker/worker.py
++++ b/vllm_fl/worker/worker.py
+@@ -242,6 +242,10 @@ class WorkerFL(WorkerBase):
+         patch_mm_encoder_attention()
+ 
+         register_oot_ops()
++        if getattr(current_platform, "vendor_name", "") == "iluvatar":
++            from vllm_fl.dispatch.backends.vendor.iluvatar.direct_sampling import install_bf16_sampling
++            install_bf16_sampling()
++
+ 
+         if fl_envs.USE_FLAGGEMS:
+             import flag_gems

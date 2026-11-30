@@ -1,0 +1,827 @@
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
+index e031044a933732510736a511701fa20e2b989d3d..0bfa59f4338635bbe6fc8bc6bd57c8e7ea569537 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/flash_attn.py
+@@ -798,11 +798,17 @@ class FlashAttentionImpl(AttentionImpl):
+                 # For handling prefill decode split
+                 num_decode_tokens = attn_metadata.num_decode_tokens
+                 if attn_metadata.num_prefills > 0:
+-                    cu_prefix_kv_lens = torch.tensor(
+-                        [0] + attn_metadata.prefill_seq_lens.tolist(),
+-                        device=attn_metadata.prefill_seq_lens.device,
+-                        dtype=torch.int32,
+-                    ).cumsum(dim=0, dtype=torch.int32)
++                    # fl opt10: compute once per step on GPU (the old code did
++                    # tolist()->DtoH sync + HtoD + cumsum PER LAYER = 42 syncs/step)
++                    cu_prefix_kv_lens = getattr(
++                        attn_metadata, "_fl_cu_prefix_kv_lens", None
++                    )
++                    if cu_prefix_kv_lens is None:
++                        lens = attn_metadata.prefill_seq_lens
++                        cu_prefix_kv_lens = torch.cat(
++                            [lens.new_zeros(1), lens]
++                        ).cumsum(dim=0, dtype=torch.int32)
++                        attn_metadata._fl_cu_prefix_kv_lens = cu_prefix_kv_lens
+                     output[num_decode_tokens:num_actual_tokens] = (
+                         flash_attn_varlen_func(
+                             q=query[num_decode_tokens:num_actual_tokens],
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py b/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py
+index 98085caa8105e72dcd083cf4cd3c10d0586c98c3..45295cef119d4ef72880281fea617b6d75d9d5b5 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/__init__.py
+@@ -6,7 +6,11 @@ from . import cuda_wrapper
+ from . import utils_patch
+ from . import chunk_delta_h
+ from . import topk_topp_sampler
++from . import sampler_tail_fusion
++from . import linear_nn_repack
++from . import slow_step_logger
+ from . import gdn_linear_attn  # noqa: F401 — register MacaGatedDeltaNetAttention
++from . import mm_autotune_warmup  # noqa: F401 — keep last: warmup is optional
+ 
+ # --------------------------------------------------
+ # MetaX C550 does not support third-party Triton kernels (Triton upgrade required).
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/linear_nn_repack.py b/vllm_fl/dispatch/backends/vendor/metax/patches/linear_nn_repack.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd462b2549c4319eb4c3a286337771374bb8948a
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/linear_nn_repack.py
+@@ -0,0 +1,163 @@
++# SPDX-License-Identifier: Apache-2.0
++# 2026 - MiniCPM-FlagServe: MetaX single nn-layout weights + skinny-M nn_db.
++
++# FlagGems' metax mm_kernel_nn ([K,N] row-major weight) is ~1.35-2x faster
++# than the nt path at prefill shapes (M >= ~256), because the MACA Triton
++# async-load pipeline works for nn but not nt.  At decode shapes (M <= 128)
++# the hand-written double-buffered mm_kernel_nn_db matches or beats nt_db
++# (measured layer total ratio 0.982), so decode can use the same nn copy.
++# This patch therefore repacks linear weights ONCE into nn layout, routes all
++# M through torch.mm(x, W_nn), and releases the original (N,K) storage —
++# no duplicate weight copy (~4GB returned to the KV pool on MiniCPM5-2B).
++# Math and dtypes are unchanged.
++
++import os
++
++import torch
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++import vllm.model_executor.layers.linear as linear_mod
++import vllm.model_executor.layers.utils as layer_utils
++import vllm.model_executor.layers.vocab_parallel_embedding as vpe_mod
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    UnquantizedEmbeddingMethod,
++)
++from vllm.logger import init_logger
++
++try:
++    from . import mcblas_mm as _mcblas
++except Exception:  # binding must never break the stock path
++    _mcblas = None
++
++logger = init_logger(__name__)
++
++_FL_NN_MAX_N = 16384  # layer GEMMs above this N keep their existing path
++_FL_NN_MIN_N = 512
++# Single nn layout (default): each repacked linear keeps only the [K, N]
++# copy, so every M -- decode included -- goes through the mcBLAS nn GEMM.
++# Releasing the nt storage returns ~4 GB to the KV pool: 1,111,744 ->
++# 1,203,904 tokens (+8.3%), i.e. max concurrency at 131,072 tokens goes
++# 8.48x -> 9.19x.  The two official cases are unchanged within noise
++# (4k 12451.84 vs 12450.37, 16k 11097.29 vs 11095.14), and at 64-way
++# concurrency the pool is not the limiter -- the win is headroom for
++# long-context or higher-concurrency serving.
++# The dual layout stays available: NN_MIN_M=192 + FREE_NT_WEIGHTS=0.
++_FL_FREE_NT = os.getenv("VLLM_FL_FREE_NT_WEIGHTS", "1") == "1"
++_FL_NN_MIN_M = int(os.getenv("VLLM_FL_NN_MIN_M", "0"))
++# VLLM_FL_DISABLE_LMHEAD_NN=1: lm_head keeps the stock vendor nt path (A/B switch)
++_FL_DISABLE_LMHEAD_NN = os.getenv("VLLM_FL_DISABLE_LMHEAD_NN", "0") == "1"
++
++_orig_pw = UnquantizedLinearMethod.process_weights_after_loading
++
++
++def _process_weights_after_loading_metax(self, layer):
++    _orig_pw(self, layer)
++    # dynamo traces dispatch_unquantized_gemm: every attribute it reads via
++    # getattr-with-default must actually EXIST on the module, so set the
++    # flags unconditionally here instead of only when repacking.
++    layer._fl_always_nn = False
++    w = getattr(layer, "weight", None)
++    if (
++        w is not None
++        and w.dim() == 2
++        # bias layers fall back to F.linear, which needs the original weight
++        and getattr(layer, "bias", None) is None
++        and w.dtype in (torch.bfloat16, torch.float16)
++        and w.is_cuda
++        and w.numel() > 0
++        and w.stride(1) == 1
++        and w.stride(0) == w.shape[1]
++        and _FL_NN_MIN_N <= w.shape[0] <= _FL_NN_MAX_N
++        and w.shape[1] % 128 == 0
++    ):
++        layer._fl_w_nn = w.data.t().contiguous()
++        if _FL_FREE_NT:
++            # decode no longer needs the (N,K) copy; keep the Parameter shell
++            # (shape metadata) but release the storage
++            layer.weight.data = torch.empty(
++                0, dtype=w.dtype, device=w.device
++            )
++
++
++# lm_head (N = vocab = 130560) is excluded from the generic repack above
++# (_FL_NN_MAX_N) on the assumption that huge-N GEMMs are served better
++# elsewhere.  Measured on C500 (bench_lm_head*.py): the vendor nn GEMM beats
++# the vendor nt (F.linear) path ~1.75x at every decode batch size
++# (378us vs 659us at M=64), while the Triton double-buffer kernels lose badly
++# at this N (best 736us).  lm_head only ever sees skinny M here (vLLM gathers
++# last-token hidden states, M <= num_seqs), so always route it to the nn copy.
++# ParallelLMHead goes through UnquantizedEmbeddingMethod, not
++# UnquantizedLinearMethod, so it needs its own process_weights hook.
++# Cost: one extra [K, N] bf16 copy (+534MB); the nt copy stays (fallback).
++
++_orig_pw_embed = UnquantizedEmbeddingMethod.process_weights_after_loading
++
++
++def _process_weights_after_loading_embed_metax(self, layer):
++    _orig_pw_embed(self, layer)
++    layer._fl_always_nn = False
++    if _FL_DISABLE_LMHEAD_NN or type(layer).__name__ != "ParallelLMHead":
++        return
++    w = getattr(layer, "weight", None)
++    if (
++        w is not None
++        and w.dim() == 2
++        # bias layers fall back to F.linear, which needs the original weight
++        and getattr(layer, "bias", None) is None
++        and w.dtype in (torch.bfloat16, torch.float16)
++        and w.is_cuda
++        and w.numel() > 0
++        and w.stride(1) == 1
++        and w.stride(0) == w.shape[1]
++        and w.shape[1] % 128 == 0
++    ):
++        layer._fl_w_nn = w.data.t().contiguous()
++        layer._fl_always_nn = True
++        logger.info(
++            "fl opt7: lm_head repacked to nn layout (%s), always-nn routing",
++            tuple(layer._fl_w_nn.shape),
++        )
++
++
++def _metax_unquantized_gemm(layer, x, weight, bias):
++    wn = getattr(layer, "_fl_w_nn", None)
++    if wn is not None and bias is None and x.dim() >= 2:
++        m = x.numel() // x.shape[-1]
++        if (
++            getattr(layer, "_fl_always_nn", False)
++            or m > _FL_NN_MIN_M
++            or weight.numel() == 0
++        ):
++            x2 = x.reshape(-1, x.shape[-1])
++            # Vendor mcBLAS beats the Triton nn kernel 1.35-1.67x at prefill
++            # M (sweep_mm_prefill.py); FlagGems' process-wide aten override
++            # makes the vendor library unreachable through torch.mm, so the
++            # ctypes-bound custom op is the only way to reach it.
++            if (
++                _mcblas is not None
++                and _mcblas.AVAILABLE
++                and wn.dtype == torch.bfloat16
++                and x2.is_contiguous()
++            ):
++                out = _mcblas.mcblas_mm(x2, wn)
++            else:
++                out = torch.mm(x2, wn)
++            return out.view(*x.shape[:-1], wn.shape[1])
++    return torch.nn.functional.linear(x, weight, bias)
++
++
++def _dispatch_unquantized_gemm_metax():
++    return _metax_unquantized_gemm
++
++
++UnquantizedLinearMethod.process_weights_after_loading = (
++    _process_weights_after_loading_metax
++)
++UnquantizedEmbeddingMethod.process_weights_after_loading = (
++    _process_weights_after_loading_embed_metax
++)
++layer_utils.dispatch_unquantized_gemm = _dispatch_unquantized_gemm_metax
++linear_mod.dispatch_unquantized_gemm = _dispatch_unquantized_gemm_metax
++# vocab_parallel_embedding did a from-import of dispatch_unquantized_gemm at
++# module import time, so its local binding still points to the stock factory —
++# lm_head (ParallelLMHead) would never see our dispatch without this.
++vpe_mod.dispatch_unquantized_gemm = _dispatch_unquantized_gemm_metax
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/mcblas_mm.py b/vllm_fl/dispatch/backends/vendor/metax/patches/mcblas_mm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1af2635ee4af97c118fd167024f6a9402a5a0807
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/mcblas_mm.py
+@@ -0,0 +1,123 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MetaX: direct mcBLAS GEMM binding (ctypes -> mcblasGemmEx).
++
++Why this exists: FlagGems registers its Triton kernels as the CUDA-dispatch
++implementation of aten::mm / aten::linear process-wide, so once FlagGems is
++enabled there is NO python-level call form that reaches the chip vendor's
++mcBLAS GEMM.  Measured on C500 (MiniCPM5-2B prefill shapes, M=2048, bf16):
++
++    shape (K,N)     vendor    mm_kernel_nn (best of expanded sweep)
++    qkv  2048,2560   131us      178us   (1.36x slower)
++    o    2048,2048   113us      177us   (1.56x)
++    gate 2048,12288  522us      707us   (1.35x)
++    down 6144,2048   294us      492us   (1.67x)
++
++The vendor library wins by a wide margin at prefill M; the hand-tuned
++Triton kernels keep their edge at skinny decode M (see mm_kernel_nn_db).
++This module binds mcblasGemmEx directly so the linear dispatch can pick
++the faster implementation per shape.  The binding is bit-exact vs
++aten::mm (fp32 compute, bf16 io) and adds ~2us of host overhead.
++
++Row-major C[M,N] = A[M,K] @ B[K,N] is issued as the column-major identity
++C^T = B^T A^T: gemmEx(OP_N, OP_N, m=N, n=M, k=K, A=B lda=N, B=A ldb=K,
++C=C ldc=N).
++
++Registered as a custom op (vllm_fl_metax::mcblas_mm) so dynamo/inductor
++treat it as an opaque extern call inside compiled regions.
++"""
++
++import ctypes
++import os
++
++import torch
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_MCBLAS_OP_N = 0
++_MACA_R_16BF = 14
++_MCBLAS_COMPUTE_32F = 68
++_MCBLAS_GEMM_DEFAULT = -1
++
++# VLLM_FL_DISABLE_MCBLAS_MM=1: never take the vendor path (A/B switch)
++_DISABLED = os.getenv("VLLM_FL_DISABLE_MCBLAS_MM", "0") == "1"
++
++_lib = None
++_handle = None
++_alpha = None
++_beta = None
++
++
++def _init() -> bool:
++    global _lib, _handle, _alpha, _beta
++    if _lib is not None:
++        return True
++    try:
++        lib = ctypes.CDLL("/opt/maca/lib/libmcblas.so")
++        lib.mcblasCreate.restype = ctypes.c_int
++        lib.mcblasCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
++        lib.mcblasSetStream.restype = ctypes.c_int
++        lib.mcblasSetStream.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
++        lib.mcblasGemmEx.restype = ctypes.c_int
++        lib.mcblasGemmEx.argtypes = [
++            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
++            ctypes.c_int, ctypes.c_int, ctypes.c_int,
++            ctypes.c_void_p,
++            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
++            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
++            ctypes.c_void_p,
++            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
++            ctypes.c_int, ctypes.c_int,
++        ]
++        handle = ctypes.c_void_p()
++        if lib.mcblasCreate(ctypes.byref(handle)) != 0:
++            return False
++        _lib = lib
++        _handle = handle
++        _alpha = ctypes.c_float(1.0)
++        _beta = ctypes.c_float(0.0)
++        return True
++    except Exception as e:
++        logger.warning("fl mcblas_mm: binding unavailable: %s", e)
++        return False
++
++
++def _mm_impl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
++    M, K = a.shape
++    K2, N = b.shape
++    assert K == K2
++    out = torch.empty(M, N, device=a.device, dtype=torch.bfloat16)
++    st = _lib.mcblasSetStream(
++        _handle, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
++    )
++    assert st == 0, f"mcblasSetStream failed: {st}"
++    st = _lib.mcblasGemmEx(
++        _handle, _MCBLAS_OP_N, _MCBLAS_OP_N,
++        N, M, K,
++        ctypes.byref(_alpha),
++        ctypes.c_void_p(b.data_ptr()), _MACA_R_16BF, N,
++        ctypes.c_void_p(a.data_ptr()), _MACA_R_16BF, K,
++        ctypes.byref(_beta),
++        ctypes.c_void_p(out.data_ptr()), _MACA_R_16BF, N,
++        _MCBLAS_COMPUTE_32F, _MCBLAS_GEMM_DEFAULT,
++    )
++    assert st == 0, f"mcblasGemmEx failed: {st}"
++    return out
++
++
++def _mm_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
++    return a.new_empty(a.shape[0], b.shape[1])
++
++
++AVAILABLE = not _DISABLED and _init()
++if AVAILABLE:
++    torch.library.custom_op(
++        "vllm_fl_metax::mcblas_mm", mutates_args=()
++    )(_mm_impl)
++    torch.library.register_fake("vllm_fl_metax::mcblas_mm")(_mm_fake)
++    logger.info("fl mcblas_mm: vendor mcBLAS GEMM binding registered")
++
++
++def mcblas_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
++    """C = A @ B via vendor mcBLAS. a [M,K] bf16 contig, b [K,N] bf16 contig."""
++    return torch.ops.vllm_fl_metax.mcblas_mm(a, b)
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/mm_autotune_warmup.py b/vllm_fl/dispatch/backends/vendor/metax/patches/mm_autotune_warmup.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2973c9263e83d4c4e7fb43c0239a0365d5fa4d2c
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/mm_autotune_warmup.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: Apache-2.0
++# 2026 - MiniCPM-FlagServe: optional MetaX GEMM autotune warmup at model load.
++
++# Opt-in via VLLM_FL_MM_WARMUP=1.  FlagGems' LibTuner benchmarks every pruned
++# config the first time an (M, N, K) bucket is seen, so a cold cache can stall
++# a benchmark-critical execute_model call (observed: one 23.8 s stall before the
++# align128 bucketing was added).  Replaying the GEMM paths at load moves that
++# cost to startup.  The replayed grid is far wider than what serving touches,
++# though: on C500 the full grid costs 6-19 min of startup, and the delivered
++# routing sends large-M prefill to mcBLAS, so most warmed buckets are never
++# used.  With the official harness dropping the first round, the warmup changes
++# neither tokens/s nor TTFT; measured cold start without it is ~2 min.  Keep it
++# optional for stacks where the tuned GEMM path is on the critical path.
++
++import os
++import time
++
++import torch
++from vllm_fl.worker.model_runner import ModelRunnerFL
++
++_FL_WARMUP = os.getenv("VLLM_FL_MM_WARMUP", "0") == "1"
++# Small-M buckets exercised through F.linear (nt / nt_db decode path).
++_FL_WARMUP_SMALL_M = (1, 2, 4, 8, 16, 32, 64, 128, 1024)
++# Prefill buckets: multiples of 128 up to max_num_batched_tokens + one bucket
++# of slack for decode-mixed chunks (align128 rounding in FlagGems libtuner).
++_FL_WARMUP_PREFILL_STEP = 128
++_FL_WARMUP_PREFILL_MIN = 256
++_FL_WARMUP_FALLBACK_MAX_B = 2048
++
++_orig_load_model = ModelRunnerFL.load_model
++
++
++def _unique_linear_weights(model):
++    seen = {}
++    for module in model.modules():
++        w_nn = getattr(module, "_fl_w_nn", None)
++        if w_nn is None or w_nn.dim() != 2:
++            continue
++        # layer.weight may be an empty shell after the nt copy is released
++        w = getattr(module, "weight", None)
++        key = (tuple(w_nn.shape), str(w_nn.dtype))
++        if key not in seen:
++            seen[key] = (w, w_nn)
++    return list(seen.values())
++
++
++def _warmup_mm_autotune(runner):
++    weights = _unique_linear_weights(runner.model)
++    if not weights:
++        print("[fl-warmup] no nn-repacked linear weights found; skip", flush=True)
++        return
++    try:
++        max_b = int(runner.vllm_config.scheduler_config.max_num_batched_tokens)
++    except Exception:
++        max_b = _FL_WARMUP_FALLBACK_MAX_B
++    prefill_m = list(
++        range(_FL_WARMUP_PREFILL_MIN, max_b + _FL_WARMUP_PREFILL_STEP,
++              _FL_WARMUP_PREFILL_STEP)
++    )
++    n_calls = len(weights) * (len(_FL_WARMUP_SMALL_M) + len(prefill_m))
++    print(
++        f"[fl-warmup] mm autotune warmup start: {len(weights)} unique weight "
++        f"shapes, small M={list(_FL_WARMUP_SMALL_M)}, "
++        f"prefill M {prefill_m[0]}..{prefill_m[-1]} step "
++        f"{_FL_WARMUP_PREFILL_STEP} ({n_calls} calls)",
++        flush=True,
++    )
++    t0 = time.time()
++    torch.cuda.empty_cache()  # make released nt-layout storage visible to mem_get_info
++    with torch.no_grad():
++        for w, w_nn in weights:
++            k, n = w_nn.shape  # w_nn is [K, N]
++            for m in _FL_WARMUP_SMALL_M:
++                x = torch.empty(m, k, dtype=w_nn.dtype, device=w_nn.device)
++                if w is not None and w.numel() > 0:
++                    torch.nn.functional.linear(x, w)
++                torch.mm(x, w_nn)  # nn_db skinny-M path
++                del x
++            for m in prefill_m:
++                x = torch.empty(m, k, dtype=w_nn.dtype, device=w_nn.device)
++                torch.mm(x, w_nn)
++                del x
++    torch.cuda.synchronize()
++    print(f"[fl-warmup] mm autotune warmup done in {time.time() - t0:.1f}s", flush=True)
++
++
++def _load_model_metax(self, load_dummy_weights: bool = False):
++    _orig_load_model(self, load_dummy_weights)
++    if _FL_WARMUP and not load_dummy_weights:
++        try:
++            _warmup_mm_autotune(self)
++        except Exception as exc:  # never let warmup break serving
++            print(f"[fl-warmup] warmup skipped due to error: {exc}", flush=True)
++
++
++ModelRunnerFL.load_model = _load_model_metax
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/sampler_tail_fusion.py b/vllm_fl/dispatch/backends/vendor/metax/patches/sampler_tail_fusion.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b64c973f2c67ed6f19d0441f3dda57770c95ad5
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/sampler_tail_fusion.py
+@@ -0,0 +1,230 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MetaX: fused sampler tail.
++
++vLLM's eager sampler tail per decode step:
++    logits.to(float32)          # cast pass over [batch, vocab]
++    logits.div_(temperature)    # fp32 read+write pass
++    argmax / gumbel-argmax      # fp32 read pass
++
++This patch routes the common "plain sampling" case (no logprobs, no
++penalties, no top-k/top-p, no logits processors, no per-request generators)
++through flag_gems.fused.sampler_fused.fused_sample, which reads the bf16
++lm_head output directly and folds temperature into the Gumbel-Max score.
++Any request feature outside that set falls back to the stock Sampler.forward
++unchanged.
++
++Import-order note: this plugin module is first imported while
++vllm.v1.sample.sampler may still be mid-import (circular import via platform
++plugin discovery), so ``Sampler`` itself cannot be imported here.  The ops
++submodule (topk_topp_sampler) is always fully initialized at this point —
++Sampler.__init__ unconditionally constructs a TopKTopPSampler, so hooking its
++__init__ applies the forward patch exactly once, at engine startup, before
++any request is sampled.
++"""
++
++import os
++import sys
++
++import torch
++import vllm.v1.sample.ops.topk_topp_sampler as _tts_mod
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++try:
++    from flag_gems.fused.sampler_fused import fused_sample as _fused_sample
++except Exception:  # FlagGems without the fused kernel: stay on stock path
++    _fused_sample = None
++
++try:
++    from flag_gems.fused.top_p_sample import (
++        fused_top_p_sample as _fused_top_p_sample,
++    )
++except Exception:
++    _fused_top_p_sample = None
++
++_patched = False
++_orig_forward = None
++_SamplerOutput = None
++_engaged = {"n": 0, "rej": 0}
++
++# vLLM always loads these builtin logits processors; each is a host-side
++# no-op when no request activates it (empty state dict / zero count).
++# Custom or unknown processors always force the stock path.
++_BUILTIN_INACTIVE = {
++    "MinTokensLogitsProcessor": lambda p: not p.min_toks,
++    "LogitBiasLogitsProcessor": lambda p: not p.biases,
++    "MinPLogitsProcessor": lambda p: not p.min_p_count,
++}
++
++
++def _procs_inactive(procs) -> bool:
++    for p in procs:
++        pred = _BUILTIN_INACTIVE.get(type(p).__name__)
++        if pred is None or not pred(p):
++            return False
++    return True
++# VLLM_FL_DISABLE_SAMPLER_FUSION=1: keep the stock Sampler.forward (A/B switch)
++_DISABLED = os.getenv("VLLM_FL_DISABLE_SAMPLER_FUSION", "0") == "1"
++
++
++def _fast_path_ok(
++    self,
++    logits: torch.Tensor,
++    sm,
++    predict_bonus_token: bool,
++    logprobs_mode_override,
++) -> bool:
++    if _fused_sample is None or self.use_fp64_gumbel:
++        return False
++    if logits.dim() != 2 or logits.dtype not in (
++        torch.bfloat16,
++        torch.float16,
++        torch.float32,
++    ):
++        return False
++    if predict_bonus_token or logprobs_mode_override is not None:
++        return False
++    # Any form of logprobs request needs the processed logits tensor.
++    if sm.max_num_logprobs is not None or sm.logprob_token_ids:
++        return False
++    if not sm.no_penalties:
++        return False
++    if sm.allowed_token_ids_mask is not None or sm.bad_words_token_ids:
++        return False
++    if not _procs_inactive(sm.logitsprocs.argmax_invariant):
++        return False
++    if not _procs_inactive(sm.logitsprocs.non_argmax_invariant):
++        return False
++    if sm.top_k is not None:
++        return False
++    # top_p tensors are supported via fused_top_p_sample; without it we must
++    # fall back whenever top-p filtering is active.
++    if sm.top_p is not None and _fused_top_p_sample is None:
++        return False
++    if sm.generators:
++        return False
++    holder = sm.thinking_budget_state_holder
++    if holder is not None and holder.has_tracked_requests():
++        return False
++    if sm.spec_token_ids is not None and any(sm.spec_token_ids):
++        return False
++    if not sm.all_greedy and sm.temperature is None:
++        return False
++    return True
++
++
++def _fast_path_reject_reason(self, logits, sm, predict_bonus_token, lpm):
++    """Debug helper: why the fused tail was not taken (logged once)."""
++    if _fused_sample is None:
++        return "fused_sample kernel not importable"
++    if self.use_fp64_gumbel:
++        return "use_fp64_gumbel"
++    if logits.dim() != 2 or logits.dtype not in (
++        torch.bfloat16, torch.float16, torch.float32,
++    ):
++        return f"logits dim/dtype {logits.dim()} {logits.dtype}"
++    if predict_bonus_token or lpm is not None:
++        return "predict_bonus_token/logprobs_mode_override"
++    if sm.max_num_logprobs is not None or sm.logprob_token_ids:
++        return "logprobs requested"
++    if not sm.no_penalties:
++        return "penalties"
++    if sm.allowed_token_ids_mask is not None or sm.bad_words_token_ids:
++        return "allowed_mask/bad_words"
++    if not _procs_inactive(sm.logitsprocs.argmax_invariant):
++        return "argmax_invariant logitsprocs active"
++    if not _procs_inactive(sm.logitsprocs.non_argmax_invariant):
++        return "non_argmax_invariant logitsprocs active: " + ",".join(
++            f"{type(p).__name__}" for p in sm.logitsprocs.non_argmax_invariant
++        )
++    if sm.top_k is not None:
++        return "top_k active (unsupported in fused path)"
++    if sm.top_p is not None and _fused_top_p_sample is None:
++        return "top_p active but fused_top_p_sample unavailable"
++    if sm.generators:
++        return "generators"
++    holder = sm.thinking_budget_state_holder
++    if holder is not None and holder.has_tracked_requests():
++        return "thinking_budget"
++    if sm.spec_token_ids is not None and any(sm.spec_token_ids):
++        return "spec_token_ids"
++    if not sm.all_greedy and sm.temperature is None:
++        return "temperature None"
++    return "unknown (conditions passed?)"
++
++
++def _forward_metax(
++    self,
++    logits: torch.Tensor,
++    sampling_metadata,
++    predict_bonus_token: bool = False,
++    logprobs_mode_override=None,
++):
++    ok = _fast_path_ok(
++        self, logits, sampling_metadata, predict_bonus_token, logprobs_mode_override
++    )
++    if not ok and _engaged["rej"] < 20:
++        _engaged["rej"] += 1
++        logger.info(
++            "fl opt7: fast path rejected: %s",
++            _fast_path_reject_reason(
++                self, logits, sampling_metadata, predict_bonus_token,
++                logprobs_mode_override,
++            ),
++        )
++    if ok:
++        if _engaged["n"] == 0:
++            logger.info("fl opt7: fused sampler tail ENGAGED on first batch")
++        _engaged["n"] += 1
++        if sampling_metadata.all_greedy:
++            sampled = _fused_sample(logits)
++        elif sampling_metadata.top_p is not None:
++            sampled = _fused_top_p_sample(
++                logits, sampling_metadata.temperature, sampling_metadata.top_p
++            )
++        else:
++            sampled = _fused_sample(logits, sampling_metadata.temperature)
++        return _SamplerOutput(
++            sampled_token_ids=sampled.unsqueeze(-1),
++            logprobs_tensors=None,
++        )
++    return _orig_forward(
++        self, logits, sampling_metadata, predict_bonus_token, logprobs_mode_override
++    )
++
++
++def _apply() -> bool:
++    """Patch Sampler.forward once its module is fully imported.  Idempotent."""
++    global _patched, _orig_forward, _SamplerOutput
++    if _patched or _DISABLED:
++        return _patched
++    mod = sys.modules.get("vllm.v1.sample.sampler")
++    sampler_cls = getattr(mod, "Sampler", None) if mod is not None else None
++    if sampler_cls is None:
++        return False
++    from vllm.v1.outputs import SamplerOutput
++
++    _SamplerOutput = SamplerOutput
++    _orig_forward = sampler_cls.forward
++    sampler_cls.forward = _forward_metax
++    _patched = True
++    logger.info("fl opt7: fused sampler tail armed (bf16 direct + temp fold)")
++    return True
++
++
++_orig_tts_init = _tts_mod.TopKTopPSampler.__init__
++
++
++def _tts_init_metax(self, *args, **kwargs):
++    _orig_tts_init(self, *args, **kwargs)
++    # Sampler.__init__ constructs TopKTopPSampler: at this point
++    # vllm.v1.sample.sampler is fully imported and no request has been
++    # sampled yet.
++    _apply()
++
++
++_tts_mod.TopKTopPSampler.__init__ = _tts_init_metax
++
++# Non-circular contexts (tests, direct imports): apply immediately.
++_apply()
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/slow_step_logger.py b/vllm_fl/dispatch/backends/vendor/metax/patches/slow_step_logger.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9891f54c7763f593fcc399a9ad1a7ae84fb21bba
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/slow_step_logger.py
+@@ -0,0 +1,59 @@
++# SPDX-License-Identifier: Apache-2.0
++# MiniCPM-FlagServe diagnostic: log engine phases that exceed a latency budget.
++#
++# Enabled only when VLLM_FL_SLOW_STEP_MS is set (e.g. "500"). For diagnosing
++# periodic multi-second engine stalls; OFF by default, zero effect otherwise.
++
++import os
++import time
++import logging
++
++_THRESHOLD_MS = float(os.environ.get("VLLM_FL_SLOW_STEP_MS", "0"))
++logger = logging.getLogger("vllm_fl.slow_step")
++
++
++def _batch_info(engine_or_sched):
++    try:
++        sched = getattr(engine_or_sched, "scheduler", engine_or_sched)
++        return f"running={len(sched.running)} waiting={len(sched.waiting)}"
++    except Exception:
++        return "?"
++
++
++def _wrap(obj, name, budget_ms):
++    fn = getattr(obj, name, None)
++    if fn is None:
++        return
++
++    def wrapper(*args, **kwargs):
++        t0 = time.monotonic()
++        try:
++            return fn(*args, **kwargs)
++        finally:
++            dt_ms = (time.monotonic() - t0) * 1000
++            if dt_ms > budget_ms:
++                self = args[0] if args else None
++                logger.warning(
++                    "[slow-step] %s took %.0f ms (%s)",
++                    name, dt_ms, _batch_info(self),
++                )
++
++    setattr(obj, name, wrapper)
++
++
++if _THRESHOLD_MS > 0:
++    from vllm.v1.engine.core import EngineCore
++    from vllm.v1.core.sched.scheduler import Scheduler
++    from vllm.v1.executor.uniproc_executor import UniProcExecutor
++
++    step_budget = _THRESHOLD_MS
++    phase_budget = _THRESHOLD_MS / 2
++
++    _wrap(EngineCore, "_process_engine_step", step_budget)
++    _wrap(Scheduler, "schedule", phase_budget)
++    _wrap(Scheduler, "update_from_output", phase_budget)
++    _wrap(UniProcExecutor, "execute_model", phase_budget)
++    logger.warning(
++        "[slow-step] instrumentation on: step>%dms, phase>%.0fms",
++        step_budget, phase_budget,
++    )
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+index 732cb1cf27f17a7dec1f468b0c44440fa1ed2109..1a9e3edc5c6d73a7ef245aa6147b0b9ea1e99873 100644
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+@@ -2,21 +2,72 @@
+ # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+ 
+ # vLLM's Triton topk_topp kernel fails to compile on MetaX
+-# (PassManager::run failed in ttgir stage). Patch apply_top_k_top_p
+-# to always use the PyTorch fallback.
+-# TODO: remove once FlagGems provides a MetaX-compatible topk_topp kernel.
++# (PassManager::run failed in ttgir stage). FlagGems now provides
++# MetaX-compatible kernels:
++#   - flag_gems.fused.top_k_top_p: sort-free top-k/top-p logits filtering
++#   - flag_gems.fused.gumbel_max_sample: single-pass Gumbel-Max sampling that
++#     replaces the eager softmax -> exponential-noise -> div -> argmax tail
++# Both keep the PyTorch path as a safety net.
+ 
+ import torch
+ import vllm.v1.sample.ops.topk_topp_sampler as topk_topp_sampler
+ 
++try:
++    from flag_gems.fused.top_k_top_p import (
++        apply_top_k_top_p as _apply_top_k_top_p_flaggems,
++    )
++except Exception:  # FlagGems without the fused kernel: stay on PyTorch
++    _apply_top_k_top_p_flaggems = None
+ 
+-def _apply_top_k_top_p_no_triton(
++try:
++    from flag_gems.fused.gumbel_max_sample import (
++        gumbel_max_sample as _gumbel_max_sample_flaggems,
++    )
++except Exception:
++    _gumbel_max_sample_flaggems = None
++
++
++def _apply_top_k_top_p_metax(
+     logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+ ) -> torch.Tensor:
+     if p is None and k is None:
+         return logits
++    if _apply_top_k_top_p_flaggems is not None:
++        try:
++            return _apply_top_k_top_p_flaggems(logits, k, p)
++        except Exception:
++            pass
+     return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
+ 
+ 
+-# Replace the dispatch function with one that skips Triton
+-topk_topp_sampler.apply_top_k_top_p = _apply_top_k_top_p_no_triton
++# Replace the dispatch function with the MetaX-compatible kernel
++topk_topp_sampler.apply_top_k_top_p = _apply_top_k_top_p_metax
++
++_orig_forward_native = topk_topp_sampler.TopKTopPSampler.forward_native
++
++
++def _forward_native_metax(self, logits, generators, k, p):
++    """MetaX: fused Gumbel-Max tail instead of softmax+noise+div+argmax."""
++    logits = topk_topp_sampler.apply_top_k_top_p(logits, k, p)
++    logits_to_return = None
++    if self.logprobs_mode == "processed_logits":
++        logits_to_return = logits
++    elif self.logprobs_mode == "processed_logprobs":
++        logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
++    if (
++        _gumbel_max_sample_flaggems is not None
++        and not generators
++        and not self.use_fp64_gumbel
++    ):
++        try:
++            return _gumbel_max_sample_flaggems(logits), logits_to_return
++        except Exception:
++            pass
++    probs = logits.softmax(dim=-1, dtype=torch.float32)
++    return (
++        topk_topp_sampler.random_sample(probs, generators, self.use_fp64_gumbel),
++        logits_to_return,
++    )
++
++
++topk_topp_sampler.TopKTopPSampler.forward_native = _forward_native_metax

@@ -1,0 +1,1124 @@
+diff --git a/tests/unit_tests/models/test_mm_silu_mul.py b/tests/unit_tests/models/test_mm_silu_mul.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9ccee4a59b0cb2c74b7ca98dc30d50e19ada084
+--- /dev/null
++++ b/tests/unit_tests/models/test_mm_silu_mul.py
+@@ -0,0 +1,51 @@
++import types
++
++import torch
++
++from vllm_fl.dispatch.backends.vendor.iluvatar.impl import mm_silu_mul
++
++
++def test_fused_gate_up_matches_only_supported_shape(monkeypatch):
++    proj = types.SimpleNamespace(
++        quant_config=None,
++        weight=torch.empty(12288, 2048, dtype=torch.bfloat16),
++    )
++    mlp = types.SimpleNamespace(gate_up_proj=proj)
++    x = torch.empty(64, 2048, dtype=torch.bfloat16)
++    expected = object()
++    calls = []
++
++    def fake_mm(a, b):
++        calls.append((a.shape, b.shape, b.is_contiguous()))
++        return expected
++
++    monkeypatch.setattr(torch.ops.fl, "mm_silu_mul", fake_mm)
++    assert mm_silu_mul._fused_gate_up(mlp, x) is expected
++    assert calls == [(x.shape, (2048, 12288), False)]
++    assert mm_silu_mul._fused_gate_up(mlp, torch.empty(512, 2048, dtype=torch.bfloat16)) is None
++
++    proj.quant_config = object()
++    assert mm_silu_mul._fused_gate_up(mlp, x) is None
++
++
++def test_fused_gate_up_honors_disable_switch(monkeypatch):
++    monkeypatch.setattr(mm_silu_mul, "_DISABLED", True)
++    proj = types.SimpleNamespace(
++        quant_config=None,
++        weight=torch.empty(12288, 2048, dtype=torch.bfloat16),
++    )
++    mlp = types.SimpleNamespace(gate_up_proj=proj)
++    x = torch.empty(64, 2048, dtype=torch.bfloat16)
++    assert mm_silu_mul._fused_gate_up(mlp, x) is None
++
++
++def test_apply_patches_minicpm_mlp(monkeypatch):
++    from vllm.model_executor.models.llama import LlamaMLP
++    from vllm.model_executor.models.minicpm import MiniCPMMLP
++
++    monkeypatch.setattr(mm_silu_mul, "_applied", False)
++    monkeypatch.setattr(LlamaMLP, "forward", lambda self, x: x)
++    monkeypatch.setattr(MiniCPMMLP, "forward", lambda self, x: x)
++    mm_silu_mul.apply()
++    assert LlamaMLP.forward is mm_silu_mul._forward
++    assert MiniCPMMLP.forward is mm_silu_mul._forward
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py b/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
+index 0c7758e5da3ac71b890c63910aa9e740af9ff6eb..b9b9abec80f940f07dd5412b8e309a2bac48e908 100644
+--- a/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/iluvatar.py
+@@ -206,6 +206,58 @@ patch_triton_chained_or_for_iluvatar()
+ patch_triton_language_for_iluvatar()
+ patch_triton_perf_model_for_iluvatar()
+ 
++# fl opt-A1: route prefill attention to the vendor ixAttnBkd flash kernel
++try:
++    from vllm_fl.dispatch.backends.vendor.iluvatar.impl.vendor_flash_attn import (
++        apply as _apply_vendor_flash_attn,
++    )
++    _apply_vendor_flash_attn()
++except Exception as _e:
++    logger.warning("vendor_flash_attn patch failed: %s", _e)
++
++# fl opt-A7: pin decode unified-attention launch config (w1 s1, 3D path
++# only). Sweep-verified ~1.8x on BI-V150, bit-exact vs stock.
++# A/B switch: VLLM_FL_DISABLE_DECODE_PIN=1 keeps stock launch config.
++try:
++    from vllm_fl.dispatch.backends.vendor.iluvatar.impl.decode_attn_pin import (
++        apply as _apply_decode_attn_pin,
++    )
++    _apply_decode_attn_pin()
++except Exception as _e:
++    logger.warning("decode_attn_pin patch failed: %s", _e)
++
++# fl opt-A20: self-developed paged decode-attention kernel.
++# One warp per (seq, kv_head, 256-token segment); base-2 softmax; unmasked
++# main loop + masked tail. 0.72 ms/layer vs 1.04 ms stock at the official
++# 4k shape (max|diff| 2e-4). A/B switch: VLLM_FL_DISABLE_DECODE_FAST=1.
++try:
++    from vllm_fl.dispatch.backends.vendor.iluvatar.impl.decode_attn_fast import (
++        apply as _apply_decode_attn_fast,
++    )
++    _apply_decode_attn_fast()
++except Exception as _e:
++    logger.warning("decode_attn_fast patch failed: %s", _e)
++
++# fl opt-A48: dual-accumulator gate/up GEMM and SiLU multiplication.
++try:
++    from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mm_silu_mul import (
++        apply as _apply_mm_silu_mul,
++    )
++    _apply_mm_silu_mul()
++except Exception as _e:
++    logger.warning("mm_silu_mul patch failed: %s", _e)
++
++# fl opt-A5: fused sampler tail (port of the MetaX opt7 patch).
++# Routes plain-sampling batches to FlagGems fused kernels:
++# bf16-direct Gumbel-Max + histogram-zoom top-p (no full-vocab sort).
++# A/B switch: VLLM_FL_DISABLE_SAMPLER_FUSION=1 keeps the stock path.
++try:
++    from vllm_fl.dispatch.backends.vendor.iluvatar.impl import (
++        sampler_tail_fusion as _sampler_tail_fusion,
++    )
++except Exception as _e:
++    logger.warning("sampler_tail_fusion patch failed: %s", _e)
++
+ 
+ def patch_sampler_compile_for_iluvatar() -> None:
+     # Disable torch.compile on vllm sampler ops for Iluvatar.
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/decode_attn_fast.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/decode_attn_fast.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b683f3e8ea5183398800ceae1994ce1cdf429c3a
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/decode_attn_fast.py
+@@ -0,0 +1,249 @@
++# SPDX-License-Identifier: Apache-2.0
++"""fl opt-A20: self-developed paged decode-attention kernel (BI-V150).
++
++Stock TRITON_ATTN decode (3D flash-decoding path, A7-pinned w1s1) costs
++1.04 ms per layer at the official 4k shape (B=64, kv=4096, 16 q / 2 kv
++heads, d=128, block=16, bf16) -- 258 GB/s, well under the 587 GB/s this
++card sustains on a plain copy.  Ablating that kernel showed loads+QK
++already run at 509 GB/s (0.54 ms) and softmax is free (0.02 ms); the
++remaining 0.36 ms is the PV `tl.dot`, which must convert `p` from the MMA
++accumulator layout into an A-operand.
++
++Changes here:
++  * one warp per (seq, kv_head, 256-token segment).  With num_warps=1 the
++    accumulator->operand conversion stays inside a warp and needs no
++    shared-memory round trip (num_warps=2 was 16% slower, 4/8 worse);
++  * BLOCK_N=16 so the p tile never exceeds one MMA shape (32/64 lost
++    12-30%);
++  * base-2 online softmax (scale folded with log2(e)); exp2 hits the MUFU
++    path and plain exp() measured 10% slower;
++  * the segment loop runs unmasked and only the ragged tail block is
++    masked -- masking every block cost +0.25 ms (0.72 -> 0.98).
++
++Measured (kv=4096, random block tables, 20 reps): 0.72 ms/layer
++(372 GB/s) vs 1.04 ms stock, max|diff| 2e-4 vs the stock kernel, and
++0.66 ms vs 0.90 ms at ragged kv lengths.
++
++CUDA-graph safety: the launch grid uses a fixed segment count (like stock's
++num_par_softmax_segments) and the segment length is derived from seq_lens
++on the device, so nothing about the launch depends on the host-side kv
++length.  Scratch lives in one slab allocated when the patch is installed,
++i.e. before graph capture, so no allocation happens inside a graph.
++
++A/B switch:
++  VLLM_FL_DISABLE_DECODE_FAST=1        -> stock unified attention
++  VLLM_FL_DECODE_FAST_SEGMENTS/_BLOCK/_WARPS/_STAGES -> kernel shape knobs
++  VLLM_FL_DECODE_FAST_DEBUG=1          -> log eligibility once per reason
++  VLLM_FL_DECODE_FAST_SKIP=1           -> diagnostic: skip the launch (the
++                                          output is garbage; only for step-time
++                                          attribution)
++"""
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++
++_DISABLED = os.environ.get("VLLM_FL_DISABLE_DECODE_FAST", "0") == "1"
++_DEBUG = os.environ.get("VLLM_FL_DECODE_FAST_DEBUG", "0") == "1"
++# diagnostic only: skip the kernel launch (measures the non-attention step cost)
++_SKIP = os.environ.get("VLLM_FL_DECODE_FAST_SKIP", "0") == "1"
++_NSEG = int(os.environ.get("VLLM_FL_DECODE_FAST_SEGMENTS", "32"))
++_BLOCK_N = int(os.environ.get("VLLM_FL_DECODE_FAST_BLOCK", "16"))
++_NUM_WARPS = int(os.environ.get("VLLM_FL_DECODE_FAST_WARPS", "1"))
++_NUM_STAGES = int(os.environ.get("VLLM_FL_DECODE_FAST_STAGES", "1"))
++
++_HEAD_SIZE = 128
++_NUM_Q_HEADS = 16
++_NUM_KV_HEADS = 2
++_GQA = _NUM_Q_HEADS // _NUM_KV_HEADS
++# Scratch slab: max sequences per decode step.  Kept small on purpose: the
++# official 16k case is KV-capacity bound (the pool holds ~32 sequences at
++# 16k), so every MiB of scratch costs concurrency.  64 sequences (the
++# official concurrency) needs 36 MiB; larger batches fall back to stock.
++_BMAX = int(os.environ.get("VLLM_FL_DECODE_FAST_BMAX", "64"))
++
++_applied = False
++_orig_forward = None
++_slab = {}
++_stats = {"fast": 0, "fallback": 0}
++_slice = {"used": 0, "skip": 0, "reasons": {}}
++_seen = set()
++
++
++try:  # the operator itself lives in FlagGems
++    from flag_gems.fused import paged_decode_attention as _fg_paged_decode_attention
++except Exception as _exc:  # pragma: no cover
++    _fg_paged_decode_attention = None
++    _FG_IMPORT_ERROR = _exc
++else:
++    _FG_IMPORT_ERROR = None
++
++
++def _make_slab(dev):
++    rows = _BMAX * _NUM_KV_HEADS * _NSEG
++    return (
++        torch.empty((rows, _GQA, _HEAD_SIZE), dtype=torch.float32, device=dev),
++        torch.empty((rows, _GQA), dtype=torch.float32, device=dev),
++        torch.empty((rows, _GQA), dtype=torch.float32, device=dev),
++    )
++
++
++def _get_slab(dev):
++    idx = dev.index
++    slab = _slab.get(idx)
++    if slab is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        slab = _make_slab(dev)
++        _slab[idx] = slab
++        logger.info("fl iluvatar: decode-attn scratch slab %.1f MiB",
++                    (slab[0].numel() * 4 + slab[1].numel() * 8) / 2**20)
++    return slab
++
++
++def decode_attention(q, k, v, out, block_table, seq_lens, scale, slab,
++                     nseg=_NSEG, block_n=_BLOCK_N, num_warps=_NUM_WARPS,
++                     num_stages=_NUM_STAGES):
++    """Thin wrapper: the operator itself lives in FlagGems."""
++    return _fg_paged_decode_attention(
++        q, k, v, out, block_table, seq_lens, scale,
++        num_segments=nseg, block_n=block_n, num_warps=num_warps,
++        num_stages=num_stages, seg_buffers=slab,
++    )
++
++
++def _reject(reason):
++    if _DEBUG and reason not in _seen:
++        _seen.add(reason)
++        logger.info("decode_attn_fast: not eligible (%s)", reason)
++    return False
++
++
++def _eligible(impl, query, kv_cache, md, output_scale):
++    if _fg_paged_decode_attention is None:
++        return _reject(f"flag_gems op unavailable: {_FG_IMPORT_ERROR}")
++    if output_scale is not None:
++        return _reject("output_scale")
++    if impl.alibi_slopes is not None or impl.sinks is not None:
++        return _reject("alibi/sinks")
++    if getattr(impl, "logits_soft_cap", None):
++        return _reject("softcap")
++    win = getattr(impl, "sliding_window", None)
++    if win is not None and win[0] > -1:
++        return _reject("sliding_window")
++    if getattr(impl, "kv_cache_dtype", "auto") not in ("auto", "bfloat16"):
++        return _reject("kv_cache_dtype")
++    mode = getattr(impl, "_kv_quant_mode", None)
++    if mode is not None and int(mode) != 0:
++        return _reject("kv_quant_mode")
++    if query.dtype != torch.bfloat16 or kv_cache.dtype != torch.bfloat16:
++        return _reject("dtype")
++    if query.shape[1] != _NUM_Q_HEADS or query.shape[2] != _HEAD_SIZE:
++        return _reject("q_shape")
++    # kv_cache is [num_blocks, 2 (K/V), block_size, num_kv_heads, head_size]
++    if (kv_cache.dim() != 5 or kv_cache.shape[1] != 2
++            or kv_cache.shape[3] != _NUM_KV_HEADS
++            or kv_cache.shape[4] != _HEAD_SIZE):
++        return _reject("kv_shape")
++    if md.max_query_len != 1 or md.block_table is None:
++        return _reject("not_decode")
++    if md.causal is not True:
++        return _reject("causal")
++    if getattr(md, "mm_prefix_range_tensor", None) is not None:
++        return _reject("mm_prefix")
++    n = md.num_actual_tokens
++    if n != md.seq_lens.shape[0] or n > _BMAX:
++        return _reject("batch")
++    return True
++
++
++def _fast_forward(impl, query, kv_cache, md, output):
++    n = md.num_actual_tokens
++    slab = _get_slab(query.device)
++    if slab is None:
++        return None
++    if _SKIP:
++        output[:n].zero_()
++        return output
++    key_cache, value_cache = kv_cache.unbind(1)
++    decode_attention(query[:n], key_cache, value_cache, output[:n],
++                     md.block_table, md.seq_lens, impl.scale, slab)
++    return output
++
++
++def _slice_report():
++    n = _slice["used"] + _slice["skip"]
++    if n and n % 4000 == 0:
++        logger.info("decode_attn_fast slice: used=%d skipped=%d",
++                    _slice["used"], _slice["skip"])
++
++
++def try_fast_decode(impl, query, kv_cache, md, out):
++    """Entry point for the mixed-step (prefill+decode) path.
++
++    Returns True when the fast kernel computed `out` for the decode slice.
++    A periodic INFO line reports the engagement ratio so a run can be
++    audited from its serve log alone.
++    """
++    if _DISABLED or md is None:
++        return False
++    if not _eligible(impl, query, kv_cache, md, None):
++        _slice["skip"] += 1
++        _slice_report()
++        return False
++    _slice["used"] += 1
++    _slice_report()
++    try:
++        return _fast_forward(impl, query, kv_cache, md, out) is not None
++    except Exception as exc:
++        logger.warning("decode_attn_fast: slice fallback (%s)", exc)
++        return False
++
++
++def apply() -> None:
++    global _applied, _orig_forward
++    if _DISABLED or _applied:
++        return
++    try:
++        from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
++    except Exception as exc:  # pragma: no cover
++        logger.warning("decode_attn_fast: cannot patch (%s)", exc)
++        return
++
++    _orig_forward = TritonAttentionImpl.forward
++
++    def forward(self, layer, query, key, value, kv_cache, attn_metadata,
++                output, output_scale=None, output_block_scale=None):
++        if attn_metadata is not None and _eligible(self, query, kv_cache,
++                                                   attn_metadata, output_scale):
++            try:
++                res = _fast_forward(self, query, kv_cache, attn_metadata, output)
++                if res is not None:
++                    _stats["fast"] += 1
++                    if _DEBUG and _stats["fast"] <= 2:
++                        logger.info("decode_attn_fast: engaged n=%d kv=%d",
++                                    attn_metadata.num_actual_tokens,
++                                    attn_metadata.max_seq_len)
++                    return res
++            except Exception as exc:
++                logger.warning("decode_attn_fast: fallback (%s)", exc)
++            _stats["fallback"] += 1
++        return _orig_forward(self, layer, query, key, value, kv_cache,
++                             attn_metadata, output, output_scale,
++                             output_block_scale)
++
++    TritonAttentionImpl.forward = forward
++    _applied = True
++    # Allocate the scratch slab now: never inside a captured graph.
++    try:
++        _get_slab(torch.device("cuda", 0))
++    except Exception as exc:  # pragma: no cover
++        logger.warning("decode_attn_fast: slab alloc failed (%s)", exc)
++    logger.info("fl iluvatar: decode-attention fast kernel enabled "
++                "(segments=%d block=%d warps=%d stages=%d bmax=%d)",
++                _NSEG, _BLOCK_N, _NUM_WARPS, _NUM_STAGES, _BMAX)
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/decode_attn_pin.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/decode_attn_pin.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..700e45003589f5ca50c6858abf47f02763781bab
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/decode_attn_pin.py
+@@ -0,0 +1,66 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""fl opt-A7: pin decode (3D) unified-attention launch config on Iluvatar.
++
++Offline sweep on BI-V150 (batch=64, GQA 16q/2kv, d=128, block=16, bf16):
++
++  stock launch (w4 s3) : 6464us @kv=16896, 1938us @kv=4608
++  pinned w1 s1         : 3524us @kv=16896, 1099us @kv=4608  -> 1.8x/1.76x
++
++TILE_SIZE=16 and NUM_PAR_SOFTMAX_SEGMENTS=16 are already optimal
++(tile 32/64/128 and segs 4-64 all lose or tie). num_warps/num_stages
++change scheduling only: output is bit-exact vs stock (max_diff = 0.0).
++Pin applies to the 3D (flash-decoding) path only; the 2D path keeps
++stock launch parameters.
++
++A/B switches:
++  VLLM_FL_DISABLE_DECODE_PIN=1  -> keep stock launch config
++  VLLM_FL_DECODE_NUM_WARPS / VLLM_FL_DECODE_NUM_STAGES -> override pin
++"""
++import os
++
++from vllm.logger import init_logger
++from vllm.v1.attention.ops import triton_unified_attention as _tua
++
++logger = init_logger(__name__)
++
++_DISABLED = os.environ.get("VLLM_FL_DISABLE_DECODE_PIN", "0") == "1"
++_NUM_WARPS = int(os.environ.get("VLLM_FL_DECODE_NUM_WARPS", "1"))
++_NUM_STAGES = int(os.environ.get("VLLM_FL_DECODE_NUM_STAGES", "1"))
++
++
++def apply() -> None:
++    if _DISABLED:
++        return
++    kern = _tua.kernel_unified_attention
++
++    class _PinnedLaunch:
++        def __getitem__(self, grid):
++            fn = kern[grid]
++
++            def _call(**kw):
++                if kw.get("IS_3D"):
++                    kw["num_warps"] = _NUM_WARPS
++                    kw["num_stages"] = _NUM_STAGES
++                return fn(**kw)
++
++            return _call
++
++    _tua.kernel_unified_attention = _PinnedLaunch()
++    logger.info(
++        "fl iluvatar: decode unified-attention pinned to num_warps=%d "
++        "num_stages=%d (3D path only, bit-exact, sweep-verified ~1.8x)",
++        _NUM_WARPS,
++        _NUM_STAGES,
++    )
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/mm_silu_mul.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/mm_silu_mul.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa7929f10411dde48228c3884291ef22d9e0c13d
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/mm_silu_mul.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fuse MiniCPM gate/up projection and SiLU multiplication on BI-V150."""
++
++import logging
++import os
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++
++@torch.library.custom_op("fl::mm_silu_mul", mutates_args=())
++def _mm_silu_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
++    from flag_gems.runtime.backend._iluvatar.fused.mm_silu_mul import mm_silu_mul
++
++    return mm_silu_mul(a, b)
++
++
++@torch.library.register_fake("fl::mm_silu_mul")
++def _mm_silu_mul_fake(a, b):
++    return a.new_empty((a.shape[0], b.shape[1] // 2))
++
++
++_DISABLED = os.getenv("VLLM_FL_DISABLE_MLP_FUSION", "0") == "1"
++_applied = False
++_warned = False
++
++
++def _fused_gate_up(mlp, x):
++    global _warned
++    if _DISABLED or x.ndim != 2:
++        return None
++    proj = mlp.gate_up_proj
++    if getattr(proj, "quant_config", None) is not None:
++        return None
++    weight = getattr(proj, "weight", None)
++    if weight is None or tuple(weight.shape) != (12288, 2048):
++        return None
++    if x.shape[0] > 128 and x.shape[0] < 1024:
++        return None
++    if x.shape[1] != 2048 or x.dtype != weight.dtype:
++        return None
++    if x.dtype not in (torch.bfloat16, torch.float16):
++        return None
++    try:
++        return torch.ops.fl.mm_silu_mul(x, weight.t())
++    except Exception as exc:
++        if not _warned:
++            logger.warning("MLP fusion failed; using stock gate/up path: %s", exc)
++            _warned = True
++        return None
++
++
++def _forward(self, x):
++    hidden = _fused_gate_up(self, x)
++    if hidden is None:
++        hidden, _ = self.gate_up_proj(x)
++        hidden = self.act_fn(hidden)
++    hidden, _ = self.down_proj(hidden)
++    return hidden
++
++
++def apply():
++    global _applied
++    if _applied:
++        return
++    from vllm.model_executor.models.llama import LlamaMLP
++    from vllm.model_executor.models.minicpm import MiniCPMMLP
++
++    LlamaMLP.forward = _forward
++    MiniCPMMLP.forward = _forward
++    _applied = True
++    logger.info("Iluvatar dual-accumulator MLP fusion enabled")
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/sampler_tail_fusion.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/sampler_tail_fusion.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b64c973f2c67ed6f19d0441f3dda57770c95ad5
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/sampler_tail_fusion.py
+@@ -0,0 +1,230 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MetaX: fused sampler tail.
++
++vLLM's eager sampler tail per decode step:
++    logits.to(float32)          # cast pass over [batch, vocab]
++    logits.div_(temperature)    # fp32 read+write pass
++    argmax / gumbel-argmax      # fp32 read pass
++
++This patch routes the common "plain sampling" case (no logprobs, no
++penalties, no top-k/top-p, no logits processors, no per-request generators)
++through flag_gems.fused.sampler_fused.fused_sample, which reads the bf16
++lm_head output directly and folds temperature into the Gumbel-Max score.
++Any request feature outside that set falls back to the stock Sampler.forward
++unchanged.
++
++Import-order note: this plugin module is first imported while
++vllm.v1.sample.sampler may still be mid-import (circular import via platform
++plugin discovery), so ``Sampler`` itself cannot be imported here.  The ops
++submodule (topk_topp_sampler) is always fully initialized at this point —
++Sampler.__init__ unconditionally constructs a TopKTopPSampler, so hooking its
++__init__ applies the forward patch exactly once, at engine startup, before
++any request is sampled.
++"""
++
++import os
++import sys
++
++import torch
++import vllm.v1.sample.ops.topk_topp_sampler as _tts_mod
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++try:
++    from flag_gems.fused.sampler_fused import fused_sample as _fused_sample
++except Exception:  # FlagGems without the fused kernel: stay on stock path
++    _fused_sample = None
++
++try:
++    from flag_gems.fused.top_p_sample import (
++        fused_top_p_sample as _fused_top_p_sample,
++    )
++except Exception:
++    _fused_top_p_sample = None
++
++_patched = False
++_orig_forward = None
++_SamplerOutput = None
++_engaged = {"n": 0, "rej": 0}
++
++# vLLM always loads these builtin logits processors; each is a host-side
++# no-op when no request activates it (empty state dict / zero count).
++# Custom or unknown processors always force the stock path.
++_BUILTIN_INACTIVE = {
++    "MinTokensLogitsProcessor": lambda p: not p.min_toks,
++    "LogitBiasLogitsProcessor": lambda p: not p.biases,
++    "MinPLogitsProcessor": lambda p: not p.min_p_count,
++}
++
++
++def _procs_inactive(procs) -> bool:
++    for p in procs:
++        pred = _BUILTIN_INACTIVE.get(type(p).__name__)
++        if pred is None or not pred(p):
++            return False
++    return True
++# VLLM_FL_DISABLE_SAMPLER_FUSION=1: keep the stock Sampler.forward (A/B switch)
++_DISABLED = os.getenv("VLLM_FL_DISABLE_SAMPLER_FUSION", "0") == "1"
++
++
++def _fast_path_ok(
++    self,
++    logits: torch.Tensor,
++    sm,
++    predict_bonus_token: bool,
++    logprobs_mode_override,
++) -> bool:
++    if _fused_sample is None or self.use_fp64_gumbel:
++        return False
++    if logits.dim() != 2 or logits.dtype not in (
++        torch.bfloat16,
++        torch.float16,
++        torch.float32,
++    ):
++        return False
++    if predict_bonus_token or logprobs_mode_override is not None:
++        return False
++    # Any form of logprobs request needs the processed logits tensor.
++    if sm.max_num_logprobs is not None or sm.logprob_token_ids:
++        return False
++    if not sm.no_penalties:
++        return False
++    if sm.allowed_token_ids_mask is not None or sm.bad_words_token_ids:
++        return False
++    if not _procs_inactive(sm.logitsprocs.argmax_invariant):
++        return False
++    if not _procs_inactive(sm.logitsprocs.non_argmax_invariant):
++        return False
++    if sm.top_k is not None:
++        return False
++    # top_p tensors are supported via fused_top_p_sample; without it we must
++    # fall back whenever top-p filtering is active.
++    if sm.top_p is not None and _fused_top_p_sample is None:
++        return False
++    if sm.generators:
++        return False
++    holder = sm.thinking_budget_state_holder
++    if holder is not None and holder.has_tracked_requests():
++        return False
++    if sm.spec_token_ids is not None and any(sm.spec_token_ids):
++        return False
++    if not sm.all_greedy and sm.temperature is None:
++        return False
++    return True
++
++
++def _fast_path_reject_reason(self, logits, sm, predict_bonus_token, lpm):
++    """Debug helper: why the fused tail was not taken (logged once)."""
++    if _fused_sample is None:
++        return "fused_sample kernel not importable"
++    if self.use_fp64_gumbel:
++        return "use_fp64_gumbel"
++    if logits.dim() != 2 or logits.dtype not in (
++        torch.bfloat16, torch.float16, torch.float32,
++    ):
++        return f"logits dim/dtype {logits.dim()} {logits.dtype}"
++    if predict_bonus_token or lpm is not None:
++        return "predict_bonus_token/logprobs_mode_override"
++    if sm.max_num_logprobs is not None or sm.logprob_token_ids:
++        return "logprobs requested"
++    if not sm.no_penalties:
++        return "penalties"
++    if sm.allowed_token_ids_mask is not None or sm.bad_words_token_ids:
++        return "allowed_mask/bad_words"
++    if not _procs_inactive(sm.logitsprocs.argmax_invariant):
++        return "argmax_invariant logitsprocs active"
++    if not _procs_inactive(sm.logitsprocs.non_argmax_invariant):
++        return "non_argmax_invariant logitsprocs active: " + ",".join(
++            f"{type(p).__name__}" for p in sm.logitsprocs.non_argmax_invariant
++        )
++    if sm.top_k is not None:
++        return "top_k active (unsupported in fused path)"
++    if sm.top_p is not None and _fused_top_p_sample is None:
++        return "top_p active but fused_top_p_sample unavailable"
++    if sm.generators:
++        return "generators"
++    holder = sm.thinking_budget_state_holder
++    if holder is not None and holder.has_tracked_requests():
++        return "thinking_budget"
++    if sm.spec_token_ids is not None and any(sm.spec_token_ids):
++        return "spec_token_ids"
++    if not sm.all_greedy and sm.temperature is None:
++        return "temperature None"
++    return "unknown (conditions passed?)"
++
++
++def _forward_metax(
++    self,
++    logits: torch.Tensor,
++    sampling_metadata,
++    predict_bonus_token: bool = False,
++    logprobs_mode_override=None,
++):
++    ok = _fast_path_ok(
++        self, logits, sampling_metadata, predict_bonus_token, logprobs_mode_override
++    )
++    if not ok and _engaged["rej"] < 20:
++        _engaged["rej"] += 1
++        logger.info(
++            "fl opt7: fast path rejected: %s",
++            _fast_path_reject_reason(
++                self, logits, sampling_metadata, predict_bonus_token,
++                logprobs_mode_override,
++            ),
++        )
++    if ok:
++        if _engaged["n"] == 0:
++            logger.info("fl opt7: fused sampler tail ENGAGED on first batch")
++        _engaged["n"] += 1
++        if sampling_metadata.all_greedy:
++            sampled = _fused_sample(logits)
++        elif sampling_metadata.top_p is not None:
++            sampled = _fused_top_p_sample(
++                logits, sampling_metadata.temperature, sampling_metadata.top_p
++            )
++        else:
++            sampled = _fused_sample(logits, sampling_metadata.temperature)
++        return _SamplerOutput(
++            sampled_token_ids=sampled.unsqueeze(-1),
++            logprobs_tensors=None,
++        )
++    return _orig_forward(
++        self, logits, sampling_metadata, predict_bonus_token, logprobs_mode_override
++    )
++
++
++def _apply() -> bool:
++    """Patch Sampler.forward once its module is fully imported.  Idempotent."""
++    global _patched, _orig_forward, _SamplerOutput
++    if _patched or _DISABLED:
++        return _patched
++    mod = sys.modules.get("vllm.v1.sample.sampler")
++    sampler_cls = getattr(mod, "Sampler", None) if mod is not None else None
++    if sampler_cls is None:
++        return False
++    from vllm.v1.outputs import SamplerOutput
++
++    _SamplerOutput = SamplerOutput
++    _orig_forward = sampler_cls.forward
++    sampler_cls.forward = _forward_metax
++    _patched = True
++    logger.info("fl opt7: fused sampler tail armed (bf16 direct + temp fold)")
++    return True
++
++
++_orig_tts_init = _tts_mod.TopKTopPSampler.__init__
++
++
++def _tts_init_metax(self, *args, **kwargs):
++    _orig_tts_init(self, *args, **kwargs)
++    # Sampler.__init__ constructs TopKTopPSampler: at this point
++    # vllm.v1.sample.sampler is fully imported and no request has been
++    # sampled yet.
++    _apply()
++
++
++_tts_mod.TopKTopPSampler.__init__ = _tts_init_metax
++
++# Non-circular contexts (tests, direct imports): apply immediately.
++_apply()
+diff --git a/vllm_fl/dispatch/backends/vendor/iluvatar/impl/vendor_flash_attn.py b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/vendor_flash_attn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb65d6c0018e5a9844f36e7c94d710b8c6bc67a6
+--- /dev/null
++++ b/vllm_fl/dispatch/backends/vendor/iluvatar/impl/vendor_flash_attn.py
+@@ -0,0 +1,356 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Iluvatar: route prefill attention to the vendor ixAttnBkd flash kernel.
++
++Stock path on BI-V150: vLLM's generic TRITON_ATTN backend whose
++kernel_unified_attention costs ~36.8 ms per 2048-token chunk per layer at
++16k context (measured: 91.8% of prefill GPU time).  CoreX torch ships
++aten::_efficient_attention_forward, backed by Iluvatar's ixAttnBkd flash
++library; with custom_mask_type=2 (bottom-right causal, the FA2 chunked-
++prefill semantics) the same shape costs ~3.5 ms (10.5x faster).
++
++Patch structure (two hooks, both in apply()):
++  * TritonAttentionMetadataBuilder.build: compute the per-step
++    decode/prefill request split ONCE per step from CPU-side metadata
++    (query_start_loc_cpu, seq_lens_cpu_upper_bound) -- doing it per layer
++    from GPU tensors would need 2 DtoH syncs x 42 layers per step
++    (measured: ~270s of host stall over 83 steps).
++  * TritonAttentionImpl.forward: pure-decode steps take the stock path
++    untouched; steps with prefill rows run decode rows through the stock
++    unified_attention on a sliced metadata and prefill rows through the
++    vendor op on de-paged KV.  Gather targets persistent module-level
++    pools (per-layer allocation on a nearly-full card triggered allocator
++    sync storms, ~43ms host per layer).
++
++Fallbacks: alibi / real sliding window / softcap / sinks / fp8 KV /
++output scale / cascade / encoder / any exception -> stock forward.
++VLLM_FL_DISABLE_ILUVATAR_VENDOR_FA=1: A/B switch back to stock.
++"""
++
++import dataclasses
++import os
++import time as _time
++
++import torch
++from vllm.logger import init_logger
++
++try:
++    import ixformer as _ixf
++except Exception:
++    _ixf = None
++
++try:
++    import triton as _triton
++    import triton.language as _tl
++
++    @_triton.jit
++    def _dual_gather_kernel(KVC, PAGES, KP, VP,
++                            E: _tl.constexpr, BLOCK: _tl.constexpr):
++        # kv_cache [blocks, 2, bs, hkv, d] flat: page p's K chunk at
++        # p*2*E, V chunk right after.  One program per page copies both.
++        pid = _tl.program_id(0).to(_tl.int64)
++        page = _tl.load(PAGES + pid)
++        offs = _tl.arange(0, BLOCK)
++        src = KVC + page * (2 * E)
++        dst = pid * E
++        for i in range(0, E, BLOCK):
++            _tl.store(KP + dst + i + offs, _tl.load(src + i + offs))
++            _tl.store(VP + dst + i + offs, _tl.load(src + E + i + offs))
++except Exception:
++    _triton = None
++
++logger = init_logger(__name__)
++
++try:  # A20: self-developed decode-attention kernel for the decode slice
++    from vllm_fl.dispatch.backends.vendor.iluvatar.impl import (
++        decode_attn_fast as _decode_fast,
++    )
++except Exception:  # pragma: no cover
++    _decode_fast = None
++
++_CMT_BOTTOM_RIGHT = 2  # xFormers CausalFromBottomRight (FA2 chunked semantics)
++_applied = False
++_orig_forward = None
++_orig_build = None
++_AttentionType = None
++_engaged = {"n": 0, "fb": 0}
++_T = {"calls": 0, "dec": 0.0, "pre": 0.0}
++
++# VLLM_FL_DISABLE_ILUVATAR_VENDOR_FA=1: stock path (A/B switch)
++_DISABLED = os.getenv("VLLM_FL_DISABLE_ILUVATAR_VENDOR_FA", "0") == "1"
++
++# persistent de-paged KV gather pools (shared across layers and steps)
++_POOL = {}
++_KV_POOL = {}
++
++# VLLM_FL_DISABLE_VARLEN_PREFILL=1: per-request aten path (A/B switch)
++_NO_VARLEN = os.getenv("VLLM_FL_DISABLE_VARLEN_PREFILL", "0") == "1"
++# VLLM_FL_DISABLE_DUAL_GATHER=1: 2x index_select gather (A/B switch)
++_NO_DUAL_GATHER = os.getenv("VLLM_FL_DISABLE_DUAL_GATHER", "0") == "1"
++
++
++def _pool_kv(rows, hkv, d, dtype, dev):
++    # one allocation: region 0 = K, region 1 = V (each [rows, hkv, d])
++    key = (dtype, hkv, d)
++    buf = _KV_POOL.get(key)
++    if buf is None or buf.shape[1] < rows:
++        rows = max(rows, 2048)
++        _KV_POOL[key] = torch.empty(2, rows, hkv, d, dtype=dtype, device=dev)
++        buf = _KV_POOL[key]
++    return buf
++
++
++def _pool(name, rows, hkv, d, dtype, dev):
++    key = (name, dtype)
++    buf = _POOL.get(key)
++    if buf is None or buf.shape[0] < rows:
++        rows = max(rows, 2048)
++        _POOL[key] = torch.empty(rows, hkv, d, dtype=dtype, device=dev)
++        buf = _POOL[key]
++    return buf
++
++
++def _build_split(m, cu_l, seq_l):
++    """Compute the decode/prefill request split from CPU lists, attach GPU
++    tensors for the decode subset.  Runs once per step in the builder.
++
++    Host-cost notes (real-serve CoreX profile): aten::index (GPU tensor
++    indexed by a python list) blocks ~96ms per call, and per-request
++    torch.arange + cat costs one slow launch apiece.  Everything here is
++    built on CPU and moved with a few small HtoD copies instead.
++    """
++    pre_idx, dec_idx = [], []
++    for i in range(len(seq_l)):
++        (dec_idx if cu_l[i + 1] - cu_l[i] == 1 else pre_idx).append(i)
++    dev = m.query_start_loc.device
++    if dec_idx:
++        n = len(dec_idx)
++        idx_t = torch.tensor(dec_idx, dtype=torch.int64).to(dev, non_blocking=True)
++        dec_rows = torch.tensor(
++            [cu_l[i] for i in dec_idx], dtype=torch.int64).to(
++                dev, non_blocking=True)
++        seq_dec = torch.tensor(
++            [seq_l[i] for i in dec_idx], dtype=m.seq_lens.dtype).to(
++                dev, non_blocking=True)
++        dec_meta = dataclasses.replace(
++            m,
++            num_actual_tokens=n,
++            max_query_len=1,
++            query_start_loc=torch.arange(
++                0, n + 1, device=dev, dtype=m.query_start_loc.dtype),
++            seq_lens=seq_dec,
++            block_table=torch.index_select(m.block_table, 0, idx_t),
++        )
++    else:
++        dec_rows = None
++        dec_meta = None
++    m._fl_split = (cu_l, seq_l, pre_idx, dec_rows, dec_meta)
++    # per-step memo for prefill page lists: the .long() cast of a block_table
++    # row is one slow to_copy launch; without sharing, all 42 layers would
++    # each redo it for the same request.
++    m._fl_pages = {}
++    # per-request varlen cu_seqlens ([n_pre, 2] int32 each, rebased to 0):
++    # two tiny HtoD per step, shared by all layers.
++    if pre_idx:
++        dev32 = dict(dtype=torch.int32, device=dev)
++        m._fl_cu_q = torch.tensor(
++            [[0, cu_l[i + 1] - cu_l[i]] for i in pre_idx], **dev32)
++        m._fl_cu_k = torch.tensor([[0, seq_l[i]] for i in pre_idx], **dev32)
++    else:
++        m._fl_cu_q = None
++        m._fl_cu_k = None
++
++
++_STEP = {"t0": 0.0, "n": 0}
++
++def _build_patched(self, common_prefix_len, common_attn_metadata,
++                   fast_build=False, **kwargs):
++    _t = _time.perf_counter()
++    if _STEP["t0"] > 0:
++        _STEP["n"] += 1
++        dt = _t - _STEP["t0"]
++        if _STEP["n"] % 20 == 0:
++            logger.info("fl iluvatar pace: step=%d dt=%.1fms", _STEP["n"], dt * 1e3)
++    _STEP["t0"] = _t
++    m = _orig_build(self, common_prefix_len, common_attn_metadata,
++                    fast_build, **kwargs)
++    try:
++        cu_cpu = common_attn_metadata.query_start_loc_cpu
++        seq_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
++        if (cu_cpu is not None and seq_cpu is not None
++                and common_attn_metadata.max_query_len > 1):
++            _build_split(m, cu_cpu.tolist(), seq_cpu.tolist())
++    except Exception as e:
++        logger.warning("fl iluvatar: split build failed (stock path): %s", e)
++    return m
++
++
++def _eligible(self, attn_metadata, kv_cache) -> bool:
++    if attn_metadata is None or attn_metadata.max_query_len <= 1:
++        return False
++    # NOTE: an earlier kv>=8192 gate was REMOVED after kernel-level
++    # measurement: vendor cmt=2 beats stock unified 12-20x at EVERY kv
++    # length (kv2048: 434us vs 5273us).  The 4k pace A/B that motivated the
++    # gate mixed up prefill/decode phases.
++    if getattr(attn_metadata, "_fl_split", None) is None:
++        return False
++    if _AttentionType is not None and self.attn_type != _AttentionType.DECODER:
++        return False
++    if self.alibi_slopes is not None:
++        return False
++    sw = self.sliding_window
++    if sw is not None and tuple(sw) not in ((-1, -1), (None, None)):
++        return False
++    if self.logits_soft_cap != 0.0 or getattr(self, "sinks", None) is not None:
++        return False
++    if getattr(self, "kv_cache_dtype", "auto") != "auto":
++        return False
++    if kv_cache.dtype not in (torch.bfloat16, torch.float16):
++        return False
++    causal = attn_metadata.causal
++    if causal is not True and not (isinstance(causal, torch.Tensor) and bool(causal.all())):
++        return False
++    if attn_metadata.use_cascade:
++        return False
++    return True
++
++
++def _vendor_forward(self, layer, query, key, value, kv_cache,
++                    attn_metadata, output):
++    key_cache, value_cache = kv_cache.unbind(1)  # [blocks, bs, hkv, d]
++    bs = key_cache.shape[1]
++    hkv, d = key_cache.shape[2], key_cache.shape[3]
++    n_tok = attn_metadata.num_actual_tokens
++    q = query[:n_tok]
++    out = output[:n_tok]
++    cu_l, seq_l, pre_idx, dec_rows, dec_meta = attn_metadata._fl_split
++
++    # decode rows: stock unified attention on the sliced metadata
++    _t1 = _time.perf_counter()
++    if dec_meta is not None:
++        q_dec = q.index_select(0, dec_rows)
++        out_dec = torch.empty_like(q_dec)
++        # A20: decode rows of a mixed step go through the self-developed
++        # kernel when the shape qualifies; otherwise stock unified attention.
++        if not (_decode_fast is not None
++                and _decode_fast.try_fast_decode(self, q_dec, kv_cache,
++                                                 dec_meta, out_dec)):
++            _orig_forward(self, layer, q_dec, key[:n_tok], value[:n_tok],
++                          kv_cache, dec_meta, out_dec)
++        out.index_copy_(0, dec_rows, out_dec)
++    _T["dec"] += _time.perf_counter() - _t1
++    _t2 = _time.perf_counter()
++
++    # prefill rows: vendor flash per request on de-paged KV (pooled buffers)
++    pages_memo = attn_metadata._fl_pages
++    use_varlen = _ixf is not None and not _NO_VARLEN
++    for j, i in enumerate(pre_idx):
++        q0, q1 = cu_l[i], cu_l[i + 1]
++        kv = seq_l[i]
++        n_pages = (kv + bs - 1) // bs
++        pages_full = pages_memo.get(i)
++        if pages_full is None:
++            # one to_copy per request per STEP (shared by all layers);
++            # block_table rows are int32 and index_select wants long
++            pages_full = attn_metadata.block_table[i].long()
++            pages_memo[i] = pages_full
++        pages = pages_full[:n_pages]
++        if use_varlen:
++            KVp = _pool_kv(n_pages * bs, hkv, d,
++                           kv_cache.dtype, kv_cache.device)
++            # the gather kernel copies BLOCK=4096 elements per step without a tail
++            # mask, so it is only safe when one page's K (and V) chunk is a
++            # multiple of BLOCK; official shape 16*2*128 = 4096 qualifies.
++            _e_page = bs * hkv * d
++            if (
++                _triton is not None
++                and not _NO_DUAL_GATHER
++                and _e_page % 4096 == 0
++            ):
++                # one Triton launch gathers K+V pages (bit-exact vs
++                # 2x index_select: gpu 106->62us, host 68->37us)
++                _dual_gather_kernel[(n_pages,)](
++                    kv_cache, pages, KVp[0], KVp[1],
++                    E=bs * hkv * d, BLOCK=4096, num_warps=4)
++            else:
++                torch.index_select(key_cache, 0, pages,
++                                   out=KVp[0, : n_pages * bs].view(-1, hkv, d))
++                torch.index_select(value_cache, 0, pages,
++                                   out=KVp[1, : n_pages * bs].view(-1, hkv, d))
++            K = KVp[0, :kv]
++            V = KVp[1, :kv]
++            _ixf.flash_attn_varlen_func(
++                q[q0:q1], K, V,
++                attn_metadata._fl_cu_q[j], attn_metadata._fl_cu_k[j],
++                q1 - q0, kv,
++                dropout_p=0.0, softmax_scale=self.scale, causal=True,
++                out=out[q0:q1])
++        else:
++            Kp = _pool("K", n_pages * bs, hkv, d,
++                       key_cache.dtype, key_cache.device)
++            Vp = _pool("V", n_pages * bs, hkv, d,
++                       value_cache.dtype, value_cache.device)
++            torch.index_select(key_cache, 0, pages,
++                               out=Kp[: n_pages * bs].view(-1, hkv, d))
++            torch.index_select(value_cache, 0, pages,
++                               out=Vp[: n_pages * bs].view(-1, hkv, d))
++            K = Kp[:kv].unsqueeze(0)
++            V = Vp[:kv].unsqueeze(0)
++            oi = torch.ops.aten._efficient_attention_forward(
++                q[q0:q1].unsqueeze(0), K, V,
++                None, None, None, None, None,
++                0.0, _CMT_BOTTOM_RIGHT, False,
++                scale=self.scale,
++            )[0]
++            out[q0:q1] = oi.squeeze(0)
++    _T["pre"] += _time.perf_counter() - _t2
++    _T["calls"] += 1
++    if _T["calls"] % 200 == 0:
++        logger.info(
++            "fl iluvatar timing: calls=%d dec=%.1fms pre=%.1fms (host, cumulative)",
++            _T["calls"], _T["dec"] * 1e3, _T["pre"] * 1e3,
++        )
++    return output
++
++
++def _forward_iluvatar(self, layer, query, key, value, kv_cache,
++                      attn_metadata, output, output_scale=None,
++                      output_block_scale=None):
++    if output_scale is None and output_block_scale is None and not _DISABLED \
++            and _eligible(self, attn_metadata, kv_cache):
++        try:
++            if _engaged["n"] == 0:
++                logger.info("fl iluvatar: vendor flash prefill ENGAGED")
++            _engaged["n"] += 1
++            return _vendor_forward(self, layer, query, key, value, kv_cache,
++                                   attn_metadata, output)
++        except Exception:
++            _engaged["fb"] += 1
++            if _engaged["fb"] <= 3:
++                logger.exception("fl iluvatar: vendor flash failed, fallback")
++    return _orig_forward(self, layer, query, key, value, kv_cache,
++                         attn_metadata, output, output_scale,
++                         output_block_scale)
++
++
++def apply() -> bool:
++    global _applied, _orig_forward, _orig_build, _AttentionType
++    if _applied:
++        return True
++    try:
++        from vllm.v1.attention.backends.triton_attn import (
++            TritonAttentionImpl,
++            TritonAttentionMetadataBuilder,
++        )
++        from vllm.v1.attention.backend import AttentionType
++    except Exception as e:
++        logger.warning("fl iluvatar: vendor flash patch unavailable: %s", e)
++        return False
++    _AttentionType = AttentionType
++    _orig_forward = TritonAttentionImpl.forward
++    TritonAttentionImpl.forward = _forward_iluvatar
++    _orig_build = TritonAttentionMetadataBuilder.build
++    TritonAttentionMetadataBuilder.build = _build_patched
++    _applied = True
++    logger.info("fl iluvatar: vendor flash prefill patch armed "
++                "(ixAttnBkd bottom-right causal, builder-side split)")
++    return True
