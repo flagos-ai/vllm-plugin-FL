@@ -99,6 +99,10 @@ def test_flaggems_quantization_registers_ordered_fallbacks(monkeypatch):
     ]
 
 
+# The parallel unit pass runs 16 workers that share one accelerator; on
+# Iluvatar this Triton kernel intermittently raises "CUDA error: unknown
+# error" while creating its input there. Run it in the serial pass instead.
+@pytest.mark.serial
 @pytest.mark.gpu
 @pytest.mark.flaggems
 def test_local_triton_quant_matches_reference_on_cuda(device):
