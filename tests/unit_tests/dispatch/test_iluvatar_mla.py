@@ -180,3 +180,41 @@ def test_gather_cache_noncontiguous_blocks():
     )
     expected = torch.cat((source[2, :3], source[1, 3:4], source[2, 0:1]))
     torch.testing.assert_close(destination, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("prefix_length", [7, 19])
+def test_cached_context_merge_matches_full_attention(dtype, prefix_length):
+    from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+
+    torch.manual_seed(42)
+    backend = object.__new__(IluvatarMLAPrefillBackend)
+    backend.scale = 192**-0.5
+    query = torch.randn(13, 8, 192, device="cuda", dtype=dtype)
+    key = torch.randn(31, 8, 192, device="cuda", dtype=dtype)
+    value = torch.randn(31, 8, 128, device="cuda", dtype=dtype)
+    query_starts = torch.tensor([0, 13], device="cuda", dtype=torch.int32)
+
+    def attention(start, end):
+        key_starts = torch.tensor([0, end - start], device="cuda", dtype=torch.int32)
+        return backend._attention(
+            query,
+            key[start:end],
+            value[start:end],
+            query_starts,
+            key_starts,
+            13,
+            end - start,
+            False,
+            True,
+        )
+
+    full, _ = attention(0, 31)
+    prefix, prefix_lse = attention(0, prefix_length)
+    suffix, suffix_lse = attention(prefix_length, 31)
+    assert full.dtype == prefix.dtype == suffix.dtype == torch.float32
+    context = prefix.clone()
+    output = torch.empty_like(context)
+    merge_attn_states(output, context, prefix_lse, suffix, suffix_lse)
+    torch.testing.assert_close(output, full, atol=2e-6, rtol=2e-5)

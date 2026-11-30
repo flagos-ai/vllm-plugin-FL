@@ -103,6 +103,20 @@ class IluvatarMLAPrefillBackend(MLAPrefillBackend):
         causal,
         return_lse,
     ):
+        if return_lse:
+            from .mla_prefill import attention_partial
+
+            return attention_partial(
+                query,
+                key,
+                value,
+                query_starts,
+                key_starts,
+                max_query_len,
+                self.scale,
+                causal,
+            )
+
         from flaggems_vllm import flash_attn_varlen_func
 
         padded_value = functional.pad(value, (0, query.shape[-1] - value.shape[-1]))
@@ -118,10 +132,7 @@ class IluvatarMLAPrefillBackend(MLAPrefillBackend):
             causal=causal,
             return_softmax_lse=return_lse,
         )
-        if return_lse:
-            output, lse = result
-            return output[..., : value.shape[-1]], lse
-        return result[..., : value.shape[-1]]
+        return result[..., : value.shape[-1]].contiguous()
 
     def run_prefill_new_tokens(
         self, q, k, v, return_softmax_lse, out=None, output_scale=None
