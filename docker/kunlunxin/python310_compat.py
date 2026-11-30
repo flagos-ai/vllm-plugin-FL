@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # Keep this checksum in sync with the download pin in install-vllm.sh.
-WHEEL_SHA256 = "2363ecc4c39173f075f4e431bab5d74eac8ea57fac5cbdac136f29bc5e6d8771"
+WHEEL_SHA256 = "e32074ff461cd80f45caff50fee2878900e17140d617d56eb91245f47465d13c"
 
 TYPING_BACKPORTS = frozenset(
     {
