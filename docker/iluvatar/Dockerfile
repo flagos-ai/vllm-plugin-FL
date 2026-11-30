@@ -85,10 +85,12 @@ RUN PYTHONPATH=/opt/triton \
         requests \
         decorator \
         modelscope==1.35.3 \
-        pyyaml \
+        # FlagGems declares PyYAML==6.0.1, sqlalchemy<2.1 and packaging>=26
+        pyyaml==6.0.1 \
+        "packaging>=26.0" \
         openai \
         pillow \
-        sqlalchemy \
+        "sqlalchemy>=1.4.31,<2.1" \
         ruff \
         pre-commit \
         # Required by the plugin's editable install in CI, which setup.sh runs
