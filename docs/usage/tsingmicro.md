@@ -36,7 +36,7 @@ containing the TXDA 0.32 adaptation described here.
 The starting image comes from the 2026-11-30 vLLM 0.32.0 inference record:
 
 ```text
-harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.3.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640
+harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640
 ```
 
 | Component | Reference image |
@@ -113,7 +113,7 @@ docker run -d --init --name codex-tsingmicro-028 --network host --ipc=host --pri
   -v "$plugin_checkout:/work/vllm-plugin-FL" \
   -v "$task_root:/work/task" \
   -w /work/vllm-plugin-FL \
-  harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.3.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640 \
+  harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640 \
   tail -f /dev/null
 ```
 
