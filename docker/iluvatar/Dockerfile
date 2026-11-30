@@ -73,6 +73,8 @@ WORKDIR /workspace
 # ---------- dev stage ----------
 FROM base AS dev
 
+ARG INDEX_URL=https://pypi.org/simple
+
 # Install dev/test tools
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
