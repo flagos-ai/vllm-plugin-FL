@@ -6,6 +6,8 @@ from . import cuda_wrapper
 from . import utils_patch
 from . import chunk_delta_h
 from . import topk_topp_sampler
+from . import llama_fused_qkv_rope  # noqa: F401 - fused qkv-proj epilogue (split-K reduce + RoPE)
+from . import llama_fused_gate_up  # noqa: F401 - fused gate/up projection + SiLU-and-mul
 from . import gdn_linear_attn  # noqa: F401 — register MacaGatedDeltaNetAttention
 
 # --------------------------------------------------

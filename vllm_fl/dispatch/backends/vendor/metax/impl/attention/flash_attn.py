@@ -24,6 +24,7 @@ from vllm.v1.attention.ops.common import cp_lse_ag_out_rs
 # Note: use Maca's merge_attn_states to get cuda kernel invoked
 # --------------------------------------------------------------
 from .ops.merge_attn_states import merge_attn_states
+from .ops.direct_out import ATTN_DIRECT_OUT as _ATTN_DIRECT_OUT, kvcache_into, varlen_into
 from .utils.fa_utils import (
     flash_attn_supports_fp8,
     get_flash_attn_version,
@@ -248,6 +249,11 @@ class FlashAttentionMetadata:
 
     causal: bool = True
 
+    # cu_seqlens_k for the prefill part, built once per step in the metadata builder.
+    # Recomputing it in every layer via prefill_seq_lens.tolist() forced a device->host
+    # sync per layer (42 per mixed prefill/decode step for MiniCPM5-2B).
+    prefill_cu_seqlens_k: torch.Tensor | None = None
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -446,11 +452,19 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_block_table_tensor = common_attn_metadata.block_table_tensor[
                 num_decodes:num_reqs
             ]
+            # Same values as [0] + cumsum(prefill_seq_lens), computed on device once.
+            prefill_cu_seqlens_k = torch.zeros(
+                num_prefills + 1, dtype=torch.int32, device=prefill_seq_lens.device
+            )
+            torch.cumsum(
+                prefill_seq_lens, dim=0, dtype=torch.int32, out=prefill_cu_seqlens_k[1:]
+            )
         else:
             prefill_max_seq_len = 0
             prefill_query_start_loc = None
             prefill_seq_lens = None
             prefill_block_table_tensor = None
+            prefill_cu_seqlens_k = None
         # \------------------------- Metax Modification -------------------------/
 
         if _bi_mode:
@@ -585,6 +599,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_max_seq_len=prefill_max_seq_len,
             prefill_seq_lens=prefill_seq_lens,
             prefill_block_table=prefill_block_table_tensor,
+            prefill_cu_seqlens_k=prefill_cu_seqlens_k,
             # \------------------------- Metax Modification -------------------------/
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
@@ -798,17 +813,20 @@ class FlashAttentionImpl(AttentionImpl):
                 # For handling prefill decode split
                 num_decode_tokens = attn_metadata.num_decode_tokens
                 if attn_metadata.num_prefills > 0:
-                    cu_prefix_kv_lens = torch.tensor(
-                        [0] + attn_metadata.prefill_seq_lens.tolist(),
-                        device=attn_metadata.prefill_seq_lens.device,
-                        dtype=torch.int32,
-                    ).cumsum(dim=0, dtype=torch.int32)
-                    output[num_decode_tokens:num_actual_tokens] = (
-                        flash_attn_varlen_func(
-                            q=query[num_decode_tokens:num_actual_tokens],
-                            k=key_cache,
-                            v=value_cache,
-                            block_table=attn_metadata.prefill_block_table,
+                    cu_prefix_kv_lens = attn_metadata.prefill_cu_seqlens_k
+                    if cu_prefix_kv_lens is None:
+                        cu_prefix_kv_lens = torch.tensor(
+                            [0] + attn_metadata.prefill_seq_lens.tolist(),
+                            device=attn_metadata.prefill_seq_lens.device,
+                            dtype=torch.int32,
+                        ).cumsum(dim=0, dtype=torch.int32)
+                    if _ATTN_DIRECT_OUT:
+                        # write into the output slice instead of a fresh tensor + copy
+                        varlen_into(
+                            output[num_decode_tokens:num_actual_tokens],
+                            query[num_decode_tokens:num_actual_tokens],
+                            key_cache,
+                            value_cache,
                             cu_seqlens_q=attn_metadata.prefill_query_start_loc,
                             cu_seqlens_k=cu_prefix_kv_lens,
                             max_seqlen_q=attn_metadata.max_query_len,
@@ -818,31 +836,67 @@ class FlashAttentionImpl(AttentionImpl):
                             window_size=self.sliding_window,
                             alibi_slopes=self.alibi_slopes,
                             softcap=self.logits_soft_cap,
+                            block_table=attn_metadata.prefill_block_table,
                             s_aux=self.sinks,
                         )
-                    )
+                    else:
+                        output[num_decode_tokens:num_actual_tokens] = (
+                            flash_attn_varlen_func(
+                                q=query[num_decode_tokens:num_actual_tokens],
+                                k=key_cache,
+                                v=value_cache,
+                                block_table=attn_metadata.prefill_block_table,
+                                cu_seqlens_q=attn_metadata.prefill_query_start_loc,
+                                cu_seqlens_k=cu_prefix_kv_lens,
+                                max_seqlen_q=attn_metadata.max_query_len,
+                                max_seqlen_k=attn_metadata.prefill_max_seq_len,
+                                softmax_scale=self.scale,
+                                causal=attn_metadata.causal,
+                                window_size=self.sliding_window,
+                                alibi_slopes=self.alibi_slopes,
+                                softcap=self.logits_soft_cap,
+                                s_aux=self.sinks,
+                            )
+                        )
                 if attn_metadata.num_decodes > 0:
                     # Use flash_attn_with_kvcache for normal decoding.
                     decode_query = query[:num_decode_tokens]
                     decode_query = reshape_query_for_spec_decode(
                         decode_query, attn_metadata.num_decodes
                     )
-                    output_unreshape = flash_attn_with_kvcache(
-                        q=decode_query,
-                        k_cache=key_cache,
-                        v_cache=value_cache,
-                        block_table=attn_metadata.decode_block_table,
-                        cache_seqlens=attn_metadata.decode_seq_lens,
-                        softmax_scale=self.scale,
-                        causal=True,
-                        window_size=self.sliding_window,
-                        alibi_slopes=self.alibi_slopes,
-                        softcap=self.logits_soft_cap,
-                        s_aux=self.sinks,
-                    )
-                    output[:num_decode_tokens] = reshape_attn_output_for_spec_decode(
-                        output_unreshape
-                    )
+                    if _ATTN_DIRECT_OUT:
+                        # write into the output slice instead of a fresh tensor + copy
+                        kvcache_into(
+                            output[:num_decode_tokens].view(decode_query.shape),
+                            decode_query,
+                            key_cache,
+                            value_cache,
+                            block_table=attn_metadata.decode_block_table,
+                            cache_seqlens=attn_metadata.decode_seq_lens,
+                            softmax_scale=self.scale,
+                            causal=True,
+                            window_size=self.sliding_window,
+                            alibi_slopes=self.alibi_slopes,
+                            softcap=self.logits_soft_cap,
+                            s_aux=self.sinks,
+                        )
+                    else:
+                        output_unreshape = flash_attn_with_kvcache(
+                            q=decode_query,
+                            k_cache=key_cache,
+                            v_cache=value_cache,
+                            block_table=attn_metadata.decode_block_table,
+                            cache_seqlens=attn_metadata.decode_seq_lens,
+                            softmax_scale=self.scale,
+                            causal=True,
+                            window_size=self.sliding_window,
+                            alibi_slopes=self.alibi_slopes,
+                            softcap=self.logits_soft_cap,
+                            s_aux=self.sinks,
+                        )
+                        output[:num_decode_tokens] = reshape_attn_output_for_spec_decode(
+                            output_unreshape
+                        )
                 return output
             # └------------------------- Metax Modification -------------------------┘
 

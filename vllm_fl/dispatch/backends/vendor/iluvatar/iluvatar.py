@@ -332,6 +332,30 @@ def patch_torch_inductor_for_iluvatar() -> None:
 patch_torch_inductor_for_iluvatar()
 
 
+def patch_triton_decode_attention_for_iluvatar() -> None:
+    """Route pure-decode TritonAttentionBackend calls to the Iluvatar decode kernel
+    (impl/attention/decode_attn.py; VLLM_FL_ILUVATAR_DECODE_ATTN=0 disables it)."""
+    try:
+        from vllm_fl.dispatch.backends.vendor.iluvatar.impl.attention.patch_triton_attn import apply
+        apply()
+    except Exception as e:  # keep the stock kernel if anything goes wrong
+        logger.warning('patch_triton_decode_attention_for_iluvatar: %s', e)
+
+patch_triton_decode_attention_for_iluvatar()
+
+
+def patch_sampling_for_iluvatar() -> None:
+    """Sort-free top-k/top-p and fused top-p sampling (impl/sampling/patch_sampler.py)."""
+    try:
+        from vllm_fl.dispatch.backends.vendor.iluvatar.impl.sampling.patch_sampler import apply
+        apply()
+    except Exception as e:  # keep vLLM's sampler if anything goes wrong
+        logger.warning('patch_sampling_for_iluvatar: %s', e)
+
+patch_sampling_for_iluvatar()
+
+
+
 class IluvatarBackend(Backend):
     """
     Iluvatar backend for operator implementations.
