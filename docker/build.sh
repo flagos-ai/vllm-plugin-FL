@@ -55,9 +55,9 @@ ENFLAME_BASE_IMAGE="${ENFLAME_BASE_IMAGE:-harbor.baai.ac.cn/flagos-inner-models-
 ENFLAME_DRIVER_VERSION="${ENFLAME_DRIVER_VERSION:-1.10.6}"
 ENFLAME_PYTHON_VERSION="${ENFLAME_PYTHON_VERSION:-3.12}"
 ENFLAME_VLLM_VERSION="${ENFLAME_VLLM_VERSION:-0.32.0}"
-KUNLUNXIN_BASE_IMAGE="${KUNLUNXIN_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d}"
+KUNLUNXIN_BASE_IMAGE="${KUNLUNXIN_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:185c1f3d548585f6c643ee125ec2f9e414d070def9e568df829cf52612be884d}"
 KUNLUNXIN_DRIVER_VERSION="${KUNLUNXIN_DRIVER_VERSION:-5.37.1}"
-KUNLUNXIN_PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION:-3.10}"
+KUNLUNXIN_PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION:-3.12}"
 KUNLUNXIN_TORCH_VERSION="${KUNLUNXIN_TORCH_VERSION:-2.9.0}"
 KUNLUNXIN_VLLM_VERSION="0.32.0"
 HYGON_BASE_IMAGE="${HYGON_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.2.0-0.3.0@sha256:40fcd205387f48339d6b6e143ccc9e9c1566e37ba26e73f07f0d9b13465c70f5}"
@@ -71,15 +71,15 @@ ILUVATAR_VLLM_VERSION="${ILUVATAR_VLLM_VERSION:-0.32.0}"
 ILUVATAR_PYTHON_VERSION="${ILUVATAR_PYTHON_VERSION:-3.12}"
 ILUVATAR_DRIVER_VERSION="${ILUVATAR_DRIVER_VERSION:-5.0.1}"
 ILUVATAR_VLLM_WHEEL_URL="${ILUVATAR_VLLM_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/vllm/0.32.0+flagos/vllm-0.32.0+flagos-py3-none-any.whl}"
-ILUVATAR_VLLM_WHEEL_SHA256="${ILUVATAR_VLLM_WHEEL_SHA256:-8863d2a86ae2928f3a5575e2eef829ef91654cc16469aad26cb63a7f009f6b2a}"
-ILUVATAR_FLAGGEMS_VERSION="${ILUVATAR_FLAGGEMS_VERSION:-5.5.0.dev20261118}"
-ILUVATAR_FLAGGEMS_WHEEL_URL="${ILUVATAR_FLAGGEMS_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-daily/packages/flag-gems/5.5.0.dev20261118/flag_gems-5.5.0.dev20261118-py3-none-any.whl}"
-ILUVATAR_FLAGGEMS_WHEEL_SHA256="${ILUVATAR_FLAGGEMS_WHEEL_SHA256:-cae4b8409763c88e3e6e7ead44cc900f20de391a1000fb7ad6efe8c215b86316}"
-ILUVATAR_FLAGGEMS_VLLM_VERSION="${ILUVATAR_FLAGGEMS_VLLM_VERSION:-0.3.0.dev20261119}"
-ILUVATAR_FLAGGEMS_VLLM_WHEEL_URL="${ILUVATAR_FLAGGEMS_VLLM_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-daily/packages/flaggems-vllm/0.3.0.dev20261119/flaggems_vllm-0.3.0.dev20261119-py3-none-any.whl}"
-ILUVATAR_FLAGGEMS_VLLM_WHEEL_SHA256="${ILUVATAR_FLAGGEMS_VLLM_WHEEL_SHA256:-b9947e9da1c8ca02eec68f8a0a0fa72595507a79b24f3c2f77cd00af344d42d6}"
-ILUVATAR_OPENCV_WHEEL_URL="${ILUVATAR_OPENCV_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/opencv-python-headless/5.0.0.93+flagos/opencv_python_headless-5.0.0.93+flagos-cp37-abi3-manylinux_2_28_x86_64.whl}"
-ILUVATAR_OPENCV_WHEEL_SHA256="${ILUVATAR_OPENCV_WHEEL_SHA256:-33e9053e6a8d8e2fe98bc4f14ef0e5305d8dea47f328506e037051e6404a567b}"
+ILUVATAR_VLLM_WHEEL_SHA256="${ILUVATAR_VLLM_WHEEL_SHA256:-ab55d53def642e67070b3645ca8f5928e9230f0ff013d35eba9fabc5d7628d12}"
+ILUVATAR_FLAGGEMS_VERSION="${ILUVATAR_FLAGGEMS_VERSION:-5.5.0.dev20261129}"
+ILUVATAR_FLAGGEMS_WHEEL_URL="${ILUVATAR_FLAGGEMS_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-daily/packages/flag-gems/5.5.0.dev20261129/flag_gems-5.5.0.dev20261129-py3-none-any.whl}"
+ILUVATAR_FLAGGEMS_WHEEL_SHA256="${ILUVATAR_FLAGGEMS_WHEEL_SHA256:-3a536c9688b1484ad18dbb3272baa3bb8165594b5ec29d2cb99a02c99a55bdb7}"
+ILUVATAR_FLAGGEMS_VLLM_VERSION="${ILUVATAR_FLAGGEMS_VLLM_VERSION:-0.3.0.dev20261129}"
+ILUVATAR_FLAGGEMS_VLLM_WHEEL_URL="${ILUVATAR_FLAGGEMS_VLLM_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-daily/packages/flaggems-vllm/0.3.0.dev20261129/flaggems_vllm-0.3.0.dev20261129-py3-none-any.whl}"
+ILUVATAR_FLAGGEMS_VLLM_WHEEL_SHA256="${ILUVATAR_FLAGGEMS_VLLM_WHEEL_SHA256:-cb2193e5574d0c1a8273d49c2e18af6e010348d65ab29d42669cba06f3b83c10}"
+ILUVATAR_OPENCV_WHEEL_URL="${ILUVATAR_OPENCV_WHEEL_URL:-https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/opencv-python-headless/5.1.0.95+flagos/opencv_python_headless-5.1.0.95+flagos-cp37-abi3-manylinux_2_17_x86_64.whl}"
+ILUVATAR_OPENCV_WHEEL_SHA256="${ILUVATAR_OPENCV_WHEEL_SHA256:-5a4424b67ccf9482198c6f881c10038029844df5ec16cf2066a4422089b4944d}"
 
 # ---- Build options ----
 PLATFORM="${PLATFORM:-cuda}"
@@ -255,8 +255,17 @@ done
 # Validate
 # ==============================================================================
 
-if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "release" ]]; then
-    err "Invalid target '${TARGET}'. Must be 'dev', 'ci', or 'release'."
+if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "test" && "${TARGET}" != "release" ]]; then
+    err "Invalid target '${TARGET}'. Must be 'dev', 'ci', 'test' or 'release'."
+fi
+
+# The vendor Runtime images use the same base -> dev -> test layout as
+# docker/cuda/Dockerfile, so their CI image is the dev stage.
+if [[ "${PLATFORM}" == "iluvatar" || "${PLATFORM}" == "kunlunxin" || "${PLATFORM}" == "thead" ]]; then
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) err "The ${PLATFORM} Dockerfile has no release stage; use --target dev or --target test." ;;
+    esac
 fi
 
 if ! command -v docker &>/dev/null; then
@@ -364,7 +373,7 @@ elif [[ "${PLATFORM}" == "hygon" ]]; then
         IMAGE_TAG="v${HYGON_VLLM_VERSION}-hygon-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "thead" ]]; then
-    [[ "${TARGET}" == "ci" ]] || err "The T-Head Dockerfile supports --target ci."
+    [[ "${TARGET}" == "dev" || "${TARGET}" == "test" ]] || err "The T-Head Dockerfile supports --target dev (CI image) or --target test."
     PYTHON_VERSION=3.12
     VLLM_VERSION=0.32.0
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
@@ -396,7 +405,7 @@ elif [[ "${PLATFORM}" == "thead" ]]; then
         esac
     done
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${VLLM_VERSION}-thead-${TARGET}-dev"
+        IMAGE_TAG="v${VLLM_VERSION}-thead-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "metax" ]]; then
     PYTHON_VERSION="${METAX_PYTHON_VERSION}"
@@ -503,7 +512,7 @@ elif [[ "${PLATFORM}" == "iluvatar" ]]; then
     [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
     [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${ILUVATAR_VLLM_VERSION}-Iluvatar-${TARGET}"
+        IMAGE_TAG="v${ILUVATAR_VLLM_VERSION}-iluvatar-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "amd" ]]; then
     PYTHON_VERSION="${AMD_PYTHON_VERSION}"
