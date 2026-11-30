@@ -751,6 +751,16 @@ class PlatformFL(Platform):
         return backend_path
 
     @classmethod
+    def get_mla_prefill_backend_cls(cls, attn_selector_config):
+        if cls.vendor_name == "iluvatar":
+            from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla import (
+                IluvatarMLAPrefillBackend,
+            )
+
+            return IluvatarMLAPrefillBackend
+        return super().get_mla_prefill_backend_cls(attn_selector_config)
+
+    @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
         if cls.vendor_name == "amd":
             # AMD defers ViT backend selection to vLLM's ROCm platform, so it
