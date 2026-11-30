@@ -1474,7 +1474,7 @@ class ModelRunnerFL(
                 sampling_params
                 and sampling_params.sampling_type == SamplingType.RANDOM_SEED
             ):
-                # NOTE(2026-11-17): must use device=self.device, NOT "cpu".
+                # NOTE(2026-11-30): must use device=self.device, NOT "cpu".
                 # flag_gems tsingmicro philox_backend_seed_offset expects a
                 # TXDA generator (2×uint64 state); a CPU MT19937 state (632
                 # int64) makes `c0, c1 = state_copy.view(torch.int64)`
