@@ -173,6 +173,12 @@ def register_model():
 
     _register_gdn_packed_decode_patch()
 
+    # ASTRA-S9: Iluvatar gate/up + SiLU fusion (install() is a no-op on other vendors;
+    # VLLM_FL_ILUVATAR_GATE_UP_SILU=0 disables). Every spawned worker loads this plugin.
+    if os.environ.get("VLLM_FL_ILUVATAR_GATE_UP_SILU", "1") == "1":
+        from vllm_fl.patches.iluvatar_gate_up_silu import install
+        install()
+
     # Register GLM-5 (GlmMoeDsa) — config not yet upstream
     try:
         from vllm.transformers_utils.config import _CONFIG_REGISTRY
