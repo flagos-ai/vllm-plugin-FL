@@ -164,9 +164,15 @@ platforms:
   iluvatar:
     enabled: true
     trigger_paths:
+      - .github/configs/iluvatar.yml
+      - .github/scripts/iluvatar/
+      - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/
       - tests/platforms/iluvatar.yaml
     exempt_from_global:
+      - .github/configs/iluvatar.yml
+      - .github/scripts/iluvatar/
+      - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/

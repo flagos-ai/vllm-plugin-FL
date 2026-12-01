@@ -20,7 +20,7 @@
 platform: iluvatar
 ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-iluvatar-dev
 runner_labels:
-  - iluvatar-cicd-vllm-plugin
+  - flagcicd-iluvatar-dood-vllm032
 
 # The CoreX 5.0.1 runtime image carries its own driver userspace
 # (libcuda.so.1, libixml.so, ixsmi) and requires a 5.0.1 host driver. Never
