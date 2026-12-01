@@ -147,6 +147,7 @@ def patched_module(model_runner_module, monkeypatch):
         ),
         current_stream=lambda: _FakeStream(),
         is_cuda_alike=lambda: False,
+        device_type="cpu",
         # _kl_guard_on reads vendor_name in _prepare_inputs.
         vendor_name=None,
     )
@@ -1994,25 +1995,30 @@ class TestBookkeepingSync:
         assert runner.requests["r2"].output_token_ids == [-1]
         assert runner.requests["r1"].output_token_ids == []
 
-    def test_cpu_generator_state_restored_for_discarded_request(self, patched_module):
-        """A discarded request with a CPU generator has its RNG state rolled
-        back via set_state (chunked prefill must not advance the stream)."""
+    def test_txda_generator_state_restored_for_discarded_request(
+        self, patched_module, monkeypatch
+    ):
+        """TXDA restores the pre-sampling RNG state for a discarded request."""
+        monkeypatch.setattr(patched_module.current_platform, "device_type", "txda")
         runner = self._runner(patched_module)
         sched = _scheduler_output(
             patched_module,
             num_scheduled_tokens={"r1": 3},
             total_num_scheduled_tokens=3,
         )
-        gen = torch.Generator(device="cpu")
-        gen.manual_seed(1234)
+        gen = torch.Generator(device="cpu").manual_seed(1234)
         saved_state = gen.get_state()
         runner.input_batch.generators[0] = gen
-        # The production code reads the saved states recorded by _sample.
-        runner._cpu_generator_states = {0: saved_state.clone()}
-        # Advance the generator so a rollback is observable.
-        gen.manual_seed(99)
+        runner.input_batch.refresh_metadata()
+
+        def sampler(*, logits, sampling_metadata):
+            torch.rand(1, generator=sampling_metadata.generators[0])
+            return self._sampler_output([[11]])
+
+        runner.sampler = sampler
+        sampler_output = patched_module.ModelRunnerFL._sample(runner, None, None)
+        assert not torch.equal(gen.get_state(), saved_state)
         runner.discard_request_mask.np[0] = True
-        sampler_output = self._sampler_output([[11]])
         patched_module.ModelRunnerFL._bookkeeping_sync(
             runner, sched, sampler_output, None, torch.randn(3, 8), 3
         )

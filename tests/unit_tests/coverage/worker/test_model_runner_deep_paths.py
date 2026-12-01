@@ -1427,12 +1427,18 @@ class TestUpdateStatesExtras:
         assert gen.device.type == "cpu"
         assert runner.late_interaction_runner.registered == [("new1", None)]
 
-    def test_random_seed_generator_txda_device(self, patched_module):
-        """The txda device branch routes the generator to cpu."""
+    def test_random_seed_generator_txda_device(self, patched_module, monkeypatch):
+        """A TXDA request creates its generator on the runner's device."""
         SamplingParams = import_module("vllm.sampling_params").SamplingParams
-        runner = self._runner(patched_module)
-        # ``device.type == "txda"`` selects the cpu generator unconditionally.
-        runner.device = SimpleNamespace(type="txda")
+        txda_device = SimpleNamespace(type="txda")
+        runner = self._runner(patched_module, device=txda_device)
+        generator = torch.Generator(device="cpu")
+
+        def create_generator(*, device):
+            assert device is txda_device
+            return generator
+
+        monkeypatch.setattr(patched_module.torch, "Generator", create_generator)
         new_req = SimpleNamespace(
             req_id="new1",
             prompt_token_ids=[1, 2, 3],
@@ -1449,9 +1455,8 @@ class TestUpdateStatesExtras:
             num_scheduled_tokens={"new1": 3}, scheduled_new_reqs=[new_req]
         )
         patched_module.ModelRunnerFL._update_states(runner, sched)
-        gen = runner.requests["new1"].generator
-        assert isinstance(gen, torch.Generator)
-        assert gen.device.type == "cpu"
+        assert runner.requests["new1"].generator is generator
+        assert generator.initial_seed() == 7
 
     def test_greedy_request_gets_no_generator(self, patched_module):
         """A GREEDY sampling request records no generator."""
