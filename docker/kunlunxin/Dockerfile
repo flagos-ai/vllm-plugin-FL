@@ -70,8 +70,17 @@ RUN pip install --no-cache-dir --no-deps \
 # this Runtime stays on Python 3.10 because xtorch_ops ships only for cp310.
 # Install a start-up hook that aliases the names from typing_extensions, so
 # vLLM, the plugin and setup.sh import unchanged in every process.
-COPY docker/kunlunxin/typing_compat.py /tmp/typing_compat.py
-RUN python -c 'import pathlib, shutil, sysconfig; site = pathlib.Path(sysconfig.get_path("purelib")); shutil.copy("/tmp/typing_compat.py", site / "zz_typing_compat.py"); (site / "zz_typing_compat.pth").write_text("import zz_typing_compat\n"); print("typing compat installed in", site)'
+RUN site="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && printf '%s\n' \
+        '"""Alias Python 3.11 typing names for the republished vLLM wheel on 3.10."""' \
+        'import typing' \
+        'import typing_extensions as _typing_extensions' \
+        '' \
+        'for _name in ("Never", "Required", "NotRequired", "Self", "assert_never"):' \
+        '    if not hasattr(typing, _name):' \
+        '        setattr(typing, _name, getattr(_typing_extensions, _name))' \
+        > "$site/zz_typing_compat.py" \
+    && printf '%s\n' 'import zz_typing_compat' > "$site/zz_typing_compat.pth"
 
 WORKDIR /workspace
 
