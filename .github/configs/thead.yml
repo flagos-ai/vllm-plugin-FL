@@ -7,9 +7,20 @@ platform: thead
 ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:05e53a9bd4956b1659909b94de1579fd35156da3665a0ae9953b7966814cca82
 runner_labels: [flagcicd-810e]
 container_volumes: ["/mnt/airs-business/cicd/models:/data/models"]
+# The thead-zw810e FlagTune cost-model package does not load in this container
+# (no xgboost, and the fetched bundle fails the platform schema check), so
+# FlagTune's AUTO mode retries the load every 60 s while the engine is running
+# and blocks kernel launches long enough for sample_tokens RPCs to time out.
+# Keep FlagGems enabled and use its default Triton configs instead, like
+# nvidia.yml, and give the engine the same headroom iluvatar.yml uses so a
+# slow first-shape autotune cannot deadlock the RPC channel.
 container_options: >-
   --hostname vllm-plugin-fl
   --env CUDA_VISIBLE_DEVICES=12,13,14,15
+  --env USE_FLAGTUNE=0
+  --env VLLM_ENGINE_ITERATION_TIMEOUT_S=72000
+  --env VLLM_RPC_TIMEOUT=72000000
+  --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200
   --shm-size=64g
   --ulimit memlock=-1
   --ulimit stack=67108864
