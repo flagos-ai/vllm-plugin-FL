@@ -64,6 +64,15 @@ RUN pip install --no-cache-dir --no-deps \
         "flag-gems==${FLAGGEMS_PIN}" --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
+# The vendor republished vllm 0.32.0+flagos in place on 2026-11-30. The new
+# wheel imports typing names added in Python 3.11 (Never, Required,
+# NotRequired, Self, assert_never) without declaring Requires-Python, while
+# this Runtime stays on Python 3.10 because xtorch_ops ships only for cp310.
+# Install a start-up hook that aliases the names from typing_extensions, so
+# vLLM, the plugin and setup.sh import unchanged in every process.
+COPY docker/kunlunxin/typing_compat.py /tmp/typing_compat.py
+RUN python -c 'import pathlib, shutil, sysconfig; site = pathlib.Path(sysconfig.get_path("purelib")); shutil.copy("/tmp/typing_compat.py", site / "zz_typing_compat.py"); (site / "zz_typing_compat.pth").write_text("import zz_typing_compat\n"); print("typing compat installed in", site)'
+
 WORKDIR /workspace
 
 
