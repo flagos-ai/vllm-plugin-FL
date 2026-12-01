@@ -55,7 +55,7 @@ ENFLAME_BASE_IMAGE="${ENFLAME_BASE_IMAGE:-harbor.baai.ac.cn/flagos-inner-models-
 ENFLAME_DRIVER_VERSION="${ENFLAME_DRIVER_VERSION:-1.10.6}"
 ENFLAME_PYTHON_VERSION="${ENFLAME_PYTHON_VERSION:-3.12}"
 ENFLAME_VLLM_VERSION="${ENFLAME_VLLM_VERSION:-0.32.0}"
-KUNLUNXIN_BASE_IMAGE="${KUNLUNXIN_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-kunlunxin-xre5.37.1:2.3.0-0.3.0@sha256:db1cceff13d438142abfd695500ac0820ebfe6ae13d909017a2ce073ac607b17}"
+KUNLUNXIN_BASE_IMAGE="${KUNLUNXIN_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d}"
 KUNLUNXIN_DRIVER_VERSION="${KUNLUNXIN_DRIVER_VERSION:-5.37.1}"
 KUNLUNXIN_PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION:-3.10}"
 KUNLUNXIN_TORCH_VERSION="${KUNLUNXIN_TORCH_VERSION:-2.9.0}"
@@ -105,7 +105,7 @@ Build the vllm-plugin-FL Docker image.
 
 OPTIONS:
     --platform PLATFORM    Platform to build: cuda, ascend, hygon, thead, metax, musa, enflame, kunlunxin, amd (default: ${PLATFORM})
-    --target TARGET        Build target: dev, ci, release (default: ${TARGET})
+    --target TARGET        Build target: dev, ci, test, release (default: ${TARGET})
     --image-name NAME      Image repository (default: ${IMAGE_NAME}; Ascend: harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend)
     --image-tag TAG        Image tag (default: auto-generated)
     --index-url URL        PyPI index URL (for custom mirrors)
@@ -247,8 +247,8 @@ done
 # Validate
 # ==============================================================================
 
-if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "release" ]]; then
-    err "Invalid target '${TARGET}'. Must be 'dev', 'ci', or 'release'."
+if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "test" && "${TARGET}" != "release" ]]; then
+    err "Invalid target '${TARGET}'. Must be 'dev', 'ci', 'test' or 'release'."
 fi
 
 if ! command -v docker &>/dev/null; then
@@ -418,7 +418,10 @@ elif [[ "${PLATFORM}" == "enflame" ]]; then
         IMAGE_TAG="v${ENFLAME_VLLM_VERSION}-enflame-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
-    BUILD_CONTEXT="${SCRIPT_DIR}/.."
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) err "The ${PLATFORM} Dockerfile supports --target dev or --target test." ;;
+    esac
     PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION}"
     VLLM_VERSION="${KUNLUNXIN_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
@@ -426,11 +429,12 @@ elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
     fi
     BUILD_ARGS+=(
         --build-arg "KUNLUNXIN_BASE_IMAGE=${KUNLUNXIN_BASE_IMAGE}"
+        --build-arg "VLLM_VERSION=${VLLM_VERSION}"
         --build-arg "INDEX_URL=${INDEX_URL}"
         --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
     )
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${KUNLUNXIN_VLLM_VERSION}-kunlunxin-ci"
+        IMAGE_TAG="v${KUNLUNXIN_VLLM_VERSION}-kunlunxin-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "amd" ]]; then
     PYTHON_VERSION="${AMD_PYTHON_VERSION}"
