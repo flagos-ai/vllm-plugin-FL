@@ -18,6 +18,7 @@ Semantics under test:
 
 import importlib
 import sys
+from importlib.machinery import PathFinder
 from pathlib import Path
 from types import ModuleType
 
@@ -65,50 +66,37 @@ class _FakeVllmTree:
             (ops / "chunk.py").write_text("MARKER = 'new_fla_chunk'\n")
             (ops / "broken.py").write_text("raise ImportError('broken child')\n")
 
+    def find_spec(self, fullname, path=None, target=None):
+        """Resolve vLLM imports exclusively from the fake tree."""
+        if fullname.partition(".")[0] != "vllm":
+            return None
+
+        search_path = [str(self.root)] if fullname == "vllm" else path
+        spec = PathFinder.find_spec(fullname, search_path, target)
+        if spec is None:
+            # Returning None would let an editable finder load the real module.
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return spec
+
     def install(self):
-        """Put the fake tree first on sys.path and seed it into sys.modules.
-
-        Any ``vllm*`` entries already in ``sys.modules`` (leaked stubs from
-        earlier tests that fake the vllm boundary) are dropped first: their
-        ``find_spec`` resolution would otherwise shadow the on-disk tree and
-        make ``_module_exists`` report the whole package as absent.
-
-        The fake ``vllm`` package is then also planted directly into
-        ``sys.modules`` (with ``__path__`` at this tree) rather than left for
-        the import machinery to discover through ``sys.path``: hosts with an
-        editable vllm install (Enflame's ``/workspace/gate-src`` checkout)
-        register a meta-path finder that resolves ``vllm`` to the checkout no
-        matter where the fake tree sits on ``sys.path`` — the relocation
-        logic then finds (and imports) the real package, re-running
-        ``register_opaque_type`` on modules whose type is already registered.
-        Seeding the fabricated package pins every ``find_spec`` /
-        ``import_module`` probe in the module under test to this tree.
-        """
-        self._saved_path = list(sys.path)
+        """Install the finder and temporarily remove cached vLLM modules."""
         self._saved_modules = {
-            name: sys.modules.get(name)
-            for name in list(sys.modules)
+            name: module
+            for name, module in sys.modules.items()
             if name == "vllm" or name.startswith("vllm.")
         }
         for name in self._saved_modules:
             del sys.modules[name]
-        sys.path.insert(0, str(self.root))
-        vllm_pkg = ModuleType("vllm")
-        vllm_pkg.__path__ = [str(self.root / "vllm")]
-        sys.modules["vllm"] = vllm_pkg
+        sys.meta_path.insert(0, self)
 
     def restore(self):
-        """Remove the tree from sys.path and drop its cached modules."""
-        sys.path[:] = self._saved_path
+        """Remove the finder and restore the original cached vLLM modules."""
+        sys.meta_path.remove(self)
         for name in [
-            name
-            for name in list(sys.modules)
-            if name == "vllm" or name.startswith("vllm.")
+            name for name in sys.modules if name == "vllm" or name.startswith("vllm.")
         ]:
             del sys.modules[name]
-        for name, module in self._saved_modules.items():
-            if module is not None:
-                sys.modules[name] = module
+        sys.modules.update(self._saved_modules)
 
 
 @pytest.fixture

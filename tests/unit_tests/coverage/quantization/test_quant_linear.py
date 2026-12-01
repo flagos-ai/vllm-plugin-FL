@@ -3,9 +3,8 @@
 """Platform-resolution tests for vllm_fl.quantization.quant_linear.
 
 ``quant_linear`` imports ``vllm.platforms`` at module level, so each scenario
-below installs a stub vllm platform graph and reloads the module: the
-runtime platform object is bound at import time, which is exactly the
-behaviour under test.  Only the external vllm boundary is stubbed;
+installs a stub vllm platform graph and executes a fresh module instance.
+Only the external vllm boundary is stubbed;
 ``_resolve_source_platform`` and ``add_oot_quant_kernel`` run unmodified.
 
 Existing tests (tests/unit_tests/quantization/test_w8a8_linear.py) already
@@ -14,7 +13,7 @@ kernel registration helpers; this module pins the platform-resolution
 matrix and the remaining registry copies without duplicating those.
 """
 
-import importlib
+import importlib.util
 import sys
 import types
 
@@ -142,13 +141,13 @@ def _clean_env(monkeypatch, clean_fl_env):
     yield
 
 
-def _reload_quant_linear(platform):
-    """Install the graph and reload quant_linear; return (module, enum, stubs)."""
+def _load_quant_linear(platform):
+    """Bind the stubs in a fresh module without modifying the cached module."""
+    spec = importlib.util.find_spec("vllm_fl.quantization.quant_linear")
     enum, linear_kernels = _install_quant_vllm_graph(platform)
-    import vllm_fl.quantization.quant_linear as quant_linear
-
-    reloaded = importlib.reload(quant_linear)
-    return reloaded, enum, linear_kernels
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, enum, linear_kernels
 
 
 class TestResolveSourcePlatform:
@@ -171,7 +170,7 @@ class TestResolveSourcePlatform:
             is_rocm=lambda: is_rocm,
             is_cpu=lambda: is_cpu,
         )
-        quant_linear, enum, _ = _reload_quant_linear(platform)
+        quant_linear, enum, _ = _load_quant_linear(platform)
         assert quant_linear._resolve_source_platform() is enum[expected.upper()]
 
     def test_check_order_cuda_before_rocm(self):
@@ -183,7 +182,7 @@ class TestResolveSourcePlatform:
             is_rocm=lambda: calls.append("rocm") or True,
             is_cpu=lambda: calls.append("cpu") or False,
         )
-        quant_linear, _, _ = _reload_quant_linear(platform)
+        quant_linear, _, _ = _load_quant_linear(platform)
         assert quant_linear._resolve_source_platform()
         assert calls == ["cuda_alike"]
 
@@ -203,7 +202,7 @@ class TestAddOotQuantKernel:
             is_rocm=lambda: False,
             is_cpu=lambda: False,
         )
-        quant_linear, enum, stubs = _reload_quant_linear(platform)
+        quant_linear, enum, stubs = _load_quant_linear(platform)
         stubs._POSSIBLE_KERNELS[enum.CUDA] = [kernel_a, kernel_b]
         stubs._POSSIBLE_INT8_KERNELS[enum.CUDA] = [int8_a]
         stubs._POSSIBLE_FP8_KERNELS[enum.CUDA] = [fp8_a]
@@ -233,7 +232,7 @@ class TestAddOotQuantKernel:
             is_rocm=lambda: False,
             is_cpu=lambda: False,
         )
-        quant_linear, enum, stubs = _reload_quant_linear(platform)
+        quant_linear, enum, stubs = _load_quant_linear(platform)
         native = object()
         extra = object()
         stubs._POSSIBLE_KERNELS[enum.CUDA] = [native]
@@ -251,7 +250,7 @@ class TestAddOotQuantKernel:
             is_rocm=lambda: False,
             is_cpu=lambda: True,
         )
-        quant_linear, enum, stubs = _reload_quant_linear(platform)
+        quant_linear, enum, stubs = _load_quant_linear(platform)
         # CPU has no _POSSIBLE_KERNELS entry at all.
         assert enum.CPU not in stubs._POSSIBLE_KERNELS
 
