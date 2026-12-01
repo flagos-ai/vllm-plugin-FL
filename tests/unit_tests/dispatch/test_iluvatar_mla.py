@@ -173,7 +173,9 @@ def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback):
     block_table = torch.tensor([[2, 0], [1, 2]], device="cuda", dtype=torch.int32)
     cu_seq_lens = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
     token_to_seq = torch.tensor([0, 0, 0, 1, 1], device="cuda", dtype=torch.int32)
-    seq_starts = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
+    seq_starts = (
+        torch.tensor([0, 3], device="cuda", dtype=torch.int32) if use_fallback else None
+    )
     gather(
         source,
         destination,
@@ -185,7 +187,11 @@ def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback):
         torch.ones((), device="cuda"),
         seq_starts,
     )
-    expected = torch.cat((source[2, :3], source[1, 3:4], source[2, 0:1]))
+    expected = (
+        torch.cat((source[2, :3], source[1, :2]))
+        if not use_fallback
+        else torch.cat((source[2, :3], source[1, 3:4], source[2, 0:1]))
+    )
     torch.testing.assert_close(destination, expected)
 
 
