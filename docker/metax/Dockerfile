@@ -40,10 +40,14 @@ ENV MACA_PATH=/opt/maca \
 
 # Install FlagGems-vLLM and vLLM (constrained to keep base torch/flagtree intact)
 RUN mkdir -p /opt/fl-ci && printf '%s\n' \
+        'apex==0.1+metax3.8.1.0' \
         'flag-gems==5.4.0' \
         'flagcx==0.14.0+maca3.8.1.3' \
         'flagtree==0.7.0+metax3.6' \
         'flash-attn==2.6.3+metax3.8.1.0torch2.10' \
+        'flash-linear-attention==0.5.0+metax3.8.1.0torch2.10' \
+        'flash-mla==1.0.1+metax3.8.1.0torch2.10' \
+        'flashinfer==0.2.6+metax3.8.1.0torch2.10' \
         'numpy==1.26.4' \
         'torch==2.10.0+metax3.8.1.0' \
         'torchaudio==2.4.1+metax3.8.1.0' \

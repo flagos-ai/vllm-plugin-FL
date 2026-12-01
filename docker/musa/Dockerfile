@@ -45,6 +45,7 @@ RUN mkdir -p /opt/fl-ci && printf '%s\n' \
         'flag-gems==5.4.0' \
         'flagcx==0.14.1+musa5.3.0' \
         'flagtree==0.7.0+mthreads3.6' \
+        'mkl==2024.0.0' \
         'numpy==1.26.4' \
         'torch==2.13.0.post1+musa20261110' \
         'torch-musa==2.13.0.post1+musa20261110' \

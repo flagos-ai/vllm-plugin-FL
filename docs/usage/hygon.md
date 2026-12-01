@@ -269,72 +269,47 @@ existing 40-character commit SHA.
 
 ```bash
 docker buildx version
-git diff --exit-code HEAD -- vllm_fl pyproject.toml setup.py README.md LICENSE
-bash docker/build.sh --platform hygon --target ci \
-  --image-name harbor.baai.ac.cn/plugin/vllm-plugin-fl \
-  --image-tag v0.32.0-hygon-ci
+bash docker/build.sh --platform hygon --target dev \
+  --image-name harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl \
+  --image-tag v0.32.0-hygon-dev
 ```
 
-The Hygon Dockerfile starts from the FlagOS 2.2 release image
-(`HYGON_BASE_IMAGE`, DTK 26.04 / Python 3.10 / Torch 2.9), keeps its noneditable
-FlagGems/FlagTree installation, adapts the upstream vLLM source to Python 3.10
-(`.github/scripts/hygon/patch_vllm_py310.py`), then builds and installs ordinary
-wheels for the empty vLLM (`0.32.0+empty`) and this plugin.
-Current source builds and CI also install **FlagGems-vllm v0.2.0**, commit
-[`b5c2c2249319277ccda4d41aa0f65164bd9b2a19`](https://github.com/flagos-ai/FlagGems-vllm/commit/b5c2c2249319277ccda4d41aa0f65164bd9b2a19),
-through the shared installer, alongside the vendor FlagGems package. Its
-package metadata still reports `0.1.0`; the commit identifies the release.
-The pinned 0.28 image and the [historical validation in PR #576](https://github.com/flagos-ai/vllm-plugin-FL/pull/576)
-predate this integration.
-Builds use `--no-deps --no-build-isolation` to preserve the vendor runtime.
-Do not apply the upstream CUDA PyTorch requirements to this Hygon image.
-If Git needs a proxy, set `HYGON_GIT_CONFIG` to a local Git configuration file.
-The builder mounts it as a BuildKit secret for Git only; it does not store the
-proxy in image layers. Keep HTTP proxy variables unset for pip and curl.
-For an offline upstream install, set `HYGON_VLLM_WHEEL_DIR` to a directory
-containing exactly one previously built `vllm-0.32.0+empty-*.whl`, and set
-`HYGON_VLLM_WHEEL_SHA256` to its verified SHA256. The build checks that digest
-and installs the wheel normally; it does not copy old native vLLM extensions.
-Use a wheel built from upstream vLLM commit
-[`5df63a7203cdb9328d824a27b682e77c7b9928be`](https://github.com/vllm-project/vllm/commit/5df63a7203cdb9328d824a27b682e77c7b9928be).
-Leave these variables unset to build vLLM from the official Git source.
+The unified 3-stage `docker/hygon/Dockerfile` (`base` -> `dev` / `test`) starts
+from FlagOS Runtime 2.3.0
+(`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0`,
+DTK 26.10 / Python 3.12 / Torch 2.13), preserves its native FlagGems, FlagTree,
+Triton, and FlagCX stack via `/opt/fl-ci/constraints.txt`, and installs
+`vllm==0.32.0+flagos` and `flaggems-vllm` from the FlagOS PyPI indices.
+CI installs the checked-out plugin at job runtime via
+`.github/scripts/hygon/setup.sh`.
 
 The existing Hygon CI runner label is `hg-cicd-vllm-plugin-0240`; its name is
 an infrastructure label and does not specify the vLLM version inside the image.
 
 ## vLLM 0.32 implementation notes
 
-The 0.32 line moves upstream to Python `>=3.11` and a newer Torch, while the
-FlagOS 2.2 Hygon release image ships Python 3.10 / Torch 2.9 / DTK 26.04. The
-plugin is ported to 0.32 on top of that image; the validated stack is:
+On FlagOS Runtime 2.3.0, Hygon ships native Python 3.12 / Torch 2.13 / DTK 26.10,
+retiring the legacy FlagOS 2.2 Python 3.10 backport (`patch_vllm_py310.py`).
+The validated stack is:
 
 | Component | Version |
 |---|---|
-| Base image (FlagOS 2.2) | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.2.0-0.3.0` |
-| Python | 3.10.20 |
-| Torch | 2.9.0+das (DTK 26.04) |
-| vLLM | `0.32.0+empty` (built from the upstream `v0.32.0` source) |
-| FlagGems / FlagTree | `5.4.0` / `0.7.0+hcu3.6` |
-| FlashAttention | `2.8.3+das.opt1.dtk2604.torch290` |
-| FlagGems-vllm | `0.2.0` (`v0.2.0` tag; metadata reports `0.1.0`) |
+| Base image (FlagOS Runtime 2.3.0) | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0` |
+| Python | 3.12.13 |
+| Torch | 2.13.0+dtk2610 |
+| vLLM | `0.32.0+flagos` (installed from `flagos-pypi-hygon`) |
+| FlagGems / FlagTree / Triton | `5.4.0` / `0.7.1a1+hcu3.6` / `3.7.0+dtk2610` |
+| FlagCX | `0.14.1+dtk2610` |
+| FlagGems-vllm | `0.3.0.dev20261119` (installed from `flagos-pypi-daily`) |
 
-Steps that differ from the legacy 0.28 recipe:
+Key notes for the Runtime 2.3.0 Hygon image:
 
-1. **Make vLLM 0.32 importable on Python 3.10.** The image build runs
-   `.github/scripts/hygon/patch_vllm_py310.py`, which rewrites the 3.11-only
-   typing imports (`Self`, `Never`, `override`, `assert_never`,
-   `LiteralString`, `NotRequired`, `Required`, `TypeVarTuple`, `Unpack`,
-   `CapsuleType`, `TypeAliasType`, `TypeIs`, `deprecated`, `reveal_type`,
-   `ReadOnly`) to `typing_extensions` (37 files), backports `datetime.UTC`
-   (2 files), and relaxes `requires-python` to `>=3.10,<3.15`. The empty wheel
-   is then built with `VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.32.0+empty`,
-   `VLLM_USE_PRECOMPILED=0`, `VLLM_USE_PRECOMPILED_RUST=0`,
-   `CARGO_NET_OFFLINE=true`, and `pip wheel --no-deps --no-build-isolation`.
-   Monkeypatching `typing` globally does not work: `typing_extensions` detects
-   PEP 695 via `hasattr(typing, "TypeAliasType")` and then calls
-   `typing.ParamSpec(..., infer_variance=...)`, which Python 3.10 rejects.
-2. **Install FlagGems-vllm** (`v0.2.0`). Without `flaggems_vllm` the FlagGems
-   backend cannot register and dispatch falls back to `reference.torch`.
+1. **Remove incompatible `amdsmi` in the `base` stage.** The CI host driver
+   (`6.4.2-V2.1.0`) mounts `libamd_smi.so` without
+   `amdsmi_get_gpu_enumeration_info`, so `docker/hygon/Dockerfile` uninstalls
+   `amdsmi` to keep vLLM device discovery clean.
+2. **Install `flaggems-vllm`.** Without `flaggems_vllm` the FlagGems backend
+   cannot register and dispatch falls back to `reference.torch`.
 3. **Model runner selection follows upstream.** 0.32 defaults to the V2 model
    runner and Hygon keeps that default, matching the NVIDIA path. The plugin
    ships no V2 runner of its own, so the default runs vLLM's own V2 runner.

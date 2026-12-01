@@ -32,6 +32,8 @@ container_volumes:
   - /data:/data
 
 # Container options (hardware-specific settings).
+# PYTHONPATH=/opt/flagtree is baked into docker/metax/Dockerfile; keep only
+# runtime switches and the runner HuggingFace mirror here.
 container_options: >-
   --hostname vllm-plugin-fl
   --ipc=host
@@ -41,6 +43,4 @@ container_options: >-
   --env VLLM_PLUGINS=fl
   --env USE_FLAGGEMS=1
   --env GEMS_VENDOR=metax
-  --env PYTHONPATH=/opt/flagtree
   --env HF_ENDPOINT=https://hf-mirror.com
-  --env FL_MODEL_BASE_PATH=/data/models

@@ -41,6 +41,9 @@ container_volumes:
 # Container options (hardware-specific settings)
 # All runtime environment variables live here (not in setup.sh or the
 # Dockerfile), matching the nvidia.yml layout from #785.
+# - VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800: first-time CANN/Triton kernel
+#   compilation and TP2 warmup on 910C exceed the default model execution timeout.
+# - HF_ENDPOINT: HuggingFace mirror for runner hosts without direct HF access.
 container_options: >-
   --hostname vllm-plugin-fl
   --ipc=host
@@ -53,7 +56,6 @@ container_options: >-
   --env GEMS_VENDOR=ascend
   --env VLLM_USE_V2_MODEL_RUNNER=1
   --env HF_ENDPOINT=https://hf-mirror.com
-  --env FL_MODEL_BASE_PATH=/data/models
   --device /dev/davinci0
   --device /dev/davinci1
   --device /dev/davinci2

@@ -1,29 +1,24 @@
 # MUSA runtime image
 
-The MUSA Docker targets reuse the pinned ordinary-wheel runtime below. The image
-provides Python 3.10, Torch/TorchMUSA 2.9, MUSA SDK 4.3.5 and the corrected
-FlagGems/FlagTree packages used by the MUSA CI configuration:
+The MUSA Docker recipe builds on the FlagOS Runtime 2.3.0 image below, which
+provides Python 3.12, Torch/TorchMUSA 2.13, MUSA SDK 5.3.0, FlagGems 5.4.0,
+and FlagTree 0.7.0, with `vllm==0.32.0+flagos` and `flaggems-vllm` installed
+on top under `/opt/fl-ci/constraints.txt`:
 
 ```text
-harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.28.0-musa-ci@sha256:8f865d2e2ee21e62b1c0c56f06079c072f9c2023d82fe7e240af4919fc75ce06
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0
 ```
 
-`dev`, `ci` and `release` retain the common Docker target interface. They do not
-rebuild the vendor runtime or change its dependencies. For example:
+Stages are `base -> dev / test` (legacy `--target ci` maps to `dev`). Build
+example:
 
 ```bash
-./docker/build.sh --platform musa --target ci
+./docker/build.sh --platform musa --target dev
 ```
 
-The default CI output is `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.28.0-musa-ci`.
+The default output image is `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev`.
 
-CI creates a private environment and installs the checked-out plugin there; it
-runs the existing unit, functional, inference, serving and benchmark suites in
-each applicable job's allocated four-device container. A successful image build
-does not certify the current plugin source or hardware execution.
-
-See the [MUSA usage guide](../../docs/usage/musa.md) for installation,
-configuration, issue handling and a complete server/request example. The pinned
-image already contains the required dependency corrections; users do not need to
-apply the linked issue patches manually. Reconstructing the published dependency
-image and its historical source attestations is outside this adaptation.
+CI installs the checked-out plugin into `/flagos/bin/python` via
+`.github/scripts/musa/setup.sh` without modifying the constrained runtime
+dependencies. See [`.github/configs/musa.yml`](../../.github/configs/musa.yml)
+for the active CI image and container runtime options.

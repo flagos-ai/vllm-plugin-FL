@@ -32,6 +32,9 @@ container_volumes:
   - /data:/data
 
 # Container options (hardware-specific settings).
+# - TORCH_DEVICE_BACKEND_AUTOLOAD=0: prevent PyTorch from auto-loading an
+#   unintended out-of-tree device backend outside the FL plugin path.
+# - HF_ENDPOINT: HuggingFace mirror for runner hosts without direct HF access.
 container_options: >-
   --hostname vllm-plugin-fl
   --ipc=host
@@ -46,4 +49,3 @@ container_options: >-
   --env GEMS_VENDOR=hygon
   --env TORCH_DEVICE_BACKEND_AUTOLOAD=0
   --env HF_ENDPOINT=https://hf-mirror.com
-  --env FL_MODEL_BASE_PATH=/data/models

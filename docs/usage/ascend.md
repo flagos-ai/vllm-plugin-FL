@@ -161,7 +161,7 @@ The CI image contains the validated runtime, but its packaged plugin wheel
 predates some changes in this guide. Step 5 builds and installs a non-editable
 wheel from the selected plugin revision without changing runtime dependencies.
 For build details, see the
-[historical Ascend image guide](../../docker/ascend/README.v0.28.0.md).
+[Ascend image guide](../../docker/ascend/README.md).
 
 ### FlagGems execution mode
 
@@ -482,7 +482,7 @@ export IMAGE=vllm-plugin-fl:ascend-vllm0.28.0-local
 Run step 4 before serving. The Dockerfile prepares the runtime and CI tools
 but does not install this repository's current plugin wheel. Use the step 5
 wheel build, or publish a separate release image with that fixed wheel. The
-[historical image guide](../../docker/ascend/README.v0.28.0.md) documents build constraints and
+[Ascend image guide](../../docker/ascend/README.md) documents build constraints and
 the known OpenCV/NumPy dependency conflict in this pinned stack.
 
 ## Troubleshooting

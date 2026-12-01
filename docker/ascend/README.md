@@ -1,12 +1,22 @@
-# Ascend 910C: vLLM 0.32.0 empty
+# Ascend 910C: vLLM 0.32.0
 
-This recipe targets the `0.5.0-dev` plugin branch and installs upstream
-`v0.32.0` as a non-editable `0.32.0+empty` wheel. Ascend selects the upstream
+> **FlagOS Runtime 2.3.0 CI recipe (`0.5.0-dev`):** `docker/ascend/Dockerfile`
+> now builds directly on
+> `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0`
+> (CANN 9.0.0, Python 3.11, Torch/torch-npu 2.10.0, FlagGems 5.4.0, FlagTree
+> 0.7.0) with `vllm==0.32.0+flagos` and `flaggems-vllm` constrained via inline
+> `/opt/fl-ci/constraints.txt` (`base -> dev / test` stages). Build with
+> `./docker/build.sh --platform ascend --target dev` (default output:
+> `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev`). See
+> [`.github/configs/ascend.yml`](../../.github/configs/ascend.yml) for active CI
+> settings. The sections below retain historical vLLM 0.32 validation notes.
+
+This recipe targets the `0.5.0-dev` plugin branch. Ascend selects the upstream
 V2 model runner for configurations supported by upstream vLLM. The primary
 0.32 checks explicitly set `VLLM_USE_V2_MODEL_RUNNER=1`. With the variable
 unset, vLLM can select V1 for features such as suffix speculative decoding.
-An explicit value of `0` retains the legacy FL runner. The recipe reuses the
-Ascend runtime from the 910C application image listed on the
+An explicit value of `0` retains the legacy FL runner. The historical 2.2.0
+validation below reused the 910C application image listed on the
 [FlagOS release page](https://flagos-ai.github.io/release-info/application/):
 
 ```text
@@ -21,10 +31,9 @@ for aarch64 / Ascend 910C. Its
 list host driver `26.0.rc1` and Ascend container runtime `>= 6.0.RC3` when
 using that runtime. Confirm the host prerequisites before running it.
 
-The previous vLLM 0.28 recipe and its validation notes are preserved in
-[README.v0.28.0.md](README.v0.28.0.md). The
-[deployment guide](../../docs/usage/ascend.md) also describes that historical
-validated stack; its image and results do not validate this 0.32 recipe.
+The [deployment guide](../../docs/usage/ascend.md) describes an earlier
+historical validated stack; its image and results do not validate the current
+FlagOS Runtime 2.3.0 recipe.
 
 ## Runtime preservation
 
@@ -60,8 +69,9 @@ matrix. The older runtime documentation's package table does not describe
 this application image. Preserve the installed FlagOS builds alongside the
 native NPU stack when resolving vLLM's Python dependencies.
 
-The build records the selected interpreter's native distributions with
-[`runtime_constraints.py`](runtime_constraints.py), including CPU PyTorch,
+The historical build recorded the selected interpreter's native distributions
+with `runtime_constraints.py` (replaced in the 2.3.0 recipe by inline
+`/opt/fl-ci/constraints.txt` in `Dockerfile`), including CPU PyTorch,
 `torch-npu`, FlagTree, FlagGems, CANN Python packages and NumPy. It writes:
 
 | File in `/opt/ascend-stack` | Purpose |
@@ -231,11 +241,14 @@ from GitHub.
 
 ## Check the prepared image
 
-First run the metadata check inside the new image:
+First run the package metadata check inside the new image:
 
 ```bash
-python /opt/ascend-stack/runtime_constraints.py verify /opt/ascend-stack \
-  --vllm-version 0.32.0
+python - <<'PY'
+from importlib.metadata import version
+for pkg in ("torch", "torch-npu", "flag-gems", "vllm", "flaggems-vllm"):
+    print(pkg, version(pkg))
+PY
 ```
 
 On a host with a compatible driver and assigned idle NPUs, mount the host
@@ -251,11 +264,14 @@ export VLLM_PLUGINS=fl
 export VLLM_FL_PLATFORM=ascend
 export VLLM_USE_V2_MODEL_RUNNER=1
 export USE_C_EXTENSION=0
-python /opt/ascend-stack/runtime_constraints.py verify /opt/ascend-stack \
-  --vllm-version 0.32.0 --check-imports
+python - <<'PY'
+import torch, torch_npu, flag_gems, triton, vllm, vllm_fl
+print("npu available:", torch.npu.is_available(), "count:", torch.npu.device_count())
+print("vllm:", vllm.__version__, "triton:", triton.__file__)
+PY
 ```
 
-`--check-imports` initializes `torch_npu`, checks NPU availability and the
+The runtime check initializes `torch_npu`, checks NPU availability and the
 Ascend FlagGems backend, and reports the selected Triton module. It is not a
 Docker build check because the build normally has no attached host driver.
 Do not change the host driver as part of an application container build.
@@ -401,8 +417,7 @@ python -m pip wheel --no-build-isolation --no-deps --wheel-dir /tmp/ascend-gate-
 sha256sum /tmp/ascend-gate-wheels/vllm_plugin_fl-*.whl
 python -m pip install --no-deps --force-reinstall /tmp/ascend-gate-wheels/vllm_plugin_fl-*.whl
 python .github/scripts/install_ascend_flaggems_vllm.py
-python docker/ascend/runtime_constraints.py verify /opt/ascend-stack \
-  --vllm-version 0.32.0 --check-imports
+python -c "import torch, torch_npu, flag_gems, vllm, vllm_fl; assert torch.npu.is_available()"
 ```
 
 Shared CI's Ascend setup installs its checkout in editable mode. The final

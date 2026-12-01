@@ -29,8 +29,6 @@ UV_VERSION="${UV_VERSION:-0.7.12}"
 CUDA_VERSION="${CUDA_VERSION:-12.8.1}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 VLLM_VERSION="${VLLM_VERSION:-0.19.0}"
-CANN_VERSION="${CANN_VERSION:-8.5.1}"
-CANN_CHIP="${CANN_CHIP:-910b}"
 METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0}"
 METAX_VLLM_VERSION="${METAX_VLLM_VERSION:-0.32.0+flagos}"
 METAX_FLAGGEMS_VLLM_VERSION="${METAX_FLAGGEMS_VLLM_VERSION:-0.3.0.dev20261126}"
@@ -44,6 +42,7 @@ AMD_FLAGCX_COMMIT="${AMD_FLAGCX_COMMIT:-591cfbf}"
 MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0}"
 MUSA_VERSION="${MUSA_VERSION:-5.3.0}"
 MUSA_VLLM_VERSION="${MUSA_VLLM_VERSION:-0.32.0+flagos}"
+MUSA_FLAGGEMS_VLLM_VERSION="${MUSA_FLAGGEMS_VLLM_VERSION:-0.3.0.dev20261124}"
 MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.12}"
 MUSA_TORCH_VERSION="${MUSA_TORCH_VERSION:-2.13.0.post1}"
 MUSA_FLAGGEMS_VERSION="${MUSA_FLAGGEMS_VERSION:-5.4.0}"
@@ -60,10 +59,11 @@ KUNLUNXIN_DRIVER_VERSION="${KUNLUNXIN_DRIVER_VERSION:-5.37.1}"
 KUNLUNXIN_PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION:-3.10}"
 KUNLUNXIN_TORCH_VERSION="${KUNLUNXIN_TORCH_VERSION:-2.9.0}"
 KUNLUNXIN_VLLM_VERSION="0.32.0"
-HYGON_BASE_IMAGE="${HYGON_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.2.0-0.3.0@sha256:40fcd205387f48339d6b6e143ccc9e9c1566e37ba26e73f07f0d9b13465c70f5}"
-HYGON_VLLM_VERSION="${HYGON_VLLM_VERSION:-0.32.0}"
-HYGON_DTK_VERSION="${HYGON_DTK_VERSION:-26.04}"
-HYGON_PYTHON_VERSION="${HYGON_PYTHON_VERSION:-3.10}"
+HYGON_BASE_IMAGE="${HYGON_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0}"
+HYGON_VLLM_VERSION="${HYGON_VLLM_VERSION:-0.32.0+flagos}"
+HYGON_FLAGGEMS_VLLM_VERSION="${HYGON_FLAGGEMS_VLLM_VERSION:-0.3.0.dev20261124}"
+HYGON_DTK_VERSION="${HYGON_DTK_VERSION:-26.10}"
+HYGON_PYTHON_VERSION="${HYGON_PYTHON_VERSION:-3.12}"
 THEAD_BASE_IMAGE="${THEAD_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/sglang0.5.12-thead-ppu2.1.0:2.2.0-0.2.0@sha256:27de587ef3919caf649128795178ce4e516ee44991305f61d16fa033228c0149}"
 THEAD_VLLM_VERSION="${THEAD_VLLM_VERSION:-0.32.0}"
 THEAD_PYTHON_VERSION="${THEAD_PYTHON_VERSION:-3.12}"
@@ -82,7 +82,6 @@ INDEX_URL="${INDEX_URL:-}"
 EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}"
 NO_CACHE=""
 EXTRA_BUILD_ARGS=()
-BUILD_SECRET_ARGS=()
 
 # ==============================================================================
 # Helper functions
@@ -122,8 +121,6 @@ VERSIONS (override via environment variables):
   CUDA:
     CUDA_VERSION         CUDA version (default: ${CUDA_VERSION})
   Ascend:
-    CANN_VERSION         CANN version (default: ${CANN_VERSION})
-    CANN_CHIP            CANN chip: 910b, a3 (default: ${CANN_CHIP})
     ASCEND_VLLM_VERSION       vLLM line used in the image tag (default: ${ASCEND_VLLM_VERSION})
     ASCEND_VLLM_DIST_VERSION  vllm wheel version installed from the FlagOS index (default: ${ASCEND_VLLM_DIST_VERSION})
     ASCEND_FLAGGEMS_VLLM_VERSION FlagGems-vLLM wheel version (default: ${ASCEND_FLAGGEMS_VLLM_VERSION})
@@ -146,6 +143,8 @@ VERSIONS (override via environment variables):
     MUSA_BASE_IMAGE      FlagOS MUSA runtime base image (default: ${MUSA_BASE_IMAGE})
     MUSA_VERSION         MUSA version used in image tag (default: ${MUSA_VERSION})
     MUSA_VLLM_VERSION    vLLM FlagOS wheel version; the tag strips the +flagos local part (default: ${MUSA_VLLM_VERSION})
+    MUSA_FLAGGEMS_VLLM_VERSION
+                         FlagGems-vllm version installed from the flagos index (default: ${MUSA_FLAGGEMS_VLLM_VERSION})
     MUSA_PYTHON_VERSION  Python version in base image (default: ${MUSA_PYTHON_VERSION})
     MUSA_TORCH_VERSION   PyTorch version in base image (default: ${MUSA_TORCH_VERSION})
     MUSA_FLAGGEMS_VERSION FlagGems version in base image (default: ${MUSA_FLAGGEMS_VERSION})
@@ -160,14 +159,12 @@ VERSIONS (override via environment variables):
     KUNLUNXIN_PYTHON_VERSION Python version in the base image (default: ${KUNLUNXIN_PYTHON_VERSION})
     KUNLUNXIN_TORCH_VERSION  PyTorch version in the base image (default: ${KUNLUNXIN_TORCH_VERSION})
   Hygon:
-    HYGON_BASE_IMAGE     Base image (default: ${HYGON_BASE_IMAGE})
-    HYGON_VLLM_VERSION   vLLM version installed in empty mode (default: ${HYGON_VLLM_VERSION})
-    HYGON_DTK_VERSION    DTK version used in generated image tag (default: ${HYGON_DTK_VERSION})
-    HYGON_PYTHON_VERSION Python version in Hygon base image tag (default: ${HYGON_PYTHON_VERSION})
-    PLUGIN_SOURCE_SHA   Git commit to archive for Hygon (default: repository HEAD)
-    HYGON_GIT_CONFIG    Optional Git-only proxy config mounted as a BuildKit secret
-    HYGON_VLLM_WHEEL_DIR Optional directory containing one validated empty vLLM wheel
-    HYGON_VLLM_WHEEL_SHA256 SHA256 required with HYGON_VLLM_WHEEL_DIR
+    HYGON_BASE_IMAGE     FlagOS Hygon runtime base image (default: ${HYGON_BASE_IMAGE})
+    HYGON_VLLM_VERSION   vLLM FlagOS wheel version; the tag strips the +flagos local part (default: ${HYGON_VLLM_VERSION})
+    HYGON_FLAGGEMS_VLLM_VERSION
+                         FlagGems-vllm version installed from the flagos index (default: ${HYGON_FLAGGEMS_VLLM_VERSION})
+    HYGON_DTK_VERSION    DTK version in base image (default: ${HYGON_DTK_VERSION})
+    HYGON_PYTHON_VERSION Python version in base image (default: ${HYGON_PYTHON_VERSION})
   T-Head PPU:
     THEAD_BASE_IMAGE     FlagOS base image with digest (default: ${THEAD_BASE_IMAGE})
     THEAD_VLLM_VERSION   vLLM empty-mode version (default: ${THEAD_VLLM_VERSION})
@@ -327,42 +324,25 @@ elif [[ "${PLATFORM}" == "ascend" ]]; then
 elif [[ "${PLATFORM}" == "hygon" ]]; then
     PYTHON_VERSION="${HYGON_PYTHON_VERSION}"
     VLLM_VERSION="${HYGON_VLLM_VERSION}"
-    BUILD_CONTEXT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-    PLUGIN_SOURCE_SHA="${PLUGIN_SOURCE_SHA:-$(git -C "${BUILD_CONTEXT}" rev-parse HEAD)}"
-    [[ "${PLUGIN_SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]] || err "PLUGIN_SOURCE_SHA must be a full Git revision."
-    resolved_source_sha="$(git -C "${BUILD_CONTEXT}" rev-parse --verify "${PLUGIN_SOURCE_SHA}^{commit}")" \
-        || err "PLUGIN_SOURCE_SHA must identify an existing Git commit."
-    [[ "${resolved_source_sha}" == "${PLUGIN_SOURCE_SHA}" ]] || err "PLUGIN_SOURCE_SHA must identify a commit, not a tag object."
-    # Use the selected commit's Dockerfile and COPY inputs, never working-tree files.
-    DOCKERFILE="docker/hygon/Dockerfile"
-    for build_arg in "${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}"; do
-        case "${build_arg}" in
-            PLUGIN_SOURCE_SHA|PLUGIN_SOURCE_SHA=*)
-                err "Set PLUGIN_SOURCE_SHA in the environment; do not override it with --build-arg." ;;
-        esac
-    done
+    # New recipe stages: base -> dev / test; map the legacy ci target.
+    if [[ "${TARGET}" == "ci" ]]; then
+        TARGET="dev"
+    fi
+    if [[ "${TARGET}" == "release" ]]; then
+        err "The hygon runtime recipe has no release stage; use --target dev or --target test."
+    fi
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
-        IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl"
+        IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "HYGON_BASE_IMAGE=${HYGON_BASE_IMAGE}"
+        --build-arg "BUILD_BASE_IMAGE=${HYGON_BASE_IMAGE}"
         --build-arg "VLLM_VERSION=${HYGON_VLLM_VERSION}"
-        --build-arg "PLUGIN_SOURCE_SHA=${PLUGIN_SOURCE_SHA}"
+        --build-arg "FLAGGEMS_VLLM_VERSION=${HYGON_FLAGGEMS_VLLM_VERSION}"
     )
-    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
-    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
-    if [[ -n "${HYGON_GIT_CONFIG:-}" ]]; then
-        [[ -f "${HYGON_GIT_CONFIG}" ]] || err "HYGON_GIT_CONFIG file does not exist."
-        BUILD_SECRET_ARGS+=(--secret "id=git_config,src=${HYGON_GIT_CONFIG}")
-    fi
-    if [[ -n "${HYGON_VLLM_WHEEL_DIR:-}" ]]; then
-        [[ -d "${HYGON_VLLM_WHEEL_DIR}" ]] || err "HYGON_VLLM_WHEEL_DIR directory does not exist."
-        [[ "${HYGON_VLLM_WHEEL_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || err "A validated HYGON_VLLM_WHEEL_SHA256 is required."
-        BUILD_SECRET_ARGS+=(--build-context "vllm_wheels=${HYGON_VLLM_WHEEL_DIR}")
-        BUILD_ARGS+=(--build-arg "VLLM_WHEEL_SHA256=${HYGON_VLLM_WHEEL_SHA256}")
-    fi
+    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "UV_DEFAULT_INDEX=${INDEX_URL}")
+    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "FLAGOS_HYGON_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${HYGON_VLLM_VERSION}-hygon-${TARGET}"
+        IMAGE_TAG="v${VLLM_VERSION%%+*}-hygon-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "thead" ]]; then
     PYTHON_VERSION="${THEAD_PYTHON_VERSION}"
@@ -414,11 +394,23 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
 elif [[ "${PLATFORM}" == "musa" ]]; then
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
     VLLM_VERSION="${MUSA_VLLM_VERSION}"
+    # New recipe stages: base -> dev / test; map the legacy ci target.
+    if [[ "${TARGET}" == "ci" ]]; then
+        TARGET="dev"
+    fi
+    if [[ "${TARGET}" == "release" ]]; then
+        err "The musa runtime recipe has no release stage; use --target dev or --target test."
+    fi
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
-    BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${MUSA_BASE_IMAGE}")
+    BUILD_ARGS+=(
+        --build-arg "BUILD_BASE_IMAGE=${MUSA_BASE_IMAGE}"
+        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}"
+        --build-arg "FLAGGEMS_VLLM_VERSION=${MUSA_FLAGGEMS_VLLM_VERSION}"
+    )
     [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "UV_DEFAULT_INDEX=${INDEX_URL}")
+    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "FLAGOS_MTHREADS_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${MUSA_VLLM_VERSION%%+*}-musa-${TARGET}"
     fi
@@ -490,8 +482,7 @@ elif [[ "${PLATFORM}" == "hygon" ]]; then
     msg "  DTK:            ${HYGON_DTK_VERSION}"
     msg "  Hygon Python:   ${HYGON_PYTHON_VERSION}"
     msg "  Base image:     ${HYGON_BASE_IMAGE}"
-    msg "  Vendor stack:   preserved from the pinned base image"
-    msg "  Plugin source:  ${PLUGIN_SOURCE_SHA}"
+    msg "  Vendor stack:   preserved from the pinned FlagOS runtime image"
 elif [[ "${PLATFORM}" == "metax" ]]; then
     msg "  Base image:     ${METAX_BASE_IMAGE}"
     msg "  Vendor stack:   preserved from the pinned base image"
@@ -521,17 +512,12 @@ docker_build() {
         -f "${DOCKERFILE}" \
         --target "${TARGET}" \
         "${BUILD_ARGS[@]}" \
-        "${BUILD_SECRET_ARGS[@]+"${BUILD_SECRET_ARGS[@]}"}" \
         ${NO_CACHE} \
         "${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}" \
         -t "${FULL_IMAGE}" \
         "$1"
 }
 
-if [[ "${PLATFORM}" == "hygon" ]]; then
-    git -C "${BUILD_CONTEXT}" archive --format=tar "${PLUGIN_SOURCE_SHA}" | docker_build -
-else
-    docker_build "${BUILD_CONTEXT}"
-fi
+docker_build "${BUILD_CONTEXT}"
 
 msg "Build complete: ${FULL_IMAGE}"

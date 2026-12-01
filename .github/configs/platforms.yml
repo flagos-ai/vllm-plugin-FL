@@ -107,17 +107,16 @@ platforms:
       - vllm_fl/dispatch/backends/vendor/hygon/
       - tests/platforms/hygon.yaml
       - .github/configs/hygon.yml
-      - .github/configs/platforms.yml
       - .github/scripts/hygon/
       - docker/hygon/
     exempt_from_global:
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
       - .github/configs/hygon.yml
-      - .github/configs/platforms.yml
       - .github/scripts/hygon/
       - docker/hygon/
   metax:
+    # Keep disabled until #693 (vLLM 0.32.0 adaptation) lands on 0.5.0-dev.
     enabled: false
     trigger_paths:
       - .github/configs/metax.yml
@@ -133,7 +132,7 @@ platforms:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
   musa:
-    # Keep disabled until the #802 V2-runner/source fixes land on 0.5.0-dev.
+    # Keep disabled until #715 (vLLM 0.32.0 adaptation) lands on 0.5.0-dev.
     enabled: false
     trigger_paths:
       - .github/configs/musa.yml
@@ -158,8 +157,7 @@ platforms:
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
   kunlunxin:
-    # Temporary skip during #820 CI validation (PR #800 fixes P800 on 0.5.0-dev); revert before merge.
-    enabled: false
+    enabled: true
     trigger_paths:
       - .github/configs/kunlunxin.yml
       - .github/scripts/kunlunxin/
