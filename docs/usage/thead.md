@@ -485,14 +485,14 @@ python tests/run.py --platform thead --device zw810e --scope benchmark --stage p
 ```bash
 bash docker/build.sh --platform thead --target ci \
   --image-name harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl \
-  --image-tag v0.32.0-thead-ci-dev
+  --image-tag v0.32.0-thead-dev
 ```
 
-The Dockerfile installs the PPU 2.2.1 vendor stack and vLLM 0.32. CI uses the
+The Dockerfile extends the PPU 2.2.1 Runtime image with vLLM 0.32. CI uses the
 following published image and builds the plugin from the checkout during setup.
 
 ```text
-harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:1a8b55b209553dd12fafa4a917f528d26a4c8781e243e8ccb09da0c02aaee9d2
+harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b
 ```
 
 ## Recorded acceptance
