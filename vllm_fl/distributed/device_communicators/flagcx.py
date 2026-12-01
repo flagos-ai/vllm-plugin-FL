@@ -299,6 +299,8 @@ class PyFlagcxCommunicator:
             device_ctx = torch.musa.device(self.device)
         elif self.device.type == "npu":
             device_ctx = torch.npu.device(self.device)
+        elif self.device.type == "gcu":
+            device_ctx = torch.gcu.device(self.device)
         elif self.device.type == "ptpu":
             device_ctx = torch.device(self.device)
         elif self.device.type == "txda":
@@ -316,14 +318,33 @@ class PyFlagcxCommunicator:
                 self.comm = self.flagcx.flagcxCommInitRank(
                     self.world_size, self.unique_id, self.rank)
 
+            _all_reduce_stream_factory = None
             if self.device.type == "npu" and _flagcx_wheel_library is not None:
                 from vllm_fl.dispatch.backends.vendor.ascend.patches.flagcx import (
                     FlagCXAllReduceStream,
                 )
 
                 self._all_reduce_stream = FlagCXAllReduceStream(self.device)
+            elif self.device.type == "txda":
+                # TXDA NCCL synchronises the legacy default stream (NULL
+                # handle) while preparing a collective, which spins forever.
+                # Submitting on a dedicated stream keeps every collective on a
+                # real handle. See .../vendor/txda/patches/flagcx.py.
+                #
+                # Built inside the warmup's try/except below: the stream and
+                # event allocations happen after flagcxCommInitRank returned a
+                # live handle, so a failure here must reach the same cleanup.
+                from vllm_fl.dispatch.backends.vendor.txda.patches.flagcx import (
+                    TXDAFlagCXAllReduceStream,
+                )
+
+                _all_reduce_stream_factory = TXDAFlagCXAllReduceStream
 
             try:
+                if _all_reduce_stream_factory is not None:
+                    self._all_reduce_stream = _all_reduce_stream_factory(
+                        self.device
+                    )
                 stream = self._current_stream()
                 # A small all_reduce warms up the selected submission path.
                 data = torch.zeros(1, device=device)
@@ -407,6 +428,8 @@ class PyFlagcxCommunicator:
     def _current_stream(self):
         if self.device.type == "npu":
             return torch.npu.current_stream(self.device)
+        if self.device.type == "gcu":
+            return torch.gcu.current_stream(self.device)
         if self.device.type == "txda":
             # The upstream helper may cache the default stream while TXDA
             # graph preparation selects a side stream for model execution.
@@ -420,6 +443,8 @@ class PyFlagcxCommunicator:
         if self.device.type == "npu":
             # FlagCX v0.13.0's wrapper reads cuda_stream even for NPU streams.
             stream = SimpleNamespace(cuda_stream=stream.npu_stream)
+        elif self.device.type == "gcu":
+            stream = SimpleNamespace(cuda_stream=stream.gcu_stream)
         return self.flagcx.adaptor_stream_copy(stream)
 
     def all_reduce(self,

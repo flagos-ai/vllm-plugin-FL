@@ -269,15 +269,16 @@ def test_original_builder_preserves_virtual_segments_and_aliases(
         "_fl_gcu_original_init",
         worker_utils.KVBlockZeroer.__init__,
     )
-    # Two kernel blocks per manager block: the builder splits each manager
-    # block into one virtual segment per kernel block.
-    kv = torch.empty((2, 8, 16, 2, 16), dtype=torch.int32)
+    # Standardized [B, H, N, 2*D], physically head-major, with two
+    # virtual kernel blocks per logical manager block.
+    kv = torch.empty((2, 8, 16, 32), dtype=torch.int32).permute(1, 0, 2, 3)
+
     group = SimpleNamespace(
         kv_cache_spec=FullAttentionSpec(
             block_size=32, num_kv_heads=2, head_size=16, dtype=torch.int32
         ),
         kv_cache_group_id=0,
-        kernel_block_stride=0,
+        kernel_block_stride=False,
         layer_names=["real", "alias", "runner", "non_tensor"],
     )
     context = {
@@ -308,21 +309,20 @@ def test_original_builder_preserves_virtual_segments_and_aliases(
         (g for g in [group]),
         [16],
         context,
-        1,
+        4,
         {"runner"},
     )
-    # One segment per virtual block; "alias" reuses the same storage and must
-    # not add duplicate segments.
-    addresses = [kv.data_ptr(), kv.data_ptr() + 16384]
+    addresses = [kv.data_ptr() + offset for offset in (0, 2048, 16384, 18432)]
+    # The standardized layout no longer calls backend shape helpers.
     assert len(snapshots) == 1
     assert snapshots[0][0].tolist() == addresses
     assert queried == addresses
     assert zeroer._meta[0].tolist() == [address + 256 for address in addresses]
     assert zeroer._meta[0].dtype == torch.uint64
     assert zeroer._meta[0].device == kv.device
-    assert zeroer._meta[1].tolist() == [8192] * 2
-    assert zeroer._meta[2].tolist() == [4096] * 2
-    assert zeroer._meta[3:] == (4, 1024, 2)
+    assert zeroer._meta[1].tolist() == [1024] * 4
+    assert zeroer._meta[2].tolist() == [512] * 4
+    assert zeroer._meta[3:] == (1, 512, 4)
     assert all(
         actual is expected
         for actual, expected in zip(zeroer._meta[1:], snapshots[0][1:])

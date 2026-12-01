@@ -287,8 +287,12 @@ def register():
     if vendor_name == "kunlunxin":
         _install_kunlunxin_fla_alias()
 
-    if vendor_name in ("enflame", "gcu", "tsingmicro"):
-        # Choose the legacy runner before VllmConfig reads model defaults.
+    if vendor_name == "tsingmicro":
+        # Only TXDA still requires the legacy runner. MUSA, Ascend, Enflame and
+        # GCU preserve upstream runner selection: MUSA runs the upstream V2
+        # runner through the torch.cuda -> torch.musa shim (see
+        # docs/usage/musa.md), and Enflame/GCU were adapted to V2 in their own
+        # 0.32 changes.
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
     if vendor_name == "nvidia":
         return "vllm_fl.nvidia_platform.NvidiaPlatformFL"
