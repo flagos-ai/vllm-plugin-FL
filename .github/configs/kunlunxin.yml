@@ -17,7 +17,7 @@
 
 platform: kunlunxin
 
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev@sha256:ed343ae0c9f6bd91e9750319d02eb8261abfdf1dcbd86d94c0e879fae7592aff
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev@sha256:e6d09865922b841b2f6d6b7a84c768fba20619d4c96edf74f6716eb43f0888e2
 
 runner_labels:
   - kunlunxin-p800
