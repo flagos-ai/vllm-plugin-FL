@@ -357,8 +357,8 @@ elif [[ "${PLATFORM}" == "thead" ]]; then
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
-    BUILD_ARGS+=(--platform linux/amd64 --build-arg "VLLM_VERSION=${VLLM_VERSION}")
-    [[ -z "${THEAD_BASE_IMAGE:-}" ]] || BUILD_ARGS+=(--build-arg "THEAD_BASE_IMAGE=${THEAD_BASE_IMAGE}")
+    BUILD_ARGS+=(--platform linux/amd64 --build-arg "VLLM_VERSION=${VLLM_VERSION%+flagos}+flagos")
+    [[ -z "${THEAD_BASE_IMAGE:-}" ]] || BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${THEAD_BASE_IMAGE}")
     [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
     [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
