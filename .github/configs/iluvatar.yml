@@ -18,7 +18,7 @@
 # Jobs need a self-hosted runner matching the label below.
 
 platform: iluvatar
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-iluvatar-dev@sha256:7b29f0ea5db8ce451a69f283bc1ee1b922629fe45298662a642d7f6ae3ec38e6
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-iluvatar-dev@sha256:91cdce5d6462a2497aab5ff5fb521c3f8470b7edf619c77c2a0611e57365b7fc
 runner_labels:
   - iluvatar-cicd-vllm-plugin
 
