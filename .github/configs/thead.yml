@@ -16,7 +16,8 @@ container_volumes: ["/mnt/airs-business/cicd/models:/data/models"]
 # slow first-shape autotune cannot deadlock the RPC channel.
 container_options: >-
   --hostname vllm-plugin-fl
-  --env CUDA_VISIBLE_DEVICES=12,13,14,15
+  --env CUDA_VISIBLE_DEVICES
+  --env VLLM_USE_V2_MODEL_RUNNER=1
   --env USE_FLAGTUNE=0
   --env VLLM_ENGINE_ITERATION_TIMEOUT_S=72000
   --env VLLM_RPC_TIMEOUT=72000000
