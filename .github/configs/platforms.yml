@@ -90,9 +90,15 @@ platforms:
   ascend:
     enabled: true
     trigger_paths:
+      - .github/configs/ascend.yml
+      - .github/scripts/ascend/
+      - docker/ascend/
       - vllm_fl/dispatch/config/ascend.yaml
       - tests/platforms/ascend.yaml
     exempt_from_global:
+      - .github/configs/ascend.yml
+      - .github/scripts/ascend/
+      - docker/ascend/
       - vllm_fl/dispatch/config/ascend.yaml
   hygon:
     enabled: true
