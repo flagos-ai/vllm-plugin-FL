@@ -13,41 +13,40 @@ from typing import ClassVar
 import numpy as np
 import torch
 
-from vllm.v1.attention.backend import (
-    AttentionBackend,
-    AttentionImpl,
-    AttentionType,
-    MultipleOf,
+# GCU: use Enflame-native flash_attn_varlen_func for best performance,
+# plus PyTorch native reshape_and_cache_flash (upstream triton kernel has
+# GCU compatibility issues — see reshape_and_cache.py for details).
+from flash_attn.vllm_flash_attn import (  # type: ignore[import]
+    flash_attn_varlen_func,  # Enflame native kernel
 )
-from vllm.utils.torch_utils import is_quantized_kv_cache
-from vllm.model_executor.layers.attention.attention import Attention
-from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
-from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
-
-from vllm.config import VllmConfig, get_current_vllm_config, get_layers_from_vllm_config
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
-from vllm import envs
+from vllm.model_executor.determinism.batch_invariant import (
+    _batch_invariant_MODE as _bi_mode,
+)
+from vllm.model_executor.layers.attention.attention import Attention
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
+    AttentionImpl,
     AttentionMetadataBuilder,
+    AttentionType,
+    MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
     CommonAttentionMetadata,
     get_dcp_local_seq_lens,
 )
+from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.platforms.interface import DeviceCapability
 
-# GCU: use Enflame-native flash_attn_varlen_func for best performance,
-# plus PyTorch native reshape_and_cache_flash (upstream triton kernel has
-# GCU compatibility issues — see reshape_and_cache.py for details).
-from flash_attn.vllm_flash_attn import (  # type: ignore[import]
-    flash_attn_varlen_func,            # Enflame native kernel
-)
 # AOT scheduler metadata generation (FA3 feature).
 # Enflame .so exposes scheduler_metadata parameter; upstream fa_utils
 # provides the Python helper to pre-compute it.
@@ -65,15 +64,11 @@ logger = init_logger(__name__)
 # Persistent scratch buffer for the de-aliased value cache.
 #
 # vLLM 0.32 stores K and V in one packed cache ([B, H, N, 2*head_size]), so the
-# value view shares its storage with the key view.  Enflame FA3 varlen aborts
+# value view shares its storage with the key view.  Enflame FA3 varlen hangs
 # when both sides alias, so decode copies the value cache into a contiguous
 # temporary.  Allocating that temporary inside the CUDA-graph capture region
-# puts it into vLLM's shared graph memory pool: the block is returned to the
-# pool when the capture ends and a later capture can receive the same address,
-# while replaying the first graph keeps writing the full cache into it.  All
-# full-attention layers run sequentially, so one buffer per (device, dtype,
-# shape) kept alive for the process is enough and removes the capture-time
-# allocation entirely.
+# puts it into vLLM's shared graph memory pool and corrupts later graphs, so it
+# is allocated before capture and kept alive for the process.
 _DEALIAS_SCRATCH: dict[tuple, torch.Tensor] = {}
 
 
@@ -94,37 +89,19 @@ def _dealiased_value_cache(value_cache: torch.Tensor) -> torch.Tensor:
     return target
 
 
-def get_kv_cache_layout() -> str:
-    """Legacy NHD/HND layout helper used by ``get_kv_cache_stride_order``.
-
-    vLLM 0.32 resolves the KV cache layout centrally via
-    ``cache_config.get_resolved_kv_cache_layout()`` and no longer calls the
-    legacy stride-order method; map the resolved enum back to the names this
-    adapter understands, defaulting to NHD.
-    """
-    try:
-        layout = get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
-        name = getattr(layout, "name", str(layout))
-        if "NHC" in name:  # LBNHC ~ NHD
-            return "NHD"
-        if "HNC" in name:  # LBHNC ~ HND
-            return "HND"
-    except Exception:
-        # Older/newer vLLM cache configs may not expose the resolved layout;
-        # fall back to the default NHD naming used by this adapter.
-        pass
-    return "NHD"
-
-
 class AttentionGCUBackend(AttentionBackend):
     accept_output_buffer: bool = True
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
 
     @staticmethod
-    def get_supported_kernel_block_sizes(
-        kv_cache_spec: AttentionSpec | None = None,
-    ) -> list[int | MultipleOf]:
-        vllm_config = get_current_vllm_config()
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        # Spec customization in vLLM 0.32 runs outside the current-config
+        # context. All supported hybrid sizes are also multiples of 16.
+        from vllm.config.vllm import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return [MultipleOf(16)]
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
         if (
@@ -150,6 +127,7 @@ class AttentionGCUBackend(AttentionBackend):
             AttentionType.ENCODER_ONLY,
             AttentionType.ENCODER_DECODER,
         )
+
     @staticmethod
     def get_impl_cls() -> type["AttentionGCUImpl"]:
         return AttentionGCUImpl
@@ -170,34 +148,6 @@ class AttentionGCUBackend(AttentionBackend):
         if kv_cache_dtype.startswith("fp8"):
             return True
         return kv_cache_dtype in ["auto"]
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        if block_size % 16 != 0:
-            raise ValueError("Block size must be a multiple of 16.")
-        return (2, num_blocks, block_size, num_kv_heads, head_size)
-
-    @staticmethod
-    def get_kv_cache_stride_order(
-        include_num_layers_dimension: bool = False,
-    ) -> tuple[int, ...]:
-        cache_layout = get_kv_cache_layout()
-        if cache_layout == "NHD" and include_num_layers_dimension:
-            return (2, 0, 1, 3, 4, 5)
-        elif cache_layout == "NHD":
-            stride_order = (0, 1, 2, 3, 4)
-        elif cache_layout == "HND" and include_num_layers_dimension:
-            return (2, 4, 0, 1, 3, 5)
-        elif cache_layout == "HND":
-            stride_order = (0, 1, 3, 2, 4)
-        else:
-            raise ValueError(f"Unknown cache layout format {cache_layout}.")
-        return stride_order
 
     @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
@@ -209,15 +159,15 @@ class AttentionGCUBackend(AttentionBackend):
         head_size: int,
         dtype: torch.dtype,
         kv_cache_dtype: CacheDType | None,
-        block_size: int | None,
+        block_size: int,
         use_mla: bool,
         has_sink: bool,
         use_sparse: bool,
-        use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
         # Enflame FA kernel supports sinks via s_aux parameter.
         return None
+
 
 @dataclass
 class AttentionGCUMetadata:
@@ -307,7 +257,7 @@ class AttentionGCUMetadataBuilder(AttentionMetadataBuilder[AttentionGCUMetadata]
                 vllm_config.scheduler_config.max_num_seqs,
                 self.max_cudagraph_size or 0,
             )
-            sched_meta_size = (1024 + (max_batch_size + 1) * 16)
+            sched_meta_size = 1024 + (max_batch_size + 1) * 16
             self.scheduler_metadata = torch.zeros(
                 sched_meta_size,
                 dtype=torch.int32,
@@ -527,7 +477,7 @@ class AttentionGCUImpl(AttentionImpl):
         self.vllm_flash_attn_version = 3
 
         # Cache the batch invariant result for use in forward passes
-        self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+        self.batch_invariant_enabled = _bi_mode
 
         # FP8 KV cache is declared as supported (see AttentionGCUBackend),
         # but the actual kernel-level descale parameters are always passed.
@@ -571,7 +521,7 @@ class AttentionGCUImpl(AttentionImpl):
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size]
             kv_cache: shape =
-                [2, num_blocks, block_size, num_kv_heads, head_size]
+                [num_blocks, num_kv_heads, block_size, 2 * head_size]
             attn_metadata: Metadata for attention.
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -605,15 +555,15 @@ class AttentionGCUImpl(AttentionImpl):
                 layer,
             )
 
-        # vLLM 0.32 packs K/V into the last dim: [B, H, N, 2*head_size];
-        # older vLLM used [2, B, N, H, head_size].  Keep both paths so the
-        # adapter remains usable on the validated 0.28 line as well.
-        if kv_cache.ndim == 4:
-            key_cache, value_cache = kv_cache.transpose(1, 2).split(
-                self.head_size, dim=-1
+        # For decoder and cross-attention, use KV cache as before
+        # vLLM 0.32 binds a standardized (B, H, N, 2*D) cache view.
+        # Vendor kernels consume separate (B, N, H, D) K/V views.
+        if kv_cache.ndim != 4 or kv_cache.shape[-1] != 2 * self.head_size:
+            raise ValueError(
+                "GCU attention requires a (B, H, N, 2*head_size) KV cache "
+                "with equal K/V head sizes"
             )
-        else:
-            key_cache, value_cache = kv_cache.unbind(0)
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 
         if (
             self.kv_sharing_target_layer_name is None
@@ -632,10 +582,8 @@ class AttentionGCUImpl(AttentionImpl):
             )
 
         if not attn_metadata.use_cascade:
-            # Enflame FA3 varlen aborts/hangs when K and V share the same
-            # packed-cache storage.  Breaking the alias on one side is enough;
-            # only do it for decode (prefill already works and should not pay
-            # the full-cache copy).
+            # FA3 hangs when K and V share the packed-cache storage; breaking
+            # the alias on the value side is enough and only decode pays it.
             if (
                 attn_metadata.max_query_len == 1
                 and key_cache.untyped_storage().data_ptr()
@@ -651,10 +599,6 @@ class AttentionGCUImpl(AttentionImpl):
             scheduler_metadata = attn_metadata.scheduler_metadata
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
-
-            # No device sync on the decode path: it is illegal during CUDA-graph
-            # capture, and the FA3 paged-decode hang is fixed by breaking the
-            # packed-cache K/V alias above.
 
             if self.dcp_world_size > 1:
                 self._forward_with_dcp(

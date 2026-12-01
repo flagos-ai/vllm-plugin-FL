@@ -6825,7 +6825,10 @@ class ModelRunnerFL(
         max_task = max(output_size.items(), key=lambda x: x[1])[0]
         return self._dummy_pooler_run_task(hidden_states, max_task)
 
-    def profile_run(self) -> None:
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        # vLLM 0.32 passes randomize_inputs from GPUWorker; the flag only
+        # randomizes dummy values and does not change the profiled shapes.
+        del randomize_inputs
         # Profile with multimodal encoder & encoder cache.
         if self.supports_mm_inputs:
             mm_config = self.model_config.multimodal_config
@@ -8049,6 +8052,7 @@ class ModelRunnerFL(
         self,
         kv_cache_config: KVCacheConfig,
         is_profiling: bool = False,
+        kv_cache_allocation_context=None,
     ) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -8085,7 +8089,9 @@ class ModelRunnerFL(
         # Capture warmup providers that depend on the allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
             kv_caches = self.initialize_kv_cache_tensors(
-                kv_cache_config, kernel_block_sizes
+                kv_cache_config,
+                kernel_block_sizes,
+                kv_cache_allocation_context=kv_cache_allocation_context,
             )
 
         if (

@@ -6,17 +6,19 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import logging
 from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from math import prod
 
-# The private launcher/kernel contract is supported for these releases only.
-# CI verifies exact release bytes separately in docker/enflame/verify_index_fill.py;
-# comments, formatting and source paths are not runtime API requirements.
-# 5.5.0.dev1 keeps the same index_fill launcher/kernel contract as 5.4.0
-# (checked structurally below), which the local Enflame 5.5 dev build relies on.
-_SUPPORTED_VERSION = "5.4.0"
-_SUPPORTED_VERSIONS = (_SUPPORTED_VERSION, "5.5.0.dev1")
+from packaging.version import InvalidVersion, Version
+
+logger = logging.getLogger(__name__)
+
+# These releases ship byte-identical index_fill launcher/kernel implementations.
+# CI verifies release bytes separately in docker/enflame/verify_index_fill.py;
+# runtime also validates the private API below before installing the adapter.
+_SUPPORTED_VERSIONS = ("5.4.0", "5.5.0.dev0", "5.5.0.dev1")
 _MAX_GRID_X = 65535
 _MAX_GRID_Y = 255
 _PATCH_STATE = "_fl_gcu_index_fill_patch"
@@ -180,14 +182,40 @@ def _install_index_fill_gcu_patch(module) -> bool:
         raise RuntimeError(
             "FlagGems version is unavailable for Enflame adapter"
         ) from exc
-    if installed_version not in _SUPPORTED_VERSIONS:
+    try:
+        parsed_version = Version(installed_version).public
+    except InvalidVersion:
+        parsed_version = None
+    # Legacy releases are pinned by exact version because their private
+    # launcher API is validated byte-for-byte below.  Anything at or above
+    # 5.5.0.dev1 (including date-stamped builds such as
+    # ``20260403+g4af1110f0``) is gated by the API checks instead: 1128+
+    # already ships the GCU-safe grid-stride launcher and returns early.
+    supported_version = (
+        parsed_version is not None
+        and (
+            parsed_version in _SUPPORTED_VERSIONS
+            or Version(parsed_version) >= Version("5.5.0.dev1")
+        )
+    )
+    if not supported_version:
         raise RuntimeError(
             f"Unsupported FlagGems version {installed_version} for Enflame adapter; "
-            f"expected one of {', '.join(_SUPPORTED_VERSIONS)}"
+            f"expected one of {_SUPPORTED_VERSIONS} or >= 5.5.0.dev1"
         )
 
     kernel = getattr(module, "index_fill_kernel", None)
     jit = getattr(kernel, "jit_function", None)
+
+    # Newer FlagGems (1128+) already bounds the launch grid and walks the fill
+    # space with a grid-stride loop (INT64_OFFSETS constexpr, _MAX_GRID). The
+    # GCU workaround is then unnecessary; keep the official launcher.
+    if "INT64_OFFSETS" in tuple(getattr(jit, "arg_names", ()) or ()):
+        logger.info(
+            "FlagGems index_fill already GCU-safe (new API); skipping patch"
+        )
+        return False
+
     try:
         parameters = inspect.signature(original).parameters
     except (TypeError, ValueError) as exc:

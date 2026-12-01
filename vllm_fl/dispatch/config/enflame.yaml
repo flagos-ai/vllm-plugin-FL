@@ -9,13 +9,20 @@ op_backends:
     - vendor:gcu
     - flagos
     - reference
+  # Preserve the CUDA rounding contract through explicit vendor selection.
   rms_norm:
     - flagos
     - vendor:gcu
     - reference
+  # L600: FlagGems' Enflame silu_and_mul is too slow on prefill (a 512-token
+  # request times out) and corrupts mixed text+image batches; use reference.
   silu_and_mul:
-    - flagos
-    - vendor:gcu
+    - reference
+  # Same for the MoE expert activation and grouped top-k router: generic
+  # flagos kernels are per-expert slow on gcu400 (35B text times out).
+  gelu_and_mul:
+    - reference
+  grouped_topk:
     - reference
   rotary_embedding:
     - flagos
@@ -31,6 +38,12 @@ flagos_blacklist:
   # native until the kernel uses int64 offsets; see
   # docs-1121/2026-1121-2350-27b-flaggems-embedding-int32-offset-overflow-localization.md
   - embedding
+  # Tiny metadata ops used by the model runner: their FlagGems kernels would be
+  # first compiled after CUDA-graph capture, where the GCU/flagtree driver
+  # cannot load a new module (Kurama 303). Native aten covers them cheaply.
+  - full
+  - index.Tensor
+  - add.Tensor
   # flaggems_vllm's generic silu_and_mul corrupts the tail rows of a mixed
   # text+image batch on gcu400 (image requests in mixed_concurrent_8 degrade
   # while text-only / image-only batches pass).  Route it to the reference
@@ -52,3 +65,11 @@ flagos_blacklist:
   # FlagGems 5.4 exports only functional GCU mm. Its generic mm_out cannot
   # consume the Enflame SPLIT_K tuning config used by Inductor's out variant.
   - mm_out
+  # FlagGems 5.5.0.dev0 rejects bool slices used by padding masks. Native
+  # aten::slice is a zero-copy view and preserves storage aliasing for all dtypes.
+  - slice
+  # FlagGems scalar fill corrupts successive int64 scalar assignments on GCU
+  # (including V2 Mamba pointer/stride metadata). Keep the native in-place fill.
+  - fill_scalar_
+  # Singleton cumsum_out returns its input without writing graph metadata.
+  - cumsum_out
