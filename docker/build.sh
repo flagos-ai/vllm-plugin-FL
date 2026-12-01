@@ -55,7 +55,6 @@ ENFLAME_BASE_IMAGE="${ENFLAME_BASE_IMAGE:-harbor.baai.ac.cn/flagos-inner-models-
 ENFLAME_DRIVER_VERSION="${ENFLAME_DRIVER_VERSION:-1.10.6}"
 ENFLAME_PYTHON_VERSION="${ENFLAME_PYTHON_VERSION:-3.12}"
 ENFLAME_VLLM_VERSION="${ENFLAME_VLLM_VERSION:-0.32.0}"
-KUNLUNXIN_BASE_IMAGE="${KUNLUNXIN_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d}"
 KUNLUNXIN_DRIVER_VERSION="${KUNLUNXIN_DRIVER_VERSION:-5.37.1}"
 KUNLUNXIN_PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION:-3.10}"
 KUNLUNXIN_TORCH_VERSION="${KUNLUNXIN_TORCH_VERSION:-2.9.0}"
@@ -154,7 +153,7 @@ VERSIONS (override via environment variables):
     ENFLAME_PYTHON_VERSION Python version in the base image (default: ${ENFLAME_PYTHON_VERSION})
     ENFLAME_VLLM_VERSION   vLLM version installed in empty mode (default: ${ENFLAME_VLLM_VERSION})
   Kunlunxin:
-    KUNLUNXIN_BASE_IMAGE     Base image (default: ${KUNLUNXIN_BASE_IMAGE})
+    KUNLUNXIN_BASE_IMAGE     Optional override for the Dockerfile's pinned Runtime image
     KUNLUNXIN_DRIVER_VERSION Driver version used in generated image tag (default: ${KUNLUNXIN_DRIVER_VERSION})
     KUNLUNXIN_PYTHON_VERSION Python version in the base image (default: ${KUNLUNXIN_PYTHON_VERSION})
     KUNLUNXIN_TORCH_VERSION  PyTorch version in the base image (default: ${KUNLUNXIN_TORCH_VERSION})
@@ -428,11 +427,11 @@ elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "KUNLUNXIN_BASE_IMAGE=${KUNLUNXIN_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${VLLM_VERSION}"
-        --build-arg "INDEX_URL=${INDEX_URL}"
-        --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
+        --build-arg "VLLM_VERSION=${VLLM_VERSION}+flagos"
     )
+    [[ -z "${KUNLUNXIN_BASE_IMAGE:-}" ]] || BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${KUNLUNXIN_BASE_IMAGE}")
+    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
+    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${KUNLUNXIN_VLLM_VERSION}-kunlunxin-${TARGET}"
     fi
@@ -492,7 +491,6 @@ elif [[ "${PLATFORM}" == "enflame" ]]; then
     msg "  Base image:     ${ENFLAME_BASE_IMAGE}"
 elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
     msg "  Driver:         ${KUNLUNXIN_DRIVER_VERSION}"
-    msg "  Kunlunxin base: ${KUNLUNXIN_BASE_IMAGE}"
     msg "  Kunlunxin PyTorch: ${KUNLUNXIN_TORCH_VERSION}"
 fi
 if [[ "${PLATFORM}" != "ascend" && ! ( "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ) ]]; then
