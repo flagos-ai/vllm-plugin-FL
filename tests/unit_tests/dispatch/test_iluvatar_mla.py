@@ -152,8 +152,13 @@ def test_prefill_backend_selection(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("head_dim", [320, 512, 576])
 @pytest.mark.parametrize("use_fallback", [False, True])
-def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback):
+@pytest.mark.parametrize("sequence_start", [None, 3])
+def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback, sequence_start):
     from vllm import _custom_ops
+    from vllm.platforms import current_platform
+
+    if getattr(current_platform, "vendor_name", None) not in ("iluvatar", "nvidia"):
+        pytest.skip("Requires the NVIDIA native or Iluvatar cache gather backend")
 
     from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla import (
         _register_cache_gather,
@@ -171,10 +176,12 @@ def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback):
     )
     destination = torch.empty(5, head_dim, device="cuda", dtype=torch.float16)
     block_table = torch.tensor([[2, 0], [1, 2]], device="cuda", dtype=torch.int32)
-    cu_seq_lens = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
+    cu_seq_lens = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
     token_to_seq = torch.tensor([0, 0, 0, 1, 1], device="cuda", dtype=torch.int32)
     seq_starts = (
-        torch.tensor([0, 3], device="cuda", dtype=torch.int32) if use_fallback else None
+        torch.tensor([0, sequence_start], device="cuda", dtype=torch.int32)
+        if sequence_start is not None
+        else None
     )
     gather(
         source,
@@ -187,10 +194,10 @@ def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback):
         torch.ones((), device="cuda"),
         seq_starts,
     )
-    expected = (
-        torch.cat((source[2, :3], source[1, :2]))
-        if not use_fallback
-        else torch.cat((source[2, :3], source[1, 3:4], source[2, 0:1]))
+    expected = torch.cat(
+        (source[2, :3], source[1, :2])
+        if sequence_start is None
+        else (source[2, :3], source[1, 3:4], source[2, 0:1])
     )
     torch.testing.assert_close(destination, expected)
 
