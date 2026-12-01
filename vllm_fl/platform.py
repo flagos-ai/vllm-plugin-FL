@@ -33,6 +33,9 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        MLAPrefillSelectorConfig,
+    )
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
@@ -420,11 +423,6 @@ class PlatformFL(Platform):
             # method during construction; backend selection happens later.
             patch_mm_encoder_attention()
 
-        if cls.device_type == "txda" and vllm_config.use_v2_model_runner:
-            raise ValueError(
-                "Tsingmicro TXDA requires ModelRunnerFL; the upstream V2 runner uses "
-                "unsupported CUDA/UVA APIs. Set VLLM_USE_V2_MODEL_RUNNER=0."
-            )
         model_config = vllm_config.model_config
         if (
             cls.vendor_name == "kunlunxin"
@@ -791,6 +789,26 @@ class PlatformFL(Platform):
             backend_path,
         )
         return backend_path
+
+    @classmethod
+    def get_mla_prefill_backend_cls(
+        cls, mla_selector_config: "MLAPrefillSelectorConfig"
+    ):
+        """Select the MLA prefill backend for this platform.
+
+        Upstream only registers CUDA-oriented MLA prefill backends
+        (FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA), so MUSA
+        fails dense MLA layer construction with ``No valid MLA prefill backend
+        found``. MUSA supplies a portable PyTorch SDPA implementation instead;
+        MLA decode still uses the upstream TRITON_MLA backend.
+        """
+        if cls.device_type == "musa":
+            from vllm_fl.dispatch.backends.vendor.musa.mla_prefill import (
+                MusaSDPAMLAPrefillBackend,
+            )
+
+            return MusaSDPAMLAPrefillBackend
+        return super().get_mla_prefill_backend_cls(mla_selector_config)
 
     @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:

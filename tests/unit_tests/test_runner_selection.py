@@ -169,25 +169,6 @@ def test_hygon_preserves_upstream_runner_selection(monkeypatch, requested):
         assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == requested
 
 
-@pytest.mark.parametrize(
-    "device_type,vendor,error_pattern",
-    [
-        ("txda", "tsingmicro", "Tsingmicro TXDA.*VLLM_USE_V2_MODEL_RUNNER=0"),
-    ],
-)
-def test_accelerator_rejects_explicit_upstream_v2_runner(
-    monkeypatch, device_type, vendor, error_pattern
-):
-    from types import SimpleNamespace
-
-    from vllm_fl.platform import PlatformFL
-
-    monkeypatch.setattr(PlatformFL, "device_type", device_type)
-    monkeypatch.setattr(PlatformFL, "vendor_name", vendor)
-    with pytest.raises(ValueError, match=error_pattern):
-        PlatformFL.check_and_update_config(SimpleNamespace(use_v2_model_runner=True))
-
-
 def test_kunlunxin_accepts_v2_model_runner(monkeypatch):
     """Kunlunxin P800 supports the V2 model runner as of vLLM 0.32."""
     from types import SimpleNamespace
