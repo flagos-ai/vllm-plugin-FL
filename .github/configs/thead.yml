@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # Based on main's flagcicd-810e runner and PPU device grants.
-# The administrator must reserve the four visible PPU cards exclusively for CI.
+# Reserve all PPU cards visible to the runner for CI, with at least four per job.
 # This config grants device access; it does not prove fresh idle telemetry.
 # Approved defaults also work when a PR run receives empty repository variables.
 platform: thead

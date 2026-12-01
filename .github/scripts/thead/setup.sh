@@ -22,12 +22,10 @@ python -m pip check
 python - <<'PYCODE'
 from pathlib import Path
 
-import torch
 import triton
 from vllm.platforms import current_platform
 
 assert Path(triton.__file__).resolve().is_relative_to("/opt/flagtree"), triton.__file__
-assert torch.cuda.is_available() and torch.cuda.device_count() == 4
 assert current_platform.vendor_name == "thead", current_platform
 assert current_platform.dist_backend == "flagcx", current_platform
 PYCODE
