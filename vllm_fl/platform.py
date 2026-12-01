@@ -33,6 +33,10 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        MLAPrefillSelectorConfig,
+    )
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
@@ -730,6 +734,26 @@ class PlatformFL(Platform):
                 and "vllm::all_reduce" not in compilation_config.splitting_ops
             ):
                 compilation_config.splitting_ops.append("vllm::all_reduce")
+
+    @classmethod
+    def get_mla_prefill_backend_cls(
+        cls,
+        mla_selector_config: "MLAPrefillSelectorConfig",
+    ) -> "type[MLAPrefillBackend]":
+        """Return the MLA prefill backend for this platform.
+
+        Hygon has no flash-attention style MLA prefill kernel, so MLA models
+        use the dense PyTorch implementation instead of the upstream
+        capability-priority list, which raises "No valid MLA prefill backend"
+        on this platform. Other vendors keep the upstream behaviour.
+        """
+        if cls.vendor_name == "hygon":
+            from vllm_fl.dispatch.backends.vendor.hygon.impl.attention.mla_prefill import (
+                HygonSDPAMLAPrefillBackend,
+            )
+
+            return HygonSDPAMLAPrefillBackend
+        return super().get_mla_prefill_backend_cls(mla_selector_config)
 
     @classmethod
     def get_attn_backend_cls(
