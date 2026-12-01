@@ -495,8 +495,17 @@ class PlatformFL(Platform):
                 # constraints are checked against the dense architecture.
                 model_config.verify_with_parallel_config(parallel_config)
         if cls.device_type == "gcu":
+            # gcu300 (S60) keeps the vendored WorkerGCU; gcu400 (L600) keeps
+            # the pre-merge V1 WorkerFL path (the vendored WorkerGCU relies on
+            # vLLM's event-based async output pipeline, which hangs on L600).
+            from vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch import (
+                is_gcu300,
+            )
+
             parallel_config.worker_cls = (
                 "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"
+                if is_gcu300()
+                else "vllm_fl.worker.worker.WorkerFL"
             )
         elif cls.vendor_name == "iluvatar":
             parallel_config.worker_cls = "vllm_fl.dispatch.backends.vendor.iluvatar.worker.worker.IluvatarWorkerFL"
@@ -704,6 +713,13 @@ class PlatformFL(Platform):
         # not available.
         if cls.vendor_name in ("gcu", "enflame"):
             parallel_config.disable_custom_all_reduce = True
+            # GCU-specific compilation defaults (hybrid+MoE capture coverage)
+            # live in the vendor backend; nothing here affects other vendors.
+            from vllm_fl.dispatch.backends.vendor.gcu.impl.platform_config import (
+                adjust_compilation_config_for_gcu,
+            )
+
+            adjust_compilation_config_for_gcu(model_config, compilation_config)
 
         if (
             cls.device_type == "musa"

@@ -9,38 +9,33 @@ from flag_gems.fused.reshape_and_cache_flash import (
     reshape_and_cache_flash as _gems_reshape_and_cache_flash,
 )
 
-from vllm.triton_utils import tl, triton
-
-
-@triton.jit
-def _strided_cache_kernel(
-    K,
-    V,
-    KC,
-    VC,
-    S,
-    KS: tl.constexpr,
-    VS: tl.constexpr,
-    BS: tl.constexpr,
-    TS: tl.constexpr,
-    HS: tl.constexpr,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    WIDTH: tl.constexpr,
-):
-    token = tl.program_id(0).to(tl.int32)
-    slot = tl.load(S + token).to(tl.int32)
-    if slot >= 0:
-        i = tl.arange(0, WIDTH).to(tl.int32)
-        mask = i < H * D
-        dst = (slot // N) * BS + (slot % N) * TS + (i // D) * HS + i % D
-        tl.store(KC + dst, tl.load(K + token * KS + i, mask=mask), mask=mask)
-        tl.store(VC + dst, tl.load(V + token * VS + i, mask=mask), mask=mask)
-
-
 _INT32_MAX = 2**31 - 1
 _MAX_GRID_X = 65535
+
+# Persistent scratch buffers for the packed-cache write path.
+#
+# vLLM 0.32 packs K and V into the last cache dim, so the per-side views are
+# non-contiguous and the FlagGems write kernel needs contiguous temporaries.
+# Allocating them inside a CUDA-graph capture region hands the block to
+# vLLM's shared graph memory pool; a later capture can reuse the same address
+# while the first graph is still replayed, which corrupts whichever tensor now
+# owns it.  Keep one buffer per (tag, device, dtype, shape) alive for the
+# process; the layers run sequentially, so one pair of buffers is enough.
+_RESHAPE_SCRATCH: dict[tuple, torch.Tensor] = {}
+
+
+def _reshape_scratch(tag: str, cache: torch.Tensor) -> torch.Tensor:
+    key = (tag, cache.device.index, cache.dtype, tuple(cache.shape))
+    target = _RESHAPE_SCRATCH.get(key)
+    if target is None:
+        if torch.gcu.is_current_stream_capturing():
+            raise RuntimeError(
+                "Enflame reshape_and_cache scratch must be allocated before "
+                "CUDA graph capture"
+            )
+        target = torch.empty(cache.shape, dtype=cache.dtype, device=cache.device)
+        _RESHAPE_SCRATCH[key] = target
+    return target
 
 
 def _slots_as_int32(slot_mapping: torch.Tensor) -> torch.Tensor:
@@ -98,6 +93,7 @@ def reshape_and_cache_flash(
     if min(blocks, block_size, heads, head_size) <= 0:
         raise ValueError("GCU cache dimensions must be positive")
     width = heads * head_size
+    block_elements = block_size * width
     for t in (key, value):
         if (
             t.shape[0] < num_tokens
@@ -106,100 +102,63 @@ def reshape_and_cache_flash(
             or t.stride(0) < width
         ):
             raise ValueError("GCU cache inputs require contiguous heads within tokens")
-    cache_strides = key_cache.stride()
-    packed = cache_strides[1:] == (width, head_size, 1)
-    standardized = cache_strides[1:] in (
-        (2 * head_size, 2 * block_size * head_size, 1),
-        (2 * width, 2 * head_size, 1),
-    )
-    cache_span = 1 + sum(
-        (n - 1) * s for n, s in zip(key_cache.shape[1:], cache_strides[1:])
-    )
+    contiguous_caches = True
     for t in (key_cache, value_cache):
         if (
-            not (packed or standardized)
-            or t.stride() != cache_strides
-            or t.stride(0) < cache_span
+            t.stride()[1:] != (width, head_size, 1)
+            or t.stride(0) < block_elements
+            or t.stride(0) != key_cache.stride(0)
         ):
-            raise ValueError(
-                "GCU caches require matching strides and contiguous blocks"
-            )
+            contiguous_caches = False
+            break
+
+    if contiguous_caches:
+        key_cache_target = key_cache
+        value_cache_target = value_cache
+    else:
+        # vLLM 0.32 packs K/V into the last dim ([B, H, N, 2*D]); the K/V
+        # views are non-contiguous, so write through contiguous temporaries.
+        # Initialise the temporaries from the current cache: the kernel only
+        # writes slot_mapping, and the full temp is copied back below.  The
+        # buffers are persistent (see _reshape_scratch) so no allocation
+        # happens inside a graph capture region.
+        key_cache_target = _reshape_scratch("key", key_cache)
+        value_cache_target = _reshape_scratch("value", value_cache)
+        key_cache_target.copy_(key_cache)
+        value_cache_target.copy_(value_cache)
+
     if (
         blocks * block_size - 1 > _INT32_MAX
-        or key_cache.stride(0) > _INT32_MAX
-        or (blocks - 1) * key_cache.stride(0) + cache_span - 1 > _INT32_MAX
+        or key_cache_target.stride(0) > _INT32_MAX
+        or (blocks - 1) * key_cache_target.stride(0) + block_elements - 1
+        > _INT32_MAX
         or any(
             t.stride(0) > _INT32_MAX
-            or (min(num_tokens, _MAX_GRID_X) - 1) * t.stride(0) + width - 1 > _INT32_MAX
+            or (min(num_tokens, _MAX_GRID_X) - 1) * t.stride(0) + width - 1
+            > _INT32_MAX
             for t in (key, value)
         )
     ):
         raise ValueError("GCU cache indexing exceeds the FlagGems int32 range")
     if num_tokens == 0:
+        if not contiguous_caches:
+            key_cache.copy_(key_cache_target)
+            value_cache.copy_(value_cache_target)
         return
 
-    # In particular, -2**32 must not wrap to slot zero. The int32 operations
-    # stay on device and are captured together with the cache-write kernel.
     slots = _slots_as_int32(slot_mapping)
-    # Bound the GCU launch grid. Narrowing only changes metadata and keeps
-    # all calls compatible with graph capture, including long prefills.
     for start in range(0, num_tokens, _MAX_GRID_X):
         count = min(num_tokens - start, _MAX_GRID_X)
-        if not packed and cache_strides[0] % head_size == 0:
-            # Present contiguous physical head rows to the public provider.
-            # These aliases share storage with the cache; no KV copy is made.
-            part = slots.narrow(0, start, count)
-            physical = (part // block_size) * (cache_strides[0] // head_size)
-            physical = physical + (part % block_size) * (cache_strides[1] // head_size)
-            physical = torch.where(part < 0, -1, physical)
-            for head in range(heads):
-                views = []
-                for cache in (key_cache, value_cache):
-                    offset = cache.storage_offset() + head * cache_strides[2]
-                    rows = (
-                        cache.untyped_storage().nbytes() // cache.element_size()
-                        - offset
-                    ) // head_size
-                    views.append(
-                        cache.as_strided(
-                            (rows, 1, 1, head_size),
-                            (head_size, head_size, head_size, 1),
-                            offset,
-                        )
-                    )
-                _gems_reshape_and_cache_flash(
-                    key.narrow(0, start, count)[:, head : head + 1],
-                    value.narrow(0, start, count)[:, head : head + 1],
-                    *views,
-                    physical,
-                    kv_cache_dtype,
-                    k_scale,
-                    v_scale,
-                )
-            continue
-        if not packed:
-            _strided_cache_kernel[(count,)](
-                key.narrow(0, start, count),
-                value.narrow(0, start, count),
-                key_cache,
-                value_cache,
-                slots.narrow(0, start, count),
-                key.stride(0),
-                value.stride(0),
-                *cache_strides[:3],
-                block_size,
-                heads,
-                head_size,
-                triton.next_power_of_2(width),
-            )
-            continue
         _gems_reshape_and_cache_flash(
             key.narrow(0, start, count),
             value.narrow(0, start, count),
-            key_cache,
-            value_cache,
+            key_cache_target,
+            value_cache_target,
             slots.narrow(0, start, count),
             kv_cache_dtype,
             k_scale,
             v_scale,
         )
+    if not contiguous_caches:
+        key_cache.copy_(key_cache_target)
+        value_cache.copy_(value_cache_target)

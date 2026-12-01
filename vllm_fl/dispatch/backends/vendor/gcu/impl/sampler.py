@@ -40,6 +40,7 @@ def _apply_top_k_top_p_on_cpu(
 
 def apply_sampler_cpu_detour() -> bool:
     """Route GCU top-p filtering through CPU to avoid broken GCU sort."""
+    return False  # TEMP: isolate per-step GCUEvent::record hang
     from vllm.v1.sample.ops import topk_topp_sampler
 
     current = topk_topp_sampler.apply_top_k_top_p
