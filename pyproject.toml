@@ -54,9 +54,17 @@ test = [
     "requests",
     "openai",
     "decorator",
-    # NVIDIA uses the official CUDA distribution; other backends may preinstall
-    # their 0.32.0 local-version wheel before installing test dependencies.
-    "vllm[audio]==0.32.0",
+    "vllm==0.32.0",
+    # Audio dependencies (from vllm[audio]), listed individually so we can
+    # exclude scipy which pulls numpy>=2 and conflicts with torch compiled
+    # against numpy 1.x.
+    "av",
+    "soundfile",
+    "soxr",
+    "mistral_common[audio]",
+    # Pin scipy<1.15 to stay compatible with numpy 1.x (torch is compiled
+    # against numpy 1.x; scipy>=1.15 requires numpy>=2).
+    "scipy==1.14.1",
 ]
 
 [tool.setuptools_scm]
