@@ -70,6 +70,16 @@ def add_oot_quant_kernel() -> None:
             _POSSIBLE_MXFP8_KERNELS.get(source, [])
         )
 
+    # NVIDIA reports OOT under PlatformFL. Keep the native NVFP4 candidate
+    # order so vLLM can select the kernels supported by this GPU.
+    if current_platform.is_out_of_tree() and current_platform.is_cuda():
+        from vllm.model_executor.kernels.linear import _POSSIBLE_NVFP4_KERNELS
+
+        if PlatformEnum.OOT not in _POSSIBLE_NVFP4_KERNELS:
+            _POSSIBLE_NVFP4_KERNELS[PlatformEnum.OOT] = list(
+                _POSSIBLE_NVFP4_KERNELS[PlatformEnum.CUDA]
+            )
+
     # compressed-tensors selects its Linear and MoE implementations while the
     # model is being constructed. Install the FL adapters only after the OOT
     # platform has inherited vLLM's native INT8 kernel candidates.
