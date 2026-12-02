@@ -6,6 +6,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "metax", reason="MetaX only")
+
 pytest.importorskip("vllm")
 
 from vllm.distributed.device_communicators.base_device_communicator import (  # noqa: E402
