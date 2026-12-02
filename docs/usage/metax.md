@@ -83,8 +83,7 @@ PyPI torch, Triton or NVIDIA vLLM wheel into this image.
 
 The published release image includes the pinned FlagGems-vllm commit for routed top-k
 with correction bias, padding and sigmoid scaling. The Runtime-based candidate
-installs the published FlagGems-vLLM wheel and uses pip constraints to preserve
-the Runtime's native compiler and Python stack.
+installs the published FlagGems-vLLM wheel over the Runtime's Python stack.
 
 The FlagGems-vllm 0.3 cache writer handles block gaps but assumes compact token
 and head strides. The plugin uses a stride-aware, C550-safe Triton writer for
@@ -115,8 +114,8 @@ FlagTree compiler.
 
 Cold tuning can also occur on the first request for a new matrix shape. Set the
 positive execution-RPC timeout shown above before the service imports vLLM.
-This setting is separate from HTTP client timeouts. The Runtime-based CI image
-provides this default through its container environment.
+This setting is separate from HTTP client timeouts. The MetaX test runner
+applies it from the platform configuration.
 
 ## Start an isolated container
 

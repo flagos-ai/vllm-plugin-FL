@@ -19,44 +19,23 @@ ARG FLAGOS_METAX_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-me
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
 
-ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-c"]
-
-# The Runtime provides Python via /flagos/bin. Expose FlagTree's triton in every stage.
-ENV PYTHONPATH=/opt/flagtree
-ENV GEMS_VENDOR=metax \
-    VLLM_PLUGINS=fl \
-    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_METAX_INDEX_URL
-ARG INDEX_URL=https://pypi.org/simple
-ARG EXTRA_INDEX_URL
 
-# Keep pip on the Runtime's native stack and the selected vLLM wheel.
-RUN printf '%s\n' \
-        'torch==2.13.0+metax3.10.1.3' \
-        'triton==3.6.0+metax3.10.1.3torch2.13' \
-        'flagtree==0.7.0+metax3.6' \
-        'flag-gems==5.4.0' \
-        'numpy==1.26.4' \
-        "vllm==${VLLM_VERSION}" \
-        > /opt/metax-pip-constraints.txt
-
-# Install FlagGems-vLLM from the FlagOS daily index.
-RUN PIP_EXTRA_INDEX_URL="${FLAGOS_DAILY_INDEX_URL}${EXTRA_INDEX_URL:+ ${EXTRA_INDEX_URL}}" \
-    python -m pip install --no-cache-dir \
-        --index-url "${INDEX_URL}" \
-        --constraint /opt/metax-pip-constraints.txt \
+# Install FlagGems-vLLM
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
+        --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-# Install the MetaX vLLM wheel from the vendor index.
-RUN PIP_EXTRA_INDEX_URL="${FLAGOS_METAX_INDEX_URL}${EXTRA_INDEX_URL:+ ${EXTRA_INDEX_URL}}" \
-    python -m pip install --no-cache-dir \
-        --index-url "${INDEX_URL}" \
-        --constraint /opt/metax-pip-constraints.txt \
+# Install vLLM
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
+        --extra-index-url "${FLAGOS_METAX_INDEX_URL}" \
         "vllm==${VLLM_VERSION}"
 
 WORKDIR /workspace
@@ -65,20 +44,9 @@ WORKDIR /workspace
 # ---------- dev stage ----------
 FROM base AS dev
 
-# Install system tools for checkout and plugin builds.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        curl \
-        git \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies for UT, FT, E2E and benchmark.
-RUN PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
-    python -m pip install --no-cache-dir \
-        --index-url "${INDEX_URL}" \
-        --constraint /opt/metax-pip-constraints.txt \
+# Install dev/test tools
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
         pytest \
         "pytest-xdist>=3.0.0" \
         pytest-cov \
@@ -91,18 +59,13 @@ RUN PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
         "mistral_common[audio]" \
         decorator \
         modelscope \
-        cmake \
-        "setuptools>=77.0.3,<81.0.0" \
         "setuptools-scm>=8.0" \
-        wheel \
-        scikit-build-core==0.11 \
-        pybind11
+        scikit-build-core==0.11
 
 
 # ---------- test stage ----------
 FROM base AS test
 
-# Minimal SVT environment with the vLLM and FlagGems stack inherited from base.
-# Install the plugin under test separately.
+# Minimal test environment - inherits vLLM and FlagGems from base
 LABEL maintainer="FlagOS Contributors" \
       description="FlagOS vLLM-Plugin-FL environment with FlagGems"

@@ -390,8 +390,6 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
     fi
     BUILD_ARGS+=(--build-arg "VLLM_VERSION=${METAX_VLLM_VERSION}+flagos")
     [[ -z "${METAX_BASE_IMAGE}" ]] || BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${METAX_BASE_IMAGE}")
-    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
-    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${TARGET}"
     fi
