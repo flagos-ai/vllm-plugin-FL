@@ -28,12 +28,14 @@ ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_ASCEND_INDEX_URL
 
 # Install FlagGems-vLLM
-RUN pip install --no-cache-dir \
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM
-RUN pip install --no-cache-dir \
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_ASCEND_INDEX_URL}" \
         "vllm==${VLLM_VERSION}"
 
@@ -44,7 +46,8 @@ WORKDIR /workspace
 FROM base AS dev
 
 # Install dev/test tools not already present in the base runtime image
-RUN pip install --no-cache-dir \
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
         pytest \
         "pytest-xdist>=3.0.0" \
         pytest-cov \
