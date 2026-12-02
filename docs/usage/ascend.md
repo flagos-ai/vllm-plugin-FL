@@ -16,7 +16,7 @@ cover eager execution and `FULL_DECODE_ONLY` with native HCCL.
 | SDK and native collectives | CANN `9.0.0`, including HCCL |
 | Base image | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0-910c:2.2.0-0.3.0@sha256:fc83d07a4fbecd090dc471e9caa5d978dc34715fcfcca537b7bbf720a298dd51` |
 | Deployment image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend:vllm0.32.0-a3-release-20261116-gems622f5bf-89bccfcc5fbe@sha256:399c559414e6c38a42f0876794b2366077377440de54722e901af5a79fc03e27` |
-| CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend:vllm0.32.0-a3-ci-20261104-v2-0b420101@sha256:eadc6f0fa34d2b8291db76c2ff24f4dddfadfb449b9f5c282147ef7c229a5ad5` |
+| CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend:vllm0.32.0-a3-release-20261116-gems622f5bf-89bccfcc5fbe@sha256:399c559414e6c38a42f0876794b2366077377440de54722e901af5a79fc03e27` |
 | Python and vLLM | Python `3.11.15`, vLLM `0.32.0+empty` from [`5df63a7`](https://github.com/vllm-project/vllm/commit/5df63a7203cdb9328d824a27b682e77c7b9928be) |
 | PyTorch and torch-npu | PyTorch `2.10.0+cpu`, torch-npu `2.10.0` |
 | FlagTree and Triton | FlagTree `0.7.0+ascend3.5`, active Triton `3.5.1` |

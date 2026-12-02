@@ -20,7 +20,7 @@ platform: hygon
 # Docker image for this hardware.
 # FlagOS Runtime 2.3.0 DTK 26.10 Python 3.12 + vLLM 0.32.0+flagos +
 # FlagGems-vllm dev stage.
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-hygon-dev@sha256:9c69628be04332c45c9b3d3881bd168ed0b682fc6a3a5f31d95c587e2c0f137d
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-hygon-dev@sha256:748eb4bc174e77f7ed3bb6a3fe71a07fd0bf97c93c41dfdf3408e5f7de9436d7
 
 # Runner labels for this hardware.
 runner_labels:

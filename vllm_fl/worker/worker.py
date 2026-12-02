@@ -124,6 +124,98 @@ def _num_workspace_lanes(vllm_config: VllmConfig, use_v2_model_runner: bool) -> 
     )
 
 
+_CUDA_TO_MUSA_FOR_V2 = {
+    "Stream": "Stream",
+    "Event": "Event",
+    "stream": "stream",
+    "current_stream": "current_stream",
+    "set_stream": "set_stream",
+    "graph": "graph",
+    "CUDAGraph": "MUSAGraph",
+    "current_blas_handle": "current_blas_handle",
+    "synchronize": "synchronize",
+    "set_device": "set_device",
+    "current_device": "current_device",
+    "device_count": "device_count",
+    "device": "device",
+    "device_of": "device_of",
+    "get_device_properties": "get_device_properties",
+    "_get_device_properties": "get_device_properties",
+}
+
+
+def _install_v2_runner_compat() -> None:
+    """Adapt the upstream V2 runner internals to torch_musa.
+
+    torch_musa is built against a CUDA-less torch, so every ``torch.cuda``
+    attribute the V2 runner drives is a stub that raises "PyTorch was compiled
+    without CUDA support". Bind the names the V2 runner actually uses to their
+    ``torch.musa`` counterparts, and force the explicit-copy buffer path
+    because MUSA can pin host memory but cannot map it into the device address
+    space.
+
+    ``torch.cuda.is_available`` is deliberately left untouched:
+    ``torch._dynamo`` consults it and would then save CUDA RNG state through
+    the stubbed ``_lazy_init``.
+
+    Remove this once the torch_musa build, or upstream vLLM, routes the V2
+    runner through the vendor device abstraction.
+    """
+    musa = getattr(torch, "musa", None)
+    if musa is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            return
+    except Exception:
+        # torch_musa raises instead of returning False on some builds; a
+        # raising stub means CUDA is unusable, so fall through to MUSA.
+        pass
+
+    for cuda_name, musa_name in _CUDA_TO_MUSA_FOR_V2.items():
+        impl = getattr(musa, musa_name, None)
+        if impl is not None:
+            setattr(torch.cuda, cuda_name, impl)
+
+    from vllm.v1.worker.gpu import buffer_utils
+
+    buffer_utils.is_uva_available = lambda: False
+
+    _install_v2_dispatch_warmup()
+
+
+def _install_v2_dispatch_warmup() -> None:
+    """Resolve every dispatch op before the first compiled V2 forward.
+
+    The V2 runner traces the model forward with ``fullgraph=True``, so Dynamo
+    cannot fall back to eager for the per-op dispatcher.  ``CachedOp`` only
+    caches after its first lookup, and the lookup path (process lock, PID
+    check, policy epoch, registry scan) is not traceable.  Warm the cache on
+    the first dummy run, which is where vLLM triggers compilation.
+
+    Remove this together with ``_install_v2_runner_compat``.
+    """
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    if getattr(GPUModelRunner._dummy_run, "_fl_dispatch_warmup", False):
+        return
+
+    orig_dummy_run = GPUModelRunner._dummy_run
+    warmed = False
+
+    def _dummy_run_with_dispatch_warmup(self, *args, **kwargs):
+        nonlocal warmed
+        if not warmed:
+            warmed = True
+            from vllm_fl.dispatch import warmup_cached_ops
+
+            warmup_cached_ops()
+        return orig_dummy_run(self, *args, **kwargs)
+
+    _dummy_run_with_dispatch_warmup._fl_dispatch_warmup = True
+    GPUModelRunner._dummy_run = _dummy_run_with_dispatch_warmup
+
+
 def _normalize_process_group_backend(backend: str) -> str:
     """Return the torch.distributed backend for the active platform."""
     if current_platform.device_type == "ptpu" and backend in {"flagcx", "nccl"}:
@@ -225,7 +317,6 @@ class WorkerFL(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-
         # GCU (Enflame): the torch_gcu Triton build JIT-compiles flag_gems
         # kernels inside spawned workers; when every rank shares the default
         # Triton cache directory, concurrent compilation of the same kernel
@@ -561,6 +652,7 @@ class WorkerFL(WorkerBase):
 
         # Construct the model runner
         if self.use_v2_model_runner:
+            vendor = getattr(current_platform, "vendor_name", None)
             if current_platform.device_type == "npu":
                 from vllm_fl.dispatch.backends.vendor.ascend.patches import (
                     ascend_v2_device,
@@ -571,7 +663,11 @@ class WorkerFL(WorkerBase):
                     GPUModelRunnerFLV2 as GPUModelRunnerV2,
                 )
             else:
-                if getattr(current_platform, "vendor_name", "") == "amd":
+                if vendor == "metax":
+                    from vllm_fl.worker.metax_v2 import prepare_metax_v2_runtime
+
+                    prepare_metax_v2_runtime(self.vllm_config)
+                elif vendor == "amd":
                     from vllm_fl.dispatch.backends.vendor.amd.v2_runner_compat import (
                         install_v2_runner_compat,
                     )
@@ -585,7 +681,7 @@ class WorkerFL(WorkerBase):
                     )
 
                     txda_v2_runner_compat.install_v2_runner_compat()
-                elif getattr(current_platform, "vendor_name", "") == "thead":
+                elif vendor == "thead":
                     # Platform-side adaptations for the upstream V2 runner; see
                     # vllm_fl/dispatch/backends/vendor/thead/patches/.
                     from vllm_fl.dispatch.backends.vendor.thead.patches import (
@@ -593,6 +689,8 @@ class WorkerFL(WorkerBase):
                     )
 
                     v2_runner_compat.install_v2_runner_compat()
+                elif current_platform.device_type == "musa":
+                    _install_v2_runner_compat()
                 from vllm.v1.worker.gpu.model_runner import (
                     GPUModelRunner as GPUModelRunnerV2,
                 )
@@ -606,6 +704,12 @@ class WorkerFL(WorkerBase):
             self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
                 self.vllm_config, self.device
             )
+            if vendor == "metax":
+                init_logger("vllm.metax_v2").info_once(
+                    "MetaX V2 model runner: %s.%s",
+                    type(self.model_runner).__module__,
+                    type(self.model_runner).__qualname__,
+                )
         else:
             from vllm_fl.worker.model_runner import ModelRunnerFL
 
@@ -630,6 +734,16 @@ class WorkerFL(WorkerBase):
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
+        if (
+            self.use_v2_model_runner
+            and getattr(current_platform, "vendor_name", None) == "metax"
+            and self.vllm_config.compilation_config.mode != CompilationMode.NONE
+        ):
+            # ModelRunnerFL normally resolves CachedOps before Dynamo tracing.
+            # Upstream V2 does not know FL's lazy dispatch registry.
+            from vllm_fl.dispatch import warmup_cached_ops
+
+            warmup_cached_ops()
         if self.vllm_config.weight_transfer_config is not None:
             self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
                 self.vllm_config.weight_transfer_config,
@@ -638,7 +752,10 @@ class WorkerFL(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if self.device.type == "npu":
+        if (
+            self.device.type == "npu"
+            or getattr(current_platform, "vendor_name", "") == "metax"
+        ):
             # Keep the Dynamo thread guard stable from graph warmup to serving.
             set_torch_threads_for_runtime()
 
@@ -978,11 +1095,20 @@ class WorkerFL(WorkerBase):
         with self._maybe_get_memory_pool_context(tag="kv_cache"):
             self.model_runner.initialize_kv_cache(kv_cache_config)
 
-        # vLLM 0.32 dropped ModelConfig.enable_return_routed_experts when the
-        # routed-experts plumbing moved to the aux-output connector; treat an
-        # absent field as the feature being off.
-        if getattr(self.model_config, "enable_return_routed_experts", False):
-            self.model_runner.init_routed_experts_capturer()
+        # vLLM 0.32 moved the flag to ``VllmConfig.aux_output_config``; the
+        # ModelConfig field only exists on older builds. Only ``ModelRunnerFL``
+        # has the capturer hook: the V2 runner owns routed-expert output through
+        # the AuxOutput connector it creates inside ``initialize_kv_cache`` and
+        # exposes no ``init_routed_experts_capturer``.
+        if not self.use_v2_model_runner:
+            aux_output_config = getattr(self.vllm_config, "aux_output_config", None)
+            routed_experts_source = (
+                aux_output_config
+                if aux_output_config is not None
+                else self.model_config
+            )
+            if getattr(routed_experts_source, "enable_return_routed_experts", False):
+                self.model_runner.init_routed_experts_capturer()
 
         # Build KV-zero metadata outside the CuMem pool so the bookkeeping
         # GPU tensors (seg_addrs, block-id buffers) use the standard PyTorch
@@ -1171,9 +1297,13 @@ class WorkerFL(WorkerBase):
         # compilations that would cause latency spikes during inference.
         from vllm.utils.jit_monitor import activate as activate_jit_monitor
 
-        # Ascend and Kunlunxin allow runtime JIT when kernel warmup is disabled.
-        jit_monitor_requires_warmup = (
+        # Ascend, MetaX and Kunlunxin permit runtime JIT without kernel warmup.
+        is_ascend_or_metax = (
             self.device.type == "npu"
+            or getattr(current_platform, "vendor_name", None) == "metax"
+        )
+        jit_monitor_requires_warmup = (
+            is_ascend_or_metax
             or getattr(current_platform, "vendor_name", None) == "kunlunxin"
         )
         if (
@@ -1194,7 +1324,7 @@ class WorkerFL(WorkerBase):
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
         enable_gpu_sync_check()
 
-        if self.device.type != "npu":
+        if not is_ascend_or_metax:
             set_torch_threads_for_runtime()
 
         return CompilationTimes(
