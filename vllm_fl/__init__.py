@@ -146,10 +146,12 @@ def _is_metax_backend() -> bool:
 
 def _patch_custom_ops():
     """Register fallback schemas when neither vLLM extension ABI is present."""
-    # On MetaX the maca mcoplib._C already registered every _C operator.
-    # Importing vLLM's own vllm._C .so on top of it raises a
-    # duplicate-registration c10::Error, so skip the probe entirely.
+    # Load MetaX's native ops before filling gaps in the 0.32 empty wheel.
+    # Probing vllm._C on top of mcoplib can duplicate native registrations.
     if _is_metax_backend():
+        from vllm_fl.ops._C_ops_registry import register_op_schemas
+
+        register_op_schemas()
         logger.debug(
             "[vllm_fl] MetaX backend owns torch.ops._C; skipping vllm._C import"
         )
@@ -287,12 +289,12 @@ def register():
     if vendor_name == "kunlunxin":
         _install_kunlunxin_fla_alias()
 
-    if vendor_name in ("mthreads", "tsingmicro"):
-        # These backends require the legacy runner. Ascend, Enflame, and GCU
-        # preserve upstream runner selection and configure workers separately.
-        # TXDA additionally supports the upstream V2 runner (see
-        # vendor/txda/patches/v2_runner_compat.py): an explicit
-        # VLLM_USE_V2_MODEL_RUNNER=1 wins over this default (setdefault).
+    if vendor_name == "tsingmicro":
+        # Only TXDA still requires the legacy runner. MUSA, Ascend, Enflame and
+        # GCU preserve upstream runner selection: MUSA runs the upstream V2
+        # runner through the torch.cuda -> torch.musa shim (see
+        # docs/usage/musa.md), and Enflame/GCU were adapted to V2 in their own
+        # 0.32 changes.
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
     if vendor_name == "nvidia":
         return "vllm_fl.nvidia_platform.NvidiaPlatformFL"

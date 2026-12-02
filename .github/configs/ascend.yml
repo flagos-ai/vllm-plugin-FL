@@ -21,7 +21,10 @@ platform: ascend
 # Built from the FlagOS Runtime 2.3.0 (CANN 9.0.0, Python 3.11) base with
 # vLLM 0.32.0+flagos and FlagGems-vllm installed in the dev stage.
 # Published image selected by the shared PR and manual CI workflows.
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev@sha256:d295493931ebfd31daabe7f38e8f1775852f3ed7213bd362fc365a3e75dae71a
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev@sha256:a8075c8286da14886256811fa50802ad9b003492209d4b8d194fec7e777f9dca
+
+# Include cold image pulls and the complete unit/functional phases in this job.
+functional_job_timeout: 60
 
 # Runner labels for this hardware
 runner_labels:

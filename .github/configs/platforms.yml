@@ -85,7 +85,7 @@ platforms:
       - vllm_fl/dispatch/config/nvidia_hopper.yaml
       - vllm_fl/dispatch/backends/vendor/cuda/
   # Enablement follows the 0.5.0-dev line's own compatibility matrix.
-  # NVIDIA and Ascend have completed their vLLM 0.32 runtime and CI
+  # NVIDIA, Ascend and MetaX have completed their vLLM 0.32 runtime and CI
   # adaptations; other backends remain disabled until theirs are ready.
   ascend:
     enabled: true
@@ -155,10 +155,16 @@ platforms:
   thead:
     enabled: false
     trigger_paths:
+      - .github/configs/thead.yml
+      - .github/scripts/thead/
+      - docker/thead/
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
       - tests/platforms/thead.yaml
     exempt_from_global:
+      - .github/configs/thead.yml
+      - .github/scripts/thead/
+      - docker/thead/
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
   iluvatar:
