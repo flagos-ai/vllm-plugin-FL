@@ -14,6 +14,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+
+# These probes construct TXDA streams through vllm_fl's FlagCX wrapper, which
+# calls torch.txda directly. On every other vendor the module does not exist,
+# so the tests can only run where the TXDA runtime is installed.
+if not hasattr(torch, "txda"):
+    pytest.skip("TXDA runtime is not installed", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[3]
 
