@@ -10,25 +10,35 @@ The image build and the CI setup script each pin part of the stack.
 | Component | Current CI image or setup |
 |---|---|
 | Accelerator | T-Head PPU-ZW810E, with at least four devices visible to the job |
-| Base runtime | FlagOS Runtime `2.3.0`, PPU `2.2.1` |
+| Base runtime | FlagOS Runtime `2.3.0`, PPU SDK `2.2.1-184ee6` (CUDA compatibility SDK `13.0`) |
 | Python | `3.12.13` |
 | vLLM | `0.32.0+flagos` |
-| PyTorch | Vendor PPU build from the base runtime |
-| FlagTree | `0.7.1+ppu3.6`, the default compiler. It supplies the `triton` module from `/opt/flagtree`. |
+| PyTorch | `2.13.0+v0.2.0.ppu2.2.1` |
+| FlagTree / active Triton | FlagTree `0.7.1+ppu3.6` supplies `triton.__version__ == "3.6.0"` from `/opt/flagtree`. The separately installed `triton==3.7.1+v0.1.0.ppu2.2.0` is the alternate compiler. |
+| FlagCX | `0.14.1+ppu2.2.1`, the tensor-parallel collective backend |
+| PPU communication libraries | PCCL `2.2.3`, with the vendor NCCL `2.27.3` compatibility wrapper under `/usr/local/pccl/nccl_wrapper` |
 | FlagGems | `5.5.0.dev20261129` |
 | FlagGems-vLLM | Image: `0.3.0.dev20261129`. CI setup installs source commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19` (wheel metadata `0.1.0`). |
 | PPU FlashAttention | `flash-attn-3==3.0.0+v0.2.0.ppu2.2.1` |
 | FL plugin | CI installs the checkout in editable mode in the runtime Python environment. |
 | Model runner | CI sets `VLLM_USE_V2_MODEL_RUNNER=1` and `USE_FLAGTUNE=0`. |
 
-See the [Dockerfile](../../docker/thead/Dockerfile) for image package pins and
-the [setup script](../../.github/scripts/thead/setup.sh) for checkout installation.
+See the [Dockerfile](../../docker/thead/Dockerfile) for the pinned image stack,
+the [FlagOS Runtime release notes](https://github.com/flagos-ai/build-infra/blob/334571f5f8270348f9add2a09bfc68a7bd2a1bdc/runtime/thead-ppu2.2.1.md)
+for the inherited Python packages, and the [setup script](../../.github/scripts/thead/setup.sh)
+for checkout installation. The published image's OCI build history records the
+SDK and PCCL builds. FlagCX uses the vendor PPU communication libraries for TP4.
 
 ## 1. Check the host and vendor runtime
 
-Use the published ZW810E CI image and verify that the host driver supports
-its PPU 2.2.1 runtime. Check device health and confirm that the required
-cards are idle before starting the container.
+Use the published ZW810E CI image. The
+[functional CI log](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143209593441)
+reports driver `1.3.2-d7f5a2`, PPU-SMI `1.31` and HGGC `13.3` for the
+runner that passed the device smoke check and functional tests with this
+image. Use that driver as the tested reference. For other driver versions,
+check the vendor compatibility information for PPU SDK 2.2.1 and repeat
+the device smoke check in section 4. Check device health and confirm that the
+required cards are idle before starting the container.
 
 ```bash
 export PPU_IMAGE="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b"
@@ -103,8 +113,10 @@ devices are renumbered from zero inside the process.
 ```bash
 bash .github/scripts/thead/check.sh
 python --version
-python -m pip show torch flagtree flag-gems flaggems-vllm vllm flash-attn-3
-python -c 'import triton; print(triton.__version__, triton.__file__)'
+python -m pip show torch flagcx flag-gems flaggems-vllm vllm flash-attn-3
+python -c 'import torch, triton; print("torch", torch.__version__, torch.__file__); print("triton", triton.__version__, triton.__file__)'
+cat /usr/local/pccl/release.yaml
+readlink -f /usr/local/pccl/lib/libpccl.so.2 "$NCCL_PATH"/lib/libnccl.so.2
 ```
 
 The setup script creates fresh caches under `/tmp`. Keep compilation caches
@@ -118,7 +130,7 @@ container. Run sections 3–4 and the service command in the same container
 shell so the runtime settings and caches carry over.
 
 ```bash
-export MODEL_PATH=/data/models/Qwen3.8-27B
+export MODEL_PATH=/data/models/Qwen/Qwen3.6-27B
 export SERVED_MODEL_NAME="$MODEL_PATH"
 export PORT=8000
 export GATE_DIR=/workspace/vllm-plugin-FL/tools/adaptation-gate-cases
@@ -133,10 +145,14 @@ python -I -B -m vllm.entrypoints.cli.main serve "$MODEL_PATH" \
     --trust-remote-code --enforce-eager
 ```
 
-For the graph run, stop the owned eager service, confirm that its workers have
-exited and the selected cards are idle, then remove `--enforce-eager` and add
-`--cudagraph-metrics`. Repeat both modes for `/data/models/Qwen3.6-35B-A3B`. Do not run
-multiple model services on the same selected cards during this matrix.
+Use eager mode for `Qwen3.6-27B` serving on this image while its TP4 graph
+Adaptation Gate failure remains open. The
+[recorded CI results](#current-image-ci) show which graph checks passed.
+For a graph run with `/data/models/Qwen/Qwen3.6-35B-A3B`, stop your eager
+service, confirm that its workers have exited and the selected cards are
+idle, then remove `--enforce-eager` and add `--cudagraph-metrics`. Use the
+capture settings in [thead.yaml](../../tests/platforms/thead.yaml) to match
+the CI graph capture sizes. Run one service at a time on the selected cards.
 
 Use `python -I -B -m vllm.entrypoints.cli.main`, including when the environment
 inherits packages and has no `bin/vllm` console script. This vLLM source does not
@@ -169,7 +185,7 @@ an environment without a local `pytest` executable:
 
 ```bash
 cd /workspace/vllm-plugin-FL/tools/adaptation-gate-cases
-export MODEL_PATH=/data/models/Qwen3.8-27B
+export MODEL_PATH=/data/models/Qwen/Qwen3.6-27B
 export SERVED_MODEL_NAME="$MODEL_PATH"
 export PORT=8000
 export BASE_URL="http://127.0.0.1:$PORT/v1"
@@ -218,6 +234,34 @@ bash docker/build.sh --platform thead --target ci \
 ```
 
 ## Recorded acceptance
+
+### Current image CI
+
+These results use the image digest pinned in section 1 and plugin checkout
+`40825016`. All cases run at TP4.
+
+| Model | In-process inference | Eager Adaptation Gate | Graph Adaptation Gate |
+|---|---|---|---|
+| `Qwen3.6-27B` | [Eager and graph passed](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143215759879) | [5/5 passed](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143215761215) | [Startup failed; 5 setup errors](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143215760811) |
+| `Qwen3.6-35B-A3B` | [Eager and graph passed](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143215759879) | [5/5 passed](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143215759802) | [5/5 passed](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143215761208) |
+
+In the failed 27B Gate, TP rank 3 logged a Triton HGGC launch error during
+service startup. The service never became ready, so all five scenarios errored
+before sending requests. The in-process inference pass exercised a different
+entry point. The [same image passed all four serving gates during hardware
+acceptance](https://github.com/flagos-ai/vllm-plugin-FL/pull/844) with the
+earlier plugin checkout `bf85868e`. Repeatability on checkout `40825016`
+and the cause of the hosted startup failure are still unverified.
+
+To retry the failing CI case, use checkout `40825016` with the pinned image
+and an idle TP4 allocation, then complete sections 1–4 and run:
+
+```bash
+python tests/run.py --platform thead --device zw810e --scope e2e --stage pr \
+    --task adaptation_gate --model qwen3_6 --case 27b_tp4_graph
+```
+
+### Earlier stacks
 
 The vLLM 0.32 adaptation was accepted on the earlier `0.32.0+empty` stack
 with the default V2 model runner. The unit scope passed (2/2), and all four
