@@ -11,7 +11,7 @@ The image build and the CI setup script each pin part of the stack.
 |---|---|
 | Accelerator | T-Head PPU-ZW810E, with at least four devices visible to the job |
 | Base runtime | FlagOS Runtime `2.3.0`, PPU `2.2.1` |
-| Python | `3.12.13` in the #844 Functional test process |
+| Python | `3.12.13` |
 | vLLM | `0.32.0+flagos` |
 | PyTorch and FlagTree/Triton | Vendor builds from the base runtime. CI checks that Triton imports from `/opt/flagtree`. |
 | FlagGems | `5.5.0.dev20261129` |
@@ -20,10 +20,8 @@ The image build and the CI setup script each pin part of the stack.
 | FL plugin | CI installs the checkout in editable mode in the runtime Python environment. |
 | Model runner | CI sets `VLLM_USE_V2_MODEL_RUNNER=1` and `USE_FLAGTUNE=0`. |
 
-See the [Dockerfile](../../docker/thead/Dockerfile),
-[CI setup script](../../.github/scripts/thead/setup.sh), and
-[#844 Functional log](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143209593441)
-for the image pins and the packages used during setup.
+See the [Dockerfile](../../docker/thead/Dockerfile) for image package pins and
+the [setup script](../../.github/scripts/thead/setup.sh) for checkout installation.
 
 ## 1. Check the host and vendor runtime
 
@@ -246,9 +244,6 @@ All 104 requests and 1040 response checks passed. The available dense model was
 `Qwen3.8-27B`; this result does not claim that the Gate's originally named
 `Qwen3.6-27B` weights were tested. These are results for the stated software,
 models, and TP4 configuration, not a blanket result for every PPU/model setup.
-
-For the FlagOS Runtime 2.3.0 CI image, see the
-[#844 check results](https://github.com/flagos-ai/vllm-plugin-FL/pull/844/checks).
 
 ## Troubleshooting
 
