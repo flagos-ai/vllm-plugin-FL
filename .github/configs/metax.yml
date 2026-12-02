@@ -18,7 +18,7 @@
 platform: metax
 
 # Docker image for this hardware.
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-maca3.10.1.11-dev@sha256:86bd361c4d9f27423f73abff6e7bf2c4cd7c73bbbce45d56d6126a7fe4e3e47f
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-dev@sha256:86bd361c4d9f27423f73abff6e7bf2c4cd7c73bbbce45d56d6126a7fe4e3e47f
 
 # Runner labels for this hardware.
 # Keep this aligned with the MetaX C550 runner label.
