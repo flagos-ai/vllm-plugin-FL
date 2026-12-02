@@ -10,6 +10,16 @@ from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla import (
 )
 
 
+@pytest.fixture
+def iluvatar_platform():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires accelerator")
+    from vllm.platforms import current_platform
+
+    if getattr(current_platform, "vendor_name", None) != "iluvatar":
+        pytest.skip("Requires Iluvatar accelerator")
+
+
 def test_backend_implementation():
     assert IluvatarMLABackend.get_impl_cls() is IluvatarMLAImpl
     assert "fp8" not in IluvatarMLABackend.supported_kv_cache_dtypes
@@ -17,7 +27,7 @@ def test_backend_implementation():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_cache_update(dtype):
+def test_cache_update(dtype, iluvatar_platform):
     latent = torch.randn(4, 512, device="cuda", dtype=dtype)
     rope = torch.randn(4, 1, 64, device="cuda", dtype=dtype)
     cache = torch.zeros(3, 16, 576, device="cuda", dtype=dtype)
@@ -32,7 +42,7 @@ def test_cache_update(dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_prefill_matches_sdpa(dtype):
+def test_prefill_matches_sdpa(dtype, iluvatar_platform):
     backend = object.__new__(IluvatarMLAPrefillBackend)
     backend.scale = 192**-0.5
     starts = torch.tensor([0, 5, 12], device="cuda", dtype=torch.int32)
@@ -60,7 +70,7 @@ def test_prefill_matches_sdpa(dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("sequence_length", [7, 35])
-def test_decode_matches_reference(dtype, sequence_length):
+def test_decode_matches_reference(dtype, sequence_length, iluvatar_platform):
     implementation = object.__new__(IluvatarMLAImpl)
     implementation.kv_lora_rank = 512
     implementation.scale = 192**-0.5
@@ -88,7 +98,7 @@ def test_decode_matches_reference(dtype, sequence_length):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_context_chunk_matches_reference(dtype):
+def test_context_chunk_matches_reference(dtype, iluvatar_platform):
     backend = object.__new__(IluvatarMLAPrefillBackend)
     backend.scale = 192**-0.5
     chunk = SimpleNamespace(
@@ -145,6 +155,7 @@ def test_attention_routes():
 def test_prefill_backend_selection(monkeypatch):
     from vllm_fl.platform import PlatformFL
 
+    monkeypatch.setattr(PlatformFL, "device_type", "cuda")
     monkeypatch.setattr(PlatformFL, "vendor_name", "iluvatar")
     assert PlatformFL.get_mla_prefill_backend_cls(None) is IluvatarMLAPrefillBackend
 
@@ -153,12 +164,10 @@ def test_prefill_backend_selection(monkeypatch):
 @pytest.mark.parametrize("head_dim", [320, 512, 576])
 @pytest.mark.parametrize("use_fallback", [False, True])
 @pytest.mark.parametrize("sequence_start", [None, 3])
-def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback, sequence_start):
+def test_gather_cache_noncontiguous_blocks(
+    head_dim, use_fallback, sequence_start, iluvatar_platform
+):
     from vllm import _custom_ops
-    from vllm.platforms import current_platform
-
-    if getattr(current_platform, "vendor_name", None) not in ("iluvatar", "nvidia"):
-        pytest.skip("Requires the NVIDIA native or Iluvatar cache gather backend")
 
     from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla import (
         _register_cache_gather,
@@ -205,7 +214,9 @@ def test_gather_cache_noncontiguous_blocks(head_dim, use_fallback, sequence_star
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("prefix_length", [7, 19])
-def test_cached_context_merge_matches_full_attention(dtype, prefix_length):
+def test_cached_context_merge_matches_full_attention(
+    dtype, prefix_length, iluvatar_platform
+):
     from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
     torch.manual_seed(42)
