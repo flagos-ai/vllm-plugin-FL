@@ -13,8 +13,7 @@
 # limitations under the License.
 
 # FlagOS Runtime 2.3.0 for Moore Threads: MUSA SDK 5.3.0, Python 3.12,
-# torch 2.13.0 + torch_musa 2.13.0, FlagTree 0.7.0 (default compiler) and
-# FlagGems 5.4.0.
+# torch 2.13.0 + torch_musa 2.13.0, FlagTree 0.7.0 and FlagGems 5.4.0.
 # https://flagos-ai.github.io/release-info/zh-cn/runtime/mthreads-musa5.3.0/
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0
 ARG FLAGOS_MUSA_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-mthreads/simple
@@ -29,20 +28,13 @@ ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261126
 ARG FLAGOS_MUSA_INDEX_URL
 
-# /opt/triton carries the vendor Triton dist-info that lets pip resolve vLLM's
-# triton requirement without downloading upstream triton. The runtime itself
-# starts every shell with the default compiler (/opt/flagtree) on PYTHONPATH
-# through BASH_ENV, so this override applies to pip only.
 # Install FlagGems-vLLM
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-# Install vLLM. The FlagOS wheel pins compressed-tensors and xgrammar to
-# +flagos builds in the same index; it does not depend on torch/torch_musa, so
-# the runtime stack stays untouched. The index carries xgrammar for both cp310
-# and cp312, so the Python 3.12 runtime resolves the cp312 wheel.
+# Install vLLM
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
@@ -53,9 +45,7 @@ WORKDIR /workspace
 # ---------- dev stage ----------
 FROM base AS dev
 
-# Test dependencies for the unit, functional, e2e and benchmark jobs. The
-# runtime supplies torch, triton, FlagGems, numpy, PyYAML, pybind11 and ninja;
-# the plugin itself is installed from the checkout by CI, not baked in.
+# Install dev/test tools
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         pytest \
@@ -70,7 +60,7 @@ RUN PYTHONPATH=/opt/triton \
 # ---------- test stage ----------
 FROM base AS test
 
-# Minimal SVT environment: inherits vLLM, FlagGems-vLLM and the runtime stack.
+# Minimal test environment - inherits vLLM and FlagGems from base
 
 LABEL maintainer="FlagOS Contributors" \
       description="FlagOS vLLM-Plugin-FL environment with FlagGems"
