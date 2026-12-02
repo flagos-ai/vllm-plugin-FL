@@ -30,7 +30,7 @@ ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
 
 # Preserve the Runtime's MACA-native Python packages during dependency resolution.
-COPY runtime_constraints.py /opt/metax-stack/runtime_constraints.py
+COPY .github/scripts/metax/runtime_constraints.py /opt/metax-stack/runtime_constraints.py
 RUN python /opt/metax-stack/runtime_constraints.py capture /opt/metax-stack
 
 # Install FlagGems-vLLM

@@ -11,7 +11,8 @@ import pytest
 
 
 def _load_helper():
-    path = Path(__file__).resolve().parents[2] / "docker/metax/runtime_constraints.py"
+    root = Path(__file__).resolve().parents[2]
+    path = root / ".github/scripts/metax/runtime_constraints.py"
     spec = importlib.util.spec_from_file_location(
         "metax_runtime_constraints_test", path
     )

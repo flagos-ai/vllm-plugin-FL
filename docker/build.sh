@@ -381,6 +381,7 @@ elif [[ "${PLATFORM}" == "thead" ]]; then
         IMAGE_TAG="v${THEAD_VLLM_VERSION}-thead-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "metax" ]]; then
+    BUILD_CONTEXT="$(cd "${SCRIPT_DIR}/.." && pwd)"
     case "${TARGET}" in
         ci) BUILD_TARGET=dev ;;
         release) BUILD_TARGET=test ;;
