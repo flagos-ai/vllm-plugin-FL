@@ -46,7 +46,6 @@ container_options: >-
   --env VLLM_PLUGINS=fl
   --env USE_FLAGGEMS=1
   --env GEMS_VENDOR=hygon
-  --env HIP_VISIBLE_DEVICES
   --env CUDA_VISIBLE_DEVICES
   --env VLLM_USE_V2_MODEL_RUNNER=1
   --env TORCH_DEVICE_BACKEND_AUTOLOAD=0
