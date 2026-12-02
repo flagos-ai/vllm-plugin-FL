@@ -13,7 +13,8 @@ The image build and the CI setup script each pin part of the stack.
 | Base runtime | FlagOS Runtime `2.3.0`, PPU `2.2.1` |
 | Python | `3.12.13` |
 | vLLM | `0.32.0+flagos` |
-| PyTorch and FlagTree/Triton | Vendor builds from the base runtime. CI checks that Triton imports from `/opt/flagtree`. |
+| PyTorch | Vendor PPU build from the base runtime |
+| FlagTree | `0.7.1+ppu3.6`, the default compiler. It supplies the `triton` module from `/opt/flagtree`. |
 | FlagGems | `5.5.0.dev20261129` |
 | FlagGems-vLLM | Image: `0.3.0.dev20261129`. CI setup installs source commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19` (wheel metadata `0.1.0`). |
 | PPU FlashAttention | `flash-attn-3==3.0.0+v0.2.0.ppu2.2.1` |
