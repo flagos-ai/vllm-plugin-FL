@@ -16,8 +16,6 @@ from functools import partial, wraps
 
 import torch
 
-from vllm_fl.dispatch.capabilities import get_flaggems_vllm_operator
-
 QWEN38_OPERATORS = (
     "qsa_mqa_paged",
     "expand_qsa_block_indices",
@@ -47,6 +45,17 @@ _FGV_DEPENDENCIES = {
 }
 
 
+def get_flaggems_vllm_operator(name: str):
+    """Look up a public operator without importing model/attention adapters."""
+    try:
+        import flaggems_vllm
+    except ModuleNotFoundError as exc:
+        if exc.name != "flaggems_vllm":
+            raise
+        return None
+    return getattr(flaggems_vllm, name, None)
+
+
 def _fgv(name):
     fn = get_flaggems_vllm_operator(name)
     if not callable(fn):
@@ -57,9 +66,7 @@ def _fgv(name):
 def is_available(name):
     if name in {"qwen38_small_projection", "qwen38_ple_gate", "qwen38_gdn_mixed_qkv"}:
         return True
-    import vllm_fl.envs as fl_envs
-
-    return bool(fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM) and all(
+    return all(
         callable(get_flaggems_vllm_operator(dep)) for dep in _FGV_DEPENDENCIES[name]
     )
 

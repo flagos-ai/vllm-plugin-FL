@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from functools import lru_cache
-from typing import Any, MutableMapping
+from typing import Any
 
 import torch
 

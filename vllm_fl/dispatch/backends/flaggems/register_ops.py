@@ -13,7 +13,6 @@ import functools
 
 from vllm.logger import init_logger
 
-import vllm_fl.envs as fl_envs
 from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
 from vllm_fl.utils import use_flaggems_op
 
@@ -31,6 +30,13 @@ def _bind_is_available(fn, is_available_fn):
     return wrapper
 
 
+def _supports_moe_alignment(is_available) -> bool:
+    from vllm.platforms import current_platform
+
+    # The generic kernel does not safely handle MetaX's padded expert IDs.
+    return getattr(current_platform, "vendor_name", None) != "metax" and is_available()
+
+
 def register_builtins(registry) -> None:
     """
     Register all FlagGems (DEFAULT) operator implementations.
@@ -38,19 +44,18 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
+    import flaggems_vllm
+
     from .flaggems import FlagGemsBackend
 
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        import flaggems_vllm
-
-        logger.info_once(
-            "FlagGems-vllm integration activated: VLLM_FL_USE_FLAGGEMS_VLLM=1, "
-            "package=%s",
-            getattr(flaggems_vllm, "__file__", "<unknown>"),
-        )
+    logger.info_once(
+        "FlagGems-vllm integration activated: package=%s",
+        getattr(flaggems_vllm, "__file__", "<unknown>"),
+    )
 
     backend = FlagGemsBackend()
     is_avail = backend.is_available
+    from .impl.w8a8_moe import w8a8_moe_experts
 
     impls = [
         # Quantization
@@ -93,16 +98,6 @@ def register_builtins(registry) -> None:
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
-        OpImpl(
-            op_name="silu_and_mul_with_clamp",
-            impl_id="default.flagos",
-            kind=BackendImplKind.DEFAULT,
-            fn=_bind_is_available(
-                backend.silu_and_mul_with_clamp,
-                lambda: is_avail() and fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM,
-            ),
-            priority=BackendPriority.DEFAULT,
-        ),
         # Normalization
         OpImpl(
             op_name="rms_norm",
@@ -121,14 +116,6 @@ def register_builtins(registry) -> None:
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
-        OpImpl(
-            op_name="apply_rotary_emb",
-            impl_id="default.flagos",
-            kind=BackendImplKind.DEFAULT,
-            fn=_bind_is_available(backend.apply_rotary_emb, is_avail),
-            vendor=None,
-            priority=BackendPriority.DEFAULT,
-        ),
         # Attention Backend
         OpImpl(
             op_name="attention_backend",
@@ -143,7 +130,10 @@ def register_builtins(registry) -> None:
             op_name="moe_align_block_size",
             impl_id="default.flagos",
             kind=BackendImplKind.DEFAULT,
-            fn=_bind_is_available(backend.moe_align_block_size, is_avail),
+            fn=_bind_is_available(
+                backend.moe_align_block_size,
+                functools.partial(_supports_moe_alignment, is_avail),
+            ),
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
@@ -183,22 +173,18 @@ def register_builtins(registry) -> None:
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
+        OpImpl(
+            op_name="w8a8_moe_experts",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(w8a8_moe_experts, is_avail),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
     ]
 
-    # Keep the existing rotary_embedding FlagGems switch for both vLLM RoPE
-    # interfaces; dispatch uses separate names because their signatures differ.
-    filtered = [
-        impl
-        for impl in impls
-        if use_flaggems_op(
-            "rotary_embedding" if impl.op_name == "apply_rotary_emb" else impl.op_name
-        )
-    ]
+    filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
     registry.register_many(filtered)
-
-    from .impl.mla_ops import register_mla_operators
-
-    register_mla_operators(registry, allow=use_flaggems_op)
 
     from .impl.qwen3_8_flash_next import register_qwen38_operators
 

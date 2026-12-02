@@ -77,47 +77,49 @@ Configuration File (YAML):
 """
 
 import os
+import weakref
 
-import torch
-
-from .types import OpImpl, BackendImplKind, BackendPriority, match_token
-from .registry import OpRegistry, OpRegistrySnapshot
-from .policy import (
-    SelectionPolicy,
-    PolicyManager,
-    get_policy,
-    get_policy_epoch,
-    set_global_policy,
-    reset_global_policy,
-    policy_context,
-    policy_from_config,
-    with_strict_mode,
-    with_preference,
-    with_allowed_vendors,
-    with_denied_vendors,
-    PREFER_DEFAULT,
-    PREFER_VENDOR,
-    PREFER_REFERENCE,
-)
-from .manager import OpManager, get_default_manager, reset_default_manager
-from .ops import VLLMFLBackendBase
 from .discovery import (
-    discover_plugins,
-    get_discovered_plugins,
-    clear_discovered_plugins,
     PLUGIN_GROUP,
     PLUGIN_MODULES_ENV,
+    clear_discovered_plugins,
+    discover_plugins,
+    get_discovered_plugins,
 )
-from .logger_manager import get_logger, set_log_level
+from .io_common import list_model_layers, register_tensor_stat, tensor_stats
 from .io_dumper import (
-    enable_io_dump,
     disable_io_dump,
+    enable_io_dump,
     io_dump_step,
     is_dump_enabled,
 )
-from .io_common import list_model_layers, register_tensor_stat, tensor_stats
-
-logger = get_logger()
+from .logger_manager import get_logger, set_log_level
+from .manager import (
+    OpManager,
+    _can_retry_failed_op,
+    get_default_manager,
+    reset_default_manager,
+)
+from .ops import VLLMFLBackendBase
+from .policy import (
+    PREFER_DEFAULT,
+    PREFER_REFERENCE,
+    PREFER_VENDOR,
+    PolicyManager,
+    SelectionPolicy,
+    get_policy,
+    get_policy_epoch,
+    policy_context,
+    policy_from_config,
+    reset_global_policy,
+    set_global_policy,
+    with_allowed_vendors,
+    with_denied_vendors,
+    with_preference,
+    with_strict_mode,
+)
+from .registry import OpRegistry, OpRegistrySnapshot
+from .types import BackendImplKind, BackendPriority, OpImpl, match_token
 
 
 def call_op(op_name: str, *args, **kwargs):
@@ -150,7 +152,7 @@ def resolve_op(op_name: str):
 # Fast-path opt-out: set VLLM_FL_OP_FAST_PATH=0 to disable per-op fn caching
 # in hot OOT layers and route every call back through OpManager.call.
 _OP_FAST_PATH_ENABLED = os.environ.get("VLLM_FL_OP_FAST_PATH", "1") == "1"
-_CACHED_OPS = []
+_CACHED_OPS = weakref.WeakSet()
 
 
 class CachedOp:
@@ -171,9 +173,10 @@ class CachedOp:
     """
 
     __slots__ = (
+        "__weakref__",
         "_op_name",
         "_impl",
-        "_frozen",
+        "_amd_compile_ready",
         "_use_manager_call",
         "_manager_id",
         "_manager_epoch",
@@ -183,18 +186,38 @@ class CachedOp:
     def __init__(self, op_name: str) -> None:
         self._op_name = op_name
         self._impl = None
-        self._frozen = False
+        self._amd_compile_ready = False
         self._use_manager_call = False
         self._manager_id = -1
         self._manager_epoch = -1
         self._policy_epoch = -1
-        _CACHED_OPS.append(self)
+        _CACHED_OPS.add(self)
+
+    def warmup(self, mgr=None) -> None:
+        """Resolve this op outside Dynamo's compiled region."""
+        if mgr is None:
+            mgr = get_default_manager()
+        impl = mgr._resolve_impl(self._op_name)
+        mgr._record_first_use(self._op_name, impl)
+        self._impl = impl
+        self._use_manager_call = False
+        self._manager_id = id(mgr)
+        self._manager_epoch = mgr.policy_epoch
+        self._policy_epoch = get_policy_epoch()
 
     def __call__(self, *args, **kwargs):
-        # Model construction prewarms and freezes CachedOps before Dynamo
-        # capture. During tracing, expose only the selected kernel call.
-        if self._frozen and torch.compiler.is_compiling():
-            return self._impl.fn(*args, **kwargs)
+        # AMD explicitly warms this op before profiling. The compiled path
+        # calls the resolved implementation without tracing dispatch metadata.
+        if self._amd_compile_ready:
+            import torch
+
+            if torch.compiler.is_compiling():
+                impl = self._impl
+                if impl is None:
+                    raise RuntimeError(
+                        f"CachedOp {self._op_name!r} lost its warmed AMD implementation"
+                    )
+                return impl.fn(*args, **kwargs)
 
         mgr = get_default_manager()
 
@@ -213,7 +236,6 @@ class CachedOp:
             or self._policy_epoch != policy_epoch
         ):
             self._impl = None
-            self._frozen = False
             self._use_manager_call = False
 
         if self._use_manager_call:
@@ -236,47 +258,32 @@ class CachedOp:
 
         try:
             return impl.fn(*args, **kwargs)
-        except Exception as exc:
-            # The fallback below is silent by design for production traffic,
-            # but an invisible impl failure makes dispatch regressions
-            # indistinguishable from a legitimate policy switch (observed:
-            # a flaky flaggems import rode this path for hours). Log it.
-            logger.warning(
-                "CachedOp %s: impl %s raised %r; falling back to manager call",
-                self._op_name,
-                impl.impl_id,
-                exc,
-            )
+        except Exception:
             self._impl = None
-            self._frozen = False
-            if get_policy().strict:
+            if not _can_retry_failed_op(self._op_name):
                 raise
             mgr._mark_failed_impl(self._op_name, impl.impl_id)
             self._use_manager_call = True
             return mgr.call(self._op_name, *args, **kwargs)
 
 
-def prewarm_cached_ops() -> int:
-    """Resolve loaded CachedOps before torch.compile graph capture."""
-    mgr = get_default_manager()
-    manager_id = id(mgr)
-    policy_epoch = get_policy_epoch()
-    resolved = 0
-    for cached in tuple(_CACHED_OPS):
+def warmup_cached_ops(mgr=None, *, amd_compile: bool = False) -> None:
+    """Best-effort resolve imported CachedOps before model compilation."""
+    if mgr is None:
+        mgr = get_default_manager()
+    # Discovery can import modules that create additional CachedOps. Complete
+    # it before taking the snapshot and do not hide initialization failures.
+    mgr.ensure_initialized()
+    for cached_op in tuple(_CACHED_OPS):
         try:
-            impl = mgr._resolve_impl(cached._op_name)
-            mgr._record_first_use(cached._op_name, impl)
-            cached._impl = impl
-            cached._frozen = _OP_FAST_PATH_ENABLED and not is_dump_enabled()
-            cached._use_manager_call = False
-            cached._manager_id = manager_id
-            cached._manager_epoch = mgr.policy_epoch
-            cached._policy_epoch = policy_epoch
-            resolved += 1
-        except Exception:
-            # Some optional ops are unavailable on the active platform.
+            cached_op.warmup(mgr)
+            if amd_compile:
+                cached_op._amd_compile_ready = (
+                    _OP_FAST_PATH_ENABLED and not is_dump_enabled()
+                )
+        except RuntimeError:
+            # Optional ops can be unavailable on the active platform.
             continue
-    return resolved
 
 
 __all__ = [
@@ -330,5 +337,5 @@ __all__ = [
     "call_op",
     "resolve_op",
     "CachedOp",
-    "prewarm_cached_ops",
+    "warmup_cached_ops",
 ]

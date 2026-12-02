@@ -107,7 +107,7 @@ class _AsyncNgramContext:
         self.previous = {}
 
     def prepare(self, runner, output):
-        from vllm_fl.models.qwen3_8_flash_next.gpu.ops.ple_history import (
+        from vllm_fl.models.qwen4_exp.metax.gpu.ops.ple_history import (
             update_ple_history,
         )
 
@@ -154,7 +154,7 @@ class _HostInputBuffers:
             dtype=torch.int64,
             device=device,
         )
-        from vllm_fl.models.qwen3_8_flash_next.gpu.ple_layer import (
+        from vllm_fl.models.qwen4_exp.metax.gpu.ple_layer import (
             Qwen3_8FlashNextPLELayer,
         )
 

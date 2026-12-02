@@ -42,29 +42,39 @@ op_backends:
     - flagos
     - vendor
     - reference
-  apply_rotary_emb:
-    - flagos
-    - vendor
-    - reference
 
-# FlagOS operator blacklist
+# Operator-wide exclusions on the pinned FlagGems / FlagTree 3.6 stack.
+# Current H100 probes reproduce a failing input/overload for every entry;
+# these operator-wide exclusions also cover inputs that pass. The historical
+# scatter_.src concurrent-model failure still needs separate revalidation.
 flagos_blacklist:
-  # FlagGems 5.3.4 cannot lower torch.float8_e8m0fnu allocations used by
-  # DeepSeek-V4 FP8 UE8M0 scale parameters. Fall back to native PyTorch.
-  - empty
-  - index_put_
-  - index_put
-  - _index_put_impl_
-  - nonzero
-  - copy_
-  - to_copy
+  # FlagGems master (6fe7709e7717) with Triton 3.6 cannot lower E8M0
+  # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
+  # native implementations for padding, scalar fill, and advanced indexing.
+  - pad
+  - constant_pad_nd
+  - fill_scalar_
   - index
-  - cat
-  - unfold
-  # FlagGems linear autotuning can access invalid memory for dynamic shapes.
-  - linear
-  # FlagGems 5.4.0 Hopper mm.out retunes Inductor output-buffer GEMMs
-  # across graph capture shapes, delaying cold server startup.
-  - mm_out
-# OOT (Out-of-Tree) operator blacklist
-# oot_blacklist: []
+  # FlagGems master (6fe7709e) infers int64 for floating arange arguments without an
+  # explicit dtype. NaViT position-bin boundaries then become all zeros,
+  # corrupting MiniCPM-V 4.7 image and video embeddings.
+  - arange_start
+  # BF16 selection failed on A800; current H100 probes also reproduce wrong
+  # values for strided BF16 input with the pinned FlagGems commit.
+  - topk
+  # Historical Gemma3n GQA head-layout failure; current FlagGems also rejects
+  # the Torch 2.13 ATen enable_gqa keyword before executing this operation.
+  - _scaled_dot_product_attention_math
+  # Gemma3n AltUp compares a CUDA tensor with a CPU scalar tensor; FlagGems
+  # requires both operands to be on the same device.
+  - maximum
+  # Gemma3n AltUp divides a CUDA tensor by a CPU scalar tensor; FlagGems passes
+  # the CPU pointer to Triton and fails at runtime.
+  - true_divide
+  # The pinned implementation rejects scatter_.reduce; keep native overloads.
+  # Historical Qwen3.6 multimodal batches use scatter_ to place features into the
+  # token batch. FlagGems 5.3.5 can cross-wire those rows under concurrency,
+  # producing outputs from another request or repeated punctuation on A800.
+  - scatter_
+# No NVIDIA OOT implementation is disabled without a reproduced model failure.
+oot_blacklist: []

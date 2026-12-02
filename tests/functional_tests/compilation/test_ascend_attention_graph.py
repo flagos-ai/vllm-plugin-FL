@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.forward_context import BatchDescriptor, override_forward_context
 from vllm.platforms import current_platform
 
 pytestmark = [
@@ -17,7 +18,8 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("order", [("pa", "fia"), ("fia", "pa"), ("pa", "pa")])
-def test_attention_graph_updates_mixed_backends(order):
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_attention_graph_updates_mixed_backends(order, interleaved):
     import torch_npu
 
     from vllm_fl.compilation.graph_params import clear_graph_params, get_graph_params
@@ -42,8 +44,10 @@ def test_attention_graph_updates_mixed_backends(order):
         impl.num_heads, impl.num_kv_heads, impl.head_size = 4, 2, 128
         impl.scale, impl.sinks = 128**-0.5, None
         impl.sliding_window = 64 if backend == "fia" else None
-        impl.key_cache = torch.randn(8, 128, 2, 128, dtype=torch.bfloat16, device="npu")
-        impl.value_cache = torch.randn_like(impl.key_cache)
+        cache = torch.randn(2, 8, 128, 2, 128, dtype=torch.bfloat16, device="npu")
+        if interleaved:
+            cache = cache.transpose(0, 1).contiguous().transpose(0, 1)
+        impl.key_cache, impl.value_cache = cache.unbind(0)
         query = torch.randn(1, 4, 128, dtype=torch.bfloat16, device="npu")
         output = torch.empty_like(query)
         metadata = AscendMetadata(
@@ -66,8 +70,8 @@ def test_attention_graph_updates_mixed_backends(order):
         if backend == "pa":
             torch_npu._npu_paged_attention(
                 query=query,
-                key_cache=impl.key_cache,
-                value_cache=impl.value_cache,
+                key_cache=impl.key_cache.contiguous(),
+                value_cache=impl.value_cache.contiguous(),
                 num_kv_heads=impl.num_kv_heads,
                 num_heads=impl.num_heads,
                 scale_value=impl.scale,
@@ -105,34 +109,61 @@ def test_attention_graph_updates_mixed_backends(order):
     clear_graph_params()
     runtime = GraphRuntimeController(vllm_config=config)
     runtime.attention_impls = (AscendAttentionBackendImpl,)
+    descriptors = [
+        BatchDescriptor(
+            num_tokens=1,
+            num_reqs=1,
+            uniform=True,
+            has_lora=count > 0,
+            num_active_loras=count,
+        )
+        for count in (0, 1, 2)
+    ]
     context = SimpleNamespace(
-        batch_descriptor=SimpleNamespace(num_tokens=1),
+        batch_descriptor=descriptors[0],
         attn_metadata={name: metadata for _, _, _, _, metadata, name in layers},
         capturing=False,
     )
-    graph = torch.npu.NPUGraph()
-    with runtime.capture_scope(context), torch.npu.graph(graph):
-        for backend, impl, query, output, metadata, name in layers:
-            layer = SimpleNamespace(layer_name=name)
-            if backend == "pa":
-                impl._capture_paged_attention(query, metadata, output, layer)
-            else:
-                impl._capture_fused_infer_attention(
-                    query, None, None, metadata, output, layer
-                )
+    graphs = {}
+    for descriptor in descriptors:
+        context.batch_descriptor = descriptor
+        graph = torch.npu.NPUGraph()
+        with (
+            override_forward_context(context),
+            runtime.capture_scope(context),
+            torch.npu.graph(graph),
+        ):
+            for backend, impl, query, output, metadata, name in layers:
+                layer = SimpleNamespace(layer_name=name)
+                if backend == "pa":
+                    impl._capture_paged_attention(query, metadata, output, layer)
+                else:
+                    impl._capture_fused_infer_attention(
+                        query, None, None, metadata, output, layer
+                    )
+        graphs[descriptor] = graph
+        assert (get_graph_params().workspaces[descriptor] is not None) == (
+            "fia" in order
+        )
 
-    assert (get_graph_params().workspaces[1] is not None) == ("fia" in order)
+    assert set(get_graph_params().attn_params) == set(descriptors)
     for length in (65, 257, 129):
-        expected = []
-        for backend, impl, query, _, metadata, _ in layers:
-            query.normal_()
-            metadata.block_tables.copy_(metadata.block_tables.roll(1, dims=1))
-            metadata.seq_lens.fill_(length)
-            metadata.seq_lens_list = [length]
-            expected.append(eager(backend, impl, query, metadata))
-        with runtime.replay_scope(context):
-            graph.replay()
-        torch.npu.synchronize()
-        for (_, _, _, output, _, _), reference in zip(layers, expected):
-            torch.testing.assert_close(output, reference, rtol=0.01, atol=0.01)
+        # Revisit all three graphs so live updates must release the events
+        # belonging to the selected LoRA descriptor, even at one token shape.
+        for descriptor in reversed(descriptors):
+            context.batch_descriptor = descriptor
+            expected = []
+            for backend, impl, query, _, metadata, _ in layers:
+                query.normal_()
+                impl.key_cache.normal_()
+                impl.value_cache.normal_()
+                metadata.block_tables.copy_(metadata.block_tables.roll(1, dims=1))
+                metadata.seq_lens.fill_(length)
+                metadata.seq_lens_list = [length]
+                expected.append(eager(backend, impl, query, metadata))
+            with runtime.replay_scope(context):
+                graphs[descriptor].replay()
+            torch.npu.synchronize()
+            for (_, _, _, output, _, _), reference in zip(layers, expected):
+                torch.testing.assert_close(output, reference, rtol=0.01, atol=0.01)
     clear_graph_params()

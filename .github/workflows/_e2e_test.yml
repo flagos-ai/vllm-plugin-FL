@@ -14,7 +14,7 @@
 
 # Reusable E2E test workflow — slow, end-to-end model validation.
 #
-# Runs inference or serving tests that require real model files on disk
+# Runs model-backed E2E tasks that require real model files on disk
 # and substantial GPU memory. Each invocation tests all model/case combos
 # for a single (task, device) group, avoiding repeated container startup.
 # Called by _platform_test.yml for each entry in the E2E test matrix.
@@ -34,7 +34,7 @@ on:
         type: string
         default: ""
       task:
-        description: "Test task category (e.g., inference, serving)"
+        description: "Test task category (e.g., inference, serving, adaptation_gate)"
         required: true
         type: string
       device:
@@ -76,6 +76,10 @@ jobs:
     name: "E2E ${{ inputs.task }} (${{ inputs.platform }}/${{ inputs.device }})"
     runs-on: ${{ fromJson(inputs.runner_labels) }}
     timeout-minutes: ${{ inputs.timeout }}
+    concurrency:
+      group: ${{ inputs.platform == 'nvidia' && inputs.device == 'h20' && 'e2e-gpu-nvidia-h20' || format('e2e-{0}-{1}-{2}-{3}-{4}', github.run_id, github.run_attempt, inputs.platform, inputs.device, inputs.task) }}
+      cancel-in-progress: false
+      queue: max
     container:
       image: ${{ inputs.ci_image }}
       volumes: ${{ fromJson(inputs.container_volumes) }}
@@ -104,6 +108,27 @@ jobs:
       - name: Check device availability
         run: bash .github/scripts/${{ inputs.platform }}/check.sh
 
+      # Kunlunxin: E2E failures on this backend surface as bare HTTP 500 or
+      # native "illegal memory access" with no Python traceback in the CI log.
+      # Raise diagnostic verbosity only — no test case, assertion or mark is
+      # altered, so pass/fail semantics stay identical.
+      - name: Enable verbose diagnostics on Kunlunxin
+        if: inputs.platform == 'kunlunxin'
+        run: |
+          {
+            echo 'VLLM_LOGGING_LEVEL=DEBUG'
+            echo 'TORCH_SHOW_CPP_STACKTRACES=1'
+            # faulthandler dumps the Python traceback on SIGSEGV/SIGABRT,
+            # which is what an async device "illegal memory access" looks like.
+            echo 'PYTHONFAULTHANDLER=1'
+          } >> "$GITHUB_ENV"
+
+      # This H20 runner fails NVLS multicast binding with CUDA error 401 (#598
+      # on this line; carried over from the pre-sync _e2e_test.yml).
+      - name: Disable NVLS on H20
+        if: inputs.platform == 'nvidia' && inputs.device == 'h20'
+        run: echo 'NCCL_NVLS_ENABLE=0' >> "$GITHUB_ENV"
+
       - name: Install project
         run: bash .github/scripts/${{ inputs.platform }}/setup.sh
 
@@ -116,6 +141,7 @@ jobs:
             --check-models
 
       - name: Run E2E test
+        shell: bash
         run: |
           python tests/run.py \
             --platform ${{ inputs.platform }} \
@@ -124,6 +150,9 @@ jobs:
             --task ${{ inputs.task }} \
             --cases '${{ inputs.cases }}'
 
+      # test-results/logs/ holds the vLLM server stdout/stderr written by
+      # VllmServer and preserved on failure. Without it the server-side
+      # traceback behind a bare HTTP 500 dies with the runner.
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -133,4 +162,6 @@ jobs:
           path: |
             test-results-${{ inputs.platform }}.xml
             test-results-${{ inputs.platform }}.json
-            test-results-${{ inputs.platform }}-logs/**/vllm_*.log
+            test-results/gate/
+            test-results/logs/
+            ci-results/adaptation-gates/

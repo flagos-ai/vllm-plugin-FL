@@ -336,7 +336,9 @@ Environment variables can override specific items from platform config. If not s
 | `VLLM_FL_FLAGOS_BLACKLIST` | (none) | FlagGems ops blacklist (mutually exclusive with whitelist) |
 | `VLLM_FL_FLAGOS_BLACKLIST_APPEND` | (none) | Add exclusions without replacing the platform blacklist; ignored when a whitelist is active |
 
-**Priority**: `WHITELIST` > (`BLACKLIST` env or platform `flagos_blacklist`) + `BLACKLIST_APPEND`
+**Priority**: environment `WHITELIST`/`BLACKLIST` > platform
+`flagos_whitelist`/`flagos_blacklist`; `BLACKLIST_APPEND` extends the selected
+blacklist and is ignored when a whitelist is active.
 
 #### OOT Operator Control
 
@@ -366,7 +368,7 @@ Environment variables can override specific items from platform config. If not s
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `FLAGCX_PATH` | (none) | FlagCX source tree root: enables the FlagCX communication backend and locates the library there. The `flagcx` package installs both, so no variable is needed. |
+| `FLAGCX_PATH` | (none) | FlagCX library path (enables FlagCX communication backend) |
 | `FLAGGEMS_ENABLE_OPLIST_PATH` | `/tmp/flaggems_enable_oplist.txt` | FlagGems enabled ops list file |
 
 ### Examples
@@ -536,12 +538,7 @@ Currently supported operators:
 | `silu_and_mul` | SiLU activation + element-wise multiplication | ✓ | ✓ | ✓ |
 | `rms_norm` | RMS normalization | ✓ | ✓ | ✓ |
 | `rotary_embedding` | Rotary position embedding | ✓ | ✓ | ✓ |
-| `apply_rotary_emb` | Single-tensor RoPE, including partial rotary dimensions | ✓ | ✓ | CUDA |
 | `attention_backend` | Attention backend class path | ✓ | - | ✓ |
-
-`apply_rotary_emb` has its own backend policy because its single-tensor interface
-differs from `rotary_embedding`'s Q/K interface. The existing FlagGems
-`rotary_embedding` enable/disable switch controls both interfaces.
 
 ## Selection Process
 

@@ -11,6 +11,7 @@ This module follows a layered testing strategy:
 Note: These tests require vllm >= 0.13.0 with full installation.
 """
 
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -39,52 +40,37 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_musa_piecewise_capture_sizes_respect_live_graph_limit(monkeypatch):
-    from vllm.config import CUDAGraphMode
+@pytest.mark.parametrize("reuse_context", [False, True])
+def test_device_graph_capture_uses_accelerator_stream(monkeypatch, reuse_context):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
 
-    from vllm_fl.worker import model_runner as model_runner_module
-    from vllm_fl.worker.model_runner import ModelRunnerFL
+    model_runner = import_module("vllm_fl.worker.model_runner")
 
-    capture_sizes = [1, 2, 4] + list(range(8, 256, 8)) + list(range(256, 513, 16))
-    compilation_config = SimpleNamespace(
-        cudagraph_mode=CUDAGraphMode.PIECEWISE,
-        cudagraph_capture_sizes=capture_sizes,
-        max_cudagraph_capture_size=512,
-    )
-    dispatcher = MagicMock()
-    dispatcher.cudagraph_mode = CUDAGraphMode.PIECEWISE
-    dispatcher.cudagraph_keys = {
-        CUDAGraphMode.PIECEWISE: set(),
-        CUDAGraphMode.FULL: set(),
-    }
-    dispatcher.get_capture_descs.return_value = [
-        (CUDAGraphMode.PIECEWISE, [object()] * len(capture_sizes))
-    ]
-    runner = SimpleNamespace(
-        compilation_config=compilation_config,
-        parallel_config=SimpleNamespace(tensor_parallel_size=2),
-        cudagraph_dispatcher=dispatcher,
-        uniform_decode_query_len=1,
-    )
-
-    monkeypatch.setattr(
-        model_runner_module,
-        "current_platform",
-        SimpleNamespace(device_type="musa"),
+    capture_stream = MagicMock()
+    current_stream = object()
+    device_api = SimpleNamespace(
+        Stream=MagicMock(return_value=capture_stream),
+        current_stream=MagicMock(return_value=current_stream),
+        stream=MagicMock(return_value=nullcontext()),
     )
     monkeypatch.setattr(
-        model_runner_module.GraphWrapper,
-        "_all_instances",
-        [SimpleNamespace(runtime_mode=CUDAGraphMode.PIECEWISE) for _ in range(86)],
+        model_runner, "current_platform", SimpleNamespace(torch_device_fn=device_api)
     )
+    supplied_context = SimpleNamespace(stream=capture_stream) if reuse_context else None
 
-    ModelRunnerFL._limit_musa_piecewise_capture_sizes(runner)
+    with model_runner._device_graph_capture(
+        torch.device("cpu"), graph_capture_context=supplied_context
+    ) as capture_context:
+        assert capture_context.stream is capture_stream
 
-    assert compilation_config.cudagraph_capture_sizes == capture_sizes[:23]
-    assert compilation_config.max_cudagraph_capture_size == 160
-    dispatcher.initialize_cudagraph_keys.assert_called_once_with(
-        CUDAGraphMode.PIECEWISE, 1
-    )
+    if reuse_context:
+        assert capture_context is supplied_context
+        device_api.Stream.assert_not_called()
+    else:
+        device_api.Stream.assert_called_once_with(device=torch.device("cpu"))
+    capture_stream.wait_stream.assert_called_once_with(current_stream)
+    device_api.stream.assert_called_once_with(capture_stream)
 
 
 @pytest.mark.parametrize("disable_full", [False, True])
@@ -94,7 +80,7 @@ def test_full_graph_exclusion_survives_dp_redispatch(
 ):
     from vllm.config import CUDAGraphMode
 
-    from vllm_fl.worker import model_runner as module
+    module = import_module("vllm_fl.worker.model_runner")
 
     dispatcher = MagicMock()
     mode = CUDAGraphMode.NONE if disable_full else CUDAGraphMode.FULL
@@ -103,15 +89,10 @@ def test_full_graph_exclusion_survives_dp_redispatch(
     runner = SimpleNamespace(
         _is_uniform_decode=module.ModelRunnerFL._is_uniform_decode,
         uniform_decode_query_len=1,
-        model_config=SimpleNamespace(
-            is_encoder_decoder=False, hf_text_config=SimpleNamespace()
-        ),
+        model_config=SimpleNamespace(is_encoder_decoder=False),
         input_batch=SimpleNamespace(lora_id_to_lora_request={}),
-        _pad_for_sequence_parallelism=lambda tokens: tokens,
         cudagraph_dispatcher=dispatcher,
-        compilation_config=SimpleNamespace(
-            pass_config=SimpleNamespace(enable_sp=False)
-        ),
+        compilation_config=SimpleNamespace(pass_config=SimpleNamespace()),
         parallel_config=parallel,
         vllm_config=SimpleNamespace(
             parallel_config=parallel,
@@ -138,6 +119,66 @@ def test_full_graph_exclusion_survives_dp_redispatch(
         assert call.kwargs["invalid_modes"] == (
             {CUDAGraphMode.FULL} if disable_full else None
         )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 10, 15])
+def test_batch_padding_ignores_tensor_parallel_size(monkeypatch, num_tokens):
+    """vLLM 0.32 dropped sequence parallelism, so TP never pads num_tokens."""
+    from vllm.config import CUDAGraphMode
+
+    module = import_module("vllm_fl.worker.model_runner")
+
+    dispatcher = MagicMock()
+    dispatcher.dispatch.return_value = (
+        CUDAGraphMode.NONE,
+        SimpleNamespace(num_tokens=num_tokens),
+    )
+    parallel = SimpleNamespace(
+        data_parallel_size=1,
+        data_parallel_rank=0,
+        tensor_parallel_size=4,
+    )
+    runner = SimpleNamespace(
+        _is_uniform_decode=module.ModelRunnerFL._is_uniform_decode,
+        uniform_decode_query_len=1,
+        model_config=SimpleNamespace(is_encoder_decoder=False),
+        input_batch=SimpleNamespace(lora_id_to_lora_request={}),
+        cudagraph_dispatcher=dispatcher,
+        compilation_config=SimpleNamespace(pass_config=SimpleNamespace()),
+        parallel_config=parallel,
+        vllm_config=SimpleNamespace(
+            parallel_config=parallel,
+            observability_config=SimpleNamespace(cudagraph_metrics=False),
+        ),
+    )
+
+    module.ModelRunnerFL._determine_batch_execution_and_padding(
+        runner,
+        num_tokens=num_tokens,
+        num_reqs=1,
+        num_scheduled_tokens_np=np.array([num_tokens]),
+        max_num_scheduled_tokens=num_tokens,
+        use_cascade_attn=False,
+    )
+
+    # Before 0.32 the token count was rounded up to a multiple of TP when
+    # sequence parallelism was on; the graph dispatch must now see it unchanged.
+    assert dispatcher.dispatch.call_args.kwargs["num_tokens"] == num_tokens
+
+
+def test_init_is_wrapped_by_jit_warmup_capture():
+    """The V1 runner must open its JIT warmup scope through upstream's capture.
+
+    Upstream decorates ``GPUModelRunner.__init__``; ``ModelRunnerFL`` does not
+    inherit that class, so the decorator is applied here instead. Dropping it
+    silently disables JIT warmup collection.
+    """
+    module = import_module("vllm_fl.worker.model_runner")
+
+    init = module.ModelRunnerFL.__init__
+
+    assert hasattr(init, "__wrapped__"), "ModelRunnerFL.__init__ is not decorated"
+    assert init.__wrapped__.__name__ == "__init__"
 
 
 # =============================================================================
@@ -209,7 +250,7 @@ class TestExecuteModelState:
         )
 
         # Simulate downstream unpacking
-        scheduler, logits, *rest = state
+        scheduler, logits, *_rest = state
         assert scheduler is mock_scheduler
         assert torch.equal(logits, mock_logits)
 
@@ -293,66 +334,44 @@ class TestGetCumsumAndArange:
         assert cu_num_tokens.dtype == np.int64
 
 
-# =============================================================================
-# Layer 2: _pad_for_sequence_parallelism Logic Tests
-# =============================================================================
+@pytest.mark.parametrize("num_tokens,padded_tokens", [(1, 4), (8, 8), (10, 16)])
+def test_padding_uses_dispatcher_descriptor(num_tokens, padded_tokens):
+    from vllm.config import CUDAGraphMode
 
+    from vllm_fl.worker.model_runner import ModelRunnerFL
 
-class TestPadForSequenceParallelism:
-    """Test sequence parallelism padding logic."""
-
-    @pytest.fixture
-    def mock_model_runner(self):
-        """Create mock model runner for padding tests."""
-        from vllm_fl.worker.model_runner import ModelRunnerFL
-
-        mock_runner = MagicMock(spec=ModelRunnerFL)
-        mock_runner.vllm_config = MagicMock()
-        mock_runner.vllm_config.parallel_config = MagicMock()
-        mock_runner.compilation_config = MagicMock()
-        mock_runner.compilation_config.pass_config = MagicMock()
-        mock_runner._pad_for_sequence_parallelism = (
-            ModelRunnerFL._pad_for_sequence_parallelism.__get__(
-                mock_runner, ModelRunnerFL
-            )
-        )
-        return mock_runner
-
-    def test_no_padding_when_sp_disabled(self, mock_model_runner):
-        """SP disabled should return original token count."""
-        mock_model_runner.vllm_config.parallel_config.tensor_parallel_size = 4
-        mock_model_runner.compilation_config.pass_config.enable_sp = False
-
-        assert mock_model_runner._pad_for_sequence_parallelism(10) == 10
-
-    def test_no_padding_when_tp_size_1(self, mock_model_runner):
-        """TP size 1 means no parallelism, no padding needed."""
-        mock_model_runner.vllm_config.parallel_config.tensor_parallel_size = 1
-        mock_model_runner.compilation_config.pass_config.enable_sp = True
-
-        assert mock_model_runner._pad_for_sequence_parallelism(10) == 10
-
-    @pytest.mark.parametrize(
-        "num_tokens,tp_size,expected",
-        [
-            (10, 4, 12),  # 10 -> ceil to multiple of 4
-            (8, 4, 8),  # 8 already multiple of 4
-            (10, 8, 16),  # 10 -> ceil to multiple of 8
-            (1, 4, 4),  # 1 -> ceil to multiple of 4
-            (15, 8, 16),  # 15 -> ceil to multiple of 8
-        ],
+    dispatcher = MagicMock()
+    dispatcher.dispatch.return_value = (
+        CUDAGraphMode.NONE,
+        SimpleNamespace(num_tokens=padded_tokens),
     )
-    def test_padding_calculation(
-        self, mock_model_runner, num_tokens, tp_size, expected
-    ):
-        """Verify padding rounds up to next multiple of tp_size."""
-        mock_model_runner.vllm_config.parallel_config.tensor_parallel_size = tp_size
-        mock_model_runner.compilation_config.pass_config.enable_sp = True
-
-        result = mock_model_runner._pad_for_sequence_parallelism(num_tokens)
-
-        assert result == expected
-        assert result % tp_size == 0  # Must be divisible
+    parallel = SimpleNamespace(data_parallel_size=1)
+    runner = SimpleNamespace(
+        _is_uniform_decode=ModelRunnerFL._is_uniform_decode,
+        uniform_decode_query_len=1,
+        model_config=SimpleNamespace(is_encoder_decoder=False),
+        input_batch=SimpleNamespace(lora_id_to_lora_request={}),
+        _pad_for_sequence_parallelism=lambda tokens: tokens,
+        cudagraph_dispatcher=dispatcher,
+        compilation_config=SimpleNamespace(
+            pass_config=SimpleNamespace(enable_sp=False)
+        ),
+        parallel_config=parallel,
+        vllm_config=SimpleNamespace(
+            parallel_config=parallel,
+            observability_config=SimpleNamespace(cudagraph_metrics=False),
+        ),
+    )
+    result = ModelRunnerFL._determine_batch_execution_and_padding(
+        runner,
+        num_tokens=num_tokens,
+        num_reqs=1,
+        num_scheduled_tokens_np=np.array([num_tokens]),
+        max_num_scheduled_tokens=num_tokens,
+        use_cascade_attn=False,
+    )
+    assert result[1].num_tokens == padded_tokens
+    assert dispatcher.dispatch.call_args.kwargs["num_tokens"] == num_tokens
 
 
 # =============================================================================
@@ -377,12 +396,7 @@ class TestGetPositions:
         mock_runner.mrope_positions = MagicMock()
         mock_runner.mrope_positions.gpu = torch.arange(300).reshape(3, 100)
 
-        # XDRoPE positions (2D)
-        mock_runner.xdrope_positions = MagicMock()
-        mock_runner.xdrope_positions.gpu = torch.arange(200).reshape(2, 100)
-
         mock_runner.uses_mrope = False
-        mock_runner.uses_xdrope_dim = 0
 
         mock_runner._get_positions = ModelRunnerFL._get_positions.__get__(
             mock_runner, ModelRunnerFL
@@ -411,12 +425,99 @@ class TestGetPositions:
         assert result.shape == (3, 10)
         torch.testing.assert_close(result, expected)
 
-    def test_xdrope_returns_2d_positions(self, mock_model_runner):
-        """XDRoPE: returns [2, num_tokens] positions."""
-        mock_model_runner.uses_xdrope_dim = 64
-
-        result = mock_model_runner._get_positions(10)
-
-        expected = mock_model_runner.xdrope_positions.gpu[:, :10]
-        assert result.shape == (2, 10)
+    def test_mrope_with_indices(self, mock_model_runner):
+        mock_model_runner.uses_mrope = True
+        indices = torch.tensor([9, 1, 9, 50])
+        result = mock_model_runner._get_positions(indices)
+        expected = mock_model_runner.mrope_positions.gpu[:, indices]
+        assert result.shape == (3, 4)
         torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize("mode", ["none", "align"])
+def test_hybrid_speculative_postprocess_032(monkeypatch, mode):
+    module = import_module("vllm_fl.worker.model_runner")
+    align = MagicMock()
+    monkeypatch.setattr(module.mamba_utils, "postprocess_mamba_align_gpu", align)
+    accepted = torch.zeros(2, dtype=torch.int32)
+    cpu = torch.zeros_like(accepted)
+    event = MagicMock()
+    runner = SimpleNamespace(
+        speculative_config=True,
+        model_config=SimpleNamespace(is_hybrid=True),
+        cache_config=SimpleNamespace(mamba_cache_mode=mode),
+        num_accepted_tokens=SimpleNamespace(gpu=accepted),
+        input_batch=SimpleNamespace(num_accepted_tokens_cpu_tensor=cpu),
+        num_accepted_tokens_event=event,
+        _get_mamba_bufs=lambda: "bufs",
+        kv_cache_config="kv",
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        _get_mamba_state_copy_funcs=lambda: "copy-functions",
+    )
+    module.ModelRunnerFL._update_states_after_model_execute(
+        runner, torch.tensor([[7, -1, -1], [3, 4, -1]]), SimpleNamespace()
+    )
+    assert accepted.tolist() == [1, 2]
+    event.record.assert_called_once()
+    if mode == "align":
+        align.assert_called_once()
+        assert align.call_args.kwargs["num_reqs"] == 2
+        assert align.call_args.kwargs["bufs"] == "bufs"
+    else:
+        align.assert_not_called()
+        assert cpu.tolist() == [1, 2]
+
+
+def test_runner_has_no_removed_mamba_api_references():
+    import inspect
+
+    module = import_module("vllm_fl.worker.model_runner")
+    source = inspect.getsource(module.ModelRunnerFL)
+    for removed in (
+        "postprocess_mamba_all",
+        "preprocess_mamba_all_specdec",
+        "mamba_prev_last_scheduled_idx",
+    ):
+        assert removed not in source
+
+
+# =============================================================================
+# Layer 2: JIT warmup registry lifecycle
+# =============================================================================
+
+
+class TestJitWarmupRegistryCapture:
+    """Registry must be active while ``__init__`` runs, not just constructed."""
+
+    def test_init_is_wrapped_by_capture(self):
+        import pytest
+
+        pytest.importorskip("vllm.model_executor.warmup.jit_warmup")
+        from vllm_fl.worker.model_runner import ModelRunnerFL
+
+        assert hasattr(ModelRunnerFL.__init__, "__wrapped__"), (
+            "ModelRunnerFL.__init__ must be wrapped by JitWarmupRegistry.capture; "
+            "a bare registry instance never activates the registration ContextVar "
+            "and every register_warmup() call is silently dropped."
+        )
+
+    def test_registry_is_active_while_init_body_runs(self, monkeypatch):
+        import pytest
+
+        module = pytest.importorskip("vllm.model_executor.warmup.jit_warmup")
+        from vllm_fl.worker import model_runner as mr
+
+        seen = {}
+
+        def probe(self, vllm_config, device):
+            seen["active"] = module.JitWarmupRegistry._active.get()
+            seen["attached"] = getattr(self, "jit_warmup_registry", None)
+
+        monkeypatch.setattr(
+            mr.ModelRunnerFL, "__init__", module.JitWarmupRegistry.capture(probe)
+        )
+        instance = object.__new__(mr.ModelRunnerFL)
+        mr.ModelRunnerFL.__init__(instance, "cfg", None)
+
+        assert seen["active"] is not None
+        assert seen["attached"] is seen["active"]

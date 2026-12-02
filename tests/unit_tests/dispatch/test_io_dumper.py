@@ -556,6 +556,7 @@ class TestTorchDispatchMode:
         not HAS_TORCH_DISPATCH_MODE,
         reason="TorchDispatchMode not available in this PyTorch version",
     )
+    @pytest.mark.serial
     def test_dispatch_mode_creates_files(self, dump_dir):
         """TorchDispatchMode should dump files when dump is enabled."""
         enable_io_dump(dump_dir, modules={"Linear"}, with_values=True, with_metas=True)
@@ -640,6 +641,7 @@ class TestDumpTorchFunctionMode:
         not HAS_TORCH_FUNC_MODE,
         reason="TorchFunctionMode not available in this PyTorch version",
     )
+    @pytest.mark.serial
     def test_torch_func_mode_dumps_matmul(self, dump_dir):
         enable_io_dump(
             dump_dir,
@@ -1162,6 +1164,18 @@ io_dump:
 
 class TestStepSummary:
     """Test that advance_step logs a summary of seen modules and ops."""
+
+    def setup_method(self):
+        # Keep the module-level step/counter state isolated from tests that
+        # run before this class, including under pytest-xdist.
+        reset_step()
+        disable_io_dump()
+        reset_exec_order()
+
+    def teardown_method(self):
+        disable_io_dump()
+        reset_step()
+        reset_exec_order()
 
     def test_step_advance_logs_summary(self, dump_dir, caplog):
         """After dump_before/dump_after, advance_step should log a summary."""

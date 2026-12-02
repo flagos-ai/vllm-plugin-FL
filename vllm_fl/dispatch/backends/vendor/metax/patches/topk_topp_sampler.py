@@ -9,8 +9,6 @@ import torch
 
 import vllm.v1.sample.ops.topk_topp_sampler as topk_topp_sampler
 
-from vllm_fl import envs as fl_envs
-
 _POSITIVE_NATIVE_NOISE = ContextVar("metax_positive_native_noise", default=False)
 
 
@@ -40,38 +38,32 @@ def _supported(x):
 def _apply_top_k_top_p_no_triton(logits, k, p):
     if p is None and k is None:
         return logits
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        if (
-            _supported(logits)
-            and k is not None
-            and getattr(k, "_fl_all_topk20", False)
-            and p is not None
-            and p.dtype == torch.float32
-            and p.device == logits.device
-            and p.shape == (logits.shape[0],)
-            and p.is_contiguous()
-        ):
-            from flaggems_vllm.runtime.backend._metax.ops.sampling_top20 import (
-                apply_top20_top_p,
-            )
+    if (
+        _supported(logits)
+        and k is not None
+        and getattr(k, "_fl_all_topk20", False)
+        and p is not None
+        and p.dtype == torch.float32
+        and p.device == logits.device
+        and p.shape == (logits.shape[0],)
+        and p.is_contiguous()
+    ):
+        from flaggems_vllm.runtime.backend._metax.ops.sampling_top20 import (
+            apply_top20_top_p,
+        )
 
-            return apply_top20_top_p(logits, p)
-        import flaggems_vllm
+        return apply_top20_top_p(logits, p)
+    import flaggems_vllm
 
-        apply_filter = getattr(flaggems_vllm, "apply_top_k_top_p", None)
-        if apply_filter is not None:
-            return apply_filter(logits, k, p)
+    apply_filter = getattr(flaggems_vllm, "apply_top_k_top_p", None)
+    if apply_filter is not None:
+        return apply_filter(logits, k, p)
     return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
 
 
 @wraps(_native_random_sample)
 def _random_sample(probs, generators, use_fp64_gumbel=False):
-    enabled = (
-        fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM
-        and _supported(probs)
-        and not generators
-        and not use_fp64_gumbel
-    )
+    enabled = _supported(probs) and not generators and not use_fp64_gumbel
     token = _POSITIVE_NATIVE_NOISE.set(enabled)
     try:
         # Original allocation, full-vocabulary exponential draws and RNG state.

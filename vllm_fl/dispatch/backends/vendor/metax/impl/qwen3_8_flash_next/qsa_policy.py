@@ -130,7 +130,7 @@ def qsa_select_paged_tokens(
     # keep individual FG operators available to all other consumers.
     expand = portable.expand_qsa_block_indices
     if indices.is_cuda and sequence_lengths.numel():
-        from vllm_fl.models.qwen3_8_flash_next.gpu.ops.qsa import (
+        from vllm_fl.models.qwen4_exp.metax.gpu.ops.qsa import (
             expand_qsa_block_indices,
         )
 

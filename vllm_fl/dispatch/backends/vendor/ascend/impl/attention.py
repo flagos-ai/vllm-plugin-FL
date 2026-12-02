@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from enum import Enum
-from typing import Any, ClassVar, List, Optional, Tuple, Type
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -35,6 +35,7 @@ import torch.nn as nn
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -42,6 +43,7 @@ from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionMetadataBuilder,
     AttentionType,
+    CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.registry import (
     AttentionBackendEnum,
@@ -56,6 +58,7 @@ logger = logging.getLogger(__name__)
 _TORCH_NPU_AVAILABLE = False
 try:
     import torch_npu
+
     _TORCH_NPU_AVAILABLE = True
 
     # NPU compatibility: Replace torch.Event and torch.cuda.Stream with NPU versions
@@ -93,17 +96,13 @@ def using_paged_attention(
         return False
     if head_size == _FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
         return True
-    if (
-        vllm_config.compilation_config.cudagraph_mode
-        != CUDAGraphMode.FULL_DECODE_ONLY
-    ):
+    if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
         return False
 
     additional_config = vllm_config.additional_config or {}
     pa_shape_list = additional_config.get("pa_shape_list", [])
     if not isinstance(pa_shape_list, (list, tuple)) or any(
-        not isinstance(size, int) or isinstance(size, bool)
-        for size in pa_shape_list
+        not isinstance(size, int) or isinstance(size, bool) for size in pa_shape_list
     ):
         raise TypeError("additional_config.pa_shape_list must contain integers")
     return runtime_shape in pa_shape_list
@@ -111,11 +110,35 @@ def using_paged_attention(
 
 class AscendAttentionState(Enum):
     """Attention state for Ascend backend."""
+
     PrefillNoCache = 0
     PrefillCacheHit = 1
     DecodeOnly = 2
     ChunkedPrefill = 3
     SpecDecoding = 4
+
+
+@dataclass
+class AscendCommonAttentionMetadata(CommonAttentionMetadata):
+    """Keep Ascend's phase and exact host lengths through kernel-block mapping."""
+
+    attn_state: AscendAttentionState | None = None
+    _seq_lens_cpu: torch.Tensor | None = None
+    _num_computed_tokens_cpu: torch.Tensor | None = None
+
+    def unpadded(self, num_actual_tokens: int, num_actual_reqs: int):
+        common = super().unpadded(num_actual_tokens, num_actual_reqs)
+        values = {field.name: getattr(common, field.name) for field in fields(common)}
+        return type(self)(
+            **values,
+            attn_state=self.attn_state,
+            _seq_lens_cpu=self._seq_lens_cpu[:num_actual_reqs]
+            if self._seq_lens_cpu is not None
+            else None,
+            _num_computed_tokens_cpu=self._num_computed_tokens_cpu[:num_actual_reqs]
+            if self._num_computed_tokens_cpu is not None
+            else None,
+        )
 
 
 def classify_ascend_attention_state(
@@ -153,6 +176,72 @@ def classify_ascend_attention_state(
     return AscendAttentionState.PrefillCacheHit
 
 
+def get_ascend_v2_attention_state(
+    common_attn_metadata,
+    seq_lens_cpu: torch.Tensor,
+    enable_chunked_prefill: bool,
+    speculative_method: str | None,
+) -> AscendAttentionState:
+    """Classify V2's exact device lengths, never its optimistic CPU bound.
+
+    V2 updates computed-token counts asynchronously, so its CPU sequence
+    lengths can be ahead of the actual GPU batch. Native FIA must use the
+    actual lengths for both its KV reads and phase selection.
+    """
+    num_reqs = common_attn_metadata.num_reqs
+    query_lens = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].diff()
+    # V2 pads a three-request decode to a four-request graph with a repeated
+    # query prefix sum and seq_len=0. Those rows own no queries; including
+    # their scheduled=0 would misclassify a uniform decode as cached prefill.
+    # Keep the original metadata buffers intact for native task updates.
+    active = query_lens != 0
+    active_query_lens = query_lens[active]
+    computed = (seq_lens_cpu[:num_reqs][active] - active_query_lens).clamp_min(0)
+    scheduled = active_query_lens.tolist()
+    return classify_ascend_attention_state(
+        computed.tolist(),
+        scheduled,
+        scheduled,
+        enable_chunked_prefill,
+        speculative_method,
+    )
+
+
+def pad_ascend_v2_decode_metadata(
+    common_attn_metadata,
+    query_start_loc_cpu: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Give native fixed-size decode graphs one safe query per padded row.
+
+    V2's shared buffers represent inactive rows with zero queries and KV
+    length zero. Native attention's captured TND shape includes those padded
+    query tokens. Use private metadata with one-token null-block rows while
+    preserving upstream buffers, GDN indices and negative cache-write slots.
+    """
+    num_reqs = common_attn_metadata.num_reqs
+    query_start_loc_cpu = query_start_loc_cpu[: num_reqs + 1]
+    missing_queries = common_attn_metadata.num_actual_tokens - int(
+        query_start_loc_cpu[-1]
+    )
+    if missing_queries <= 0:
+        return query_start_loc_cpu, seq_lens_cpu
+    query_lens = query_start_loc_cpu.diff()
+    active_reqs = int((query_lens != 0).sum())
+    if (
+        missing_queries != num_reqs - active_reqs
+        or not torch.all(query_lens[:active_reqs] == 1)
+        or not torch.all(query_lens[active_reqs:] == 0)
+    ):
+        raise ValueError("Ascend V2 decode padding requires trailing empty requests")
+    padded_query_start_loc = torch.arange(
+        num_reqs + 1, dtype=query_start_loc_cpu.dtype, device=query_start_loc_cpu.device
+    )
+    padded_seq_lens = seq_lens_cpu.clone()
+    padded_seq_lens[active_reqs:] = 1
+    return padded_query_start_loc, padded_seq_lens
+
+
 def get_ascend_dummy_attention_state(
     create_mixed_batch: bool = False,
     speculative_method: str | None = None,
@@ -161,13 +250,13 @@ def get_ascend_dummy_attention_state(
     """Match rc1's explicit phase for capture, warmup, and idle dummies."""
     if create_mixed_batch:
         raise NotImplementedError(
-            "create_mixed_batch is used for warmup deepgemm; Ascend "
-            "does not support it"
+            "create_mixed_batch is used for warmup deepgemm; Ascend does not support it"
         )
     if speculative_method == "mtp":
         return (
             AscendAttentionState.SpecDecoding
-            if use_mla else AscendAttentionState.ChunkedPrefill
+            if use_mla
+            else AscendAttentionState.ChunkedPrefill
         )
     return AscendAttentionState.DecodeOnly
 
@@ -212,7 +301,7 @@ class AscendMetadata:
     """Metadata for Ascend attention."""
 
     # Basic properties
-    attn_mask: Optional[torch.Tensor] = None
+    attn_mask: torch.Tensor | None = None
     attn_state: AscendAttentionState = AscendAttentionState.PrefillNoCache
 
     # Token counts
@@ -223,11 +312,11 @@ class AscendMetadata:
 
     # Sequence lengths
     seq_lens: torch.Tensor = None
-    seq_lens_list: List[int] = None
-    actual_seq_lengths_q: List[int] = None
+    seq_lens_list: list[int] = None
+    actual_seq_lengths_q: list[int] = None
 
     query_start_loc: torch.Tensor = None
-    max_query_len: Optional[int] = None
+    max_query_len: int | None = None
 
     # KV Cache properties
     block_tables: torch.Tensor = None
@@ -235,8 +324,6 @@ class AscendMetadata:
 
     causal: bool = True
     model_runner_type: str = ""
-
-
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -247,8 +334,8 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     reorder_batch_threshold: ClassVar[int] = 1
 
     # Class-level mask builder cache
-    _mask_builder: ClassVar[Optional[AttentionMaskBuilder]] = None
-    _mask_builder_device: ClassVar[Optional[torch.device]] = None
+    _mask_builder: ClassVar[AttentionMaskBuilder | None] = None
+    _mask_builder_device: ClassVar[torch.device | None] = None
 
     def __init__(
         self,
@@ -263,7 +350,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         self.device = device
         self.max_num_blocks_per_req = cdiv(
             self.model_config.max_model_len,
-            AscendAttentionBackend.get_supported_kernel_block_sizes()[0]
+            AscendAttentionBackend.get_supported_kernel_block_sizes()[0],
         )
 
         self.speculative_config = vllm_config.speculative_config
@@ -286,7 +373,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     def _make_attention_mask(
         self,
         attn_state: AscendAttentionState,
-    ) -> Optional[torch.Tensor]:
+    ) -> torch.Tensor | None:
         """
         Create attention mask based on attention state.
 
@@ -322,18 +409,19 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         """Build AscendMetadata from common attention metadata."""
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
-        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[:num_reqs + 1]
+        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
 
         # Split decodes and prefills
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = \
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             self._split_decodes_and_prefills(common_attn_metadata)
+        )
 
         block_table = common_attn_metadata.block_table_tensor
         # The private buffer is the authoritative CPU view in current vLLM;
         # async/spec paths may leave the public compatibility field unset.
         if getattr(common_attn_metadata, "_seq_lens_cpu", None) is not None:
             seq_lens = common_attn_metadata._seq_lens_cpu[:num_reqs]
-        elif common_attn_metadata.seq_lens_cpu is not None:
+        elif getattr(common_attn_metadata, "seq_lens_cpu", None) is not None:
             seq_lens = common_attn_metadata.seq_lens_cpu[:num_reqs]
         else:
             seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
@@ -341,14 +429,31 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
 
         # rc1's runner owns the phase: batch composition alone cannot tell
         # initial prefill from a later chunk or a prefix-cache hit.
-        attn_state = common_attn_metadata.attn_state
+        attn_state = getattr(common_attn_metadata, "attn_state", None)
+        if attn_state is None and getattr(
+            self.vllm_config, "use_v2_model_runner", False
+        ):
+            attn_state = get_ascend_v2_attention_state(
+                common_attn_metadata,
+                seq_lens,
+                self.chunked_prefill_enabled,
+                getattr(self.speculative_config, "method", None),
+            )
         assert attn_state is not None, "Ascend metadata requires an attention state"
+        if (
+            getattr(self.vllm_config, "use_v2_model_runner", False)
+            and attn_state == AscendAttentionState.DecodeOnly
+        ):
+            query_start_loc_cpu, seq_lens = pad_ascend_v2_decode_metadata(
+                common_attn_metadata, query_start_loc_cpu, seq_lens
+            )
 
         # Create attention mask based on state
         attn_mask = self._make_attention_mask(attn_state)
 
         query_start_loc = query_start_loc_cpu.pin_memory().to(
-            self.device, non_blocking=True)
+            self.device, non_blocking=True
+        )
 
         actual_seq_lengths_q = query_start_loc_cpu[1:].tolist()
         seq_lens_list = seq_lens.tolist()
@@ -360,9 +465,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         if len(seq_lens_list) < num_reqs_fia:
             padding_len = num_reqs_fia - len(seq_lens_list)
             seq_lens_list += [1] * padding_len
-            seq_lens = torch.cat(
-                [seq_lens, seq_lens.new_ones(padding_len)]
-            )
+            seq_lens = torch.cat([seq_lens, seq_lens.new_ones(padding_len)])
         if block_table is not None and block_table.shape[0] < num_reqs_fia:
             block_table = torch.cat(
                 [
@@ -391,7 +494,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             attn_state=attn_state,
             num_prefills=num_prefills,
             num_decodes=num_decodes,
-            causal=getattr(common_attn_metadata, 'causal', True),
+            causal=getattr(common_attn_metadata, "causal", True),
             model_runner_type=self.model_config.runner_type,
         )
 
@@ -420,7 +523,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     def build_for_cudagraph_capture(
         self,
         common_attn_metadata,
-        model: Optional[nn.Module] = None,
+        model: nn.Module | None = None,
     ):
         """Build metadata for CUDA graph capture (ACL graph on Ascend)."""
         return self.build_for_graph_capture(
@@ -433,7 +536,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         self,
         common_attn_metadata,
         attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
-        model: Optional[nn.Module] = None,
+        model: nn.Module | None = None,
     ):
         """Build metadata for graph capture."""
         if attn_state == AscendAttentionState.DecodeOnly:
@@ -468,6 +571,7 @@ class AscendAttentionBackend(AttentionBackend):
     Uses torch_npu operators directly for high-performance attention on
     Huawei Ascend NPUs.
     """
+
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -475,11 +579,11 @@ class AscendAttentionBackend(AttentionBackend):
         return "CUSTOM"
 
     @staticmethod
-    def get_impl_cls() -> Type["AscendAttentionBackendImpl"]:
+    def get_impl_cls() -> type[AscendAttentionBackendImpl]:
         return AscendAttentionBackendImpl
 
     @staticmethod
-    def get_builder_cls() -> Type["AscendAttentionMetadataBuilder"]:
+    def get_builder_cls() -> type[AscendAttentionMetadataBuilder]:
         return AscendAttentionMetadataBuilder
 
     @staticmethod
@@ -489,13 +593,13 @@ class AscendAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str = "auto",
-    ) -> Tuple[int, ...]:
+    ) -> tuple[int, ...]:
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
     @staticmethod
     def swap_blocks(
-        src_kv_cache: List[torch.Tensor],
-        dst_kv_cache: List[torch.Tensor],
+        src_kv_cache: list[torch.Tensor],
+        dst_kv_cache: list[torch.Tensor],
         src_to_dst: torch.Tensor,
     ) -> None:
         src_key_cache, src_value_cache = src_kv_cache[0], src_kv_cache[1]
@@ -503,14 +607,14 @@ class AscendAttentionBackend(AttentionBackend):
         src_indices = src_to_dst[:, 0]
         dst_indices = src_to_dst[:, 1]
 
-        dst_key_cache[dst_indices] = src_key_cache[src_indices].to(
-            dst_key_cache.device)
+        dst_key_cache[dst_indices] = src_key_cache[src_indices].to(dst_key_cache.device)
         dst_value_cache[dst_indices] = src_value_cache[src_indices].to(
-            dst_key_cache.device)
+            dst_key_cache.device
+        )
 
     @staticmethod
     def copy_blocks(
-        kv_caches: List[torch.Tensor],
+        kv_caches: list[torch.Tensor],
         src_to_dists: torch.Tensor,
     ) -> None:
         src_indices = src_to_dists[:, 0]
@@ -523,8 +627,33 @@ class AscendAttentionBackend(AttentionBackend):
             value_caches[dst_indices] = value_caches[src_indices]
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [128]
+
+    @classmethod
+    def customize_spec(cls, spec):
+        # Keep K/V as separate planes. The manager still owns B-first views;
+        # Ascend's native kernels consume planar [2, B, N, Hkv, D] views.
+        return replace(
+            spec,
+            num_head_slots=2,
+            state_content_bytes=spec.num_kv_heads
+            * spec.head_size
+            * get_dtype_size(spec.dtype),
+        )
+
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        from vllm_fl.kv_cache.ascend.hybrid import uses_dense_hybrid_cache
+
+        config = get_current_vllm_config()
+        if uses_dense_hybrid_cache(config.model_config):
+            # Dense hybrid pools use page-sized layer regions; their actual
+            # convolution/SSM/K/V block planes are bound by the Ascend allocator.
+            return (KVCacheLayout.LBNHC,)
+        return (KVCacheLayout.LHBNC,)
 
 
 class AscendAttentionBackendImpl(AttentionImpl):
@@ -543,12 +672,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
         head_size: int,
         scale: float,
         num_kv_heads: int,
-        alibi_slopes: Optional[List[float]],
-        sliding_window: Optional[int],
+        alibi_slopes: list[float] | None,
+        sliding_window: int | None,
         kv_cache_dtype: str,
-        logits_soft_cap: Optional[float],
+        logits_soft_cap: float | None,
         attn_type: str,
-        kv_sharing_target_layer_name: Optional[str],
+        kv_sharing_target_layer_name: str | None,
         **kwargs,
     ) -> None:
         if not _TORCH_NPU_AVAILABLE:
@@ -567,11 +696,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.sliding_window = sliding_window
 
         if alibi_slopes is not None:
-            alibi_slopes = torch.tensor(
-                alibi_slopes,
-                dtype=torch.float32,
-                device="npu"
-            )
+            alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
 
@@ -593,17 +718,18 @@ class AscendAttentionBackendImpl(AttentionImpl):
     def update_graph_params(
         update_stream: Any,
         forward_context: Any,
-        num_tokens: int,
+        batch_descriptor: Any,
         vllm_config: VllmConfig,
     ) -> None:
         """Rebind live regular-attention metadata after FULL replay enqueue."""
         from vllm_fl.compilation.graph_params import get_graph_params
 
         graph_params = get_graph_params()
-        graph_params.require_shape(num_tokens)
-        params = graph_params.attn_params[num_tokens]
-        handles = graph_params.handles[num_tokens]
-        events = graph_params.events[num_tokens]
+        graph_params.require_capture(batch_descriptor)
+        num_tokens = batch_descriptor.num_tokens
+        params = graph_params.attn_params[batch_descriptor]
+        handles = graph_params.handles[batch_descriptor]
+        events = graph_params.events[batch_descriptor]
         if not params:
             raise RuntimeError(
                 f"No Ascend attention task was captured for graph size {num_tokens}"
@@ -664,7 +790,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                         workspace=workspace,
                     )
                 else:
-                    workspace = graph_params.workspaces[num_tokens]
+                    workspace = graph_params.workspaces[batch_descriptor]
                     if workspace is None:
                         raise RuntimeError(
                             f"Missing FIA workspace for graph size {num_tokens}"
@@ -716,20 +842,20 @@ class AscendAttentionBackendImpl(AttentionImpl):
             batch_size = attn_metadata.seq_lens.shape[0]
             block_table = attn_metadata.block_tables[:batch_size, :]
             num_block, block_size, _, _ = self.key_cache.shape
-            key = self.key_cache.view(num_block, block_size, -1)
-            value = self.value_cache.view(num_block, block_size, -1)
+            key = self.key_cache.view(num_block, block_size, -1).contiguous()
+            value = self.value_cache.view(num_block, block_size, -1).contiguous()
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         elif attn_metadata.attn_state == AscendAttentionState.DecodeOnly:
             num_block, block_size, _, _ = self.key_cache.shape
-            key = self.key_cache.view(num_block, block_size, -1)
-            value = self.value_cache.view(num_block, block_size, -1)
+            key = self.key_cache.view(num_block, block_size, -1).contiguous()
+            value = self.value_cache.view(num_block, block_size, -1).contiguous()
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         else:
             # ChunkedPrefill
             num_block, block_size, _, _ = self.key_cache.shape
-            key = self.key_cache.view(num_block, block_size, -1)
-            value = self.value_cache.view(num_block, block_size, -1)
+            key = self.key_cache.view(num_block, block_size, -1).contiguous()
+            value = self.value_cache.view(num_block, block_size, -1).contiguous()
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
 
@@ -739,25 +865,46 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: Tuple[torch.Tensor],
+        kv_cache: tuple[torch.Tensor],
         attn_metadata: AscendMetadata,
     ):
         """Reshape and cache key/value tensors."""
         if len(kv_cache) > 1:
-            if self.key_cache is None:
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
-            slots = attn_metadata.slot_mapping
+            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+            num_tokens = attn_metadata.num_actual_tokens
+            slots = attn_metadata.slot_mapping[:num_tokens]
+            if not (
+                self.key_cache.is_contiguous() and self.value_cache.is_contiguous()
+            ):
+                from flag_gems.fused.reshape_and_cache_flash import (
+                    reshape_and_cache_flash,
+                )
+
+                # Write interleaved blocks through their original strides.
+                # Negative slots are masked on device, without dynamic shapes.
+                scale = key.new_ones(())  # Unquantized cache; scales are unused.
+                reshape_and_cache_flash(
+                    key[:num_tokens],
+                    value[:num_tokens],
+                    self.key_cache,
+                    self.value_cache,
+                    slots,
+                    "auto",
+                    scale,
+                    scale,
+                )
+                return key, value
             # torch_npu requires int32 for slot_indices
             # TODO(yxa): block_table.py: CUDA uses int64, NPU uses int32.
             if slots.dtype != torch.int32:
                 slots = slots.to(torch.int32)
             # Use torch_npu reshape_and_cache
             torch_npu._npu_reshape_and_cache(
-                key=key[:attn_metadata.num_actual_tokens],
-                value=value[:attn_metadata.num_actual_tokens],
+                key=key[:num_tokens],
+                value=value[:num_tokens],
                 key_cache=self.key_cache,
                 value_cache=self.value_cache,
-                slot_indices=slots[:attn_metadata.num_actual_tokens]
+                slot_indices=slots,
             )
         return key, value
 
@@ -777,8 +924,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 query, key, value, attn_metadata, output, layer
             )
 
-        key, value, block_size, block_table, actual_seq_lengths_kv = \
+        key, value, block_size, block_table, actual_seq_lengths_kv = (
             self._get_fia_params(key, value, attn_metadata)
+        )
 
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
         query = query[:num_tokens]
@@ -862,42 +1010,40 @@ class AscendAttentionBackendImpl(AttentionImpl):
         key, value, block_size, block_table, actual_seq_lengths_kv = (
             self._get_fia_params(key, value, attn_metadata)
         )
-        num_tokens = query.shape[0]
+        batch_descriptor = get_forward_context().batch_descriptor
         graph_params = get_graph_params()
-        graph_params.require_shape(num_tokens)
+        graph_params.require_capture(batch_descriptor)
         softmax_lse = torch.empty(1, dtype=query.dtype, device=query.device)
         sparse_mode = 4 if self.sliding_window else 3 if attn_metadata.causal else 0
         pre_tokens = self.sliding_window or _SWA_INT_MAX
         next_tokens = 0 if self.sliding_window else _SWA_INT_MAX
-        workspace = graph_params.workspaces[num_tokens]
+        workspace = graph_params.workspaces[batch_descriptor]
         if workspace is None:
-            workspace = (
-                torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                    query=query,
-                    key=key,
-                    value=value,
-                    atten_mask=attn_metadata.attn_mask,
-                    block_table=block_table,
-                    input_layout="TND",
-                    block_size=block_size,
-                    actual_seq_lengths=attn_metadata.actual_seq_lengths_q,
-                    actual_seq_lengths_kv=actual_seq_lengths_kv,
-                    num_key_value_heads=self.num_kv_heads,
-                    num_heads=self.num_heads,
-                    sparse_mode=sparse_mode,
-                    pre_tokens=pre_tokens,
-                    next_tokens=next_tokens,
-                    scale=self.scale,
-                )
+            workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                query=query,
+                key=key,
+                value=value,
+                atten_mask=attn_metadata.attn_mask,
+                block_table=block_table,
+                input_layout="TND",
+                block_size=block_size,
+                actual_seq_lengths=attn_metadata.actual_seq_lengths_q,
+                actual_seq_lengths_kv=actual_seq_lengths_kv,
+                num_key_value_heads=self.num_kv_heads,
+                num_heads=self.num_heads,
+                sparse_mode=sparse_mode,
+                pre_tokens=pre_tokens,
+                next_tokens=next_tokens,
+                scale=self.scale,
             )
-            graph_params.workspaces[num_tokens] = workspace
+            graph_params.workspaces[batch_descriptor] = workspace
 
         stream = torch.npu.current_stream()
         event = torch.npu.ExternalEvent()
         event.wait(stream)
         event.reset(stream)
-        graph_params.events[num_tokens].append(event)
-        graph_params.attn_params[num_tokens].append(
+        graph_params.events[batch_descriptor].append(event)
+        graph_params.attn_params[batch_descriptor].append(
             FusedInferAttentionGraphParam(
                 layer_name=layer_name,
                 query=self._weak_ref_tensor(query),
@@ -938,7 +1084,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             workspace=workspace,
             out=[output, softmax_lse],
         )
-        graph_params.handles[num_tokens].append(
+        graph_params.handles[batch_descriptor].append(
             torch.npu.graph_task_group_end(stream)
         )
         return output
@@ -947,25 +1093,23 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self,
         query: torch.Tensor,
         attn_metadata: AscendMetadata,
-        output: Optional[torch.Tensor] = None,
+        output: torch.Tensor | None = None,
         layer: AttentionLayer | None = None,
     ) -> torch.Tensor:
         """Forward pass using paged attention for decode."""
         forward_context = get_forward_context()
         if getattr(forward_context, "capturing", False):
-            return self._capture_paged_attention(
-                query, attn_metadata, output, layer
-            )
+            return self._capture_paged_attention(query, attn_metadata, output, layer)
         torch_npu._npu_paged_attention(
             query=query,
-            key_cache=self.key_cache,
-            value_cache=self.value_cache,
+            key_cache=self.key_cache.contiguous(),
+            value_cache=self.value_cache.contiguous(),
             num_kv_heads=self.num_kv_heads,
             num_heads=self.num_heads,
             scale_value=self.scale,
             block_table=attn_metadata.block_tables,
             context_lens=attn_metadata.seq_lens,
-            out=output
+            out=output,
         )
         return output
 
@@ -980,15 +1124,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         from vllm_fl.compilation.graph_params import get_graph_params
 
         layer_name = self._require_regular_graph_capture(attn_metadata, layer)
-        num_tokens = query.shape[0]
+        batch_descriptor = get_forward_context().batch_descriptor
         graph_params = get_graph_params()
-        graph_params.require_shape(num_tokens)
+        graph_params.require_capture(batch_descriptor)
+        key_cache = self.key_cache.contiguous()
+        value_cache = self.value_cache.contiguous()
         # PA sizes its own workspace. Reserve the shared slot for FIA, which
         # needs its maximum workspace retained for task updates after capture.
         workspace = torch_npu._npu_paged_attention_get_workspace(
             query=query,
-            key_cache=self.key_cache,
-            value_cache=self.value_cache,
+            key_cache=key_cache,
+            value_cache=value_cache,
             num_kv_heads=self.num_kv_heads,
             num_heads=self.num_heads,
             scale_value=self.scale,
@@ -1001,13 +1147,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
         event = torch.npu.ExternalEvent()
         event.wait(stream)
         event.reset(stream)
-        graph_params.events[num_tokens].append(event)
-        graph_params.attn_params[num_tokens].append(
+        graph_params.events[batch_descriptor].append(event)
+        graph_params.attn_params[batch_descriptor].append(
             PagedAttentionGraphParam(
                 layer_name=layer_name,
                 query=self._weak_ref_tensor(query),
-                key_cache=self._weak_ref_tensor(self.key_cache),
-                value_cache=self._weak_ref_tensor(self.value_cache),
+                key_cache=self._weak_ref_tensor(key_cache),
+                value_cache=self._weak_ref_tensor(value_cache),
                 num_kv_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
                 scale=self.scale,
@@ -1019,8 +1165,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         torch.npu.graph_task_group_begin(stream)
         torch_npu._npu_paged_attention(
             query=query,
-            key_cache=self.key_cache,
-            value_cache=self.value_cache,
+            key_cache=key_cache,
+            value_cache=value_cache,
             num_kv_heads=self.num_kv_heads,
             num_heads=self.num_heads,
             scale_value=self.scale,
@@ -1029,7 +1175,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             out=output,
             workspace=workspace,
         )
-        graph_params.handles[num_tokens].append(
+        graph_params.handles[batch_descriptor].append(
             torch.npu.graph_task_group_end(stream)
         )
         return output
@@ -1077,7 +1223,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: Tuple[torch.Tensor],
+        kv_cache: tuple[torch.Tensor],
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
         layer: AttentionLayer | None = None,
@@ -1091,12 +1237,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
             and self.sliding_window is None
             and using_paged_attention(num_tokens, self.vllm_config, self.head_size)
         ):
-            output = self.forward_paged_attention(
-                query, attn_metadata, output, layer
-            )
+            output = self.forward_paged_attention(query, attn_metadata, output, layer)
         else:
             output = self.forward_fused_infer_attention(
-                query, key, value, attn_metadata, output, layer)
+                query, key, value, attn_metadata, output, layer
+            )
 
         return output
 
@@ -1106,11 +1251,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: Tuple[torch.Tensor],
+        kv_cache: tuple[torch.Tensor],
         attn_metadata: AscendMetadata,
-        output: Optional[torch.Tensor] = None,
-        output_scale: Optional[torch.Tensor] = None,
-        output_block_scale: Optional[torch.Tensor] = None,
+        output: torch.Tensor | None = None,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Forward pass with Ascend attention.
@@ -1151,8 +1296,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
             return output.fill_(0)
 
         # Reshape and cache KV
-        if attn_metadata.attn_state != AscendAttentionState.DecodeOnly:
-            kv_cache = [i.contiguous() for i in kv_cache]
         if key is not None and value is not None:
             key = key.contiguous()
             value = value.contiguous()
@@ -1161,13 +1304,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # Handle pooling model branch (encoder attention)
         if attn_metadata.model_runner_type == "pooling":
             attn_output = self._forward_encoder_attention(
-                query, key, value, attn_metadata, output)
+                query, key, value, attn_metadata, output
+            )
             output[:num_tokens] = attn_output[:num_tokens]
             return output
 
         # Standard forward
         output = self.forward_impl(
-            query, key, value, kv_cache, attn_metadata, output, layer)
+            query, key, value, kv_cache, attn_metadata, output, layer
+        )
         return output
 
 

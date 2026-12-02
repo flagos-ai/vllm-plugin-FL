@@ -1,9 +1,10 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
 """
-METAX backend operator registrations.
+TXDA backend operator registrations.
 
-This module registers all VENDOR (METAX) implementations.
+This module registers all vendor (TXDA) implementations and applies the
+txda model-level patches.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ def _bind_is_available(fn, is_available_fn):
 
 def register_builtins(registry) -> None:
     """
-    Register all METAX (VENDOR) operator implementations.
+    Register all TXDA (VENDOR) operator implementations.
 
     Args:
         registry: Registry to register into
@@ -57,17 +58,9 @@ def register_builtins(registry) -> None:
             vendor="txda",
             priority=BackendPriority.VENDOR,
         ),
-        # Fused MoE Triton Kernel — delegates to vLLM upstream
-        OpImpl(
-            op_name="invoke_fused_moe_triton_kernel",
-            impl_id="vendor.txda",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(backend.invoke_fused_moe_triton_kernel, is_avail),
-            vendor="txda",
-            priority=BackendPriority.VENDOR,
-        ),
-        # RMS Norm — stub (raises NotImplementedError), so dispatch falls
-        # through to the next backend (reference) per tsingmicro.yaml config.
+        # RMS Norm — pure-torch fallback: the FlagGems Triton kernel exceeds
+        # the TXDA shared-memory limit, so impl/normalization.py computes it
+        # with native ops.
         OpImpl(
             op_name="rms_norm",
             impl_id="vendor.txda",

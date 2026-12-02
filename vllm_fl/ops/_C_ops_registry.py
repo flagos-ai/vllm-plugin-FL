@@ -1,37 +1,104 @@
 # Copyright (c) 2025 BAAI. All rights reserved.
 #
-# Register torch.ops._C op schemas so that vllm compilation passes can
+# Register namespaced vLLM op schemas so that vllm compilation passes can
 # reference them for pattern matching even when the native vllm._C extension
 # is not compiled for this platform.
 
+import importlib
 import logging
+import os
 from contextlib import suppress
+from functools import lru_cache
 
 import torch
 
 logger = logging.getLogger(__name__)
 
+# These optional kernels use schema presence as an upstream capability probe.
+# They are not needed by compilation pattern imports. Defining only a schema
+# would suppress the real Triton/Torch fallback despite having no CUDA kernel.
+_OPTIONAL_NATIVE_ONLY_OPS = frozenset(
+    {
+        "dsv3_fused_a_gemm",
+        "fused_gdn_decode_post_conv_mtp",
+        "fused_kda_decode",
+        "fused_kda_chunk",
+        "hadacore_transform",
+        "kimi_k3_attn_res",
+    }
+)
 
-def _get_host_device_view(tensor):
-    from vllm_fl.utils import DeviceInfo
 
-    if DeviceInfo().vendor_name == "metax":
-        from vllm_fl.dispatch.backends.vendor.metax.host_memory import (
-            get_cuda_view_from_cpu_tensor,
+@lru_cache(maxsize=1)
+def _log_amd_host_view_once() -> None:
+    logger.info(
+        "Using the AMD ROCm zero-copy host mapping for "
+        "_C::get_cuda_view_from_cpu_tensor."
+    )
+
+
+def _unavailable_cuda_view(tensor):
+    raise RuntimeError(
+        "vLLM empty builds do not provide a mapped CUDA view of CPU memory; "
+        "this backend must provide an implementation or avoid mapped CPU buffers"
+    )
+
+
+_CPU_VIEW_OP = "get_cuda_view_from_cpu_tensor"
+
+
+def _accelerator_view_from_cpu_tensor(tensor):
+    """Dispatch ``_C::get_cuda_view_from_cpu_tensor`` to the vendor's mapping.
+
+    vLLM routes UVA input buffers through this operator, which only the native
+    CUDA extension provides. AMD/ROCm honours the same contract with a real
+    zero-copy mapping. The vendor is resolved per call rather than at
+    registration time, because schema registration can run before the platform
+    shim is constructed (and in worker subprocesses that register anew).
+
+    Detection goes through DeviceInfo, which reads the vendor straight from
+    FlagGems and is therefore answerable before vLLM's platform object exists;
+    ``current_platform`` is only a fallback for callers that replace it.
+    """
+    vendor = None
+    try:
+        from vllm_fl.utils import DeviceInfo
+
+        vendor = DeviceInfo().vendor_name
+    except Exception:
+        try:
+            from vllm.platforms import current_platform
+
+            vendor = getattr(current_platform, "vendor_name", None)
+        except Exception:
+            vendor = None
+
+    if vendor == "amd":
+        from vllm_fl.dispatch.backends.vendor.amd.impl.uva import (
+            get_cuda_view_from_cpu_tensor_amd,
         )
 
-        return get_cuda_view_from_cpu_tensor(tensor)
-    return tensor
+        _log_amd_host_view_once()
+        return get_cuda_view_from_cpu_tensor_amd(tensor)
+
+    return _unavailable_cuda_view(tensor)
 
 
-# Fallback implementations for query ops
+def _unavailable_weak_ref(tensor):
+    raise RuntimeError(
+        "CUDA graph weak references require the vllm_fl._C extension; "
+        "install the plugin with VLLM_VENDOR=cuda"
+    )
+
+
+# A capable GPU does not supply the absent CUTLASS kernels. Keep upstream
+# selection on implementations that an EMPTY wheel actually provides.
 _QUERY_OP_IMPLS = [
-    ("cutlass_scaled_mm_supports_fp8", lambda cap: cap >= 89),
-    ("cutlass_scaled_mm_supports_block_fp8", lambda cap: cap >= 100),
-    ("cutlass_group_gemm_supported", lambda cap: cap >= 90),
-    ("cutlass_scaled_mm_supports_fp4", lambda cap: cap >= 100),
-    ("weak_ref_tensor", lambda t: t),
-    ("get_cuda_view_from_cpu_tensor", _get_host_device_view),
+    ("cutlass_scaled_mm_supports_fp8", lambda cap: False),
+    ("cutlass_scaled_mm_supports_block_fp8", lambda cap: False),
+    ("cutlass_group_gemm_supported", lambda cap: False),
+    ("cutlass_scaled_mm_supports_fp4", lambda cap: False),
+    ("weak_ref_tensor", _unavailable_weak_ref),
 ]
 
 
@@ -56,22 +123,95 @@ _CUDA_FALLBACK_IMPLS = [
 ]
 
 
+def _is_metax_backend() -> bool:
+    """True when vLLM resolved the MetaX (maca) platform.
+
+    On that backend ``mcoplib._C`` already owns ``torch.ops._C``.  Importing
+    vLLM's own ``vllm._C`` .so would dlopen a second copy of the same operator
+    names and raise a duplicate-registration ``c10::Error``, so every
+    ``import vllm._C`` below is gated on this check.
+    """
+    # Non-reentrant by construction: this function is reached from the
+    # ``vllm.platform_plugins`` entry point (vllm_fl:register) while
+    # vllm.platforms is still resolving ``current_platform``.  A plain
+    # ``from vllm.platforms import current_platform`` here would re-enter that
+    # resolution, recursing until RecursionError and leaving vLLM with
+    # UnspecifiedPlatform.  Consult only an *already resolved* platform and
+    # otherwise fall back to a hardware/environment probe.
+    import importlib.util
+    import sys
+
+    resolved = getattr(sys.modules.get("vllm.platforms"), "_current_platform", None)
+    if resolved is not None:
+        # Look the hook up on the class: ``Platform.__getattr__`` logs a
+        # "does not have this attribute" warning via ``vllm.distributed``, which
+        # is a circular import while the plugin is still registering.
+        is_metax = getattr(type(resolved), "is_metax", None)
+        if callable(is_metax):
+            try:
+                return bool(is_metax(resolved))
+            except Exception:
+                pass
+    if os.environ.get("GEMS_VENDOR", "").strip().lower() == "metax":
+        return True
+    try:
+        return importlib.util.find_spec("mcoplib") is not None
+    except Exception:
+        return False
+
+
+def _C_ops_present() -> bool:
+    """True when torch.ops._C already carries ops this module would define."""
+    ops = getattr(torch.ops, "_C", None)
+    if ops is None:
+        return False
+    names = [name for name, _ in _QUERY_OP_IMPLS]
+    names += [name for name, _ in _CUDA_FALLBACK_IMPLS]
+    return any(hasattr(ops, name) for name in names)
+
+
+def _has_composite_kernel(name: str) -> bool:
+    return any(
+        torch._C._dispatch_has_kernel_for_dispatch_key(name, key)
+        for key in (
+            "CompositeImplicitAutograd",
+            "CompositeExplicitAutograd",
+            "CompositeExplicitAutogradNonFunctional",
+        )
+    )
+
+
 def register_op_schemas():
-    """Register _C op schemas if not already present."""
-    if getattr(register_op_schemas, "_lib", None) is not None:
+    """Register missing vLLM schemas in their upstream namespaces."""
+    if getattr(register_op_schemas, "_libs", None) is not None:
         return
 
-    with suppress(ImportError, OSError):
-        import vllm._C  # noqa: F401
-
+    is_metax = _is_metax_backend()
+    if is_metax:
+        # mcoplib predates the vLLM 0.32 schemas. Load its native registrations
+        # first, then fill only the gaps below. Importing vllm._C here would
+        # register the vendor's existing operators twice and can abort Python.
+        # FlagOS images can omit mcoplib and provide only FlagGems kernels.
+        # If the package exists, do not continue when its extension fails to
+        # load: a successful later import would duplicate our new schemas.
+        if importlib.util.find_spec("mcoplib") is not None:
+            importlib.import_module("mcoplib._C")
+    elif _C_ops_present():
+        logger.debug(
+            "Skipping vllm._C import: _C ops are already provided by the active backend"
+        )
         return
+    else:
+        try:
+            importlib.import_module("vllm._C")
+            return
+        except (ImportError, OSError):
+            pass
 
     # Pre-load mcoplib._C (MetaX) so its TORCH_LIBRARY registrations land
     # before our FRAGMENT definitions.  The hasattr check below will then
     # skip any ops already registered by mcoplib, avoiding c10::Error.
-    import importlib.util
-
-    if importlib.util.find_spec("mcoplib") is not None:
+    if not is_metax and importlib.util.find_spec("mcoplib") is not None:
         try:
             import mcoplib._C  # noqa: F401
         except ImportError:
@@ -83,27 +223,65 @@ def register_op_schemas():
         logger.warning("No op schemas found; torch.compile may not work.")
         return
 
-    lib = torch.library.Library("_C", "FRAGMENT")
+    libs = {}
 
-    for schema in schemas:
+    for namespace, schema in schemas:
         full_name = schema.split("(")[0]
         op_name = full_name.split(".")[0]
+        if namespace == "_C" and op_name in _OPTIONAL_NATIVE_ONLY_OPS:
+            continue
+        if namespace not in libs:
+            libs[namespace] = torch.library.Library(namespace, "FRAGMENT")
+        lib = libs[namespace]
+        ops = getattr(torch.ops, namespace)
         overload = full_name.split(".")[1] if "." in full_name else "default"
-        if hasattr(torch.ops._C, op_name) and hasattr(
-            getattr(torch.ops._C, op_name), overload
-        ):
+        if hasattr(ops, op_name) and hasattr(getattr(ops, op_name), overload):
             continue
         try:
             lib.define(schema)
         except Exception as e:
-            logger.debug("Failed to register _C op schema '%s': %s", full_name, e)
+            raise RuntimeError(
+                f"Failed to register the vLLM 0.32 schema {namespace}::{full_name}"
+            ) from e
 
-    for name, fn in _QUERY_OP_IMPLS:
-        with suppress(Exception):
-            lib.impl(name, fn, "CompositeImplicitAutograd")
+    c_lib = libs.get("_C")
+    if c_lib is not None:
+        query_ops = _QUERY_OP_IMPLS
+        if is_metax:
+            # Runner V2 treats an explicit CPU kernel as native UVA support.
+            # The empty MetaX wheel only needs an error for callers that bypass it.
+            query_ops = [*query_ops, (_CPU_VIEW_OP, _unavailable_cuda_view)]
+        for name, fn in query_ops:
+            if not hasattr(torch.ops._C, name):
+                continue
+            # Native query/weak-reference kernels retain ownership even if a
+            # vendor registered them under a different dispatch key.
+            qualified_name = f"_C::{name}"
+            has_native = _has_composite_kernel(qualified_name) or (
+                torch._C._dispatch_has_kernel_for_any_dispatch_key(
+                    qualified_name, torch._C._dispatch_keyset_full()
+                )
+            )
+            if not has_native:
+                c_lib.impl(name, fn, "CompositeImplicitAutograd")
 
-    for name, fn in _CUDA_FALLBACK_IMPLS:
-        with suppress(Exception):
-            lib.impl(name, fn, "CUDA")
+        if not is_metax:
+            # A pinned CPU tensor dispatches to the AMD host-mapping fallback on CPU.
+            with suppress(RuntimeError):
+                c_lib.impl(_CPU_VIEW_OP, _accelerator_view_from_cpu_tensor, "CPU")
 
-    register_op_schemas._lib = lib
+        for name, fn in _CUDA_FALLBACK_IMPLS:
+            if not hasattr(torch.ops._C, name):
+                continue
+            # torch.library.impl replaces an existing kernel (with a warning)
+            # rather than necessarily raising. Check explicit and composite
+            # registrations before installing the MACA-compatible fallback.
+            qualified_name = f"_C::{name}"
+            has_native = _has_composite_kernel(qualified_name) or (
+                torch._C._dispatch_has_kernel_for_dispatch_key(qualified_name, "CUDA")
+            )
+            if not has_native:
+                c_lib.impl(name, fn, "CUDA")
+
+    # Library registrations are removed when the Library is garbage-collected.
+    register_op_schemas._libs = libs

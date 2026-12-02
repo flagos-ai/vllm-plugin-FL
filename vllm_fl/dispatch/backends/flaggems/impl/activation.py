@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import torch
 
-import vllm_fl.envs as fl_envs
-from vllm_fl.dispatch.capabilities import get_flaggems_vllm_operator
+from vllm.platforms import current_platform
+
+if current_platform.device_type == "musa":
+    from .musa_ops import silu_and_mul as musa_silu_and_mul
 
 
 def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
@@ -23,10 +25,21 @@ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
     Returns:
         Output tensor of shape [..., d]
     """
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import silu_and_mul as gems_silu_and_mul
-    else:
-        from flag_gems.modules.activation import gems_silu_and_mul
+    if getattr(current_platform, "vendor_name", None) == "iluvatar":
+        from vllm_fl.dispatch.backends.vendor.iluvatar.activation import (
+            _iluvatar_gems_silu_and_mul,
+        )
+
+        return _iluvatar_gems_silu_and_mul(x)
+    if (
+        current_platform.device_type == "musa"
+        and x.device.type == "musa"
+        and torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+    ):
+        return musa_silu_and_mul(x)
+
+    from flaggems_vllm import silu_and_mul as gems_silu_and_mul
 
     d = x.shape[-1] // 2
     x1, x2 = x[..., :d], x[..., d:]
@@ -44,27 +57,9 @@ def gelu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
     Returns:
         Output tensor of shape [..., d]
     """
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import gelu_and_mul
-    else:
-        from flag_gems.fused import gelu_and_mul
+    from flaggems_vllm import gelu_and_mul
 
     approximate = getattr(obj, "approximate", "none") if obj is not None else "none"
     d = x.shape[-1] // 2
     x1, x2 = x[..., :d], x[..., d:]
     return gelu_and_mul(x1, x2, approximate)
-
-
-def silu_and_mul_with_clamp_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
-    if not fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from vllm.model_executor.layers.activation import SiluAndMulWithClamp
-
-        return SiluAndMulWithClamp.forward_native(obj, x)
-    if getattr(obj, "alpha", 1.0) != 1.0 or getattr(obj, "beta", 0.0) != 0.0:
-        raise NotImplementedError("FlagGems clamp requires alpha=1 and beta=0")
-    silu_and_mul_with_clamp = get_flaggems_vllm_operator("silu_and_mul_with_clamp")
-    if silu_and_mul_with_clamp is None:
-        raise NotImplementedError("FlagGems-vllm silu_and_mul_with_clamp is unavailable")
-
-    gate, up = x.chunk(2, dim=-1)
-    return silu_and_mul_with_clamp(gate, up, obj.swiglu_limit)

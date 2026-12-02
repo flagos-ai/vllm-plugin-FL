@@ -3,17 +3,19 @@
 import json
 import os
 
-import flag_gems
-
-try:
-    # FlagGems<=5.0.2: DeviceDetector lives in device.
-    from flag_gems.runtime.backend.device import DeviceDetector
-except (ImportError, FileNotFoundError):
-    # FlagGems>5.0.2: DeviceDetector lives in device_finder.
-    from flag_gems.runtime.backend.device_finder import DeviceDetector
-from flag_gems.runtime import backend
-
 _OP_CONFIG: dict[str, str] | None = None
+
+
+def _env_vendor_name() -> str:
+    """Vendor explicitly requested through ``GEMS_VENDOR`` (FlagGems override).
+
+    Deployments set it exactly where the runtime probe cannot identify the
+    accelerator (for example the Kunlunxin CI container). Honouring it keeps
+    the plugin bound to the right vendor backend instead of collapsing to
+    UnspecifiedPlatform.
+    """
+    return os.environ.get("GEMS_VENDOR", "").strip().lower()
+
 
 # Mapping used by dispatch registration to resolve the current runtime platform
 # into a backend directory under dispatch/backends/vendor.
@@ -46,14 +48,14 @@ VENDOR_DEVICE_MAP: dict[str, dict[str, str]] = {
     "sunrise": {"device_type": "ptpu", "device_name": "ptpu"},
     # Registered backend: vendor/hygon
     "hygon": {"device_type": "cuda", "device_name": "cuda"},
-    # Registered backend: vendor/amd (ROCm/HIP exposed through torch.cuda)
-    # FlagGems intentionally reports ``vendor_name=amd`` and
-    # ``device_name=cuda`` for ROCm devices.
+    # Registered backend: vendor/amd (AMD Instinct / Radeon PRO, ROCm/HIP).
+    # FlagGems reports vendor_name "amd" with device.name "cuda" (ROCm maps to
+    # the torch.cuda API), so this is a CUDA-alike backend like hygon.
     "amd": {"device_type": "cuda", "device_name": "cuda"},
     # Registered backend: vendor/thead (PPU)
     "thead": {"device_type": "cuda", "device_name": "thead"},
-    # Registered backend: vendor/thead (tsingmicro)
-    "tsingmicro": {"device_type": "tsingmicro", "device_name": "txda"},
+    # Registered backend: vendor/txda (Tsingmicro)
+    "tsingmicro": {"device_type": "txda", "device_name": "txda"},
     # Registered backend: vendor/gcu (Enflame GCU / torch_gcu).
     # FlagGems >= 5.4 reports vendor_name "enflame"; older images report
     # "gcu" — keep both aliases.
@@ -61,37 +63,6 @@ VENDOR_DEVICE_MAP: dict[str, dict[str, str]] = {
     "enflame": {"device_type": "gcu", "device_name": "gcu"},
     # Registered backend: vendor/kunlunxin
     "kunlunxin": {"device_type": "cuda", "device_name": "kunlunxin"},
-    # Registered backend: vendor/supa
-    "biren": {"device_type": "cuda", "device_name": "supa"},
-}
-
-# Extra graph-partition boundaries required by a device runtime. vLLM's
-# default attention/KV-cache splitting ops are still installed first.
-SPLITTING_OPS: dict[str, tuple[str, ...]] = {
-    # MCCL collectives cannot run while a MUSA stream is being captured.
-    "musa": (
-        "vllm::all_reduce",
-        "vllm::all_gather",
-        "vllm::reduce_scatter",
-        "vllm::patched_fused_scaled_matmul_reduce_scatter",
-        "_c10d_functional::all_reduce",
-        "_c10d_functional::all_gather_into_tensor",
-        "_c10d_functional::reduce_scatter_tensor",
-        "_c10d_functional::wait_tensor",
-    ),
-    # PCCL collectives (FlagCX/tang) likewise cannot run while a PTPU stream
-    # is being captured, so the TP communication ops must be split out of the
-    # piecewise cudagraph (same set as MUSA above).
-    "ptpu": (
-        "vllm::all_reduce",
-        "vllm::all_gather",
-        "vllm::reduce_scatter",
-        "vllm::patched_fused_scaled_matmul_reduce_scatter",
-        "_c10d_functional::all_reduce",
-        "_c10d_functional::all_gather_into_tensor",
-        "_c10d_functional::reduce_scatter_tensor",
-        "_c10d_functional::wait_tensor",
-    ),
 }
 
 # Keep the vLLM base-class no-op for platforms not validated by this change.
@@ -100,6 +71,9 @@ _DEVICE_CONTROL_ENV_VAR_PLACEHOLDER = "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
 _VALIDATED_DEVICE_CONTROL_ENV_VARS = {
     "nvidia": "CUDA_VISIBLE_DEVICES",
     "kunlunxin": "CUDA_VISIBLE_DEVICES",
+    "tsingmicro": "TXDA_VISIBLE_DEVICES",
+    "enflame": "TOPS_VISIBLE_DEVICES",
+    "gcu": "TOPS_VISIBLE_DEVICES",
 }
 
 
@@ -137,9 +111,9 @@ def get_device_name(vendor_name: str) -> str:
 def get_device_control_env_var(vendor_name: str) -> str:
     """Return the validated vLLM device-control variable for a vendor.
 
-    Only NVIDIA is enabled by default because this mapping path was validated
-    on NVIDIA H20. Other vendors retain the vLLM base-class no-op unless an
-    operator explicitly sets ``FLAGOS_DEVICE_CONTROL_ENV_VAR``.
+    Defaults are provided only for validated vendor mappings. Other vendors
+    retain the vLLM base-class no-op unless an operator explicitly sets
+    ``FLAGOS_DEVICE_CONTROL_ENV_VAR``.
     """
     override = os.environ.get("FLAGOS_DEVICE_CONTROL_ENV_VAR", "").strip()
     if override:
@@ -161,18 +135,14 @@ def use_flaggems(default: bool = True) -> bool:
     return value.lower() in ("true", "1")
 
 
-def get_flag_gems_whitelist_blacklist(
-    *,
-    vllm_config=None,
-    vendor_name: str | None = None,
-) -> tuple[list[str] | None, list[str] | None]:
+def get_flag_gems_whitelist_blacklist() -> tuple[list[str] | None, list[str] | None]:
     """
     Get FlagGems operator whitelist and blacklist.
 
     Priority (highest to lowest):
     1. VLLM_FL_FLAGOS_WHITELIST env var: Only these ops use FlagGems
     2. VLLM_FL_FLAGOS_BLACKLIST env var: These ops don't use FlagGems
-    3. Platform and model defaults: Default operator blacklist
+    3. Platform config flagos_whitelist/flagos_blacklist
     4. VLLM_FL_FLAGOS_BLACKLIST_APPEND: Ops appended to the selected blacklist
 
     Note: VLLM_FL_FLAGOS_WHITELIST and VLLM_FL_FLAGOS_BLACKLIST cannot be set
@@ -210,30 +180,31 @@ def get_flag_gems_whitelist_blacklist(
     if blacklist_str:
         blacklist = [op.strip() for op in blacklist_str.split(",") if op.strip()]
     else:
-        # Priority 3: Blacklist from platform config
+        # Priority 3: Whitelist/blacklist from platform config
         try:
-            from vllm_fl.dispatch.config import get_flagos_blacklist
+            from vllm_fl.dispatch.config import (
+                get_flagos_blacklist,
+                get_flagos_whitelist,
+            )
 
-            config_blacklist = get_flagos_blacklist()
+            # Config helpers return an empty list when the YAML key is absent.
+            # Normalize that to ``None`` so an omitted whitelist does not become
+            # an active whitelist which rejects every FlagGems operator.
+            whitelist = get_flagos_whitelist() or None
+            config_blacklist = get_flagos_blacklist() or None
+            if whitelist and config_blacklist:
+                raise ValueError(
+                    "Platform config cannot define both flagos_whitelist and "
+                    "flagos_blacklist."
+                )
+            if whitelist:
+                return list(whitelist), None
             if config_blacklist:
                 blacklist = list(config_blacklist)
+        except ValueError:
+            raise
         except Exception:
             pass
-
-    if vllm_config is not None and not blacklist_str:
-        from vllm.model_executor.models.config import MODELS_CONFIG_MAP
-
-        model_config = vllm_config.model_config
-        for architecture in model_config.architectures:
-            config_cls = MODELS_CONFIG_MAP.get(architecture)
-            get_defaults = getattr(config_cls, "get_flag_gems_blacklist", None)
-            if get_defaults is not None:
-                blacklist = list(
-                    dict.fromkeys(
-                        (blacklist or []) + get_defaults(vendor_name=vendor_name)
-                    )
-                )
-                break
 
     # Add deployment exclusions without replacing platform safety defaults.
     # Preserve insertion order so startup logs and dispatch policy stay stable.
@@ -257,7 +228,7 @@ def use_flaggems_op(op_name: str, default: bool = True) -> bool:
     Priority (highest to lowest):
     1. VLLM_FL_FLAGOS_WHITELIST env var: Only these ops use FlagGems
     2. VLLM_FL_FLAGOS_BLACKLIST env var: These ops don't use FlagGems
-    3. Platform config flagos_blacklist: Default blacklist from config file
+    3. Platform config flagos_whitelist/flagos_blacklist
     4. Default: Use FlagGems for all ops
 
     Note: Whitelist and blacklist (env vars) cannot be set simultaneously.
@@ -269,14 +240,8 @@ def use_flaggems_op(op_name: str, default: bool = True) -> bool:
     # Get whitelist/blacklist with proper priority
     whitelist, blacklist = get_flag_gems_whitelist_blacklist()
 
-    # If whitelist is set, only allow ops in whitelist.  Validate it against the
-    # active model plan so the registry filter and the runtime enable step use
-    # the same source of truth (a plan-required op excluded from an explicit
-    # whitelist is a startup error, not a silently missing implementation).
+    # If whitelist is set, only allow ops in whitelist
     if whitelist is not None:
-        from vllm_fl.activation import validate_flaggems_whitelist
-
-        validate_flaggems_whitelist(whitelist)
         return op_name in whitelist
 
     # If blacklist is set (from env or config), deny ops in blacklist
@@ -319,22 +284,23 @@ _load_op_config_from_env()
 
 class DeviceInfo:
     def __init__(self):
-        self.device = DeviceDetector()
+        from flag_gems.runtime import backend, device
+
+        self._backend = backend
+        self.device = device
         self.supported_device = [
             "nvidia",
-            "amd",
             "ascend",
             "metax",
             "mthreads",
             "sunrise",
-            "hygon",
             "thead",
             "gcu",
             "enflame",
             "kunlunxin",
-            "biren",
+            "amd",
         ]
-        backend.set_torch_backend_device_fn(self.device.vendor_name)
+        self._backend.set_torch_backend_device_fn(self.device.vendor_name)
 
     @property
     def dispatch_key(self):
@@ -351,12 +317,12 @@ class DeviceInfo:
     @property
     def torch_device_fn(self):
         # torch_device_fn is like 'torch.cuda' object
-        return backend.gen_torch_device_object()
+        return self._backend.gen_torch_device_object()
 
     @property
     def torch_backend_device(self):
         # torch_backend_device is like 'torch.backend.cuda' object
-        return backend.get_torch_backend_device_fn()
+        return self._backend.get_torch_backend_device_fn()
 
     def get_supported_device(self):
         if self.vendor_name not in self.supported_device:
@@ -368,6 +334,8 @@ def get_flaggems_all_ops() -> list[str]:
     """
     Get all FlagGems operator names from flag_gems._FULL_CONFIG.
     """
+    import flag_gems
+
     try:
         # _FULL_CONFIG is a tuple of (op_name, function, ...) tuples
         # Some entries have 2 elements, some have 3
@@ -380,7 +348,6 @@ def get_flaggems_all_ops() -> list[str]:
 # OOT operator names as registered in custom_ops.py (op_name lowercase)
 OOT_OP_NAMES = [
     "silu_and_mul",
-    "silu_and_mul_with_clamp",
     "gelu_and_mul",
     "rms_norm",
     "rotary_embedding",
@@ -440,40 +407,6 @@ def get_oot_blacklist() -> list[str] | None:
         pass
 
     return None
-
-
-def has_native_triton_moe() -> bool:
-    """Whether the runtime exposes vLLM's native Triton MoE path.
-
-    Probes the vLLM native CUDA ABI and DeepGEMM.  This is a capability check
-    independent of any model or provider, used to choose between the native
-    Triton experts and the FlagGems per-step fallback when a MoE clamp must be
-    preserved.
-    """
-    import importlib
-
-    try:
-        from vllm.platforms import current_platform
-    except Exception:  # pragma: no cover - vLLM must be importable
-        return False
-    if not current_platform.is_cuda():
-        return False
-
-    for name in ("vllm._C", "vllm._C_stable_libtorch"):
-        try:
-            importlib.import_module(name)
-        except (ImportError, OSError, RuntimeError):
-            continue
-        break
-    else:
-        return False
-
-    try:
-        from vllm.utils.deep_gemm import has_deep_gemm
-
-        return bool(has_deep_gemm())
-    except (ImportError, AttributeError, OSError, RuntimeError):
-        return False
 
 
 def is_oot_enabled() -> bool:

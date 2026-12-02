@@ -10,7 +10,6 @@ owned by FL's existing GraphWrapper and vLLM runner.
 from contextlib import contextmanager
 from typing import Any
 
-from vllm.distributed.parallel_state import GraphCaptureContext
 from vllm.platforms import current_platform
 
 
@@ -25,29 +24,33 @@ class GraphRuntimeController:
         self._active = False
 
     @staticmethod
-    def _num_tokens(context: Any) -> int:
-        num_tokens = getattr(getattr(context, "batch_descriptor", None), "num_tokens", None)
+    def _batch_descriptor(context: Any) -> Any:
+        descriptor = getattr(context, "batch_descriptor", None)
+        num_tokens = getattr(descriptor, "num_tokens", None)
         if not isinstance(num_tokens, int) or isinstance(num_tokens, bool):
-            raise RuntimeError("Ascend FULL graphs require integer BatchDescriptor.num_tokens")
-        return num_tokens
+            raise RuntimeError(
+                "Ascend FULL graphs require integer BatchDescriptor.num_tokens"
+            )
+        return descriptor
 
     @contextmanager
     def capture_scope(self, context: Any):
+        from vllm_fl.compilation.graph import weak_ref_tensors
         from vllm_fl.compilation.graph_params import (
             prepare_graph_params,
             weak_ref_workspace,
         )
 
         assert not self._active
-        num_tokens = self._num_tokens(context)
-        prepare_graph_params(num_tokens)
+        descriptor = self._batch_descriptor(context)
+        prepare_graph_params(descriptor)
         self._active = True
         context.capturing = True
         try:
             yield
         finally:
             try:
-                weak_ref_workspace(num_tokens)
+                weak_ref_workspace(descriptor, weak_ref_tensors)
             finally:
                 context.capturing = False
                 self._active = False
@@ -67,13 +70,18 @@ class GraphRuntimeController:
 
     def _update_attention(self, context: Any) -> None:
         if self.attention_impls is None:
-            raise RuntimeError("Ascend attention backends must be bound before FULL replay")
+            raise RuntimeError(
+                "Ascend attention backends must be bound before FULL replay"
+            )
         if self.attention_impls:
             if self.update_stream is None:
                 self.update_stream = current_platform.torch_device_fn.Stream()
             for impl in self.attention_impls:
                 impl.update_graph_params(
-                    self.update_stream, context, self._num_tokens(context), self.vllm_config
+                    self.update_stream,
+                    context,
+                    self._batch_descriptor(context),
+                    self.vllm_config,
                 )
 
     def bind_attention_groups(self, attn_groups: Any) -> None:
@@ -111,22 +119,3 @@ class GraphRuntimeController:
         if self.wrapper_type is not None:
             self.wrapper_type.clear_all_graphs()
         clear_graph_params()
-
-
-def get_graph_capture(default_capture):
-    """Use rc1's separate NPU capture stream; retain the caller elsewhere."""
-    @contextmanager
-    def capture(device):
-        if current_platform.device_type != "npu":
-            with default_capture(device=device) as context:
-                yield context
-            return
-        device_fn = current_platform.torch_device_fn
-        context = GraphCaptureContext(device_fn.Stream(device=device))
-        current_stream = device_fn.current_stream()
-        if context.stream != current_stream:
-            context.stream.wait_stream(current_stream)
-        with device_fn.stream(context.stream):
-            yield context
-
-    return capture

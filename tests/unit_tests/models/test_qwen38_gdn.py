@@ -10,7 +10,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from _qwen38_cpu import ROOT, declarations
+
+from ._qwen38_cpu import ROOT, declarations
 
 
 @pytest.mark.parametrize(
@@ -74,7 +75,7 @@ def test_layout_provider_runs_only_before_mixed_native_gather(
     monkeypatch.setitem(sys.modules, native_module.__name__, native_module)
     monkeypatch.setitem(sys.modules, dispatch_module.__name__, dispatch_module)
     module_name = "_qwen38_gdn_layout_test"
-    path = ROOT / "vllm_fl/models/qwen3_8_flash_next/gdn.py"
+    path = ROOT / "vllm_fl/models/qwen4_exp/metax/gdn.py"
     module_spec = importlib.util.spec_from_file_location(module_name, path)
     module = importlib.util.module_from_spec(module_spec)
     monkeypatch.setitem(sys.modules, module_name, module)
@@ -101,7 +102,7 @@ def layout__metadata_classes(monkeypatch):
     """Execute pinned native metadata declarations with CPU framework stubs."""
     from dataclasses import dataclass
 
-    from _qwen38_cpu import GenericBase, declarations
+    from ._qwen38_cpu import GenericBase, declarations
 
     native_path = (
         Path(importlib.util.find_spec("vllm").origin).parent
@@ -127,7 +128,7 @@ def layout__metadata_classes(monkeypatch):
         names={"GDNAttentionMetadata", "GDNAttentionMetadataBuilder"},
     )
     local = declarations(
-        ROOT / "vllm_fl/models/qwen3_8_flash_next/gdn.py",
+        ROOT / "vllm_fl/models/qwen4_exp/metax/gdn.py",
         "_qwen38_local_gdn_metadata_cpu",
         {
             "GDNAttentionMetadataBuilder": native.GDNAttentionMetadataBuilder,
@@ -214,14 +215,17 @@ def test_gdn_accepted_prefixes_survive_zero_draft_and_padding(
         assert metadata.num_accepted_tokens[-1] == 1
         assert not metadata.spec_sequence_masks[-1]
     if not mixed:
-        # Native 0.24 loses accepted offsets before graph-buffer rebinding.
-        # This is a CPU metadata-mode control, not a GPU Graph execution.
+        # Native 0.32 now preserves accepted offsets as speculative metadata.
+        # Compare the same independent state coordinates in both builders.
         control = layout__metadata_builder(native, k=k).build(
             0, common, accepted, counts
         )
-        assert control.num_accepted_tokens is None
-        assert control.non_spec_state_indices_tensor[:n].tolist() == [
-            row * (k + 1) + 1 for row in range(n)
+        assert control.num_accepted_tokens[:n].tolist() == accepted[:n].tolist()
+        control_selected = control.spec_state_indices_tensor[
+            torch.arange(n), accepted[:n] - 1
+        ]
+        assert control_selected.tolist() == [
+            row * (k + 1) + row + 1 for row in range(n)
         ]
 
 
@@ -304,7 +308,7 @@ def metadata_gdn_host(monkeypatch):
 
     context = SimpleNamespace(available=True, attn_metadata=None, calls=[])
     mod = declarations(
-        ROOT / "vllm_fl/models/qwen3_8_flash_next/gdn.py",
+        ROOT / "vllm_fl/models/qwen4_exp/metax/gdn.py",
         "_gdn_host_local",
         {
             "GDNAttentionMetadata": native.GDNAttentionMetadata,
@@ -322,7 +326,7 @@ def metadata_gdn_host(monkeypatch):
             "_FGVPrefill",
         },
     )
-    utils = ModuleType("vllm.model_executor.layers.fla.ops.utils")
+    utils = ModuleType("vllm.third_party.flash_linear_attention.ops.utils")
     utils.FLA_CHUNK_SIZE = 64
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     return mod, native.GDNAttentionMetadata, context
@@ -430,3 +434,35 @@ def test_prefill_optional_hint_and_no_context_fallback(gdn_host, bucket, availab
         assert sent["chunk_skew_bucket"] == bucket
     else:
         assert "chunk_skew_bucket" not in sent
+
+
+def test_prefill_accepts_empty_aiter_metadata_and_rejects_nonempty():
+    calls = []
+
+    def implementation(**kwargs):
+        calls.append(kwargs)
+        return "output", "state"
+
+    local = declarations(
+        ROOT / "vllm_fl/models/qwen4_exp/metax/gdn.py",
+        "_qwen38_prefill_optional_metadata_cpu",
+        {"nn": torch.nn, "resolve_op": lambda name: implementation},
+        names={"_FGVPrefill"},
+    )
+    layer = local._FGVPrefill()
+    marker = object()
+    arguments = dict(
+        q=marker,
+        k=marker,
+        v=marker,
+        g=marker,
+        beta=marker,
+        initial_state=marker,
+        output_final_state=True,
+    )
+    assert layer(**arguments, aiter_prefill_metadata=None) == ("output", "state")
+    assert len(calls) == 1
+    assert "aiter_prefill_metadata" not in calls[0]
+    with pytest.raises(NotImplementedError, match="AITER"):
+        layer(**arguments, aiter_prefill_metadata=marker)
+    assert len(calls) == 1

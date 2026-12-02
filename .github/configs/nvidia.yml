@@ -17,40 +17,67 @@
 
 platform: nvidia
 
-# Docker image for this hardware
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.24.0-cuda-ci
-
-# Runner labels for this hardware (self-hosted)
-runner_labels:
-  - self-hosted
-  - Linux
-  - X64
-  - nvidia
-  - gpu-8
-  - cuda130
-
-# Device-specific runner labels override the platform defaults for E2E jobs.
-device_runner_labels:
-  h20:
-    - self-hosted
-    - Linux
-    - X64
-    - flagcicd-h20
-
-# Runner labels for this hardware (Platform hosted)
-# runner_labels:
-#   - ci-vllm-plugin-fl
+# Docker image for this hardware (default for all devices)
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev
 
 # Container volumes (hardware-specific paths)
 container_volumes:
   - /data:/data
 
-# Container options (hardware-specific settings)
+# Container options (default for all devices)
+# FlagTune has no H20 candidates for some Qwen3.6 matmul shapes yet. Keep
+# FlagGems enabled and fall back to its default Triton configs.
+# --shm-size: the dsw-hosted h20 runner does not honor --ipc=host (the
+# container gets a private 64MB /dev/shm); tmpfs charges 4KB per POSIX
+# semaphore file, so the unit pass's 16 xdist workers x flag_gems' ~1k
+# libentry locks fill it and every worker dies with SemLock ENOSPC. Where
+# --ipc=host DOES apply, docker ignores --shm-size, so this is a no-op
+# there (mirrors iluvatar.yml's --shm-size=64g).
 container_options: >-
   --privileged
   --gpus all
-  --env VLLM_FL_USE_FLAGGEMS_VLLM=1
   --ipc=host
+  --shm-size 64g
   --hostname vllm-plugin-fl
   --user root
+  --env CUDA_VISIBLE_DEVICES
+  --env VLLM_PLUGINS=fl
+  --env USE_FLAGGEMS=1
+  --env GEMS_VENDOR=nvidia
+  --env USE_FLAGTUNE=0
+  --env OMP_NUM_THREADS=1
+  --env VLLM_USE_V2_MODEL_RUNNER=1
   --ulimit nofile=65535:65535
+
+# Per-device configuration
+# Each device inherits all platform-level defaults above and can override
+# any field. Only fields that differ from the defaults need to be specified.
+devices:
+  a100:
+    runner_labels:
+      - self-hosted
+      - Linux
+      - X64
+      - flagcicd-a100
+  h20:
+    runner_labels:
+      - self-hosted
+      - Linux
+      - X64
+      - flagcicd-h20
+    container_options: >-
+      --privileged
+      --gpus all
+      --ipc=host
+      --shm-size 64g
+      --hostname vllm-plugin-fl
+      --user root
+      --env CUDA_VISIBLE_DEVICES
+      --env VLLM_PLUGINS=fl
+      --env USE_FLAGGEMS=1
+      --env GEMS_VENDOR=nvidia
+      --env USE_FLAGTUNE=0
+      --env OMP_NUM_THREADS=1
+      --env VLLM_USE_V2_MODEL_RUNNER=1
+      --env NCCL_NVLS_ENABLE=0
+      --ulimit nofile=65535:65535

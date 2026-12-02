@@ -59,7 +59,7 @@ def native_eligible(q, k, v, indices, scale, out, gate, native_workspace):
 def run_native(q, k, v, indices, table, mapping, out, gate, workspace):
     from flaggems_vllm.ops.qwen4.qsa_native import native_qsa_attention
 
-    from vllm_fl.models.qwen3_8_flash_next.gpu.ops.qsa_native_metadata import (
+    from vllm_fl.models.qwen4_exp.metax.gpu.ops.qsa_native_metadata import (
         prepare_native_qsa_metadata,
     )
 

@@ -16,6 +16,8 @@ controlled by the ``serve.stream`` flag in the model YAML.
 """
 
 import base64
+import hashlib
+import json
 import os
 from io import BytesIO
 
@@ -23,6 +25,7 @@ import pytest
 import requests
 
 from tests.e2e_tests.serving.server_helper import _NO_PROXY, VllmServer
+from tests.utils.adaptation_gate import GATE_ROOT, SCENARIOS
 from tests.utils.model_config import ModelConfig
 
 # ---------------------------------------------------------------------------
@@ -55,12 +58,14 @@ if not os.path.exists(_CFG.model):
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory):
+def server():
     """Start vLLM server with model config and optional serve overrides."""
     serve = _CFG.serve
 
     # Build extra_args from engine config + serve-specific overrides
     extra_args = [*_CFG.serve_args(**serve.extra_engine), *serve.extra_args]
+    if serve.adaptation_gate:
+        extra_args += ["--allowed-local-media-path", str(GATE_ROOT / "images")]
 
     with VllmServer(
         model=_CFG.model,
@@ -69,7 +74,6 @@ def server(tmp_path_factory):
         served_model_name=serve.served_model_name,
         max_retries=serve.startup_retries,
         extra_args=extra_args,
-        log_dir=tmp_path_factory.mktemp("vllm-server"),
     ) as srv:
         yield srv
 
@@ -96,12 +100,15 @@ _REQUEST_MODEL = _CFG.serve.request_model(_CFG.model)
 
 
 @pytest.mark.e2e
-def test_model_list(base_url, headers):
+def test_model_list(server, base_url, headers):
     """Service must expose the loaded model in /v1/models."""
-    response = requests.get(f"{base_url}/models", headers=headers, proxies=_NO_PROXY)
-    assert response.status_code == 200
-    models = response.json()["data"]
-    assert any(m["id"] == _REQUEST_MODEL for m in models)
+    with server.log_on_failure("Serving /v1/models validation failed"):
+        response = requests.get(
+            f"{base_url}/models", headers=headers, proxies=_NO_PROXY
+        )
+        assert response.status_code == 200
+        models = response.json()["data"]
+        assert any(m["id"] == _REQUEST_MODEL for m in models)
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +198,22 @@ def _generated_image_messages(prompt: str) -> list[dict]:
 
     buffer = BytesIO()
     image.save(buffer, format="JPEG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    image_bytes = buffer.getvalue()
+    encoded = base64.b64encode(image_bytes).decode("utf-8")
+    print(
+        "[image-input] "
+        + json.dumps(
+            {
+                "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                "bytes": len(image_bytes),
+                "width": image.width,
+                "height": image.height,
+                "format": "JPEG",
+                "mode": image.mode,
+            },
+            sort_keys=True,
+        )
+    )
     return [
         {
             "role": "user",
@@ -204,6 +226,28 @@ def _generated_image_messages(prompt: str) -> list[dict]:
             ],
         }
     ]
+
+
+def _log_chat_metadata(finish_reason, usage) -> None:
+    """Log only completion status and fixed token counts, never request data."""
+    known_reasons = {"stop", "length", "tool_calls", "content_filter", "function_call"}
+    reason = finish_reason if isinstance(finish_reason, str) else None
+    if reason is not None and reason not in known_reasons:
+        reason = "unrecognized"
+    counts = {}
+    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = (
+            usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+        )
+        if type(value) is int and value >= 0:
+            counts[name] = value
+    print(
+        "[chat-result] "
+        + json.dumps(
+            {"finish_reason": reason, "usage": counts or None},
+            sort_keys=True,
+        )
+    )
 
 
 def _run_chat_non_streaming(
@@ -230,6 +274,13 @@ def _run_chat_non_streaming(
         json=payload,
         proxies=_NO_PROXY,
     )
+    if response.status_code != 200:
+        # Diagnostic only — pass/fail semantics below are unchanged. vLLM puts
+        # the server-side exception text into the JSON error body, which the CI
+        # job log otherwise never shows (the pytest traceback stops at the
+        # assertion on the next line).
+        print(f"\nHTTP {response.status_code} from /chat/completions:", flush=True)
+        print(response.text[:8000], flush=True)
     assert response.status_code == 200
 
     data = response.json()
@@ -238,6 +289,7 @@ def _run_chat_non_streaming(
 
     content = data["choices"][0]["message"]["content"]
     assert len(content.strip()) > 0, "Assistant message is empty"
+    _log_chat_metadata(data["choices"][0].get("finish_reason"), data.get("usage"))
     print(f"\nResponse: {content}")
     return content
 
@@ -276,11 +328,20 @@ def _run_chat_streaming(
     response = client.chat.completions.create(**create_kwargs)
 
     text = ""
+    finish_reason = None
+    usage = None
     for chunk in response:
-        if chunk.choices and chunk.choices[0].delta.content:
-            text += chunk.choices[0].delta.content
+        if chunk.choices:
+            choice = chunk.choices[0]
+            if choice.delta.content:
+                text += choice.delta.content
+            if getattr(choice, "finish_reason", None) is not None:
+                finish_reason = choice.finish_reason
+        if getattr(chunk, "usage", None) is not None:
+            usage = chunk.usage
 
     assert len(text.strip()) > 0, "Streaming response is empty"
+    _log_chat_metadata(finish_reason, usage)
     print(f"\nStreaming response: {text}")
     return text
 
@@ -317,8 +378,36 @@ _ENDPOINT_RUNNERS = {
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("endpoint", _CFG.serve.endpoints, ids=_CFG.serve.endpoints)
-def test_endpoint(endpoint: str, base_url, headers):
+def test_endpoint(endpoint: str, server, base_url, headers):
     """Validate a serving endpoint configured in the model YAML."""
-    runner = _ENDPOINT_RUNNERS.get(endpoint)
-    assert runner is not None, f"Unknown endpoint type: {endpoint}"
-    runner(base_url, headers)
+    with server.log_on_failure(f"Serving endpoint '{endpoint}' validation failed"):
+        runner = _ENDPOINT_RUNNERS.get(endpoint)
+        assert runner is not None, f"Unknown endpoint type: {endpoint}"
+        runner(base_url, headers)
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(
+    not _CFG.serve.adaptation_gate, reason="Adaptation gate not configured"
+)
+@pytest.mark.parametrize(
+    "scenario",
+    SCENARIOS,
+)
+def test_adaptation_gate(scenario, server, monkeypatch):
+    """Run the original single/eight-way text, image and mixed requests."""
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    from tests.utils.adaptation_gate import load_gate
+
+    monkeypatch.setenv("BASE_URL", server.base_url)
+    monkeypatch.setenv("PORT", str(urlsplit(server.base_url).port))
+    monkeypatch.setenv("MODEL_PATH", _CFG.model)
+    monkeypatch.setenv("SERVED_MODEL_NAME", _REQUEST_MODEL)
+    monkeypatch.setenv("API_KEY", _CFG.serve.api_key or "EMPTY")
+    monkeypatch.setenv(
+        "RESULTS_DIR", str(Path("ci-results/adaptation-gates") / _MODEL / _CASE)
+    )
+    with server.log_on_failure(f"Adaptation scenario '{scenario}' failed"):
+        load_gate().run_case(scenario)

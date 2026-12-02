@@ -461,7 +461,9 @@ def _prepare_launch_profile(profile, vllm_config):
             ),
         ]
     )
-    sigmoid = import_module("vllm.model_executor.layers.fla.ops.fused_sigmoid_gating")
+    sigmoid = import_module(
+        "vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating"
+    )
     name = "fused_sigmoid_gating_delta_rule_update_kernel"
     changes.append(
         (

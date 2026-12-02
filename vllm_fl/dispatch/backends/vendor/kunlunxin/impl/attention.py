@@ -12,35 +12,34 @@ This module provides Kunlunxin attention using xtorch_ops:
   - xtorch_ops.reshape_and_cache(...)          -- KV cache update (HND layout)
   - xtorch_ops.reshape_and_cache_flash(...)    -- KV cache update (hybrid attention, e.g. Qwen3-Next)
 
-KV cache layout HND by default: (2, num_blocks, num_kv_heads, block_size, head_size)
+K and V each use HND layout within a physical cache block.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple, Type
+import os
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple, Type
 
 import torch
 
-from vllm.v1.attention.backends.utils import (
-    AttentionBackend,
-    AttentionImpl,
-    CommonAttentionMetadata,
-    split_decodes_and_prefills,
-)
+from vllm.config import VllmConfig
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
+    AttentionImpl,
     AttentionLayer,
-    AttentionType,
     AttentionMetadataBuilder,
+    AttentionType,
+    CommonAttentionMetadata,
 )
-
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.paged_attn import PagedAttention
 from vllm.v1.kv_cache_interface import AttentionSpec
-
-from vllm.config import VllmConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -81,51 +80,6 @@ def _is_full_graph_runtime() -> bool:
         )
     except Exception:
         return False
-
-
-def _cache_block_stride(key_cache: torch.Tensor) -> int:
-    """Vendor kernels address dense HND blocks, not the tensor's block stride.
-
-    Only workers with both attention and Mamba interleave K/V blocks. PP
-    workers containing attention alone keep separate K/V planes, even when
-    the overall model is hybrid. Inspect this layer's allocated view instead
-    of inferring storage from the model configuration or shared metadata.
-    """
-    heads, block_size, head_size = key_cache.shape[1:]
-    block_elements = heads * block_size * head_size
-    if key_cache.stride()[1:] != (block_size * head_size, head_size, 1):
-        raise ValueError("Kunlunxin KV cache requires dense HND blocks")
-    stride = key_cache.stride(0)
-    if stride not in (block_elements, 2 * block_elements):
-        raise ValueError(f"Unsupported Kunlunxin KV cache block stride: {stride}")
-    return stride // block_elements
-
-
-def _prepare_full_graph_kv_write(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    block_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Mask FULL-graph padding and route it to the reserved null block.
-
-    Kunlunxin cache kernels do not consistently treat PAD_SLOT_ID (-1) as a
-    no-op. Mapping a padded row to -1 can therefore alias the final real cache
-    slot. The captured mask remains data-dependent at replay time: real rows
-    keep their slots while synthetic rows write zeros within vLLM's reserved
-    block zero.
-    """
-    flat_slots = slot_mapping.flatten()
-    valid = flat_slots >= 0
-    # Multiplication by zero does not clear NaN/Inf in synthetic rows.
-    row_mask = valid.view(-1, 1, 1)
-    key = torch.where(row_mask, key, 0)
-    value = torch.where(row_mask, value, 0)
-    null_slots = torch.arange(
-        flat_slots.numel(), dtype=flat_slots.dtype, device=flat_slots.device
-    ).remainder(block_size)
-    safe_slots = torch.where(valid, flat_slots, null_slots)
-    return key, value, safe_slots, valid
 
 
 @dataclass
@@ -226,8 +180,6 @@ class KunlunxinMetadata:
 
     # for spec decode api
     is_spec_decode: Optional[bool] = False
-
-    # Hybrid linear/full-attention models use the flash KV-cache layout.
 
     def __post_init__(self):
         # Set during the execution of the first attention op.
@@ -354,16 +306,6 @@ class KunlunxinMetadata:
                                self.query_start_loc[:-self.num_prefills])
             query_start_loc_host = (None if self.query_start_loc_host is None else
                                     self.query_start_loc_host[:-self.num_prefills])
-            kv_prefix_start_loc = (
-                None
-                if self.kv_prefix_start_loc is None
-                else self.kv_prefix_start_loc[:-self.num_prefills]
-            )
-            kv_prefix_start_loc_host = (
-                None
-                if self.kv_prefix_start_loc_host is None
-                else self.kv_prefix_start_loc_host[:-self.num_prefills]
-            )
         else:
             # Compute some attn_metadata fields which default to None
             slot_mapping = (None if self.slot_mapping is None else
@@ -378,8 +320,6 @@ class KunlunxinMetadata:
                                self.query_start_loc)
             query_start_loc_host = (None if self.query_start_loc_host is None else
                                     self.query_start_loc_host)
-            kv_prefix_start_loc = self.kv_prefix_start_loc
-            kv_prefix_start_loc_host = self.kv_prefix_start_loc_host
 
         # Construct & cache decode-phase attention metadata structure
         self._cached_decode_metadata = KunlunxinMetadata(
@@ -392,8 +332,6 @@ class KunlunxinMetadata:
             seq_lens_tensor_host=seq_lens_tensor_host,
             query_start_loc=query_start_loc,
             query_start_loc_host=query_start_loc_host,
-            kv_prefix_start_loc=kv_prefix_start_loc,
-            kv_prefix_start_loc_host=kv_prefix_start_loc_host,
             max_prefill_seq_len=0,
             max_decode_seq_len=self.max_decode_seq_len,
             block_tables=block_tables,
@@ -425,6 +363,20 @@ class KunlunxinAttentionMetadataBuilder(AttentionMetadataBuilder):
         self.is_spec_decode = vllm_config.speculative_config is not None
         if self.is_spec_decode:
             self.reorder_batch_threshold = 1 + vllm_config.speculative_config.num_speculative_tokens
+        # Persistent buffers for `kv_prefix_start_loc(_host)`. FULL/PIECEWISE
+        # cudagraph replay only re-executes the ops captured inside the graph;
+        # the host-side cumsum below is plain Python and is NOT captured, so a
+        # per-build allocation would freeze the value (and the pointer baked
+        # into the graph) at capture time. Upstream contract for
+        # `build_for_cudagraph_capture` requires metadata tensors to be
+        # persistent and refreshed in place, so keep them on the builder.
+        self._kv_prefix_capacity = 0
+        self._kv_prefix_start_loc_host: Optional[torch.Tensor] = None
+        self._kv_prefix_start_loc: Optional[torch.Tensor] = None
+        # Upper bound on the required length (`num_reqs + 1`), used to size the
+        # buffers once so that they are never reallocated after a graph has
+        # baked their addresses.
+        self._kv_prefix_max_len = vllm_config.scheduler_config.max_num_seqs + 1
 
     def reorder_batch(self, input_batch: "InputBatch",
                       scheduler_output: "SchedulerOutput") -> bool:
@@ -470,19 +422,35 @@ class KunlunxinAttentionMetadataBuilder(AttentionMetadataBuilder):
     ) -> KunlunxinMetadata:
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
-        max_query_len = common_attn_metadata.max_query_len
         block_table_tensor = common_attn_metadata.block_table_tensor
         slot_mapping = common_attn_metadata.slot_mapping
-        seq_lens_cpu = common_attn_metadata.seq_lens_cpu
         seq_lens = common_attn_metadata.seq_lens
+        # Kunlunxin disables async scheduling, so the CPU upper bound contains
+        # exact sequence lengths, including in graph capture.
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        if seq_lens_cpu is None:
+            seq_lens_cpu = seq_lens.cpu()
+        seq_lens_cpu = seq_lens_cpu[:num_reqs]
 
-        max_kv_len = max(seq_lens_cpu).item()
+        max_kv_len = common_attn_metadata.max_seq_len
         query_start_loc_host = common_attn_metadata.query_start_loc_cpu
         query_start_loc = common_attn_metadata.query_start_loc
 
-        seq_lens_loc_host = torch.zeros(num_reqs + 1, dtype=torch.int32)
+        # Derive `kv_prefix_start_loc(_host)` in place on persistent buffers.
+        need = num_reqs + 1
+        if need > self._kv_prefix_capacity:
+            cap = max(need, 2 * self._kv_prefix_capacity, self._kv_prefix_max_len)
+            self._kv_prefix_start_loc_host = torch.zeros(cap,
+                                                         dtype=torch.int32)
+            self._kv_prefix_start_loc = torch.zeros(cap,
+                                                    dtype=torch.int32,
+                                                    device=self.device)
+            self._kv_prefix_capacity = cap
+        seq_lens_loc_host = self._kv_prefix_start_loc_host[:need]
+        seq_lens_loc_host[0] = 0
         seq_lens_loc_host[1:] = torch.cumsum(seq_lens_cpu, dim=0)
-        seq_lens_loc = seq_lens_loc_host.to(self.device, non_blocking=True)
+        seq_lens_loc = self._kv_prefix_start_loc[:need]
+        seq_lens_loc.copy_(seq_lens_loc_host, non_blocking=True)
         seq_lens_host = seq_lens_cpu
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = \
@@ -552,12 +520,27 @@ class KunlunxinAttentionBackend(AttentionBackend):
     """
     Kunlunxin attention backend.
 
-    KV cache shape: (2, num_blocks, num_kv_heads, block_size, head_size), must be contiguous
+    Each K/V plane stores one dense HND page per block.
     """
-    # crucial to cuda graph
-    accept_output_buffer: bool = True
 
     supports_quant_query_input: bool = False
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if spec.head_size != spec.head_size_v:
+            raise ValueError("Kunlunxin attention requires equal K/V head sizes")
+        # Logical [B, 2, N, H*C], with each plane reinterpreted as [B, H, N, C].
+        return replace(
+            spec,
+            num_head_slots=2,
+            state_content_bytes=spec.num_kv_heads
+            * spec.head_size
+            * get_dtype_size(spec.dtype),
+        )
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LHBNC, KVCacheLayout.LBHNC)
 
     @staticmethod
     def get_name() -> str:
@@ -576,7 +559,7 @@ class KunlunxinAttentionBackend(AttentionBackend):
         return KunlunxinAttentionMetadataBuilder
 
     @staticmethod
-    def get_supported_head_size() -> List[int]:
+    def get_supported_head_sizes() -> list[int]:
         # Note: 128 is best for performance
         return [32, 64, 80, 96, 112, 120, 128, 192, 256]
 
@@ -588,7 +571,7 @@ class KunlunxinAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "auto",
     ) -> Tuple[int, ...]:
-        # Kunlunxin uses NHD layout
+        # Legacy callers allocate separate K/V planes.
         return (2, num_blocks, num_kv_heads, block_size, head_size)
 
     @staticmethod
@@ -614,12 +597,21 @@ class KunlunxinPagedAttention(PagedAttention):
         num_kv_heads: int,
         head_size: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        num_blocks = kv_cache.shape[1]
-        key_cache = kv_cache[0]
-        key_cache = key_cache.view(num_blocks, num_kv_heads, -1, head_size)
-        value_cache = kv_cache[1]
-        value_cache = value_cache.view(num_blocks, num_kv_heads, -1, head_size)
-        return key_cache, value_cache
+        if kv_cache.ndim == 4:
+            key_cache, value_cache = kv_cache.unbind(dim=1)
+        else:
+            key_cache, value_cache = kv_cache.unbind(dim=0)
+        shape = (key_cache.shape[0], num_kv_heads, -1, head_size)
+        return key_cache.view(shape), value_cache.view(shape)
+
+    @staticmethod
+    def physical_block_stride(key_cache: torch.Tensor) -> int:
+        # Attention kernels index dense pages relative to each plane's pointer.
+        # The stride-aware cache writer receives the original tensor views.
+        stride, padding = divmod(key_cache.stride(0), key_cache.shape[1:].numel())
+        if padding:
+            raise ValueError("Kunlunxin KV cache stride is not a whole number of pages")
+        return stride
 
     @staticmethod
     def split_write_to_paged_cache(
@@ -633,7 +625,7 @@ class KunlunxinPagedAttention(PagedAttention):
         k_scale: torch.Tensor,
         v_scale: torch.Tensor,
     ) -> None:
-        # Split fused kv_cache [2, num_blocks, ...] into key_cache / value_cache
+        # Split the cache into separate dense key and value planes.
         key_cache, value_cache = KunlunxinPagedAttention.split_kv_cache(
             kv_cache,
             num_kv_heads,
@@ -702,7 +694,6 @@ class KunlunxinPagedAttention(PagedAttention):
                     force_sdnn=force_sdnn,
                     BLHD_LAYOUT=BLHD_LAYOUT)
 
-    @staticmethod
     def forward_decode(
         query: torch.Tensor,
         key_cache: torch.Tensor,
@@ -719,69 +710,31 @@ class KunlunxinPagedAttention(PagedAttention):
         k_scale: torch.Tensor,
         v_scale: torch.Tensor,
         max_window_size: int = -1,
-        output: Optional[torch.Tensor] = None,
-        query_start_loc: Optional[torch.Tensor] = None,
-        query_start_loc_host: Optional[torch.Tensor] = None,
-        kv_prefix_start_loc: Optional[torch.Tensor] = None,
-        kv_prefix_start_loc_host: Optional[torch.Tensor] = None,
+        output: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         if output is None:
             output = torch.empty_like(query)
-        # Native attention reads dense query/output buffers without strides.
-        decode_query = query[:num_decode_tokens].contiguous()
-        target_output = output[:num_decode_tokens]
-        decode_output = target_output
-        if not target_output.is_contiguous():
-            decode_output = torch.empty_like(
-                target_output, memory_format=torch.contiguous_format
-            )
-        # FULL replay must read changing device lengths. Prefix attention uses
-        # host LoD, but avoids the eager/PIECEWISE paged-decode numerical issue.
-        if _is_full_graph_runtime():
-            assert max_window_size == -1, "not support sliding window"
-            xtorch_ops.decode_paged_attention(
-                decode_query,
-                key_cache,
-                value_cache,
-                seq_lens_host[:num_decode_tokens],
-                seq_lens[:num_decode_tokens],
-                block_tables,
-                decode_output,
-                alpha=scale,
-                k_perchannel_scale=k_scale,
-                v_perchannel_scale=v_scale,
-                alibi_slopes=alibi_slopes,
-                sink=None,
-            )
-        else:
-            if any(
-                lod is None for lod in (
-                    query_start_loc, query_start_loc_host,
-                    kv_prefix_start_loc, kv_prefix_start_loc_host,
-                )
-            ):
-                raise RuntimeError(
-                    "Kunlunxin prefix-decode requires LoD metadata"
-                )
-            xtorch_ops.prefill_attention(
-                decode_query,
-                key_cache,
-                value_cache,
-                decode_output,
-                is_causal=True,
-                is_prefix_cache=True,
-                alpha=scale * math.sqrt(decode_query.shape[2]),
-                context_qlen_lod_cpu=query_start_loc_host,
-                context_qlen_lod_xpu=query_start_loc,
-                context_kvlen_lod_cpu=kv_prefix_start_loc_host,
-                context_kvlen_lod_xpu=kv_prefix_start_loc,
-                block_table=block_tables,
-                alibi_slopes=alibi_slopes,
-                swa_left=max_window_size if max_window_size > 0 else -1,
-                swa_right=0 if max_window_size > 0 else -1,
-            )
-        if decode_output is not target_output:
-            target_output.copy_(decode_output)
+        assert max_window_size == -1, "not support sliding window"
+        decode_output = output[:num_decode_tokens]
+        xtorch_ops.decode_paged_attention(
+            query[:num_decode_tokens],
+            key_cache,
+            value_cache,
+            seq_lens_host[:num_decode_tokens],
+            seq_lens[:num_decode_tokens],
+            block_tables,
+            decode_output,
+            alpha=scale,
+            k_perchannel_scale=k_scale,
+            v_perchannel_scale=v_scale,
+            alibi_slopes=alibi_slopes,
+            sink=None,
+        )
+        if torch.cuda.is_current_stream_capturing():
+            # The native kernel skips zero-length rows. The projection still
+            # consumes every row in the captured batch.
+            padded_rows = seq_lens[:num_decode_tokens].eq(0).view(-1, 1, 1)
+            decode_output.masked_fill_(padded_rows, 0)
         return output
 
 class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
@@ -823,16 +776,16 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
         self.alibi_slopes = alibi_slopes
         self.sliding_window = sliding_window
         self.kv_cache_dtype = kv_cache_dtype
+        self.attn_type = attn_type
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
-        # 0.13.0 get_supported_head_size is not avaiable any more
-        suppored_head_sizes = KunlunxinAttentionBackend.get_supported_head_size()
-        if head_size not in suppored_head_sizes:
+        supported_head_sizes = KunlunxinAttentionBackend.get_supported_head_sizes()
+        if head_size not in supported_head_sizes:
             raise ValueError(
                 f"Head size {head_size} is not supported by KunlunxinAttentionBackend. "
-                f"Supported head sizes are: {suppored_head_sizes}.")
+                f"Supported head sizes are: {supported_head_sizes}.")
 
     def _get_window_size(
         self, attn_type: AttentionType
@@ -853,11 +806,13 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
         attn_metadata: Optional[KunlunxinMetadata],
         k_scale: Optional[torch.Tensor] = None,
         v_scale: Optional[torch.Tensor] = None,
-        attn_type: AttentionType = AttentionType.DECODER,
+        attn_type: AttentionType | None = None,
         output: Optional[torch.Tensor] = None,
         output_scale: Optional[torch.Tensor] = None,
         output_block_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if attn_type is None:
+            attn_type = self.attn_type
         query = query.view(-1, self.num_heads, self.head_size)
         if output is None:
             output = torch.empty_like(query)
@@ -899,8 +854,6 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
         else:
             assert value is None
 
-        full_graph_valid_rows = None
-
         # Self-attention vs. cross-attention will impact
         # which KV cache memory-mapping & which
         # seqlen datastructures we utilize
@@ -916,56 +869,32 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
             # we still need to break out key_cache and value_cache
             # i.e. for later use by paged attention
 
-            updated_slot_mapping = attn_metadata.slot_mapping
-
-            if _is_full_graph_runtime():
-                # Raw cache is [2, blocks, heads, block_size, head_size].
-                block_size = kv_cache.shape[3]
-                (
-                    key,
-                    value,
-                    updated_slot_mapping,
-                    full_graph_valid_rows,
-                ) = _prepare_full_graph_kv_write(
-                    key,
-                    value,
-                    updated_slot_mapping,
-                    block_size,
-                )
-
-            # Reshape the input keys and values and store them in the cache.
-            # If kv_cache is not provided, the new key and value tensors are
-            # not cached. This happens during the initial memory
-            # profiling run.
-            if _cache_block_stride(kv_cache[0]) == 2:
-                key_cache, value_cache = KunlunxinPagedAttention.split_kv_cache(
-                    kv_cache, self.num_kv_heads, self.head_size
-                )
+            key_cache, value_cache = KunlunxinPagedAttention.split_kv_cache(
+                kv_cache, self.num_kv_heads, self.head_size
+            )
+            if key is not None and value is not None:
                 key = key.contiguous()
                 value = value.contiguous()
-                KunlunxinPagedAttention.reshape_and_cache_flash(
-                    key,
-                    value,
-                    key_cache,
-                    value_cache,
-                    updated_slot_mapping,
-                    BLHD_LAYOUT=False,
-                )
-            else:
-                key = key.contiguous()
-                value = value.contiguous()
-                KunlunxinPagedAttention.split_write_to_paged_cache(
-                                                key,
-                                                value,
-                                                kv_cache,
-                                                self.num_kv_heads,
-                                                self.head_size,
-                                                updated_slot_mapping,
-                                                self.kv_cache_dtype,
-                                                k_scale, v_scale)
-                key_cache, value_cache = KunlunxinPagedAttention.split_kv_cache(
-                    kv_cache, self.num_kv_heads, self.head_size
-                )
+                if (
+                    not key_cache.is_contiguous()
+                    or os.environ.get("USE_RESHAPE_AND_CACHE_FLASH", "0") == "1"
+                ):
+                    KunlunxinPagedAttention.reshape_and_cache_flash(
+                        key,
+                        value,
+                        key_cache,
+                        value_cache,
+                        attn_metadata.slot_mapping,
+                        BLHD_LAYOUT=False,
+                    )
+                else:
+                    xtorch_ops.reshape_and_cache(
+                        key,
+                        value,
+                        key_cache,
+                        value_cache,
+                        attn_metadata.slot_mapping.flatten(),
+                    )
 
         # Handle encoder-only and encoder attention (e.g., BERT, BGE models)
         if attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
@@ -1012,10 +941,10 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
 
         if num_decode_tokens != 0:
             decode_meta = attn_metadata.decode_metadata
-            block_stride = _cache_block_stride(key_cache)
-            tmp_block_tables = decode_meta.block_tables
-            if block_stride != 1:
-                tmp_block_tables = tmp_block_tables * block_stride
+            physical_stride = KunlunxinPagedAttention.physical_block_stride(key_cache)
+            block_tables = decode_meta.block_tables
+            if physical_stride != 1:
+                block_tables = block_tables * physical_stride
 
             if attn_metadata.decode_metadata.is_spec_decode:
                 # query_start_loc_host = decode_meta.query_start_loc_host.to(torch.int32)
@@ -1030,7 +959,7 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
                     query,
                     key_cache,
                     value_cache,
-                    tmp_block_tables,
+                    block_tables,
                     decode_meta.seq_lens_tensor,
                     decode_meta.seq_lens_tensor_host,
                     decode_meta.max_decode_seq_len,
@@ -1042,14 +971,8 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
                     k_scale,
                     v_scale,
                     max_window_size=max_window_size,
-                    output=output,
-                    query_start_loc=decode_meta.query_start_loc,
-                    query_start_loc_host=decode_meta.query_start_loc_host,
-                    kv_prefix_start_loc=decode_meta.kv_prefix_start_loc,
-                    kv_prefix_start_loc_host=decode_meta.kv_prefix_start_loc_host,
+                    output=output
                 )
-            if full_graph_valid_rows is not None:
-                output.masked_fill_(~full_graph_valid_rows.view(-1, 1, 1), 0)
         # Reshape the output tensor.
         return output.view(-1, self.num_heads * self.head_size)
 
@@ -1082,11 +1005,10 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
 
         # prefix cache part
         if actual_query_start_loc_host[-1] != kv_prefix_start_loc_host[-1]:
-            max_kv_len = attn_metadata.max_kv_len
-            block_stride = _cache_block_stride(key_cache)
-            tmp_block_tables = attn_metadata.block_tables
-            if block_stride != 1:
-                tmp_block_tables = tmp_block_tables * block_stride
+            physical_stride = KunlunxinPagedAttention.physical_block_stride(key_cache)
+            block_tables = attn_metadata.block_tables
+            if physical_stride != 1:
+                block_tables = block_tables * physical_stride
             xtorch_ops.prefill_attention(
                 query,
                 key_cache,
@@ -1099,14 +1021,13 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
                 context_qlen_lod_xpu=actual_query_start_loc,
                 context_kvlen_lod_cpu=kv_prefix_start_loc_host,
                 context_kvlen_lod_xpu=kv_prefix_start_loc,
-                block_table=tmp_block_tables,
+                block_table=block_tables,
                 alibi_slopes=self.alibi_slopes,
                 swa_left=window_left,
                 swa_right=window_right,
             )
         # no prefix cache part
         else:
-            max_kv_len = attn_metadata.max_query_len
             xtorch_ops.prefill_attention(
                 query,
                 key,

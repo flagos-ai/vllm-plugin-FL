@@ -3,9 +3,8 @@
 
 import ast
 import importlib.util
-import os
 import sys
-from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
@@ -13,6 +12,53 @@ from types import ModuleType, SimpleNamespace as NS
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2] / "vllm_fl"
+
+
+@pytest.mark.parametrize("with_runtime", [False, True])
+def test_full_graph_wrapper_keeps_platform_selection_and_runtime(with_runtime):
+    tree = ast.parse((ROOT / "worker/model_runner.py").read_text())
+    branch = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and "cudagraph_mode.has_full_cudagraphs()" in ast.unparse(node.test)
+        and any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "resolve_obj_by_qualname"
+            for statement in node.body
+            for call in ast.walk(statement)
+        )
+    )
+    model, config, runtime = object(), object(), object() if with_runtime else None
+    calls = []
+    wrapped_model = object()
+
+    def wrapper(runnable, vllm_config, *, runtime_mode, **kwargs):
+        calls.append((runnable, vllm_config, runtime_mode, kwargs))
+        return wrapped_model
+
+    def resolve(name):
+        assert name == "platform.GraphWrapper"
+        return wrapper
+
+    runner = NS(model=model, vllm_config=config, graph_runtime=runtime)
+    namespace = {
+        "self": runner,
+        "cudagraph_mode": NS(has_full_cudagraphs=lambda: True),
+        "CUDAGraphMode": NS(FULL="full"),
+        "resolve_obj_by_qualname": resolve,
+        "current_platform": NS(
+            get_static_graph_wrapper_cls=lambda: "platform.GraphWrapper"
+        ),
+    }
+    exec(
+        compile(ast.Module(body=branch.body, type_ignores=[]), "full-wrapper", "exec"),
+        namespace,
+    )
+    expected_kwargs = {"graph_runtime": runtime} if with_runtime else {}
+    assert calls == [(model, config, "full", expected_kwargs)]
+    assert runner.model is wrapped_model
 
 
 def _ascend_phase_helpers():
@@ -142,6 +188,9 @@ def test_profile_finally_clears_decoder_once_and_restores_state(with_runtime):
         "self": runner,
         "set_cudagraph_capturing_enabled": lambda enabled: calls.append(enabled),
         "GraphWrapper": wrapper,
+        "CUDAGraphWrapper": NS(
+            clear_all_graphs=lambda: calls.append("upstream"), _all_instances=[]
+        ),
         "BreakableCUDAGraphWrapper": breakable,
         "encoder_cudagraph_manager": NS(clear=lambda: calls.append("encoder")),
         "original_pools": {
@@ -150,24 +199,12 @@ def test_profile_finally_clears_decoder_once_and_restores_state(with_runtime):
         },
         "compilation_counter": counter,
         "saved_num_cudagraph_captured": 3,
-        "metadata_graph": NS(graph_pool="profile-metadata"),
-        "original_metadata_pool": "original-metadata",
     }
-    helpers = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in ("_clear_decoder_graphs", "_decoder_graph_wrappers")
-    ]
-    exec(
-        compile(ast.Module(body=helpers, type_ignores=[]), "graph-helpers", "exec"),
-        namespace,
-    )
     exec(
         compile(ast.Module(body=cleanup, type_ignores=[]), "profile-finally", "exec"),
         namespace,
     )
-    expected = [False, "decoder"]
+    expected = [False, "upstream", "decoder"]
     if with_runtime:
         expected.append("tasks")
     assert calls == expected + ["breakable", "encoder", "lora-config", "kv-cache"]
@@ -176,7 +213,6 @@ def test_profile_finally_clears_decoder_once_and_restores_state(with_runtime):
     assert dispatcher.cudagraph_keys == {"full": set()}
     assert not dispatcher.keys_initialized
     assert counter.num_cudagraph_captured == 3
-    assert namespace["metadata_graph"].graph_pool == "original-metadata"
 
 
 def _module(monkeypatch, name, **attributes):
@@ -197,85 +233,108 @@ def _graph_params(monkeypatch):
     return module
 
 
-def _legacy_weak_ref_helper():
-    tree = ast.parse((ROOT / "compilation/graph.py").read_text())
-    helper = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "weak_ref_tensors"
-    )
-    namespace = {"Any": object}
-    exec(
-        compile(ast.Module(body=[helper], type_ignores=[]), "legacy-weakref", "exec"),
-        namespace,
-    )
-    return namespace[helper.name]
+@dataclass(frozen=True)
+class _Descriptor:
+    num_tokens: int = 4
+    num_reqs: int = 4
+    uniform: bool = True
+    has_lora: bool = False
+    num_active_loras: int = 0
 
 
-def test_workspace_weak_ref_without_workspace_skips_upstream_import(monkeypatch):
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (_Descriptor(), _Descriptor(has_lora=True, num_active_loras=1)),
+        (
+            _Descriptor(has_lora=True, num_active_loras=1),
+            _Descriptor(has_lora=True, num_active_loras=2),
+        ),
+        (_Descriptor(), _Descriptor(num_reqs=2)),
+        (_Descriptor(), _Descriptor(uniform=False)),
+    ],
+)
+def test_capture_registry_isolates_complete_descriptors(monkeypatch, first, second):
     registry = _graph_params(monkeypatch)
-    registry.prepare_graph_params(4)
-    imports = []
-    original_import = __import__
+    params = registry.prepare_graph_params(first)
+    task, handle, event, workspace = object(), object(), object(), object()
+    params.attn_params[first].append(task)
+    params.handles[first].append(handle)
+    params.events[first].append(event)
+    params.workspaces[first] = workspace
 
-    def track_import(name, *args, **kwargs):
-        imports.append(name)
-        return original_import(name, *args, **kwargs)
+    registry.prepare_graph_params(second)
+    params.require_capture(first)
+    params.require_capture(second)
+    assert params.attn_params[first] == [task]
+    assert params.handles[first] == [handle]
+    assert params.events[first] == [event]
+    assert params.workspaces[first] is workspace
+    assert params.attn_params[second] == []
+    assert params.handles[second] == []
+    assert params.events[second] == []
+    assert params.workspaces[second] is None
 
-    monkeypatch.setattr("builtins.__import__", track_import)
-    registry.weak_ref_workspace(4)
-    assert registry.get_graph_params().workspaces[4] is None
-    assert "vllm.utils.torch_utils" not in imports
-    assert "vllm_fl.compilation.graph" not in imports
 
-
-def test_workspace_weak_ref_saves_upstream_result(monkeypatch):
+def test_duplicate_descriptor_preserves_captured_state(monkeypatch):
     registry = _graph_params(monkeypatch)
-    params = registry.prepare_graph_params(4)
+    descriptor = _Descriptor()
+    params = registry.prepare_graph_params(descriptor)
+    task = object()
+    params.attn_params[descriptor].append(task)
+    with pytest.raises(RuntimeError, match="already contain captured state"):
+        registry.prepare_graph_params(replace(descriptor))
+    assert params.attn_params[descriptor] == [task]
+
+
+def test_workspace_without_allocation_skips_conversion(monkeypatch):
+    registry = _graph_params(monkeypatch)
+    descriptor = _Descriptor()
+    registry.prepare_graph_params(descriptor)
+
+    def unexpected_conversion(_workspace):
+        raise AssertionError("No workspace was allocated")
+
+    registry.weak_ref_workspace(descriptor, unexpected_conversion)
+    assert registry.get_graph_params().workspaces[descriptor] is None
+
+
+def test_workspace_uses_platform_weak_ref_result(monkeypatch):
+    registry = _graph_params(monkeypatch)
+    descriptor = _Descriptor()
+    params = registry.prepare_graph_params(descriptor)
     workspace, weak_workspace = object(), object()
-    params.workspaces[4] = workspace
+    params.workspaces[descriptor] = workspace
     calls = []
 
-    def weak_ref_tensors(tensor):
+    def weak_ref(tensor):
         calls.append(tensor)
         return weak_workspace
 
-    _module(monkeypatch, "vllm.utils.torch_utils", weak_ref_tensors=weak_ref_tensors)
-    registry.weak_ref_workspace(4)
+    registry.weak_ref_workspace(descriptor, weak_ref)
     assert calls == [workspace]
-    assert params.workspaces[4] is weak_workspace
-    assert _legacy_weak_ref_helper()(workspace) is weak_workspace
+    assert params.workspaces[descriptor] is weak_workspace
 
 
-@pytest.mark.parametrize("failure", ["import", "missing-helper", "runtime", "type"])
-def test_workspace_weak_ref_failure_preserves_original(monkeypatch, failure):
+def test_workspace_weak_ref_error_is_reported(monkeypatch):
     registry = _graph_params(monkeypatch)
-    params = registry.prepare_graph_params(4)
+    descriptor = _Descriptor()
+    params = registry.prepare_graph_params(descriptor)
     workspace = object()
-    params.workspaces[4] = workspace
-    calls = []
+    params.workspaces[descriptor] = workspace
 
-    def fail(tensor):
-        calls.append(tensor)
-        exception = RuntimeError if failure == "runtime" else TypeError
-        raise exception("upstream weak-ref failed")
+    def fail(_tensor):
+        raise RuntimeError("platform weak-ref unavailable")
 
-    if failure == "import":
-        monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", None)
-    elif failure == "missing-helper":
-        _module(monkeypatch, "vllm.utils.torch_utils")
-    else:
-        _module(monkeypatch, "vllm.utils.torch_utils", weak_ref_tensors=fail)
-    registry.weak_ref_workspace(4)
-    assert params.workspaces[4] is workspace
-    assert calls == ([workspace] if failure in ("runtime", "type") else [])
-    assert _legacy_weak_ref_helper()(workspace) is workspace
+    with pytest.raises(RuntimeError, match="platform weak-ref unavailable"):
+        registry.weak_ref_workspace(descriptor, fail)
+    assert params.workspaces[descriptor] is workspace
 
 
-def test_workspace_weak_ref_requires_prepared_shape(monkeypatch):
+def test_workspace_weak_ref_requires_prepared_capture(monkeypatch):
     registry = _graph_params(monkeypatch)
-    with pytest.raises(RuntimeError, match="not prepared for capture size 4"):
-        registry.weak_ref_workspace(4)
+    with pytest.raises(RuntimeError, match="not prepared"):
+        registry.weak_ref_workspace(_Descriptor(), lambda x: x)
     assert registry.get_graph_params().workspaces == {}
 
 
@@ -284,14 +343,8 @@ def test_graph_params_has_no_back_import_to_fl_graph():
     modules = [
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
     ]
-    modules += [
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    ]
     assert not any(name and name.startswith("vllm_fl") for name in modules)
-    assert "vllm.utils.torch_utils" in modules
+    assert "vllm.utils.torch_utils" not in modules
 
 
 def _runtime(monkeypatch, calls):
@@ -308,9 +361,10 @@ def _runtime(monkeypatch, calls):
         monkeypatch,
         "vllm_fl.compilation.graph_params",
         prepare_graph_params=lambda n: calls.append(("prepare", n)),
-        weak_ref_workspace=lambda n: calls.append(("weak-ref", n)),
+        weak_ref_workspace=lambda d, fn: calls.append(("weak-ref", d, fn)),
         clear_graph_params=lambda: calls.append("clear"),
     )
+    _module(monkeypatch, "vllm_fl.compilation.graph", weak_ref_tensors=lambda x: x)
     spec = importlib.util.spec_from_file_location(
         "_fl_graph_contract_runtime", ROOT / "compilation/graph_runtime.py"
     )
@@ -324,9 +378,9 @@ def test_capture_replay_orders_updates_after_enqueue(monkeypatch):
     runtime, _ = _runtime(monkeypatch, calls)
     controller = runtime.GraphRuntimeController(vllm_config="config")
     controller.attention_impls = (
-        NS(update_graph_params=lambda *a: calls.append("update")),
+        NS(update_graph_params=lambda _s, _c, d, _v: calls.append(("update", d))),
     )
-    context = NS(batch_descriptor=NS(num_tokens=4), capturing=False)
+    context = NS(batch_descriptor=_Descriptor(), capturing=False)
     with controller.capture_scope(context):
         assert context.capturing
         calls.append("capture")
@@ -334,12 +388,16 @@ def test_capture_replay_orders_updates_after_enqueue(monkeypatch):
     with controller.replay_scope(context):
         calls.append("replay")
     assert calls == [
-        ("prepare", 4),
+        ("prepare", context.batch_descriptor),
         "capture",
-        ("weak-ref", 4),
+        (
+            "weak-ref",
+            context.batch_descriptor,
+            sys.modules["vllm_fl.compilation.graph"].weak_ref_tensors,
+        ),
         "synchronize",
         "replay",
-        "update",
+        ("update", context.batch_descriptor),
     ]
 
 
@@ -351,7 +409,7 @@ def test_failed_capture_and_replay_restore_state(monkeypatch):
     calls = []
     runtime, _ = _runtime(monkeypatch, calls)
     controller = runtime.GraphRuntimeController(vllm_config="config")
-    context = NS(batch_descriptor=NS(num_tokens=4), capturing=False)
+    context = NS(batch_descriptor=_Descriptor(), capturing=False)
     pytest.raises(
         RuntimeError, fail_in_scope, controller.capture_scope(context), "capture failed"
     ).match("capture failed")
@@ -388,24 +446,8 @@ def test_graph_cleanup_clears_wrapper_before_task_registry(monkeypatch):
     assert calls == ["clear-wrappers", "clear"]
 
 
-def test_non_npu_capture_uses_existing_policy(monkeypatch):
-    calls = []
-    runtime, platform = _runtime(monkeypatch, calls)
-    platform.device_type = "gcu"
-
-    @contextmanager
-    def existing_capture(*, device):
-        calls.append(device)
-        yield "existing-context"
-
-    with runtime.get_graph_capture(existing_capture)("device") as context:
-        assert context == "existing-context"
-    assert calls == ["device"]
-
-
 def _configure(monkeypatch, *, breakable=False):
-    # Extract the standalone helper, avoiding PlatformFL's device discovery and
-    # unrelated operator registration at import time on another vendor's CI.
+    # Load the helper without triggering the vendor package's initialization.
     graph_modes = NS(NONE="none", FULL_DECODE_ONLY="decode", PIECEWISE="piecewise")
     compile_modes = NS(NONE="none", VLLM_COMPILE="vllm")
     _module(
@@ -415,24 +457,20 @@ def _configure(monkeypatch, *, breakable=False):
         CompilationMode=compile_modes,
     )
     _module(monkeypatch, "vllm.envs", VLLM_USE_BREAKABLE_CUDAGRAPH=breakable)
-    source = ast.parse((ROOT / "platform.py").read_text())
-    helper = next(
-        n
-        for n in source.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_configure_ascend_compilation"
+    spec = importlib.util.spec_from_file_location(
+        "_fl_ascend_compilation_contract",
+        ROOT / "dispatch/backends/vendor/ascend/patches/compilation.py",
     )
-    namespace = {"os": os}
-    exec(
-        compile(ast.Module(body=[helper], type_ignores=[]), "platform-helper", "exec"),
-        namespace,
-    )
-    return namespace[helper.name]
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._configure_ascend_compilation
 
 
-def _config(enabled=None, *, eager=False):
+def _config(enabled=None, *, eager=False, use_v2=False):
     options = {} if enabled is None else {"enable_npugraph_ex": enabled}
     return NS(
         additional_config={"ascend_compilation_config": options},
+        use_v2_model_runner=use_v2,
         model_config=NS(enforce_eager=eager),
         parallel_config=NS(use_ubatching=False),
         compilation_config=NS(mode="vllm", cudagraph_mode="decode", pass_config=NS()),
@@ -532,12 +570,15 @@ def test_graph_disabled_allows_breakable_switch(monkeypatch, eager, mode):
 
 
 @pytest.mark.parametrize("enabled", [None, False])
-def test_full_decode_uses_eager_fx(monkeypatch, enabled):
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_full_decode_uses_runner_native_capture(monkeypatch, enabled, use_v2):
     monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
-    config = _config(enabled)
+    config = _config(enabled, use_v2=use_v2)
     _configure(monkeypatch)(config)
     compilation = config.compilation_config
-    assert compilation.mode == "vllm" and compilation.backend == "eager"
+    assert compilation.mode == ("none" if use_v2 else "vllm")
+    assert compilation.cudagraph_mode == "decode"
+    assert compilation.backend == "eager"
     assert not compilation.use_inductor and compilation.splitting_ops == []
     assert compilation.cudagraph_num_of_warmups == 1
     assert not any(vars(compilation.pass_config).values())
@@ -552,70 +593,6 @@ def test_runtime_has_no_accelerator_import_side_effects():
         name.startswith(("torch_npu", "npugraph_ex", "vllm_fl.attention"))
         for name in names
     )
-
-
-def _rotary_class(monkeypatch, device_type, calls):
-    from typing import Optional
-
-    import torch
-
-    class Base:
-        def __init__(self, head_size, rotary_dim, max_positions, base, neox, dtype):
-            self.head_size = head_size
-            self.rotary_dim = rotary_dim
-            self.is_neox_style = neox
-            # Deliberately different from query dtype: FL converts device only.
-            self.cos_sin_cache = torch.ones(max_positions, rotary_dim, dtype=dtype)
-            self.cache_writes = 0
-
-        def __setattr__(self, name, value):
-            if name == "cos_sin_cache" and hasattr(self, "cache_writes"):
-                self.cache_writes += 1
-            object.__setattr__(self, name, value)
-
-    def rotary(obj, query, key, cos, sin, positions, interleaved, inplace):
-        calls.append(("dispatch", cos.dtype, interleaved, inplace))
-        return query, key
-
-    _module(
-        monkeypatch,
-        "vllm_fl.dispatch.backends.vendor.ascend.impl.rotary",
-        initialize_rotary_embedding_ascend=lambda: calls.append("initialize"),
-    )
-    tree = ast.parse((ROOT / "ops/rotary_embedding.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
-    namespace = {
-        "torch": torch,
-        "Optional": Optional,
-        "RotaryEmbedding": Base,
-        "current_platform": NS(device_type=device_type),
-        "_rotary_embedding": rotary,
-    }
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), "rotary", "exec"), namespace)
-    return namespace[cls.name]
-
-
-@pytest.mark.parametrize("device_type", ["npu", "cuda", "musa"])
-@pytest.mark.parametrize("compiling", [False, True])
-def test_rotary_cache_write_and_initialization_contract(
-    monkeypatch, device_type, compiling
-):
-    import torch
-
-    calls = []
-    cls = _rotary_class(monkeypatch, device_type, calls)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
-    obj = cls(4, 4, 8, 10000.0, True, torch.float64)
-    assert calls == (["initialize"] if device_type == "npu" else [])
-    query, key = torch.ones(2, 4), torch.ones(2, 4)
-    cache = obj.cos_sin_cache
-    for _ in range(2):
-        q, k = obj.forward_oot(torch.tensor([0, 1]), query, key)
-        assert torch.equal(q, query) and torch.equal(k, key)
-    assert obj.cache_writes == (0 if device_type == "npu" and compiling else 2)
-    assert obj.cos_sin_cache is cache
-    assert calls[-2:] == [("dispatch", torch.float64, False, True)] * 2
-    assert calls.count("initialize") == (1 if device_type == "npu" else 0)
 
 
 def test_rotary_vendor_initialization_calls_registration_without_kernel(monkeypatch):
@@ -641,164 +618,3 @@ def test_rotary_vendor_initialization_calls_registration_without_kernel(monkeypa
     )
     namespace[helper.name]()
     assert calls == ["register"]
-
-
-def test_npu_compiling_consumes_local_converted_cache(monkeypatch):
-    import torch
-
-    calls = []
-    cls = _rotary_class(monkeypatch, "npu", calls)
-    obj = cls(4, 4, 8, 10000.0, True, torch.float64)
-    converted = torch.ones(8, 4, dtype=torch.float64)
-    conversions = []
-
-    def convert(device):
-        conversions.append(device)
-        return converted
-
-    # The stored object deliberately has no chunk method: consuming the old
-    # buffer instead of the converted local reference must fail this contract.
-    original = NS(to=convert)
-    obj.cos_sin_cache = original
-    obj.cache_writes = 0
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    query, key = torch.ones(2, 4), torch.ones(2, 4)
-    obj.forward_oot(torch.tensor([0, 1]), query, key)
-    assert conversions == [torch.device("cpu")]
-    assert obj.cos_sin_cache is original and obj.cache_writes == 0
-    assert calls[-1] == ("dispatch", torch.float64, False, True)
-
-
-def _memory_hook(monkeypatch, platform, calls):
-    import builtins
-
-    _module(monkeypatch, "vllm.platforms", current_platform=platform)
-    patch_module = (
-        "vllm_fl.dispatch.backends.vendor.ascend.patches.patch_torch_accelerator"
-    )
-    _module(
-        monkeypatch, patch_module, patch_torch_accelerator=lambda: calls.append("patch")
-    )
-    original_import = builtins.__import__
-
-    def checked_import(name, *args, **kwargs):
-        if name == patch_module:
-            calls.append("import-shim")
-        return original_import(name, *args, **kwargs)
-
-    tree = ast.parse((ROOT / "__init__.py").read_text())
-    helper = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "_patch_ascend_torch_accelerator"
-    )
-    namespace = {"__builtins__": dict(vars(builtins), __import__=checked_import)}
-    exec(
-        compile(ast.Module(body=[helper], type_ignores=[]), "memory-hook", "exec"),
-        namespace,
-    )
-    return namespace[helper.name]
-
-
-@pytest.mark.parametrize(
-    "platform",
-    [
-        NS(device_type="cpu"),
-        NS(device_type="cuda"),
-        NS(device_type="npu"),
-        NS(device_type="npu", vendor_name="other"),
-    ],
-)
-def test_memory_hook_skips_non_ascend_without_import(monkeypatch, platform):
-    calls = []
-    _memory_hook(monkeypatch, platform, calls)()
-    assert calls == []
-
-
-def test_memory_hook_imports_shim_for_ascend_npu(monkeypatch):
-    calls = []
-    _memory_hook(monkeypatch, NS(device_type="npu", vendor_name="ascend"), calls)()
-    assert calls == ["import-shim", "patch"]
-
-
-def _memory_shim(npu, accelerator):
-    tree = ast.parse(
-        (
-            ROOT / "dispatch/backends/vendor/ascend/patches/patch_torch_accelerator.py"
-        ).read_text()
-    )
-    nodes = [
-        node for node in tree.body if isinstance(node, (ast.Assign, ast.FunctionDef))
-    ]
-    namespace = {"torch": NS(npu=npu, accelerator=accelerator)}
-    exec(
-        compile(ast.Module(body=nodes, type_ignores=[]), "memory-shim", "exec"),
-        namespace,
-    )
-    return namespace
-
-
-MEMORY_APIS = (
-    "empty_cache",
-    "memory_stats",
-    "memory_reserved",
-    "reset_peak_memory_stats",
-    "mem_get_info",
-)
-
-
-def test_memory_shim_api_mapping_and_idempotence():
-    calls = []
-
-    def api(name):
-        def call(*args, **kwargs):
-            calls.append((name, args, kwargs))
-            return name
-
-        return call
-
-    npu = NS(**{name: api(name) for name in MEMORY_APIS})
-    accelerator = NS()
-    namespace = _memory_shim(npu, accelerator)
-    patch = namespace["patch_torch_accelerator"]
-    patch()
-    initial = vars(accelerator).copy()
-    patch()
-    assert vars(accelerator) == initial
-    for target, source in namespace["_NPU_MEMORY_API_MAP"].items():
-        assert getattr(accelerator, target) is getattr(npu, source)
-        assert getattr(accelerator, target)(3, tag="probe") == source
-    assert len(calls) == 5
-
-
-@pytest.mark.parametrize("missing", MEMORY_APIS)
-def test_memory_shim_missing_api_is_atomic(missing):
-    npu = NS(**{name: lambda: None for name in MEMORY_APIS if name != missing})
-    accelerator = NS(empty_cache="original", memory_reserved="original")
-    original = vars(accelerator).copy()
-    with pytest.raises(RuntimeError, match="missing required memory APIs"):
-        _memory_shim(npu, accelerator)["patch_torch_accelerator"]()
-    assert vars(accelerator) == original
-
-
-@pytest.mark.parametrize("missing", ["npu", "accelerator"])
-def test_memory_shim_missing_runtime_rejected(missing):
-    npu = NS(**{name: lambda: None for name in MEMORY_APIS})
-    accelerator = NS()
-    namespace = _memory_shim(
-        None if missing == "npu" else npu,
-        None if missing == "accelerator" else accelerator,
-    )
-    with pytest.raises(RuntimeError, match=f"requires torch.{missing}"):
-        namespace["patch_torch_accelerator"]()
-
-
-def test_memory_shim_detects_modified_installation():
-    npu = NS(**{name: lambda: None for name in MEMORY_APIS})
-    accelerator = NS()
-    patch = _memory_shim(npu, accelerator)["patch_torch_accelerator"]
-    patch()
-    accelerator.empty_cache = lambda: None
-    with pytest.raises(RuntimeError, match="modified after installation"):
-        patch()

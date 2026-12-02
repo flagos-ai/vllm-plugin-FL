@@ -3,7 +3,7 @@
 """
 Unit tests for vllm_fl.compilation.break_graph
 
-Since v0.3.0-dev targets vLLM 0.24.x exclusively, break_graph.py is now a thin
+For the vLLM 0.28.0 target, break_graph.py remains a thin
 re-export of upstream symbols.  These tests verify:
 
   1. All expected symbols are re-exported correctly from upstream.
@@ -104,17 +104,17 @@ class TestIsBreakableCudagraphEnabled:
         assert isinstance(result, bool)
 
     def test_enabled_when_set(self, monkeypatch):
-        import vllm.envs as vllm_envs
+        import vllm.envs
 
-        monkeypatch.setattr(vllm_envs, "VLLM_USE_BREAKABLE_CUDAGRAPH", 1)
+        monkeypatch.setattr(vllm.envs, "VLLM_USE_BREAKABLE_CUDAGRAPH", 1)
         import vllm_fl.compilation.break_graph as bg
 
         assert bg.is_breakable_cudagraph_enabled() is True
 
     def test_disabled_when_unset(self, monkeypatch):
-        import vllm.envs as vllm_envs
+        import vllm.envs
 
-        monkeypatch.setattr(vllm_envs, "VLLM_USE_BREAKABLE_CUDAGRAPH", 0)
+        monkeypatch.setattr(vllm.envs, "VLLM_USE_BREAKABLE_CUDAGRAPH", 0)
         import vllm_fl.compilation.break_graph as bg
 
         assert bg.is_breakable_cudagraph_enabled() is False

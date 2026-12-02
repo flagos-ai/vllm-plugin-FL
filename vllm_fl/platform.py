@@ -1,11 +1,11 @@
 # Copyright (c) 2025 BAAI. All rights reserved.
-# Adapted from https://github.com/vllm-project/vllm/blob/v0.20.2/vllm/platforms/cuda.py
+# Adapted from https://github.com/vllm-project/vllm/blob/v0.28.0/vllm/platforms/cuda.py
 # Below is the original copyright:
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Import custom ops and trigger registration on both legacy and stable-ABI
-# vLLM wheels. Keep the attempts independent: official vLLM 0.24 wheels have
+# vLLM wheels. Keep the attempts independent: official vLLM 0.28 wheels have
 # only the stable-ABI module, so failure of the legacy import must not skip it.
 import importlib
 import os
@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING, TypeVar
 import torch
 from typing_extensions import ParamSpec
 
-for _extension in ("vllm._C", "vllm._C_stable_libtorch"):
+for _extension in (
+    "vllm._C",
+    "vllm._C_stable_libtorch",
+    "vllm._moe_C_stable_libtorch",
+    "vllm._qutlass_C",
+):
+    # Non-CUDA platforms may not ship either extension.
     with suppress(ImportError, OSError):
         importlib.import_module(_extension)
 
@@ -27,196 +33,132 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        MLAPrefillSelectorConfig,
+    )
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
     CacheDType = None
 
 from vllm_fl.utils import (
-    SPLITTING_OPS,
     DeviceInfo,
+    _env_vendor_name,
     get_device_control_env_var,
-    get_device_name,
     get_device_type,
 )
 
 logger = init_logger(__name__)
 
 
-def _configure_ascend_compilation(vllm_config: "VllmConfig") -> None:
-    """Configure eager FX execution with ordinary Ascend FULL decode graphs.
+def _metax_uses_v2_runner() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
 
-    Ascend compiler options may be omitted or explicitly disabled with False.
-    The six recognized rc1 compiler options have no implementation here; reject
-    true values, non-booleans and unknown keys, including in eager mode.
-    """
-    from vllm.config import CompilationMode, CUDAGraphMode
+    config = get_current_vllm_config_or_none()
+    return config is not None and config.use_v2_model_runner
 
-    additional_config = vllm_config.additional_config
-    if additional_config is None:
-        additional_config = {}
-    if not isinstance(additional_config, dict):
-        raise TypeError("additional_config must be a dict")
-    ascend_compilation = additional_config.get("ascend_compilation_config", {})
-    if not isinstance(ascend_compilation, dict):
-        raise TypeError("additional_config.ascend_compilation_config must be a dict")
-    disabled_compiler_options = {
-        "enable_npugraph_ex",
-        "enable_static_kernel",
-        "fuse_norm_quant",
-        "fuse_qknorm_rope",
-        "fuse_allreduce_rms",
-        "fuse_muls_add",
-    }
-    for name, enabled in ascend_compilation.items():
-        if name not in disabled_compiler_options:
-            raise ValueError(f"Unknown ascend_compilation_config option: {name!r}")
-        if not isinstance(enabled, bool):
-            raise TypeError(f"ascend_compilation_config.{name} must be bool")
-        if enabled:
-            raise NotImplementedError(
-                f"{name}=true is not supported by FL basic Ascend graph support"
-            )
 
-    compilation = vllm_config.compilation_config
-    model_config = vllm_config.model_config
-    enforce_eager = bool(model_config is not None and model_config.enforce_eager)
-    if enforce_eager or compilation.cudagraph_mode == CUDAGraphMode.NONE:
-        compilation.mode = CompilationMode.NONE
-        compilation.cudagraph_mode = CUDAGraphMode.NONE
-        return
-    if compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
-        raise NotImplementedError(
-            "FL basic Ascend graph support requires NONE or FULL_DECODE_ONLY"
-        )
-    # Match the runner's upstream switch (including vLLM's cached env value).
-    # BreakableCUDAGraphWrapper bypasses our runner-owned graph task lifecycle.
-    from vllm.envs import VLLM_USE_BREAKABLE_CUDAGRAPH
-
-    if VLLM_USE_BREAKABLE_CUDAGRAPH:
-        raise NotImplementedError(
-            "VLLM_USE_BREAKABLE_CUDAGRAPH=1 is not supported by FL Ascend graphs; "
-            "ordinary FULL_DECODE_ONLY graphs require the runner-owned runtime"
-        )
-    if vllm_config.parallel_config.use_ubatching:
-        raise NotImplementedError(
-            "FL basic Ascend FULL decode graphs do not support ubatching"
-        )
-    if compilation.mode not in (
-        None,
-        CompilationMode.NONE,
-        CompilationMode.VLLM_COMPILE,
-    ):
-        raise NotImplementedError(
-            "FL Ascend graph compilation supports VLLM_COMPILE or NONE"
-        )
-    if os.environ.get("ASCEND_LAUNCH_BLOCKING", "0") == "1":
-        raise ValueError("ACL graph is incompatible with ASCEND_LAUNCH_BLOCKING=1")
-    compilation.mode = CompilationMode.VLLM_COMPILE
-    compilation.backend = "eager"
-    compilation.use_inductor = False
-    compilation.use_inductor_graph_partition = False
-    compilation.splitting_ops = []
-    compilation.cudagraph_num_of_warmups = 1
-    compilation.pass_config.fuse_norm_quant = False
-    compilation.pass_config.fuse_act_quant = False
-    compilation.pass_config.fuse_attn_quant = False
+def _vllm_c_available() -> bool:
+    """True when this build ships upstream's CUDA IR kernels (``vllm._C``)."""
+    try:
+        return importlib.util.find_spec("vllm._C") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+
+
+def _safe_device_type(device_info, vendor: str) -> str:
+    """Resolve device_type so an empty runtime probe can never abort import."""
+    detected = device_info.device_type
+    if detected:
+        return detected
+    if not vendor:
+        return ""
+    try:
+        return get_device_type(vendor)
+    except ValueError:
+        logger.warning("[vllm_fl] vendor %r is not in VENDOR_DEVICE_MAP", vendor)
+        return ""
+
 
 dist_backend_dict = {
     "npu": "hccl",
     "cuda": "nccl",
     "musa": "mccl",
     "gcu": "eccl",
+    "txda": "tccl",
 }
 
 
-def _flagcx_backend_enabled() -> bool:
-    # The wheel (flagcx.api) is the supported install shape; FLAGCX_PATH names
-    # a legacy source tree and is only a fallback (tests, kunlunxin CI). The
-    # facade lives in ``flagcx.api`` — the compiled-bindings root imports fine
-    # without it, so a bare ``find_spec("flagcx")`` would wrongly enable the
-    # backend for a pre-API package and leave the communicator disabled.
-    try:
-        import flagcx.api  # noqa: F401
-
+def _use_flagcx(vendor_name: str) -> bool:
+    if "FLAGCX_PATH" in os.environ:
         return True
-    except (ImportError, ValueError):
-        return bool(os.environ.get("FLAGCX_PATH"))
-
-
-def _configure_musa_tp_piecewise_graph(
-    compilation_config,
-    *,
-    all2all_backend: str,
-    data_parallel_size: int,
-    device_type: str = "musa",
-) -> None:
-    """Keep TP collectives outside stream-captured graph segments.
-
-    Shared by MUSA (MCCL) and PTPU (PCCL/FlagCX): neither vendor's collective
-    library can run while a device stream is being captured, so the TP
-    communication ops must be split out of the piecewise cudagraph.
-    """
-    if device_type == "musa":
-        # ProcessGroupMCCL's watchdog may call MUSA APIs while another thread is
-        # capturing a graph. Blocking wait avoids creating that watchdog thread.
-        # This must be set before the process group is constructed.
-        os.environ.setdefault("TORCH_MCCL_BLOCKING_WAIT", "1")
-
-    # Do not enable vLLM's global input-copy wrapper here. Full-model inputs
-    # have dynamic shapes and strides, while only the PIECEWISE segments after
-    # eager MCCL collectives need capture-buffer copies. GraphWrapper handles
-    # those segment inputs locally and still honors an explicit global setting.
-
-    # Keep the conservative torch_musa 2.9 platform default for pointwise
-    # autotuning. This is independent of the input-stride fix above; an
-    # explicit user setting still takes precedence.
-    compilation_config.inductor_compile_config.setdefault(
-        "triton.autotune_pointwise", False
-    )
-
-    # This normally runs immediately after Platform.check_and_update_config.
-    # Initialize vLLM's default attention/KV-cache splitting ops first so
-    # adding device-specific ops does not replace those defaults.
-    compilation_config.set_splitting_ops_for_v1(
-        all2all_backend=all2all_backend,
-        data_parallel_size=data_parallel_size,
-    )
-    assert compilation_config.splitting_ops is not None
-    for op in SPLITTING_OPS.get(device_type, ()):
-        if op not in compilation_config.splitting_ops:
-            compilation_config.splitting_ops.append(op)
+    if vendor_name != "kunlunxin":
+        return False
+    try:
+        from flagcx.api import FLAGCXLibrary
+    except (ImportError, OSError):
+        return False
+    return callable(FLAGCXLibrary)
 
 
 class PlatformFL(Platform):
     _enum = PlatformEnum.OOT
     device_info = DeviceInfo()
-    vendor_name = device_info.vendor_name
-    device_type = get_device_type(vendor_name)
-    device_name = get_device_name(vendor_name)
+    # The runtime probe (FlagGems DeviceDetector) reports nothing on some
+    # runtimes, e.g. CI containers where vendor detection is not wired up.
+    # GEMS_VENDOR is the vendor override FlagGems itself honours, so consult it
+    # before giving up: an empty vendor makes get_device_type() raise while this
+    # class body is evaluated, which aborts the module import and makes vLLM
+    # silently fall back to UnspecifiedPlatform (device_type "", no
+    # vendor_name) instead of ever using this plugin.
+    vendor_name = device_info.vendor_name or _env_vendor_name()
+    # Resolve device_type once and reuse the result below. An empty probe must
+    # never overwrite the static VENDOR_DEVICE_MAP entry resolved here.
+    device_type = _safe_device_type(device_info, vendor_name)
     # cuda_alike (nvidia/metax): device_name = vendor_name (not used in torch.device)
     # non-cuda_alike (iluvatar/ascend): device_name = device_type (used in torch.device)
     device_name = (
-        device_info.vendor_name
-        if (
-            device_info.device_type == "cuda"
-            and device_info.vendor_name not in ("iluvatar", "hygon")
-        )
-        else device_info.device_type
+        vendor_name
+        if (device_type == "cuda" and vendor_name not in ("iluvatar", "hygon", "amd"))
+        else device_type
     )
-    device_type = device_info.device_type
-    # vLLM 0.24 routes small torch.compile helpers through this platform key.
-    simple_compile_backend = "eager" if device_type == "npu" else "inductor"
     dispatch_key = device_info.dispatch_key
     torch_device_fn = device_info.torch_device_fn
     ray_device_key: str = "GPU"
+    # Backend for vLLM's standalone ``@torch.compile`` call sites. A few layers
+    # compile themselves through ``current_platform.simple_compile_backend`` --
+    # ``get_masked_input_and_mask`` in
+    # ``vllm/model_executor/layers/vocab_parallel_embedding.py`` is the one an
+    # ordinary model hits. Those decorators read the attribute directly, so they
+    # bypass ``get_compile_backend()`` and still run Inductor even when the
+    # engine reports "Inductor compilation was disabled by user settings" under
+    # ``CompilationMode.NONE``. On AMD that fails inside ``warmup_kernels`` with
+    # ``ValueError: Expected a cuda device, but got: cpu`` from Inductor's
+    # ``preserve_rng_state``. Dynamo tracing itself is fine, so use the eager
+    # backend there: the traced graph is kept and only Inductor codegen is
+    # dropped.
+    simple_compile_backend: str = (
+        "eager"
+        if device_type == "npu" or vendor_name == "amd" or device_type == "txda"
+        else "inductor"
+    )
+    device_control_env_var: str = (
+        "ASCEND_RT_VISIBLE_DEVICES"
+        if device_type == "npu"
+        else "MUSA_VISIBLE_DEVICES"
+        if device_type == "musa"
+        else "CUDA_VISIBLE_DEVICES"
+    )
+    ray_noset_device_env_vars: list[str] = [
+        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
+    ]
     dist_backend: str = (
         "flagcx"
-        if _flagcx_backend_enabled()
+        if _use_flagcx(device_info.vendor_name)
         else dist_backend_dict.get(device_name, "nccl")
     )
     # Dispatched per vendor via VENDOR_DEVICE_MAP so a logical device ID can be
@@ -225,6 +167,26 @@ class PlatformFL(Platform):
     # the wrong GPU whenever a launcher isolates devices per worker (Ray
     # multi-node in particular).
     device_control_env_var: str = get_device_control_env_var(device_info.vendor_name)
+
+    # Emitted while the class body is evaluated, i.e. as soon as vLLM resolves
+    # this platform plugin. If a later CI run still reports UnspecifiedPlatform,
+    # this line proves whether PlatformFL was built at all and with which
+    # vendor/device_type, instead of leaving it to inference from current_platform.
+    logger.info(
+        "[vllm_fl] PlatformFL resolved: vendor_name=%r device_type=%r "
+        "device_name=%r detector=%s GEMS_VENDOR=%r",
+        vendor_name,
+        device_type,
+        device_name,
+        type(device_info.device).__name__,
+        _env_vendor_name(),
+    )
+    if not vendor_name or not device_type:
+        logger.error(
+            "[vllm_fl] No vendor/device_type resolved (FlagGems detector empty "
+            "and GEMS_VENDOR unset). Set GEMS_VENDOR to the accelerator vendor; "
+            "the platform plugin cannot bind a vendor backend otherwise."
+        )
 
     def is_cuda_alike(self) -> bool:
         """Stateless version of [torch.cuda.is_available][]."""
@@ -238,35 +200,29 @@ class PlatformFL(Platform):
             return True
         return self.device_type == "cuda"
 
-    def is_rocm(self) -> bool:
-        """Return whether the OOT platform uses the ROCm/HIP runtime.
-
-        ``PlatformFL`` is registered as ``PlatformEnum.OOT``, so the inherited
-        enum-based implementation cannot classify AMD or Hygon correctly.
-        PyTorch intentionally exposes both through its CUDA-shaped API; keep
-        the vendor boundary explicit instead of inferring it from that API.
-        """
-        return self.vendor_name in ("amd", "hygon")
-
     def is_cuda(self) -> bool:
         """Stateless version of [torch.cuda.is_available][]."""
         return self.device_type == "cuda" and self.vendor_name == "nvidia"
 
-    @classmethod
-    def is_arch_support_pdl(cls) -> bool:
-        if cls.vendor_name != "nvidia":
-            return False
-        try:
-            major, _ = cls.torch_device_fn.get_device_capability()
-        except Exception:
-            return False
-        return major >= 9
+    def is_rocm(self) -> bool:
+        """Report AMD ROCm so vLLM's own ROCm handling applies.
+
+        ``PlatformFL`` registers as ``PlatformEnum.OOT``, so the base
+        implementation answers False for every vendor. vLLM gates a great deal
+        of behaviour on ``is_rocm()`` -- including skipping the TileLang JIT hook,
+        whose symbols are broken on ROCm and abort the process inside
+        ``tvm_ffi`` -- so AMD must answer truthfully here.
+        """
+        return self.vendor_name == "amd"
+
+    def is_sleep_mode_available(self) -> bool:
+        return self.vendor_name == "nvidia"
 
     def is_musa(self) -> bool:
-        return bool(hasattr(torch, "musa") and torch.musa.is_available())
+        return hasattr(torch, "musa") and torch.musa.is_available()
 
     def is_gcu(self) -> bool:
-        return bool(hasattr(torch, "gcu") and torch.gcu.is_available())
+        return hasattr(torch, "gcu") and torch.gcu.is_available()
 
     @property
     def supported_dtypes(self) -> list[torch.dtype]:
@@ -277,7 +233,22 @@ class PlatformFL(Platform):
         """
         Check if the dtype is supported by the current platform.
         """
-        pass
+        if (
+            cls.vendor_name == "nvidia"
+            and torch_dtype == torch.bfloat16
+            and not cls.has_device_capability(80)
+        ):
+            capability = cls.get_device_capability()
+            gpu_name = cls.get_device_name()
+            compute_str = (
+                "does not have a compute capability"
+                if capability is None
+                else f"has compute capability {capability.as_version_str()}"
+            )
+            raise ValueError(
+                "Bfloat16 is only supported on GPUs with compute capability "
+                f"of at least 8.0. Your {gpu_name} GPU {compute_str}."
+            )
 
     @classmethod
     def get_current_memory_usage(
@@ -293,6 +264,9 @@ class PlatformFL(Platform):
         Set the device for the current platform.
         """
         cls.torch_device_fn.set_device(device)
+        if cls.vendor_name == "nvidia":
+            # Force CUDA context initialization, matching vLLM v0.28.0.
+            _ = torch.zeros(1, device=device)
 
     @classmethod
     def empty_cache(cls) -> None:
@@ -341,14 +315,20 @@ class PlatformFL(Platform):
                 logger.warning(f"Failed to apply MUSA patches: {e}")
 
         if cls.device_type == "txda":
-            try:
-                from vllm_fl.dispatch.backends.vendor.txda.patch import (
-                    apply_txda_patches,
-                )
+            # Torch-level patches only (stream handling, device guard).
+            # Model-level patches live in vendor/txda/register_ops.py to avoid
+            # circular imports while `import vllm` is still in progress.
+            #
+            # The installer rolls every patch back on failure, so surfacing the
+            # error is the safe behaviour: continuing without the patches
+            # produces wrong results (a stale current_stream silently drops
+            # collectives out of graph capture), which is worse than failing
+            # to start.
+            from vllm_fl.dispatch.backends.vendor.txda.patch import (
+                apply_txda_patches,
+            )
 
-                apply_txda_patches()
-            except Exception as e:
-                logger.warning(f"Failed to apply txda patches: {e}")
+            apply_txda_patches()
 
     @classmethod
     def import_ir_kernels(cls) -> None:
@@ -356,18 +336,186 @@ class PlatformFL(Platform):
         import vllm.kernels  # noqa: F401
 
     @classmethod
-    def get_compile_backend(cls) -> str:
-        """Select upstream eager FX execution for Ascend."""
-        if cls.device_type == "npu":
-            return "eager"
-        return super().get_compile_backend()
+    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
+        """Install vendor defaults before vLLM resolves compilation and graphs.
+
+        MetaX keeps explicit eager, optimization-level and graph settings.
+        Kunlunxin uses native decode graphs without torch.compile.
+        """
+        if cls.device_type == "cuda" and cls.vendor_name == "kunlunxin":
+            from vllm.config.compilation import CompilationMode
+
+            # Resolve native kernel defaults before vLLM enables compile-only
+            # custom-op and IR behavior. Native decode graphs do not need it.
+            vllm_config.compilation_config.mode = CompilationMode.NONE
+            return
+        if cls.vendor_name != "metax":
+            return
+
+        # import_kernels() applies the patches while vLLM may still be
+        # initialising, so one of them can hit a circular import. Retry the
+        # leftovers here, before any model layer is built.
+        from vllm_fl.dispatch.backends.vendor.metax.patches import ensure_patches
+
+        failed_patches = ensure_patches()
+        if failed_patches:
+            logger.warning("metax patches not applied: %s", sorted(failed_patches))
+
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        if compilation_config is None:
+            return
+
+        from vllm.config import CUDAGraphMode
+        from vllm.config.compilation import CompilationMode
+
+        if compilation_config.mode == CompilationMode.NONE:
+            # Explicit eager / no-graph run.
+            return
+        if compilation_config.cudagraph_mode is not None:
+            # Explicit -cc.cudagraph_mode=... ; do not override.
+            return
+
+        # PIECEWISE only: use_inductor_graph_partition is rejected by
+        # torch 2.8.0+metax, so graph partitioning stays off.
+        compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        if not getattr(compilation_config, "cudagraph_capture_sizes", None):
+            compilation_config.cudagraph_capture_sizes = [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32,
+                64,
+                128,
+                256,
+            ]
+        if hasattr(compilation_config, "cudagraph_mm_encoder"):
+            compilation_config.cudagraph_mm_encoder = False
+        pass_config = getattr(compilation_config, "pass_config", None)
+        if pass_config is not None:
+            pass_config.fuse_rope_kvcache_cat_mla = False
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        parallel_config = vllm_config.parallel_config
-        model_config = vllm_config.model_config
+        if cls.device_type == "gcu":
+            model_config = getattr(vllm_config, "model_config", None)
+            speculative_config = getattr(vllm_config, "speculative_config", None)
+            if (
+                getattr(model_config, "is_hybrid", False)
+                and speculative_config is not None
+                and getattr(vllm_config.cache_config, "mamba_cache_mode", None)
+                == "align"
+            ):
+                # vLLM's speculative align path fuses Mamba state copies on
+                # device, bypassing the GCU address translation in
+                # do_mamba_copy_block. Reject it before allocating cache state.
+                raise ValueError(
+                    "Enflame does not support speculative decoding for hybrid "
+                    "models with mamba_cache_mode='align': the fused Mamba state "
+                    "copy kernels do not translate GCU addresses. Disable "
+                    "speculative decoding for this configuration."
+                )
+        if cls.vendor_name in ("gcu", "enflame"):
+            # vLLM may load a compiled artifact before invoking Inductor, so
+            # invalidate its cache as well as Torch's dtype-corrupted artifacts.
+            from vllm_fl.dispatch.backends.vendor.gcu.compilation_config import (
+                configure_codegen_cache,
+            )
 
-        parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
+            configure_codegen_cache(vllm_config.compilation_config)
+            from vllm_fl.attention.utils import patch_mm_encoder_attention
+
+            # Install before CustomOp caches even a disabled encoder's native
+            # method during construction; backend selection happens later.
+            patch_mm_encoder_attention()
+
+        model_config = vllm_config.model_config
+        if (
+            cls.vendor_name == "kunlunxin"
+            and getattr(vllm_config, "speculative_config", None) is not None
+            and (
+                getattr(model_config, "is_hybrid", False)
+                or getattr(model_config, "is_attention_free", False)
+            )
+            and vllm_config.cache_config.mamba_cache_mode == "align"
+        ):
+            raise ValueError(
+                "Kunlunxin does not support speculative decoding with Mamba "
+                "cache mode 'align'. Disable speculative decoding or use "
+                "--no-enable-prefix-caching."
+            )
+        parallel_config = vllm_config.parallel_config
+        if cls.device_type == "txda":
+            if getattr(vllm_config, "speculative_config", None) is not None:
+                raise ValueError(
+                    "Tsingmicro TXDA does not support speculative decoding; "
+                    "the fused speculative Mamba state-copy path is unsupported. "
+                    "Remove --speculative-config to use the FL/V1 runner."
+                )
+            parallel_config.disable_custom_all_reduce = True
+            if any(
+                getattr(parallel_config, field, 1) > 1
+                for field in (
+                    "prefill_context_parallel_size",
+                    "decode_context_parallel_size",
+                )
+            ):
+                raise ValueError(
+                    "Tsingmicro TXDA SDPA does not support context parallelism; "
+                    "prefill_context_parallel_size and decode_context_parallel_size "
+                    "must both be 1."
+                )
+            world_size = getattr(parallel_config, "world_size_across_dp", None)
+            if world_size is None:
+                world_size = 1
+                for field in (
+                    "tensor_parallel_size",
+                    "pipeline_parallel_size",
+                    "data_parallel_size",
+                ):
+                    world_size *= getattr(parallel_config, field, 1)
+            if world_size > 1 and cls.dist_backend != "flagcx":
+                raise ValueError(
+                    "Tsingmicro TXDA multi-device execution requires FlagCX. "
+                    "Set FLAGCX_PATH to a valid TXDA FlagCX repository containing "
+                    "plugin/interservice/flagcx_wrapper.py and build/lib/libflagcx.so."
+                )
+        if cls.device_type == "npu" and model_config is not None:
+            from vllm_fl.dispatch.backends.vendor.ascend.patches.ascend_glm_dsa import (
+                prepare_glm_dsa_dense_fallback,
+            )
+
+            if prepare_glm_dsa_dense_fallback(model_config):
+                logger.warning_once(
+                    "Ascend uses dense attention for GLM DSA because sparse MLA "
+                    "is not available; max_model_len is limited to index_topk."
+                )
+                # VllmConfig validates parallelism before the platform hook.
+                # Revalidate after changing MLA/KV-head semantics so DCP and TP
+                # constraints are checked against the dense architecture.
+                model_config.verify_with_parallel_config(parallel_config)
+        if cls.device_type == "gcu":
+            parallel_config.worker_cls = (
+                "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"
+            )
+        elif cls.vendor_name == "iluvatar":
+            parallel_config.worker_cls = "vllm_fl.dispatch.backends.vendor.iluvatar.worker.worker.IluvatarWorkerFL"
+        else:
+            parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
+
+        scheduler_config = vllm_config.scheduler_config
+        if (
+            model_config is not None
+            and model_config.is_mm_prefix_lm
+            and scheduler_config.is_multimodal_model
+            and not scheduler_config.disable_chunked_mm_input
+        ):
+            logger.warning_once(
+                "Forcing --disable_chunked_mm_input for models with "
+                "multimodal-bidirectional attention."
+            )
+            scheduler_config.disable_chunked_mm_input = True
 
         cache_config = vllm_config.cache_config
         if cache_config and cache_config.block_size is None:
@@ -399,21 +547,59 @@ class PlatformFL(Platform):
             model_config is not None
             and model_config.use_mla
             and cache_config.block_size is not None
-        ) and cache_config.block_size % 64 != 0:
+            and cache_config.block_size % 64 != 0
+        ):
             cache_config.block_size = 64
             logger.info("Forcing kv cache block size to 64 for FlagOSMLA backend.")
 
         # lazy import to avoid circular import
         from vllm.config import CUDAGraphMode
+        from vllm.config.compilation import CompilationMode
 
         compilation_config = vllm_config.compilation_config
-        from vllm_fl.ops.activation import enable_fused_activations_for_compile
-
-        enable_fused_activations_for_compile(compilation_config)
+        if (
+            cls.vendor_name in ("gcu", "enflame")
+            and getattr(compilation_config, "backend", None) == "inductor"
+            and getattr(compilation_config, "mode", CompilationMode.NONE)
+            != CompilationMode.NONE
+        ):
+            # TorchGCU's range header uses xloop, whose enclosing loop is only
+            # emitted by its standalone kernel generator. Inductor combo
+            # kernels reuse that header without defining xloop.
+            compilation_config.inductor_compile_config.update(
+                combo_kernels=False,
+                benchmark_combo_kernel=False,
+            )
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
 
+        if cls.device_type == "musa":
+            # vLLM enables horizontal fusion on accelerator backends with Torch 2.9.
+            # MUSA combo-kernel autotuning can exhaust device memory before the
+            # model's normal profile forward executes. Keep Inductor and graph
+            # capture, but compile these nodes separately on MUSA.
+            compilation_config.inductor_compile_config["combo_kernels"] = False
+            compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
+
+        if cls.device_type == "txda":
+            if compilation_config.mode != CompilationMode.NONE:
+                raise ValueError(
+                    "Tsingmicro TXDA supports eager execution only; compilation "
+                    "must be disabled. Use --enforce-eager."
+                )
+
+        if getattr(cls, "vendor_name", None) == "iluvatar":
+            from vllm_fl.dispatch.backends.vendor.iluvatar.compilation import (
+                configure_compilation,
+            )
+
+            configure_compilation(compilation_config, model_config)
+
         if cls.device_type == "npu":
+            from vllm_fl.dispatch.backends.vendor.ascend.patches.compilation import (
+                _configure_ascend_compilation,
+            )
+
             _configure_ascend_compilation(vllm_config)
 
         if (
@@ -421,38 +607,30 @@ class PlatformFL(Platform):
             and compilation_config.cudagraph_mode.has_full_cudagraphs()
         ):
             logger.info(
-                "%s: Downgrading cudagraph_mode from %s to PIECEWISE because "
-                "FULL cudagraphs require thread-local stream capture which is "
-                "not yet supported by this vendor backend. PIECEWISE graphs "
-                "still provide graph capture benefits for non-TP-communication "
-                "regions.",
-                cls.device_type.upper(),
+                "MUSA: Downgrading cudagraph_mode from %s to PIECEWISE because "
+                "FULL cudagraphs require musaStreamCaptureModeThreadLocal which "
+                "is not yet supported by torch_musa. PIECEWISE graphs still "
+                "provide graph capture benefits for non-TP-communication regions.",
                 compilation_config.cudagraph_mode,
             )
             compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
         if (
-            cls.device_type in ("musa", "ptpu")
-            and parallel_config.tensor_parallel_size > 1
-            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            cls.device_type == "musa"
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         ):
-            effective_dp_size = (
-                parallel_config.data_parallel_size
-                if model_config is None or model_config.is_moe
-                else 1
+            from vllm_fl.dispatch.backends.vendor.musa.graph_config import (
+                limit_cudagraph_capture_sizes,
             )
-            _configure_musa_tp_piecewise_graph(
-                compilation_config,
-                all2all_backend=parallel_config.all2all_backend,
-                data_parallel_size=effective_dp_size,
-                device_type=cls.device_type,
-            )
-            logger.info(
-                "%s: Keeping TP collective ops outside PIECEWISE graph "
-                "capture because the vendor collective library (MCCL/PCCL) "
-                "does not support stream capture.",
-                cls.device_type.upper(),
-            )
+
+            thinned = limit_cudagraph_capture_sizes(compilation_config)
+            if thinned is not None:
+                logger.info(
+                    "MUSA: limiting cudagraph capture to %d batch sizes %s "
+                    "(torch_musa does not share the graph pool across captures)",
+                    len(thinned),
+                    thinned,
+                )
 
         if (
             parallel_config.all2all_backend == "deepep_high_throughput"
@@ -472,32 +650,124 @@ class PlatformFL(Platform):
             )
             compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
+        # Test stand-ins may omit async_scheduling; None means "not resolved
+        # yet", i.e. the default: enabled.
+        _async_scheduling = getattr(scheduler_config, "async_scheduling", False)
+        if cls.vendor_name == "kunlunxin" and _async_scheduling is not False:
+            # P800: async scheduling overlaps the CPU->GPU input copies of the
+            # next step with the current step's compute. With CUDA graphs that
+            # overlap faults on the first real request inside
+            # synchronize_input_prep() with an illegal memory access (host side:
+            # KL_XID_KERNEL_EXCEPTION). vLLM leaves the flag disabled by default
+            # on this platform; honour an explicit --async-scheduling by
+            # turning it off rather than shipping a known-faulting combination.
+            logger.warning_once(
+                "Kunlunxin: disabling async scheduling; the overlap faults "
+                "with CUDA graphs on P800."
+            )
+            scheduler_config.async_scheduling = False
+
+        if cls.device_type == "cuda" and cls.vendor_name == "kunlunxin":
+            # P800 uses native decode graphs. Inductor and PIECEWISE capture
+            # can fault on the first real request on this runtime.
+            compilation_config.mode = CompilationMode.NONE
+            compilation_config.cudagraph_mm_encoder = False
+            if kernel_config := getattr(vllm_config, "kernel_config", None):
+                # The upstream slot-mapping JIT warmup registers a Triton
+                # kernel that the vendor replaces with a Torch implementation.
+                kernel_config.enable_jit_warmup = False
+
+            graph_mode = compilation_config.cudagraph_mode
+            if graph_mode != CUDAGraphMode.NONE:
+                # Capture a bounded set of decode descriptors. Each descriptor
+                # has a private graph pool; uncaptured sizes run eagerly.
+                sizes = [
+                    size
+                    for size in compilation_config.cudagraph_capture_sizes or ()
+                    if size <= 8
+                ]
+                if graph_mode.has_full_cudagraphs() and sizes:
+                    compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+                    compilation_config.cudagraph_capture_sizes = sizes
+                    compilation_config.max_cudagraph_capture_size = max(sizes)
+                    logger.info("Kunlunxin: capturing decode graph sizes %s", sizes)
+                else:
+                    if graph_mode.has_full_cudagraphs():
+                        logger.warning(
+                            "Kunlunxin graph capture disabled because none of the "
+                            "requested sizes %s fit the supported range of 1 to 8. "
+                            "Falling back to eager execution.",
+                            compilation_config.cudagraph_capture_sizes,
+                        )
+                    compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+                    compilation_config.cudagraph_capture_sizes = []
+                    compilation_config.max_cudagraph_capture_size = 0
+
         # --------------------------------------------------------
         # maca specific config updates
         if cls.vendor_name == "metax":
             if model_config is not None:
                 model_config.disable_cascade_attn = True
             if attention_config := vllm_config.attention_config:
-                # vLLM 0.24 removed some legacy prefill flags. Adding them
-                # dynamically breaks its dataclass replace() during MTP setup.
-                for name, value in (
-                    ("use_cudnn_prefill", False),
-                    ("use_trtllm_ragged_deepseek_prefill", False),
-                    ("use_trtllm_attention", False),
-                    ("disable_flashinfer_prefill", True),
-                ):
-                    if hasattr(attention_config, name):
-                        setattr(attention_config, name, value)
+                attention_config.use_trtllm_attention = False
+                if attention_config.mla_prefill_backend is None:
+                    from vllm.v1.attention.backends.mla.prefill.registry import (
+                        MLAPrefillBackendEnum,
+                    )
+
+                    attention_config.mla_prefill_backend = (
+                        MLAPrefillBackendEnum.FLASH_ATTN
+                    )
+
+            # Graph defaults (PIECEWISE, capture sizes, no mm-encoder graph)
+            # are installed in apply_config_platform_defaults so that explicit
+            # --enforce-eager / cudagraph_mode=NONE keep winning.
 
         # GCU relies on ECCL for collectives; custom all-reduce kernels are
         # not available.
         if cls.vendor_name in ("gcu", "enflame"):
             parallel_config.disable_custom_all_reduce = True
 
-        # GLM guards run after vLLM resolves its final configuration.
-        from vllm_fl.models.glm5.runtime import validate_glm5_config
+        if (
+            cls.device_type == "musa"
+            and cls.dist_backend == "mccl"
+            and parallel_config.tensor_parallel_size > 1
+            and compilation_config.mode == CompilationMode.VLLM_COMPILE
+            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and not compilation_config.use_inductor_graph_partition
+        ):
+            # This platform hook runs before vLLM initializes default split ops.
+            # Use its public initializer to retain attention/KV boundaries and
+            # any fusion-driven graph-mode changes before adding the TP boundary.
+            effective_dp_size = (
+                parallel_config.data_parallel_size
+                if model_config is None or model_config.is_moe
+                else 1
+            )
+            compilation_config.set_splitting_ops_for_v1(
+                all2all_backend=parallel_config.all2all_backend,
+                data_parallel_size=effective_dp_size,
+            )
+            if (
+                compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+                and "vllm::all_reduce" not in compilation_config.splitting_ops
+            ):
+                compilation_config.splitting_ops.append("vllm::all_reduce")
+            # vLLM 0.32 lowers TP collectives to `_c10d_functional` ops, not the
+            # `vllm::all_reduce` wrapper. torch_musa's MCCL cannot submit or poll
+            # those while a graph is recording, so split them out too; they then
+            # run eagerly between the captured regions.
+            if compilation_config.cudagraph_mode.has_piecewise_cudagraphs():
+                from vllm_fl.dispatch.backends.vendor.musa.graph_config import (
+                    append_collective_splitting_ops,
+                )
 
-        validate_glm5_config(vllm_config)
+                if append_collective_splitting_ops(compilation_config.splitting_ops):
+                    logger.info(
+                        "MUSA: excluding c10d collectives from cudagraphs "
+                        "(MCCL is not capture-safe); splitting_ops=%s",
+                        compilation_config.splitting_ops,
+                    )
 
     @classmethod
     def get_attn_backend_cls(
@@ -511,18 +781,8 @@ class PlatformFL(Platform):
 
         use_mla = attn_selector_config.use_mla
         use_sparse = attn_selector_config.use_sparse
-
-        # A model activation plan may override the attention backend (for
-        # example GLM5's portable MLA path).  Only a plan activated for the
-        # model being loaded is consulted, so a process-level GLM provider
-        # variable no longer rewrites the generic path of other MLA models.
-        from vllm_fl.activation import get_active_plan
-
-        plan = get_active_plan()
-        if use_mla and plan is not None and plan.attention_backend is not None:
-            override = plan.attention_backend(use_mla=use_mla, use_sparse=use_sparse)
-            if override:
-                return override
+        if cls.vendor_name == "amd" and use_sparse:
+            raise NotImplementedError("Sparse MLA is unsupported by the AMD backend")
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
@@ -543,7 +803,40 @@ class PlatformFL(Platform):
         return backend_path
 
     @classmethod
+    def get_mla_prefill_backend_cls(
+        cls, mla_selector_config: "MLAPrefillSelectorConfig"
+    ):
+        """Select the MLA prefill backend for this platform.
+
+        Upstream only registers CUDA-oriented MLA prefill backends
+        (FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA), so MUSA
+        fails dense MLA layer construction with ``No valid MLA prefill backend
+        found``. MUSA supplies a portable PyTorch SDPA implementation instead;
+        MLA decode still uses the upstream TRITON_MLA backend.
+        """
+        if cls.device_type == "musa":
+            from vllm_fl.dispatch.backends.vendor.musa.mla_prefill import (
+                MusaSDPAMLAPrefillBackend,
+            )
+
+            return MusaSDPAMLAPrefillBackend
+        return super().get_mla_prefill_backend_cls(mla_selector_config)
+
+    @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
+        if cls.vendor_name == "amd":
+            # AMD defers ViT backend selection to vLLM's ROCm platform, so it
+            # must accept everything that platform can return (notably the
+            # Triton flash-attention backend used on RDNA).
+            try:
+                from vllm.platforms.rocm import RocmPlatform
+            except ImportError:
+                logger.warning(
+                    "[vllm_fl] RocmPlatform unavailable; defaulting AMD ViT "
+                    "supported backends to TORCH_SDPA."
+                )
+                return [AttentionBackendEnum.TORCH_SDPA]
+            return RocmPlatform.get_supported_vit_attn_backends()
         return [
             AttentionBackendEnum.TORCH_SDPA,
             AttentionBackendEnum.FLASH_ATTN,
@@ -564,19 +857,60 @@ class PlatformFL(Platform):
                 f"Backend {backend} is not supported for vit attention. "
                 f"Supported backends are: {cls.get_supported_vit_attn_backends()}"
             )
+            if (
+                cls.vendor_name in ("gcu", "enflame")
+                and backend == AttentionBackendEnum.FLASH_ATTN
+            ):
+                from vllm_fl.dispatch.backends.vendor.gcu.impl.attention import (
+                    AttentionGCUBackend,
+                )
+
+                if not (
+                    head_size > 0
+                    and AttentionGCUBackend.supports_head_size(head_size)
+                    and AttentionGCUBackend.supports_dtype(dtype)
+                ):
+                    raise ValueError(
+                        "Enflame vision FlashAttention requires FP16/BF16 and "
+                        "a positive head size divisible by 8 and at most 256; "
+                        f"got head_size={head_size}, dtype={dtype}."
+                    )
             logger.info_once(f"Using backend {backend} for vit attention")
             return backend
 
-        # Try FlashAttention first
-        if cls.vendor_name == "kunlunxin":
-            from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.mm_encoder_attention import (
-                supports_native_mm_attention,
+        if cls.vendor_name in ("gcu", "enflame"):
+            from vllm_fl.dispatch.backends.vendor.gcu.impl.attention import (
+                AttentionGCUBackend,
             )
 
-            if supports_native_mm_attention(head_size, dtype):
+            if (
+                head_size > 0
+                and AttentionGCUBackend.supports_head_size(head_size)
+                and AttentionGCUBackend.supports_dtype(dtype)
+            ):
                 return AttentionBackendEnum.FLASH_ATTN
             return AttentionBackendEnum.TORCH_SDPA
 
+        if cls.vendor_name == "amd":
+            # Do not let the capability probe below pick FLASH_ATTN: on ROCm
+            # that backend is Composable Kernel's FMHA, which is built for CDNA
+            # and segfaults on RDNA (observed on gfx1100 inside
+            # ck_tile::FmhaFwdKernel via mha_varlen_fwd while profiling a
+            # Qwen3.6 vision encoder). vLLM's own ROCm platform already splits
+            # the architectures -- Composable Kernel on CDNA, Triton flash
+            # attention on gfx11xx/gfx12xx -- so defer to it and inherit any
+            # upstream fix.
+            try:
+                from vllm.platforms.rocm import RocmPlatform
+            except ImportError:
+                logger.warning(
+                    "[vllm_fl] RocmPlatform unavailable; defaulting AMD ViT "
+                    "attn backend to TORCH_SDPA."
+                )
+                return AttentionBackendEnum.TORCH_SDPA
+            return RocmPlatform.get_vit_attn_backend(head_size, dtype, backend)
+
+        # Try FlashAttention first
         if (cc := cls.get_device_capability()) and cc.major >= 8:
             try:
                 backend_class = AttentionBackendEnum.FLASH_ATTN.get_class()
@@ -597,19 +931,44 @@ class PlatformFL(Platform):
     @classmethod
     def get_device_communicator_cls(cls) -> str:
         if cls.dist_backend == "flagcx":
+            if cls.vendor_name == "metax" and _metax_uses_v2_runner():
+                return "vllm_fl.distributed.metax_communicator.MetaxCommunicatorFL"
+            if cls.device_type == "cuda" and cls.vendor_name == "iluvatar":
+                return (
+                    "vllm_fl.dispatch.backends.vendor.iluvatar.communicator."
+                    "IluvatarCommunicatorFL"
+                )
+            if cls.vendor_name == "amd":
+                return "vllm_fl.distributed.cuda_flagcx_communicator.CudaFlagcxCommunicatorFL"
             logger.info("Using CommunicatorFL for communication.")
             return "vllm_fl.distributed.communicator.CommunicatorFL"  # noqa
-        elif cls.vendor_name == "thead":
-            return "vllm_fl.distributed.nccl_communicator.NcclCommunicatorFL"
-        elif cls.vendor_name == "ascend":
-            return "vllm_fl.distributed.device_communicators.npu_communicator.NPUCommunicator"
         else:
             logger.info("Using CudaCommunicator for communication.")
             return "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"  # noqa
 
     @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
+        if cls.device_type == "musa":
+            return "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper"
+        if getattr(cls, "vendor_name", None) == "metax":
+            return "vllm_fl.compilation.graph.make_metax_graph_wrapper"
+        if getattr(cls, "vendor_name", None) == "amd":
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            if config is not None and config.use_v2_model_runner:
+                # V2's graph profiler manages the upstream wrapper registry.
+                return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
         return "vllm_fl.compilation.graph.GraphWrapper"
+
+    @classmethod
+    def get_compile_backend(cls) -> str:
+        if cls.device_type in ("npu", "musa"):
+            # Trace and split through Dynamo, then capture the FX modules with
+            # the platform graph wrapper. MUSA Inductor code generation can take
+            # hours for a single range before native graph capture starts.
+            return "eager"
+        return super().get_compile_backend()
 
     @classmethod
     def support_static_graph_mode(cls) -> bool:
@@ -624,14 +983,8 @@ class PlatformFL(Platform):
             "gcu",
             "enflame",
             "kunlunxin",
+            "amd",
             "tsingmicro",
-            "biren",
-            # sunrise/PTPU: opt in to the static-graph path so VllmConfig
-            # resolves a non-NONE cudagraph_mode (defaults to PIECEWISE) instead
-            # of hard-forcing NONE in the else branch (vllm/config/vllm.py).
-            # TP 集合通信的拆分配置在 check_and_update_config 与
-            # SPLITTING_OPS["ptpu"] 里。
-            "sunrise",
         ]
 
     @classmethod
@@ -682,14 +1035,25 @@ class PlatformFL(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        if cls.vendor_name == "hygon":
-            return False
-        return cls.dist_backend != "flagcx"
+        # AMD (ROCm) uses RCCL for collectives; vLLM's custom all-reduce assumes
+        # NVIDIA NVLink topology and is not validated on RDNA3, so disable it
+        # like hygon and let RCCL handle the reduction.
+        return cls.vendor_name not in ("hygon", "amd") and cls.dist_backend != "flagcx"
 
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
         if cls.device_name == "npu":
-            import vllm_fl.dispatch.backends.vendor.ascend  # noqa: F401
+            # Upstream breakable graph wrappers are CUDA-specific. Ascend uses
+            # vLLM's piecewise GraphWrapper path until those wrappers are made
+            # accelerator-agnostic.
+            if os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH") not in (None, "0"):
+                logger.warning_once(
+                    "Ascend ignores VLLM_USE_BREAKABLE_CUDAGRAPH=%s because "
+                    "the breakable graph wrapper still requires CUDA; forcing 0.",
+                    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"],
+                )
+            os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
+            importlib.import_module("vllm_fl.dispatch.backends.vendor.ascend")
         if cls.vendor_name == "iluvatar":
             # Patches are applied at module import time in iluvatar.py.
             # Also call chained-or patch here explicitly from the main process,
@@ -699,39 +1063,47 @@ class PlatformFL(Platform):
             )
 
             patch_triton_chained_or_for_iluvatar()
+            from vllm_fl.dispatch.backends.vendor.iluvatar.moe_router import (
+                patch_moe_router,
+            )
+
+            patch_moe_router()
+
+        if cls.vendor_name == "amd":
+            cls._disable_rocm_native_kernels()
+
+    @classmethod
+    def _disable_rocm_native_kernels(cls) -> None:
+        """Turn off ROCm paths that need kernels an empty build does not ship.
+
+        Reporting ``is_rocm()`` lets vLLM apply its ROCm handling, but some of
+        those paths call into the native ``vllm._rocm_C`` extension, which an
+        empty install (``VLLM_TARGET_DEVICE=empty``) does not provide. Skinny
+        GEMM is the one reached by an ordinary dense model: vLLM defaults
+        ``VLLM_ROCM_USE_SKINNY_GEMM`` to True and then calls
+        ``ops.wvSplitK``/``ops.LLMM1``. Without the extension those raise
+        ``AttributeError``, so default them off here and let the operator keep
+        an explicit override.
+        """
+        import importlib.util
+
+        if importlib.util.find_spec("vllm._rocm_C") is not None:
+            return
+
+        if os.environ.get("VLLM_ROCM_USE_SKINNY_GEMM") is None:
+            os.environ["VLLM_ROCM_USE_SKINNY_GEMM"] = "0"
+            logger.info_once(
+                "AMD: disabling VLLM_ROCM_USE_SKINNY_GEMM because the native "
+                "vllm._rocm_C extension is not present in this empty build; "
+                "dense GEMMs use the Torch path. Set the variable explicitly "
+                "to override."
+            )
 
     @classmethod
     def supports_fp8(cls) -> bool:
-        """Report native FP8 support for the current device architecture."""
-        if cls.vendor_name == "amd":
-            from vllm.platforms.rocm import RocmPlatform
-
-            return RocmPlatform.supports_fp8()
-        minimum = {
-            "nvidia": DeviceCapability(8, 9),
-            "mthreads": DeviceCapability(3, 1),
-            "gcu": DeviceCapability(4, 0),
-            "enflame": DeviceCapability(4, 0),
-        }.get(cls.vendor_name)
-        if minimum is None:
-            return False
-        try:
-            capability = cls.get_device_capability()
-        except (AttributeError, RuntimeError, NotImplementedError):
-            return False
-        return capability is not None and capability >= minimum
-
-    @classmethod
-    def is_fp8_fnuz(cls) -> bool:
-        if cls.vendor_name == "amd":
-            from vllm.platforms.rocm import RocmPlatform
-
-            return RocmPlatform.is_fp8_fnuz()
+        if cls.vendor_name == "nvidia":
+            return cls.has_device_capability(89)
         return False
-
-    @classmethod
-    def fp8_dtype(cls) -> torch.dtype:
-        return torch.float8_e4m3fnuz if cls.is_fp8_fnuz() else torch.float8_e4m3fn
 
     @classmethod
     def get_device_uuid(cls, device_id: int = 0) -> str:
@@ -739,13 +1111,11 @@ class PlatformFL(Platform):
             # Iluvatar is CUDA-compatible but has no NVML library.
             # Return a synthetic UUID based on device index.
             return f"ILUVATAR-{device_id}"
-        # NVML is NVIDIA-only. ROCm/HIP and other CUDA-alike platforms must
-        # not import it merely because their torch device type is ``cuda``.
-        if cls.device_type == "cuda" and cls.vendor_name == "nvidia":
+        if cls.device_type == "cuda":
             import pynvml
 
             pynvml.nvmlInit()
-            physical_device_id = cls.device_id_to_physical_device_id(device_id)
+            physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
             uuid = pynvml.nvmlDeviceGetUUID(handle)
             pynvml.nvmlShutdown()
@@ -764,30 +1134,15 @@ class PlatformFL(Platform):
 
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
-        # PTPU: route collectives through torch.ops.vllm.* custom ops so that
-        # Dynamo treats FlagCX/PCCL all-reduce as an opaque op (traced via its
-        # fake impl only) instead of stepping into the real communicator, whose
-        # `with self._device_ctx:` and lazy init are untraceable (gb0142). This
-        # also lets the ops be split out of piecewise cudagraphs (SPLITTING_OPS
-        # "ptpu"), keeping PCCL off the captured stream. Mirrors MUSA/CUDA.
-        #
-        # Gate on graph mode: this custom-op wrapping is only needed when
-        # torch.compile actually traces the collectives. Under enforce-eager
-        # (cudagraph_mode == NONE) there is no Dynamo tracing, so keep the
-        # stock direct-communicator path to avoid changing eager behaviour.
-        if cls.device_type == "ptpu":
-            from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
-
-            vllm_config = get_current_vllm_config_or_none()
-            if vllm_config is None:
-                # Config not resolved yet (early probe); default to the eager
-                # path — the GroupCoordinator that matters is built after
-                # check_and_update_config has finalized cudagraph_mode.
-                return False
-            return vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-        # HIP communicators also use ctypes. Keep them opaque to Dynamo,
-        # matching vLLM's ROCm platform even when is_cuda_alike() is False.
-        return cls.vendor_name in ("nvidia", "amd", "hygon", "thead", "iluvatar")
+        # Retain the registered collective routes for TXDA and native MCCL.
+        # FlagCX's ctypes calls must stay behind vLLM's opaque collective op
+        # when Dynamo traces a MetaX model. Keep the normal MCCL route intact.
+        return (
+            cls.device_type == "txda"
+            or cls.vendor_name in ("nvidia", "thead", "iluvatar", "enflame")
+            or (cls.device_type == "musa" and cls.dist_backend == "mccl")
+            or (cls.vendor_name in ("amd", "metax") and cls.dist_backend == "flagcx")
+        )
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
@@ -797,12 +1152,6 @@ class PlatformFL(Platform):
 
     @classmethod
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability:
-        if cls.vendor_name == "nvidia":
-            # Capability probes run during activation, including after fork.
-            # Reuse vLLM's NVML query without initializing a CUDA context.
-            from vllm.platforms.cuda import NvmlCudaPlatform
-
-            return NvmlCudaPlatform.get_device_capability(device_id)
         # TODO(yxa): For NPU/Ascend devices, return None (no capability version like CUDA)
         if cls.device_type == "npu":
             return None
@@ -821,20 +1170,145 @@ class PlatformFL(Platform):
                 return None
             major, minor = gcu.get_device_capability(device_id)
             return DeviceCapability(major=major, minor=minor)
-        major, minor = torch.cuda.get_device_capability(device_id)
+        major, minor = cls.torch_device_fn.get_device_capability(device_id)
         return DeviceCapability(major=major, minor=minor)
+
+    @classmethod
+    def check_runner_kv_caches_multi_layer(cls) -> None:
+        """The FL V1 runner follows the target CUDA runner's KV-cache layout."""
+        return None
 
     @classmethod
     def support_deep_gemm(cls) -> bool:
         """Currently, only Hopper and Blackwell GPUs are supported."""
         if cls.device_type == "cuda" and cls.vendor_name == "nvidia":
-            return cls.is_device_capability(90) or cls.is_device_capability_family(100)
+            return (
+                cls.is_device_capability(90)
+                or cls.is_device_capability_family(100)
+                or cls.is_device_capability_family(120)
+            )
         return False
 
     @classmethod
-    def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
-        if cls.vendor_name != "nvidia" or cls.device_type != "cuda":
+    def get_default_ir_op_priority(cls, vllm_config: "VllmConfig"):
+        """Match CUDA's IR-op defaults without hardcoding CUDA APIs.
+
+        The ``using_inductor`` rule mirrors ``CudaPlatform`` on the vLLM this
+        plugin targets, 0.32: native while codegen is active, otherwise
+        ``vllm_c`` where available.
+
+        Empty-mode installs (``VLLM_TARGET_DEVICE=empty``, used by every
+        non-CUDA backend) register ``native`` only, while vLLM asserts that
+        every requested provider is a registered implementation. Ask the IR-op
+        registry directly rather than assuming ``vllm_c`` is present: an
+        importable ``vllm._C`` is not sufficient, since a ROCm base image can
+        provide the module while the empty reinstall leaves the IR ops with
+        ``native`` alone.
+        """
+        from vllm.config.compilation import CompilationMode
+        from vllm.config.kernel import IrOpPriorityConfig
+
+        if cls.vendor_name == "kunlunxin":
+            # The P800 empty wheel has no vllm_c IR providers.
+            return IrOpPriorityConfig.with_default(["native"])
+
+        cc = vllm_config.compilation_config
+        using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
+        if cls.vendor_name == "metax":
+            from dataclasses import fields
+
+            from vllm.ir import ops as ir_ops  # noqa: F401 - populate IR registry
+            from vllm.ir.op import IrOp
+
+            preferred = ["native"] if using_inductor else ["vllm_c", "native"]
+            # An empty wheel's _C schemas do not register IR implementations.
+            # Filter each op separately, including defaults such as sparse GELU.
+            return IrOpPriorityConfig(
+                **{
+                    field.name: [
+                        provider
+                        for provider in preferred
+                        if provider in IrOp.registry[field.name].impls
+                    ]
+                    for field in fields(IrOpPriorityConfig)
+                }
+            )
+
+        default = ["native"]
+        # GCU and NPU wheels register native IR implementations without vllm_c.
+        if not using_inductor and cls.device_type not in {"gcu", "npu"}:
+            has_vllm_c = (
+                cls._vllm_c_is_registered_provider()
+                if cls.vendor_name == "amd"
+                else _vllm_c_available()
+            )
+            if has_vllm_c:
+                default = ["vllm_c", "native"]
+        return IrOpPriorityConfig.with_default(
+            default,
+            rms_norm=default,
+            fused_add_rms_norm=default,
+        )
+
+    @staticmethod
+    def _vllm_c_is_registered_provider() -> bool:
+        """Return True when every IR op has a ``vllm_c`` implementation.
+
+        vLLM asserts that each provider named in ``ir_op_priority`` is a
+        registered implementation, so the question is not whether ``vllm._C``
+        imports but whether the IR ops actually gained a ``vllm_c`` entry. The
+        two diverge on a ROCm base image reinstalled in empty mode: the module
+        is importable while the ops are registered as ``native`` only, and
+        requesting ``vllm_c`` then aborts worker startup with
+        ``AssertionError: All providers in priority must be registered
+        implementations.``
+
+        Every field of ``IrOpPriorityConfig`` is checked, because
+        ``with_default`` applies the default list to all of them -- including
+        ops such as ``gelu_and_mul_sparse`` that this platform does not name
+        explicitly. Enumerating the config's fields keeps that in step if
+        upstream adds more.
+        """
+        try:
+            from dataclasses import fields
+
+            from vllm.config.kernel import IrOpPriorityConfig
+            from vllm.ir import op as ir_op, ops as ir_ops
+        except ImportError:
             return False
+
+        try:
+            op_names = [f.name for f in fields(IrOpPriorityConfig)]
+        except TypeError:
+            return False
+        if not op_names:
+            return False
+
+        for name in op_names:
+            candidate = getattr(ir_ops, name, None)
+            if not isinstance(candidate, ir_op.IrOp):
+                # An op the registry does not expose cannot carry vllm_c.
+                return False
+            try:
+                if "vllm_c" not in candidate.impls:
+                    return False
+            except Exception:
+                return False
+        return True
+
+    @classmethod
+    def is_arch_support_pdl(cls) -> bool:
+        if cls.vendor_name != "nvidia":
+            return False
+        try:
+            device = cls.torch_device_fn.current_device()
+            major, _ = cls.torch_device_fn.get_device_capability(device)
+        except Exception:
+            return False
+        return major >= 9
+
+    @classmethod
+    def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
         try:
             import pynvml
 

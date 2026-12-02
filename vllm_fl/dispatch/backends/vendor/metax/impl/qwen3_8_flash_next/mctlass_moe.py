@@ -87,7 +87,7 @@ def direct_outputs_supported(config, quant_config, device_name):
         and not config.has_bias
         and not config.is_lora_enabled
         and quant_config.quant_dtype is None
-        and quant_config.gemm1_clamp_limit is None
+        and getattr(quant_config, "gemm1_clamp_limit", None) is None
     )
 
 

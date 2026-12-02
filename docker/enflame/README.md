@@ -1,63 +1,145 @@
-# Enflame CI image (vLLM 0.24)
+# Enflame S60 recipe for vLLM 0.32
 
-The vLLM 0.24 image wraps the vendor-delivered torch_gcu 2.11.0 bundle for
-S60 (host driver 1.9.10, validated on-machine):
+The Dockerfile targets official vLLM 0.32.0 at commit
+`5df63a7203cdb9328d824a27b682e77c7b9928be`. The published dependency image is
+`harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-enflame-ci`, with observed
+manifest digest
+`sha256:732e3d505e89203215727189b0820dd601dc426c4b05092259bdabeec7c68b71`.
+Registry availability does not prove that this recipe was used for that image
+or that a new hardware run passed.
+
+The recipe keeps the vendor torch 2.11.0+cpu / torch_gcu
+2.11.0+3.8.20260713 stack and installs the official vLLM 0.32.0 empty-device
+build. The FL plugin registers the GCU platform. The vendor base is:
 
 ```text
 harbor.baai.ac.cn/flagos-inner-models-release/flagrelease-qwen3.6-enflame-gems_5.4.0.dev0-sglang_0.5.11-sglang_plugin_0.1.0-cx_0.13.0-python_3.12.8-torch_gcu_2.11.0_3.8.20260713-pcp_tops3.8.20260714-gpu_s60-arc_amd64-driver_1.9.10:202608141853
 ```
 
-The base provides torch 2.11.0 + torch_gcu 2.11.0, triton_gcu 3.6.0,
-FlagGems 5.4.0.dev0, and the S60 runtime; `Dockerfile` replaces its vLLM
-with the official 0.24.0 empty-device build (vLLM 0.24 needs
-`setuptools>=77` and `setuptools-rust`, both added here) and installs the CI
-test dependencies. It also installs the repository's `vllm-plugin-fl`
-package into site-packages, so the resulting dev, CI, and release images work
-without mounting a source checkout. The v0.20.2 thin wrapper around the old
-vendor image is kept as `Dockerfile.v0.20.2`.
+The recipe pins FlagGems 5.5.0.dev0, FlagTree
+0.7.0+enflame3.6 and triton-gcu 3.6.0+1.0.20260722. FlagTree's Enflame wheel
+provides the `triton` Python namespace; the generic `+triton3.6` release is a
+different build. Wheel hashes are checked against the official
+[Enflame package index](https://resource.flagos.net/repository/flagos-pypi-enflame/simple).
+The current official [S60/tops1.10.6 configuration](https://github.com/flagos-ai/build-infra/blob/bbc9ae28e946a59c94e2af63d2d8aae04ff846ec/configs.yaml)
+and [Enflame installation guide](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-enflame)
+select this FlagTree version. FlagGems v5.4.0's own older backend matrix
+selects 0.6.1+enflame3.6.
 
-Notes validated on `vm-dhrj-gd-zone7-d-s60-48g-1-5` (S60 x8, driver
-1.9.10): the image's topstx 1.9.29 userspace runs fine against the 1.9.10
-host driver, and the torch_gcu 2.11 stack imports with vLLM 0.24.0+empty.
+Enflame supports the vLLM 0.32 V1 and V2 runner selection contract. V1 uses
+`ModelRunnerFL`; V2 uses the GCU runner with device buffer, stream and sampling
+compatibility patches. Runner selection alone does not establish hardware
+acceptance for every model or feature.
 
-## Build and push
+Hybrid models with speculative decoding and `mamba_cache_mode="align"`
+are rejected during configuration. Older vLLM releases use fused speculative Mamba
+pre/post-copy kernels for that combination; their indirect state and block-table
+pointers are not yet translated to GCU device addresses. Disable speculative
+decoding for hybrid align-mode serving. Other speculative/cache combinations
+still require their own validation; accepting a configuration is not evidence
+of device support.
 
-```bash
-docker/build.sh --platform enflame --target ci
-# -> harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.24.0-enflame-ci
+See the [Enflame usage guide](../../docs/usage/enflame.md) for container setup
+and model serving.
 
-docker push harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.24.0-enflame-ci
-```
+## Build a local candidate
 
-`.github/configs/enflame.yml` references `v0.24.0-enflame-ci`; the platform
-stays `enabled: false` in `platforms.yml` until e2e validation passes on a
-runner.
-
-## Validate on an S60 host before enabling CI
-
-```bash
-# 1. Hardware check (falls back to the torch_gcu probe when efsmi is not
-#    in the container — the torch_gcu 2.11 bundle does not ship it).
-bash .github/scripts/enflame/check.sh
-
-# 2. Verify the preinstalled plugin and stack imports. In CI, setup.sh also
-#    installs the checkout editable so pull-request changes override it.
-TOPS_VISIBLE_DEVICES=2,3 bash .github/scripts/enflame/setup.sh
-
-# 3. Run the same suites CI would run.
-python tests/run.py --platform enflame --scope unit
-python tests/run.py --platform enflame --scope functional
-python tests/run.py --platform enflame --scope e2e --task inference \
-  --model qwen3_6 --case 27b_tp2_eager
-```
-
-Container pattern for on-host runs (privileged, devices via
-`TOPS_VISIBLE_DEVICES`, models under `/data`):
+Run long builds in a uniquely named tmux session and retain the build log.
+From a private checkout, the underlying build command is:
 
 ```bash
-docker run --privileged --ipc=host --network host \
-  -v /dev:/dev -v /data:/data -v "$PWD":"$PWD" -w "$PWD" \
-  -e TOPS_VISIBLE_DEVICES=2,3 \
-  harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.24.0-enflame-ci \
-  bash -lc '<commands above>'
+docker/build.sh --platform enflame --target ci \
+  --image-name local/vllm-plugin-fl --image-tag v0.32.0-enflame-candidate
 ```
+
+The example tag is a local build destination, not a published image.
+The default generated tag includes the selected stage, such as
+the branch defaults from `docker/build.sh`. Pass the explicit candidate tag
+above when building 0.32. This command does not push.
+`.github/configs/enflame.yml` references the published vLLM 0.32.0 dependency
+image by its observed manifest digest, matching the deployment guide.
+Enflame is enabled in `platforms.yml`; the existing
+configuration retains the `enflame-s60` runner label, devices `2,3` and
+`/data:/data` mount. The current image tag is available in the registry; the
+manifest digest in the deployment guide was observed from the registry. Image
+availability is not the same as hardware CI acceptance; record workflow results
+separately.
+The reference is main commit `6182281a42ce857fa52ef73ec1abafca941cdf3a`.
+Publishing the image and selecting this configuration do not establish
+that hardware CI has passed; record the actual workflow results separately.
+The S60 e2e jobs allow 120 minutes for cold-cache compilation, graph capture
+and both original model cases; the measured 35B serving run took 3607 seconds.
+
+`VLLM_VERSION` and `VLLM_SOURCE_COMMIT` select the source version and exact
+commit; the default official v0.32.0 commit is
+`5df63a7203cdb9328d824a27b682e77c7b9928be`. Pass matching values with
+`--build-arg` when changing the source version, and use `VLLM_SOURCE_URL`
+for a verified mirror when necessary. Wheel versions, hashes and the
+official backend index are also Docker build arguments. Change a version
+together with its SHA256 pin.
+
+The build installs the selected source's `requirements/common.txt` with
+vendor torch/compiler constraints before installing vLLM with
+`VLLM_TARGET_DEVICE=empty --no-build-isolation --no-deps`. Installing CPU
+requirements or `.[test]` can replace vendor torch. The metadata guard
+checks the exact requested vLLM base version, empty build and vendor stack;
+it does not initialize hardware during Docker build.
+
+`xgrammar` can install upstream Triton while resolving the common
+requirements, overwriting FlagTree's `triton` namespace while leaving its
+package metadata intact. The recipe constrains that dependency to 3.6.0,
+then removes upstream Triton and force-reinstalls the hash-pinned Enflame
+FlagTree wheel. `verify_compiler.py` checks the active module origin and
+FlagTree RECORD hashes for its shipped `triton` files during the build, without initializing a GPU.
+
+The build explicitly upgrades the OpenAI Python SDK to `OPENAI_VERSION=3.28.0`
+and pandas to `PANDAS_VERSION=3.0.6` after common requirements, using the same
+vendor constraints. The vendor bundle's older SDK satisfies vLLM's
+`openai>=2.0` requirement but lacks `NamespaceTool`, which caused the first
+task service attempt to fail while importing `vllm.tool_parsers.utils`.
+The next CLI check exposed the bundle's older pandas binary failing against
+NumPy 2 with `numpy.dtype size changed`. After these private environment
+upgrades, `vllm serve --help` exits successfully and vendor torch remains
+unchanged. Model serving requires separate hardware validation.
+
+The recipe installs the FlagGems 5.5.0.dev0 Python wheel; this does not establish
+coverage of the optional native C++ extension. An optional `flag-gems-cpp-gcu`
+installation must match the Python package's version and source commit;
+source builds require the TOPS SDK and a C++20 toolchain.
+Install it only when a required operator path needs it, then test that path
+separately. Python operator/device smoke is independent of C++ coverage.
+
+The runtime `index_fill` adapter validates the supported FlagGems version and
+private launcher/kernel API. Exact release-byte verification is available in
+`docker/enflame/verify_index_fill.py`.
+
+## Temporary vendor compatibility adapters
+
+The adapters in
+[`inductor.py`](../../vllm_fl/dispatch/backends/vendor/gcu/impl/inductor.py)
+apply to the fixed vendor stack above. Matching a private API signature alone
+does not establish support for another TorchGCU or FlagTree release. Vendor
+integration follow-ups are tracked in the
+[PR #582 review](https://github.com/flagos-ai/vllm-plugin-FL/pull/582#pullrequestreview-5544802336);
+no separate upstream issue or PR has been filed by this adaptation.
+
+| Adapter | Upstream removal condition |
+|---|---|
+| Persistent-reduction signature bridge | TorchGCU natively accepts `size_hints`, `reduction_hint`, `inductor_meta` and `triton_meta`, preserves that interface through initial/repeated lazy registration in both GCU module namespaces, and defines `native_matmul` behavior. |
+| Integer compile-option forwarding | TorchGCU/Inductor forwards `enable_i64`/`ENABLE_I64` at `_create_compile_options`, preserving explicit choices, and FlagTree correctly lowers integer and pointer `i64`/`u64` signatures. |
+| Register-resource exception normalization | The vendor compiler raises compatible `OutOfResources` for register exhaustion, so the stock autotuner skips the exhausted tile and completes a valid tile while propagating unrelated failures. |
+
+Before removing an adapter, convert the corresponding
+[`test_gcu_inductor.py`](../../tests/unit_tests/dispatch/test_gcu_inductor.py)
+cases into native-provider contract tests and run the affected cold-cache
+compilation paths on S60 with the adapter disabled. Include initial and repeated
+registration, dynamic integer/pointer signatures, and exhausted plus valid
+autotune configurations as applicable; metadata or mock-only checks are
+insufficient evidence for removal.
+
+The cache writer keeps per-call layout, stride and address-range checks.
+Attention creates new cache views, and hybrid allocation can change their
+layout; sharing and reinitialization also change the binding lifecycle.
+Moving these checks to initialization requires a binding contract that covers
+those paths and direct wrapper calls. An object-identity cache or a check before
+the final layout is established would weaken the safety boundary.

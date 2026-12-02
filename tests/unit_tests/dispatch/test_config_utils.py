@@ -3,15 +3,146 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from vllm_fl.dispatch.config.utils import get_config_path, load_platform_config
-from vllm_fl.utils import get_flag_gems_whitelist_blacklist
+from vllm_fl.dispatch.config.utils import (
+    get_config_path,
+    get_effective_config,
+    get_flagos_blacklist,
+    load_platform_config,
+)
+
+
+def test_mthreads_resolves_existing_musa_config():
+    assert get_config_path("mthreads") == get_config_path("musa")
+    config = load_platform_config("mthreads")
+    assert config is not None
+    assert config["op_backends"]["attention_backend"][0] == "vendor:musa"
+    assert "scaled_dot_product_attention" in config["flagos_blacklist"]
+
+
+def test_detected_mthreads_loads_musa_policy_and_operator_blacklist(monkeypatch):
+    monkeypatch.delenv("VLLM_FL_CONFIG", raising=False)
+    platform = SimpleNamespace(vendor_name="mthreads")
+    with patch("vllm.platforms.current_platform", platform):
+        path = get_config_path()
+        config = get_effective_config()
+        blacklist = get_flagos_blacklist()
+
+    assert path is not None
+    assert path.name == "musa.yaml"
+    assert config["prefer"] == "flagos"
+    assert config["op_backends"]["attention_backend"][0] == "vendor:musa"
+    assert blacklist == ["scaled_dot_product_attention"]
+
+
+def test_unknown_platform_keeps_no_config():
+    assert get_config_path("unknown_platform") is None
+    assert load_platform_config("unknown_platform") is None
+
+
+def test_kunlunxin_policy_keeps_only_known_kernel_exclusions():
+    config = load_platform_config("kunlunxin")
+    assert "flagos_whitelist" not in config
+    assert config["flagos_blacklist"] == [
+        "pow_scalar",
+        "copy_",
+        "_scaled_dot_product_attention_math",
+        "_safe_softmax",
+        "where_self_out",
+        "zeros",
+        "zero_",
+        "nonzero",
+        "argmax",
+        "sort",
+        "sort_stable",
+        "lt",
+        "le",
+        "softmax",
+        "cumsum_out",
+    ]
+
+
+def test_kunlunxin_routes_decoder_attention_to_the_vendor_backend():
+    config = load_platform_config("kunlunxin")
+    assert config["op_backends"]["attention_backend"] == ["vendor:kunlunxin"]
 
 
 def _platform_with_capability(major: int, minor: int = 0):
     return SimpleNamespace(
-        vendor_name="nvidia",
-        get_device_capability=lambda: SimpleNamespace(major=major, minor=minor),
+        get_device_capability=lambda: SimpleNamespace(major=major, minor=minor)
     )
+
+
+def test_gcu_vendor_alias_loads_enflame_native_config():
+    with patch("vllm.platforms.current_platform", SimpleNamespace(vendor_name="gcu")):
+        path = get_config_path("gcu")
+        detected_path = get_config_path()
+        config = load_platform_config()
+
+    assert path is not None
+    assert path.name == "enflame.yaml"
+    assert detected_path == path
+    assert load_platform_config("gcu") == config
+    assert load_platform_config("enflame") == config
+    assert config["op_backends"]["attention_backend"] == [
+        "vendor:gcu",
+        "flagos",
+        "reference",
+    ]
+    assert config["flagos_blacklist"] == [
+        "scaled_dot_product_attention",
+        "index_put_",
+        "_index_put_impl_",
+        "mm_out",
+        "slice",
+        "fill_scalar_",
+        "cumsum_out",
+    ]
+
+
+def test_enflame_default_policy_keeps_unsupported_variants_native(monkeypatch):
+    from vllm_fl.utils import (
+        get_flag_gems_whitelist_blacklist,
+        use_flaggems_op,
+    )
+
+    for key in (
+        "VLLM_FL_FLAGOS_WHITELIST",
+        "VLLM_FL_FLAGOS_BLACKLIST",
+        "VLLM_FL_FLAGOS_BLACKLIST_APPEND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("VLLM_FL_PREFER_ENABLED", "True")
+    monkeypatch.setenv("VLLM_FL_PREFER", "flagos")
+    monkeypatch.setenv("USE_FLAGGEMS", "1")
+
+    for vendor in ("gcu", "enflame"):
+        with patch(
+            "vllm.platforms.current_platform", SimpleNamespace(vendor_name=vendor)
+        ):
+            assert get_flag_gems_whitelist_blacklist() == (
+                None,
+                [
+                    "scaled_dot_product_attention",
+                    "index_put_",
+                    "_index_put_impl_",
+                    "mm_out",
+                    "slice",
+                    "fill_scalar_",
+                    "cumsum_out",
+                ],
+            )
+            assert use_flaggems_op("index_put_") is False
+            assert use_flaggems_op("_index_put_impl_") is False
+            # Native GCU index_fill_ aborts for penalty int32 rows / int64 indices.
+            assert use_flaggems_op("index_fill_") is True
+            assert use_flaggems_op("index_fill") is True
+            assert use_flaggems_op("cumsum_out") is False
+            assert use_flaggems_op("cumsum") is True
+            assert use_flaggems_op("slice") is False
+            assert use_flaggems_op("mm_out") is False
+            assert use_flaggems_op("mm") is True
+            assert use_flaggems_op("index_put") is True
+            assert use_flaggems_op("rms_norm") is True
 
 
 def test_hopper_optimization_is_disabled_by_default(monkeypatch):
@@ -24,9 +155,19 @@ def test_hopper_optimization_is_disabled_by_default(monkeypatch):
     assert path is not None
     assert path.name == "nvidia.yaml"
     assert config["op_backends"]["attention_backend"][0] == "flagos"
-    assert {"linear", "empty", "cat", "mm", "mm_out"}.issubset(
-        config["flagos_blacklist"]
-    )
+    assert config["flagos_blacklist"] == [
+        "pad",
+        "constant_pad_nd",
+        "fill_scalar_",
+        "index",
+        "arange_start",
+        "topk",
+        "_scaled_dot_product_attention_math",
+        "maximum",
+        "true_divide",
+        "scatter_",
+    ]
+    assert config["oot_blacklist"] == []
 
 
 def test_hopper_uses_architecture_specific_config_when_enabled(monkeypatch):
@@ -55,16 +196,6 @@ def test_non_hopper_nvidia_keeps_vendor_wide_config(monkeypatch):
     assert "mm" not in config["flagos_blacklist"]
 
 
-def test_kunlunxin_numerical_fallbacks_keep_cat_enabled():
-    config = load_platform_config("kunlunxin")
-    blacklist = config["flagos_blacklist"]
-
-    assert "_scaled_dot_product_flash_attention" in blacklist
-    assert "mul" in blacklist
-    assert "cat" not in blacklist
-    assert "cat_out" not in blacklist
-
-
 def test_capability_probe_failure_falls_back_to_vendor_config(monkeypatch):
     monkeypatch.setenv("VLLM_FL_HOPPER_LONG_CONTEXT_OPT", "true")
     platform = SimpleNamespace(
@@ -75,37 +206,3 @@ def test_capability_probe_failure_falls_back_to_vendor_config(monkeypatch):
 
     assert path is not None
     assert path.name == "nvidia.yaml"
-
-
-def test_hopper_gemm_defaults_preserve_explicit_registration_policy(monkeypatch):
-    for name in (
-        "VLLM_FL_HOPPER_LONG_CONTEXT_OPT",
-        "VLLM_FL_FLAGOS_WHITELIST",
-        "VLLM_FL_FLAGOS_BLACKLIST",
-        "VLLM_FL_FLAGOS_BLACKLIST_APPEND",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    with patch("vllm.platforms.current_platform", _platform_with_capability(9)):
-        whitelist, blacklist = get_flag_gems_whitelist_blacklist()
-        assert whitelist is None
-        assert {"linear", "mm", "mm_out"}.issubset(blacklist)
-        monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", "mm,addmm")
-        _, appended = get_flag_gems_whitelist_blacklist()
-        assert appended.count("mm") == 1 and "addmm" in appended
-        monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST", "linear")
-        monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND")
-        assert get_flag_gems_whitelist_blacklist() == (None, ["linear"])
-        monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST")
-        monkeypatch.setenv("VLLM_FL_FLAGOS_WHITELIST", "mm")
-        assert get_flag_gems_whitelist_blacklist() == (["mm"], None)
-
-
-def test_hopper_gemm_defaults_do_not_leak_into_other_architectures(monkeypatch):
-    monkeypatch.delenv("VLLM_FL_HOPPER_LONG_CONTEXT_OPT", raising=False)
-    for major in (9, 8, 10):
-        with patch("vllm.platforms.current_platform", _platform_with_capability(major)):
-            config = load_platform_config("nvidia")
-        assert ("mm" in config["flagos_blacklist"]) == (major == 9)
-        # The vendor-wide config also disables mm_out independently of the
-        # Hopper-specific mm default.
-        assert "mm_out" in config["flagos_blacklist"]

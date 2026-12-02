@@ -5,11 +5,11 @@ FlagGems fused moe operator implementations.
 """
 
 import torch
-
+from vllm.logger import init_logger
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 
-import vllm_fl.envs as fl_envs
+logger = init_logger(__name__)
 
 
 def moe_align_block_size_flaggems(
@@ -20,10 +20,14 @@ def moe_align_block_size_flaggems(
     pad_sorted_ids: bool = False,
     ignore_invalid_experts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import moe_align_block_size_triton
-    else:
+    if topk_ids.device.type == "gcu":
+        # FlagGems-vllm's generic four-stage kernel uses atomic RMW operations
+        # unsupported by the pinned GCU compiler. Keep the official FlagGems
+        # GCU implementation until the new provider has a native implementation
+        # that passes the align value/padding and graph replay regressions.
         from flag_gems import moe_align_block_size_triton
+    else:
+        from flaggems_vllm import moe_align_block_size_triton
 
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     if pad_sorted_ids:
@@ -60,28 +64,29 @@ def moe_align_block_size_flaggems(
 def topk_softmax_flaggems(
     topk_weights, topk_indices, token_expert_indices, gating_output, renormalize=False
 ):
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import topk_softmax
+    from flaggems_vllm import topk_softmax
 
-        topk_softmax(
-            topk_weights, topk_indices, token_expert_indices, gating_output, renormalize
-        )
-        return topk_weights, topk_indices
-
-    from flag_gems import topk_softmax
-
+    # FlagGems' fused renormalization corrupts the first token on Ascend when
+    # the routed token count exceeds 48. The non-renormalizing kernel is
+    # numerically correct, so normalize its selected weights with PyTorch.
+    normalize_after_kernel = renormalize and gating_output.device.type == "npu"
+    kernel_renormalize = renormalize and not normalize_after_kernel
     try:
         topk_softmax(
             topk_weights,
             topk_indices,
             token_expert_indices,
             gating_output,
-            renormalize,
+            kernel_renormalize,
         )
-    except:
+    except TypeError:
         topk_softmax(topk_weights, topk_indices, token_expert_indices, gating_output)
-        if renormalize:
-            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        normalize_after_kernel = renormalize
+    if normalize_after_kernel:
+        denominator = topk_weights.sum(dim=-1, keepdim=True)
+        topk_weights = topk_weights / torch.where(
+            denominator > 0, denominator, torch.ones_like(denominator)
+        )
     return topk_weights, topk_indices
 
 
@@ -107,10 +112,7 @@ def invoke_fused_moe_triton_kernel_flaggems(
     block_shape=None,
     B_bias=None,
 ):
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import invoke_fused_moe_triton_kernel
-    else:
-        from flag_gems import invoke_fused_moe_triton_kernel
+    from flaggems_vllm import invoke_fused_moe_triton_kernel
 
     invoke_fused_moe_triton_kernel(
         A,
@@ -146,10 +148,7 @@ def grouped_topk_flaggems(
     bias,
     scoring_func=0,
 ):
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import grouped_topk
-    else:
-        from flag_gems import grouped_topk
+    from flaggems_vllm import grouped_topk
 
     return grouped_topk(
         scores,
@@ -164,9 +163,39 @@ def grouped_topk_flaggems(
 
 
 def moe_sum_flaggems(inp, out):
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import moe_sum
-    else:
+    if inp.device.type == "gcu" and inp.is_contiguous() and out.is_contiguous():
+        # FlagGems-vllm's MT kernel puts the token count on grid.y, which can
+        # exceed GCU's 255-block limit. Keep its input contract before using
+        # the official GCU kernel; retain the stride-aware provider below.
+        # Remove this branch once the pinned provider supports GCU launch
+        # limits and passes large-token value and graph-replay checks.
+        from flaggems_vllm.ops.moe_sum import _check_moe_sum_inputs
+
+        _check_moe_sum_inputs(inp, out)
         from flag_gems import moe_sum
 
-    moe_sum(inp, out)
+        moe_sum(inp, out)
+        return
+
+    try:
+        from flaggems_vllm import moe_sum
+
+        moe_sum(inp, out)
+        return
+    except Exception:
+        # MetaX C550: flaggems-vllm ships no working moe_sum kernel for MACA,
+        # so dispatch reports "All implementations for op='moe_sum' have
+        # failed". The upstream flag_gems kernel is the validated path on this
+        # vendor; keep the failure visible everywhere else.
+        import flag_gems
+
+        if str(getattr(flag_gems, "vendor_name", "")).lower() != "metax":
+            raise
+        logger.debug(
+            "flaggems_vllm.moe_sum failed on MetaX; falling back to flag_gems",
+            exc_info=True,
+        )
+
+    from flag_gems import moe_sum as flag_gems_moe_sum
+
+    flag_gems_moe_sum(inp, out)

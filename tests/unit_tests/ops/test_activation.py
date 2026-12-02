@@ -4,11 +4,51 @@
 Tests for activation ops.
 """
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+
+
+def test_upstream_factory_forwards_compile_native_false(monkeypatch):
+    """OOT replacement must preserve the vLLM 0.28 factory contract."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.custom_op import CustomOp, op_registry_oot
+    from vllm.model_executor.layers.activation import get_act_and_mul_fn
+
+    import vllm_fl.ops.activation as activation
+
+    config = VllmConfig()
+    config.compilation_config.custom_ops = ["none"]
+    monkeypatch.setitem(op_registry_oot, "SiluAndMul", activation.SiluAndMulFL)
+
+    with (
+        set_current_vllm_config(config),
+        patch.object(
+            CustomOp,
+            "maybe_compile",
+            autospec=True,
+            side_effect=lambda _self, fn, *, enable: fn,
+        ) as maybe_compile,
+    ):
+        layer = get_act_and_mul_fn("silu", compile_native=False)
+
+    assert type(layer) is activation.SiluAndMulFL
+    assert maybe_compile.call_args.kwargs["enable"] is False
+
+
+@pytest.fixture
+def cuda_vllm_config():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        pytest.skip("CUDA dispatch test requires the NVIDIA test environment")
+
+    config = VllmConfig()
+    config.compilation_config.custom_ops = ["all"]
+    with set_current_vllm_config(config):
+        yield
 
 
 class TestSiluAndMulFL:
@@ -26,10 +66,10 @@ class TestSiluAndMulFL:
 
     def test_forward_oot_dispatches_correctly(self, mock_parent_init, mock_cached_op):
         """Test forward_oot calls dispatch system with correct op name and input."""
-        from vllm_fl.ops.activation import SiluAndMulFL
+        import vllm_fl.ops.activation as activation
 
         mock_cached_op.return_value = torch.randn(2, 4)
-        layer = SiluAndMulFL()
+        layer = activation.SiluAndMulFL()
         x = torch.randn(2, 8)
 
         result = layer.forward_oot(x)
@@ -38,56 +78,31 @@ class TestSiluAndMulFL:
         assert result.shape == (2, 4)
 
 
-def test_fused_moe_activation_tolerates_missing_optional_enum(monkeypatch):
-    import vllm_fl.ops.fused_moe.activation as activation_module
+@pytest.mark.parametrize(
+    ("layer_name", "cached_op_name", "kwargs"),
+    [
+        ("SiluAndMulFL", "_silu_and_mul", {}),
+        ("GeluAndMulFL", "_gelu_and_mul", {"approximate": "tanh"}),
+    ],
+)
+def test_cuda_layer_call_dispatches_to_cached_op(
+    cuda_vllm_config,
+    layer_name,
+    cached_op_name,
+    kwargs,
+):
+    """The normal ``layer(...)`` path must use FL dispatch on CUDA."""
+    import vllm_fl.ops.activation as activation
 
-    enum_without_uninterleave = SimpleNamespace(
-        SILU=object(),
-        GELU=object(),
-        SWIGLUOAI=object(),
-        SWIGLUSTEP=object(),
-        SILU_NO_MUL=object(),
-        GELU_NO_MUL=object(),
-        RELU2_NO_MUL=object(),
-    )
-    unknown_activation = SimpleNamespace(is_gated=False, value="unknown")
-    input_tensor = torch.randn(2, 4)
-    output_tensor = torch.empty_like(input_tensor)
-    monkeypatch.setattr(activation_module, "MoEActivation", enum_without_uninterleave)
+    layer_cls = getattr(activation, layer_name)
+    expected = torch.randn(2, 4)
+    x = torch.randn(2, 8)
 
-    with pytest.raises(ValueError, match="Unsupported FusedMoe activation"):
-        activation_module.apply_moe_activation(
-            unknown_activation,
-            output_tensor,
-            input_tensor,
-        )
+    with patch.object(activation, cached_op_name, return_value=expected) as cached_op:
+        layer = layer_cls(**kwargs)
 
+        assert layer._forward_method.__func__ is layer_cls.forward_cuda
+        result = layer(x)
 
-def test_fused_moe_clamped_silu_uses_upstream_math(monkeypatch):
-    import vllm_fl.ops.fused_moe.activation as activation_module
-
-    input_tensor = torch.randn(2, 4)
-    output_tensor = torch.empty(2, 2)
-    with (
-        patch.object(
-            activation_module,
-            "upstream_apply_moe_activation",
-            return_value=output_tensor,
-        ) as upstream,
-        patch.object(activation_module, "_silu_and_mul") as ordinary_silu,
-    ):
-        result = activation_module.apply_moe_activation(
-            activation_module.MoEActivation.SILU,
-            output_tensor,
-            input_tensor,
-            clamp_limit=7.0,
-        )
-
-    assert result is output_tensor
-    upstream.assert_called_once_with(
-        activation_module.MoEActivation.SILU,
-        output_tensor,
-        input_tensor,
-        clamp_limit=7.0,
-    )
-    ordinary_silu.assert_not_called()
+    cached_op.assert_called_once_with(layer, x)
+    assert result is expected

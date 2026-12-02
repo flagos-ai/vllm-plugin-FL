@@ -15,7 +15,7 @@ Usage::
     # Run only functional tests (ops, compilation, distributed)
     python tests/run.py --platform cuda --device a100 --scope functional
 
-    # Run only E2E tests (inference, serving — require model files)
+    # Run only E2E tests (including adaptation Gate — require model files)
     python tests/run.py --platform cuda --device a100 --scope e2e
 
     # Run only unit tests
@@ -37,14 +37,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,12 +52,14 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.utils.cleanup import device_cleanup, wait_for_memory
+from tests.utils.cleanup import RUN_ID_ENV, device_cleanup, wait_for_memory
 from tests.utils.device_scheduler import DeviceScheduler
 from tests.utils.device_utils import get_device_count, get_visible_device_env_var
 from tests.utils.model_config import ModelConfig
 from tests.utils.platform_config import PlatformConfig
 from tests.utils.report import TestReport, TestResult
+
+_MODEL_E2E_TASKS = ("inference", "serving", "adaptation_gate")
 
 # ---------------------------------------------------------------------------
 # Test case descriptor
@@ -134,10 +134,19 @@ class TestRunner:
         """Discover and run tests, return 0 if all passed."""
         # Apply platform environment defaults
         self.config.apply_env_defaults()
+        if self.config.platform == "kunlunxin":
+            os.environ.pop("VLLM_FL_FLAGOS_WHITELIST", None)
+            os.environ.pop("BASH_ENV", None)
+            print("[run] Kunlunxin: FlagGems whitelist is unset in test processes.")
 
         # Inject platform info as env vars for conftest.py to read
         os.environ["FL_TEST_PLATFORM"] = self.config.platform
         os.environ["FL_TEST_DEVICE"] = self.config.device
+        # Tag every subprocess (and the vllm workers it spawns) with this
+        # run's id so device cleanup never kills processes owned by another
+        # runner sharing the host. An id inherited from a caller is kept.
+        os.environ.setdefault(RUN_ID_ENV, uuid.uuid4().hex)
+        print(f"[run] Run id:   {os.environ[RUN_ID_ENV]}  ({RUN_ID_ENV})")
 
         test_cases = self.discover_tests()
 
@@ -192,8 +201,37 @@ class TestRunner:
         total_devices = get_device_count()
         visible_env_var = get_visible_device_env_var()
 
+        def _skip_oversized(tc: TestCase) -> TestResult | None:
+            """Skip a case that needs more devices than this runner exposes.
+
+            E.g. a tp8 case on a runner pinned to 4 of a host's 8 GPUs can
+            never be scheduled; report it as skipped instead of letting
+            DeviceScheduler.acquire raise (parallel) or the engine fail to
+            initialize (serial).
+            """
+            if total_devices == 0 or tc.num_devices <= total_devices:
+                return None
+            message = (
+                f"skipped: requires {tc.num_devices} devices, only "
+                f"{total_devices} visible on this runner"
+            )
+            print(f"::warning::{tc.name} {message}", flush=True)
+            return TestResult(
+                name=tc.name,
+                passed=True,
+                skipped=True,
+                message=message,
+                task=tc.task,
+                model=tc.model,
+                case=tc.case,
+            )
+
         def _run_serial() -> None:
             for tc in cases:
+                skipped = _skip_oversized(tc)
+                if skipped is not None:
+                    self.report.results.append(skipped)
+                    continue
                 result = self._run_single(tc)
                 self.report.results.append(result)
                 device_cleanup(self.config.platform)
@@ -226,25 +264,41 @@ class TestRunner:
             _run_serial()
             return
 
-        # A visible-devices mask naming a subset of the physical cards (e.g.
-        # a locally pinned run, or a host partition policy expressed as env)
-        # means the counted devices are subset-relative: re-pinning a case
-        # with slot indices could be reinterpreted against physical cards.
-        # Keep the inherited visibility and run serially instead.
+        # A visible-devices mask is how a host partition is expressed (a
+        # locally pinned run, or a per-runner GPU split such as two 4-GPU
+        # runners on one 8-GPU box pinned to 0,1,2,3 and 4,5,6,7). torch
+        # renumbers the visible cards to 0..total_devices-1, so the scheduler
+        # works on those 0-based slots; each slot is translated back to the
+        # id the mask names before it is written into a child's env, since a
+        # child resolves VISIBLE_DEVICES against the cards it can see — the
+        # same ones this process sees. A mask that does not name exactly the
+        # counted cards (or one that is unparseable, e.g. GPU UUIDs) cannot
+        # be translated safely; keep inherited visibility and run serially.
+        device_ids = list(range(total_devices))
         mask = os.environ.get(visible_env_var, "").strip()
         if mask and mask.lower() != "all":
             try:
-                masked = {int(x) for x in mask.split(",") if x.strip()}
+                masked = [int(x) for x in mask.split(",") if x.strip()]
             except ValueError:
                 masked = None
-            if masked is not None and masked != set(range(total_devices)):
+            if (
+                masked is None
+                or len(masked) != total_devices
+                or len(set(masked)) != len(masked)
+            ):
                 print(
-                    f"[run] E2E parallel: {visible_env_var}={mask} pins a "
-                    f"subset of the {total_devices} counted devices; keeping "
+                    f"[run] E2E parallel: {visible_env_var}={mask} does not "
+                    f"name exactly the {total_devices} counted devices; keeping "
                     "inherited visibility and running serially"
                 )
                 _run_serial()
                 return
+            device_ids = masked
+            print(
+                f"[run] E2E parallel: {visible_env_var}={mask} pins this "
+                f"runner to {total_devices} devices; slots 0-{total_devices - 1} "
+                f"map to devices {mask}"
+            )
 
         scheduler = DeviceScheduler(total_devices)
 
@@ -252,33 +306,64 @@ class TestRunner:
         max_workers = total_devices
 
         # --- 调度总览 ---
-        max_concurrent = max(total_devices // tc.num_devices for tc in cases)
+        # Cases needing more devices than this runner exposes can never be
+        # satisfied; they are reported as skipped by _run_one. Exclude them
+        # from the concurrency estimate so a lone tp8 case on a 4-GPU runner
+        # does not drive max_concurrent to 0.
+        schedulable = [tc for tc in cases if tc.num_devices <= total_devices]
+        max_concurrent = (
+            max(total_devices // tc.num_devices for tc in schedulable)
+            if schedulable
+            else 0
+        )
         print()
         print(f"[run] {'=' * 60}")
         print("[run] E2E parallel schedule")
         print(f"[run]   Total devices : {total_devices}  ({visible_env_var})")
-        print(f"[run]   Cases         : {len(cases)}")
+        print(
+            f"[run]   Cases         : {len(cases)}  ({len(cases) - len(schedulable)} will be skipped)"
+        )
         print(f"[run]   Max concurrent: {max_concurrent}  (limited by largest tp)")
         print(f"[run] {'─' * 60}")
         print(f"[run]   {'Case':<40} {'devices':>7}")
         print(f"[run]   {'─' * 40} {'─' * 7}")
         for tc in cases:
-            print(f"[run]   {tc.name:<40} {tc.num_devices:>7}")
+            note = "" if tc.num_devices <= total_devices else "  (skip: too many)"
+            print(f"[run]   {tc.name:<40} {tc.num_devices:>7}{note}")
         print(f"[run] {'=' * 60}")
         print()
 
         results: list[TestResult] = []
         results_lock = threading.Lock()
+        # A sharded Gate job has exactly one case, so there is no competing
+        # subprocess output to interleave. Stream it live instead of hiding up
+        # to hours of scenario progress in the parallel runner's capture
+        # buffer. Multi-case jobs keep prefixed buffering as before.
+        capture_case_output = len(cases) > 1
 
         def _ts() -> str:
             return time.strftime("%H:%M:%S")
 
         def _run_one(tc: TestCase) -> None:
+            skipped = _skip_oversized(tc)
+            if skipped is not None:
+                with results_lock:
+                    results.append(skipped)
+                return
             slots = scheduler.acquire(tc.num_devices)
-            visible = ",".join(str(s) for s in slots)
+            # Slots index this process's visible cards; children get the ids
+            # the inherited mask names (identical when no mask is set).
+            ids = [device_ids[s] for s in slots]
+            visible = ",".join(str(d) for d in ids)
+            output_mode = (
+                "stdout buffered until done"
+                if capture_case_output
+                else "stdout streaming live"
+            )
             print(
                 f"[run] [{_ts()}] START  {tc.name}  "
-                f"{visible_env_var}={visible}  (devices={tc.num_devices}, stdout buffered until done)",
+                f"{visible_env_var}={visible}  "
+                f"(devices={tc.num_devices}, {output_mode})",
                 flush=True,
             )
             status = "FAIL"
@@ -295,7 +380,11 @@ class TestRunner:
                     f"{port_base}-{port_base + 19}"
                 )
                 result = self._run_single(
-                    tc, extra_env_override=device_env, _quiet=True
+                    tc,
+                    extra_env_override=device_env,
+                    _quiet=capture_case_output,
+                    device_slots=slots,
+                    device_ids=ids,
                 )
                 status = "PASS" if result.passed else "FAIL"
                 # Flush captured subprocess output with per-case prefix so
@@ -303,7 +392,7 @@ class TestRunner:
                 if result.stdout:
                     for line in result.stdout.splitlines():
                         print(f"[{tc.name}] {line}", flush=True)
-                device_cleanup(self.config.platform, slots=slots)
+                device_cleanup(self.config.platform, slots=ids)
             finally:
                 scheduler.release(slots)
                 print(
@@ -333,7 +422,7 @@ class TestRunner:
         Scopes:
         - ``unit``: unit tests
         - ``functional``: component-level GPU tests (ops, compilation, distributed)
-        - ``e2e``: end-to-end model tests (inference, serving)
+        - ``e2e``: end-to-end model tests (including adaptation Gate)
         - ``benchmark``: benchmark tests selected by platform YAML
         - ``all``: all of the above
         """
@@ -360,11 +449,12 @@ class TestRunner:
 
         # Use explicit CPU count so the log shows the exact parallelism level.
         # os.cpu_count() can return None on exotic systems; fallback to 1.
-        # Cap at 16: beyond 16 workers the
+        # Cap at 16: unit tests are short and pure-CPU; beyond 16 workers the
         # per-process import overhead (torch, vllm_fl) outweighs the parallelism
         # benefit and can cause memory pressure on large CI machines.
         cpu_workers = min(os.cpu_count() or 1, 16)
-        isolate_gpu = self.config.platform == "metax"
+        # Single-GPU tests share inherited device visibility on MetaX.
+        serialize_gpu_tests = self.config.platform == "metax"
 
         extra_args = [
             "--tb=short",
@@ -375,9 +465,11 @@ class TestRunner:
             # concrete device ordinals (e.g. torch.cuda.set_device(rank));
             # running them concurrently with 16 xdist workers corrupts the
             # vendor device layer (kunlunxin: "CUDA error: invalid device
-            # ordinal").  They run serially in a second pass below instead.
+            # ordinal"). Tests with process-global state use the serial marker.
+            # Both groups run serially in a second pass below.
             "-m",
-            "not gpu and not multi_gpu" if isolate_gpu else "not multi_gpu",
+            ("not gpu and " if serialize_gpu_tests else "")
+            + "not multi_gpu and not serial",
             "--cov=vllm_fl",
             "--cov-report=term-missing",
             f"--cov-report=json:coverage-{self.config.platform}.json",
@@ -398,13 +490,13 @@ class TestRunner:
             "--tb=short",
             "-q",
             "-m",
-            "multi_gpu",
+            ("gpu or " if serialize_gpu_tests else "") + "multi_gpu or serial",
             "--cov=vllm_fl",
             "--cov-append",
             "--cov-report=term-missing",
             f"--cov-report=json:coverage-{self.config.platform}.json",
             "--json-report",
-            f"--json-report-file=report-{self.config.platform}-multigpu.json",
+            f"--json-report-file=report-{self.config.platform}-serial.json",
         ]
         for pattern in unit_filter.exclude:
             serial_args.extend(["--ignore", f"tests/unit_tests/{pattern}"])
@@ -412,56 +504,24 @@ class TestRunner:
             serial_args.extend(["-k", " or ".join(unit_filter.include)])
 
         print(
-            f"[run] Unit tests parallel: {cpu_workers} workers (no device pinning); "
-            "multi_gpu spawn tests run serially afterwards"
+            f"[run] Unit tests parallel: {cpu_workers} workers (CPU-only, no device pinning); "
+            f"{'gpu, ' if serialize_gpu_tests else ''}multi_gpu and serial-marked tests run serially afterwards"
         )
 
-        cases = [
+        return [
             TestCase(
                 name=f"unit ({self.config.platform})",
                 pytest_path=test_path,
                 task="unit",
-                case="cpu" if isolate_gpu else "",
                 extra_args=extra_args,
             ),
             TestCase(
-                name=f"unit-multi-gpu ({self.config.platform})",
+                name=f"unit-serial ({self.config.platform})",
                 pytest_path=test_path,
                 task="unit",
-                case="multi-gpu" if isolate_gpu else "",
                 extra_args=serial_args,
             ),
         ]
-        if isolate_gpu:
-            gpu_workers = max(1, min(get_device_count(), 8))
-            gpu_args = extra_args.copy()
-            gpu_args[gpu_args.index("-n") + 1] = str(gpu_workers)
-            gpu_args[gpu_args.index("-m") + 1] = "gpu and not multi_gpu"
-            gpu_args[
-                gpu_args.index(f"--json-report-file=report-{self.config.platform}.json")
-            ] = f"--json-report-file=report-{self.config.platform}-gpu.json"
-            gpu_args.extend(
-                [
-                    "--cov-append",
-                    "-p",
-                    "tests.utils.xdist_devices",
-                    f"--test-device-env={get_visible_device_env_var()}",
-                ]
-            )
-            cases.insert(
-                1,
-                TestCase(
-                    name=f"unit-gpu ({self.config.platform})",
-                    pytest_path=test_path,
-                    task="unit",
-                    case="gpu",
-                    extra_args=gpu_args,
-                ),
-            )
-            print(
-                f"[run] GPU unit tests: {gpu_workers} workers, one visible device each"
-            )
-        return cases
 
     def _discover_from_yaml(
         self,
@@ -469,8 +529,7 @@ class TestRunner:
     ) -> list[TestCase]:
         """Build test cases from platform YAML config for e2e tests.
 
-        For inference/serving/concurrent tasks, routes to the unified smoke
-        tests (``test_inference_smoke.py`` etc.) and injects
+        For model-backed tasks, routes to the unified test module and injects
         ``FL_TEST_MODEL``/``FL_TEST_CASE`` env vars so the smoke test can
         load the correct model YAML config.
 
@@ -527,6 +586,12 @@ class TestRunner:
             elif task == "concurrent":
                 # Route to unified concurrent smoke test with env-based config
                 pytest_path = f"{test_dir}/test_concurrent_smoke.py"
+                extra_env = {
+                    "FL_TEST_MODEL": model,
+                    "FL_TEST_CASE": case,
+                }
+            elif task == "adaptation_gate":
+                pytest_path = f"{test_dir}/test_adaptation_gate.py"
                 extra_env = {
                     "FL_TEST_MODEL": model,
                     "FL_TEST_CASE": case,
@@ -641,7 +706,7 @@ class TestRunner:
         ]
 
     def _discover_e2e_tests(self) -> list[TestCase]:
-        """End-to-end model tests (inference, serving)."""
+        """End-to-end model tests (including adaptation Gate)."""
         return self._discover_from_yaml("tests/e2e_tests")
 
     def _discover_benchmark_tests(self) -> list[TestCase]:
@@ -748,6 +813,8 @@ class TestRunner:
         tc: TestCase,
         extra_env_override: dict[str, str] | None = None,
         _quiet: bool = False,
+        device_slots: list[int] | None = None,
+        device_ids: list[int] | None = None,
     ) -> TestResult:
         """Run a single test case via pytest subprocess.
 
@@ -757,6 +824,12 @@ class TestRunner:
                 Used by the device scheduler to inject VISIBLE_DEVICES.
             _quiet: If True, skip the header/command log lines (used by the
                 parallel e2e path, which already emits a timestamped START line).
+            device_slots: Scheduler slots this case owns — indices into this
+                process's visible devices, used for the memory check.
+            device_ids: The same devices as named in the child's
+                VISIBLE_DEVICES, used to match stale processes for cleanup.
+                Differs from *device_slots* when the runner inherits a mask
+                such as ``4,5,6,7``.
         """
         cmd = self._build_pytest_cmd(tc)
 
@@ -784,29 +857,20 @@ class TestRunner:
         # Wait for sufficient device memory before e2e tests.
         # When running in parallel the memory check runs under the already-acquired
         # device slots, so we only look at the assigned cards.
-        if tc.task in ("inference", "serving") and tc.model and tc.case:
+        if tc.task in _MODEL_E2E_TASKS and tc.model and tc.case:
             gpu_util = ModelConfig.load(
                 tc.model,
                 tc.case,
                 platform=self.config.platform,
                 device=self.config.device,
             ).engine.get("gpu_memory_utilization", 0.9)
-            # Extract device indices from VISIBLE_DEVICES override so the
-            # memory check only inspects this case's assigned slots and does
+            # Only inspect this case's assigned slots so the memory check does
             # not block on memory held by other concurrently running cases.
-            device_indices: list[int] | None = None
-            if extra_env_override:
-                for val in extra_env_override.values():
-                    parsed = [
-                        int(x)
-                        for x in val.split(",")
-                        if x.strip().lstrip("-").isdigit()
-                    ]
-                    if parsed:
-                        device_indices = parsed
-                        break
             ok, info = wait_for_memory(
-                self.config.platform, gpu_util, device_indices=device_indices
+                self.config.platform,
+                gpu_util,
+                device_indices=device_slots,
+                kill_slots=device_ids,
             )
             if not ok:
                 print("[run] FAILED: timed out waiting for device memory")
@@ -827,47 +891,22 @@ class TestRunner:
         if extra_env_override:
             env.update(extra_env_override)
 
-        case_log_dir = None
-        if (
-            tc.task == "serving"
-            and tc.model
-            and tc.case
-            and not any(
-                arg == "--basetemp" or arg.startswith("--basetemp=") for arg in cmd
-            )
-        ):
-            log_root = (
-                self.output_dir / f"test-results-{self.config.platform}-logs"
-            ).resolve()
-            log_root.mkdir(parents=True, exist_ok=True)
-            case_log_dir = Path(tempfile.mkdtemp(prefix="serving-", dir=log_root))
-            cmd.extend(["--basetemp", str(case_log_dir)])
-
         start = time.time()
-        with ExitStack() as cleanup:
-            if self.config.platform == "hygon" and tc.task in ("inference", "serving"):
-                # TP workers tune concurrently. Each Python process gets its
-                # own FlagGems SQLite database before importing the provider.
-                # Kernel compilation caches and autotuning remain enabled.
-                env["FLAGGEMS_CACHE_DIR"] = cleanup.enter_context(
-                    tempfile.TemporaryDirectory(prefix="fl-hygon-cache-")
-                )
-                startup = str(_REPO_ROOT / "tests/utils/isolated_cache")
-                env["PYTHONPATH"] = os.pathsep.join(
-                    path for path in (startup, env.get("PYTHONPATH")) if path
-                )
-            proc = subprocess.run(
-                cmd,
-                capture_output=_quiet,
-                text=_quiet,
-                cwd=str(_REPO_ROOT),
-                env=env,
-            )
+        proc = subprocess.run(
+            cmd,
+            capture_output=_quiet,
+            text=_quiet,
+            cwd=str(_REPO_ROOT),
+            env=env,
+        )
         duration = time.time() - start
 
-        passed = proc.returncode == 0
-        if passed and case_log_dir is not None:
-            shutil.rmtree(case_log_dir)
+        # A platform filter can leave the serial pass empty, in which case
+        # pytest exits 5. Vacuous collection is not a failure; real test
+        # failures still exit 1.
+        passed = proc.returncode == 0 or (
+            proc.returncode == 5 and tc.name.startswith("unit-serial")
+        )
         message = "" if passed else f"pytest exited with code {proc.returncode}"
 
         return TestResult(
@@ -911,15 +950,6 @@ class TestRunner:
             cmd.append("--save-gold")
 
         cmd.extend(tc.extra_args)
-        if self.config.platform == "metax" and tc.task in ("unit", "functional"):
-            cmd.extend(
-                [
-                    "-vv",
-                    "-p",
-                    "tests.utils.pytest_diagnostics",
-                    f"--test-diagnostics-dir=pytest-diagnostics/metax/{tc.task}-{tc.case or 'all'}",
-                ]
-            )
         cmd.extend(self.extra_pytest_args)
 
         return cmd
@@ -951,7 +981,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["all", "unit", "functional", "e2e", "benchmark"],
         default="all",
         help="Which test scope to run: unit, functional (ops/compilation/"
-        "distributed), e2e (inference/serving), benchmark, or all (default: all)",
+        "distributed), e2e (including adaptation Gate), benchmark, or all "
+        "(default: all)",
     )
     parser.add_argument(
         "--stage",
@@ -963,7 +994,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--task",
         default=None,
-        help="Functional test task filter (e.g., inference, serve)",
+        help="E2E/functional task filter (e.g., inference, adaptation_gate)",
     )
     parser.add_argument(
         "--model",

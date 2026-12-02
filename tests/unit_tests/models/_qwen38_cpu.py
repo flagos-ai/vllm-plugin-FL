@@ -78,11 +78,11 @@ class GenericBase:
 
 
 loading = declarations(
-    ROOT / "vllm_fl/models/qwen3_8_flash_next/common/ple.py",
+    ROOT / "vllm_fl/models/qwen4_exp/metax/common/ple.py",
     "qwen_cpu_loading",
 )
 ngram = declarations(
-    ROOT / "vllm_fl/models/qwen3_8_flash_next/gpu/host_ngram.py",
+    ROOT / "vllm_fl/models/qwen4_exp/metax/gpu/host_ngram.py",
     "qwen_cpu_ngram",
     {
         "copy_ple_embedding_shard_": loading.copy_ple_embedding_shard_,
@@ -98,7 +98,7 @@ ngram = declarations(
     },
 )
 ple = declarations(
-    ROOT / "vllm_fl/models/qwen3_8_flash_next/gpu/ple_layer.py",
+    ROOT / "vllm_fl/models/qwen4_exp/metax/gpu/ple_layer.py",
     "qwen_cpu_ple",
     {
         "MambaBase": GenericBase,

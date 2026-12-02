@@ -4,7 +4,51 @@ import importlib
 import logging
 import os
 import sys
+from threading import Lock
 
+
+def _patch_flag_gems_triton_import_compat():
+    """Allow newer FlagGems to load with the Kunlunxin Triton runtime.
+
+    FlagGems 5.4 registers ``_dirichlet_grad`` at import time and asks Triton
+    to resolve ``tl.map_elementwise`` while computing the JIT cache key.  The
+    Kunlunxin Triton runtime does not expose that builtin.  vLLM does not use
+    this operator and the Kunlunxin dispatch config blacklists it, so provide
+    only an import-time sentinel.  If it is ever invoked, fail explicitly
+    instead of silently producing an incorrect result.
+    """
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return
+    if not hasattr(tl, "map_elementwise"):
+
+        def _unsupported_map_elementwise(*args, **kwargs):
+            raise NotImplementedError(
+                "triton.language.map_elementwise is unavailable on Kunlunxin; "
+                "the FlagGems _dirichlet_grad operator must remain blacklisted"
+            )
+
+        _unsupported_map_elementwise.__name__ = "map_elementwise"
+        _unsupported_map_elementwise.__module__ = "triton.language"
+        _unsupported_map_elementwise.__triton_builtin__ = True
+        tl.map_elementwise = _unsupported_map_elementwise
+
+    try:
+        importlib.import_module("triton.knobs")
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton.knobs":
+            raise
+        import types
+
+        knobs = types.ModuleType("triton.knobs")
+        knobs.autotuning = types.SimpleNamespace(adjust_block_size=True)
+        sys.modules[knobs.__name__] = knobs
+        triton.knobs = knobs
+
+
+_patch_flag_gems_triton_import_compat()
 
 # torch.float4_e2m1fn_x2 exists only in CUDA builds of PyTorch 2.7+.
 # vllm.ir.tolerances references it at module level, so we inject a sentinel
@@ -20,19 +64,8 @@ else:
         _torch.float4_e2m1fn_x2 = _torch.uint8
 del _torch
 
-try:
-    from vllm_fl.utils import get_op_config as _get_op_config
-except ModuleNotFoundError as exc:
-    # The native GLM5-Next baseline reuses only this package's config/model
-    # modules and deliberately does not install or activate FlagGems.
-    if exc.name != "flag_gems":
-        raise
-
-    def _get_op_config():
-        return None
-
-
 from . import version as version  # PyTorch-style: vllm_fl.version.git_version
+from vllm_fl.utils import get_op_config as _get_op_config
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +89,6 @@ def __getattr__(name):
         globals()[name] = module
         return module
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _patch_transformers_compat():
-    """Patch transformers compatibility for ALLOWED_LAYER_TYPES and tokenizer."""
-    import transformers.configuration_utils as cfg
-
-    if not hasattr(cfg, "ALLOWED_LAYER_TYPES"):
-        cfg.ALLOWED_LAYER_TYPES = getattr(cfg, "ALLOWED_ATTENTION_LAYER_TYPES", ())
 
 
 def _register_flagcx_connector():
@@ -106,13 +131,31 @@ def _patch_flash_attn_import():
             "flash_attn C extensions not available"
         )
         stub.flash_attn_varlen_func = None
+        stub.compile_flash_attn_varlen_func_from_specs = None
         stub.get_scheduler_metadata = None
         stub.is_fa_version_supported = lambda *a, **kw: False
         sys.modules["vllm.vllm_flash_attn"] = stub
 
 
+def _is_metax_backend() -> bool:
+    """True when this process runs on the MetaX (maca) backend."""
+    from vllm_fl.ops._C_ops_registry import _is_metax_backend as _impl
+
+    return _impl()
+
+
 def _patch_custom_ops():
     """Register fallback schemas when neither vLLM extension ABI is present."""
+    # Load MetaX's native ops before filling gaps in the 0.32 empty wheel.
+    # Probing vllm._C on top of mcoplib can duplicate native registrations.
+    if _is_metax_backend():
+        from vllm_fl.ops._C_ops_registry import register_op_schemas
+
+        register_op_schemas()
+        logger.debug(
+            "[vllm_fl] MetaX backend owns torch.ops._C; skipping vllm._C import"
+        )
+        return
     for module_name in ("vllm._C", "vllm._C_stable_libtorch"):
         try:
             importlib.import_module(module_name)
@@ -132,23 +175,82 @@ def _patch_custom_ops():
 
 def _init_vendor_device():
     """Apply compatibility hooks that must run before vLLM model imports."""
+    _install_metax_compat()
+
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
-    if vendor_name == "nvidia":
-        # FlashInfer chooses the first loaded libcudart by name. Bind it to
-        # Torch's CUDA runtime before optional TileLang probes load a stub
-        # with the same prefix but an incomplete CUDA runtime ABI.
-        try:
-            importlib.import_module("flashinfer.comm")
-        except (ImportError, OSError) as error:
-            logger.debug("Optional FlashInfer communication is unavailable: %s", error)
+    if vendor_name == "mthreads":
+        # The parent process also calls accelerator cleanup when engine startup
+        # fails before workers initialize their model/kernel compatibility hooks.
+        from vllm_fl.dispatch.backends.vendor.musa.patch import (
+            patch_accelerator_missing_attrs,
+        )
+
+        if not patch_accelerator_missing_attrs():
+            raise RuntimeError("Failed to initialize MUSA accelerator allocator APIs")
     elif vendor_name == "kunlunxin":
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.patch_fla_utils import (
             _patch_xpu_get_device,
         )
 
         _patch_xpu_get_device()
+    elif vendor_name == "hygon":
+        from vllm_fl.dispatch.backends.vendor.hygon.patch import (
+            apply_hygon_patches,
+        )
+
+        apply_hygon_patches()
+
+    if vendor_name == "amd":
+        # vLLM's bundled triton_kernels import AMD architecture predicates that
+        # FlagTree's target_info does not define. Without them every path that
+        # touches those kernels fails to import, which takes out MoE models
+        # while dense ones still serve. Must precede the model layer imports.
+        from vllm_fl.patches.flagtree_target_info import (
+            apply_flagtree_target_info,
+        )
+
+        apply_flagtree_target_info()
+
+
+def _install_metax_compat():
+    """Apply the MetaX vLLM 0.28 compatibility shims before any kernel runs.
+
+    These shims used to be installed as ``.pth`` hooks in ``site-packages`` so
+    that they ran at interpreter start-up. Every one of them either arms a
+    ``sys.meta_path`` hook for a lazily imported module or rebinds a module
+    that is already imported, so the plugin entry point runs early enough and
+    a plain ``pip install`` is sufficient.
+    """
+    try:
+        from vllm_fl.dispatch.backends.vendor.metax.shims import install, metax_active
+
+        if metax_active():
+            install()
+    except Exception as exc:  # pragma: no cover - never block registration
+        logger.warning("[vllm_fl] MetaX compatibility shims not installed: %s", exc)
+
+
+_kunlunxin_fla_alias_lock = Lock()
+
+
+def _install_kunlunxin_fla_alias() -> None:
+    # Importing the alias can re-enter platform registration.
+    if not _kunlunxin_fla_alias_lock.acquire(blocking=False):
+        return
+    try:
+        from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.patch_fla_utils import (
+            _fix_platform_vars,
+        )
+        from vllm_fl.patches.fla_module_relocation import install
+
+        install()
+        _fix_platform_vars()
+    except Exception as exc:
+        logger.debug("Kunlunxin FLA module alias unavailable: %s", exc)
+    finally:
+        _kunlunxin_fla_alias_lock.release()
 
 
 def register():
@@ -162,14 +264,18 @@ def register():
         logger.info("[vllm_fl] ARM64 CPU target -> vLLM CPU platform")
         return arm_cpu_platform
 
-    _patch_custom_ops()
-    _patch_flash_attn_import()
-    _patch_transformers_compat()
+    from vllm_fl.utils import DeviceInfo
 
-    # Model-specific platform patches
-    from vllm_fl.patches.glm_moe_dsa import apply_platform_patches as glm5_platform
+    vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "kunlunxin":
+        # vLLM's padding-aware route calls the CUDA-only _moe_C op.
+        os.environ["VLLM_MOE_SKIP_PADDING"] = "0"
 
-    glm5_platform()
+    if vendor_name != "nvidia":
+        # Other accelerators still use EMPTY wheels. NVIDIA uses upstream's
+        # native CUDA extensions and must not replace failed imports with stubs.
+        _patch_custom_ops()
+        _patch_flash_attn_import()
 
     # Note: FlagCX connector registration is deferred to register_model()
     # to avoid circular imports during VllmConfig.__post_init__ in spawned
@@ -179,6 +285,19 @@ def register():
     if multiproc_method is None:
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     _get_op_config()
+
+    if vendor_name == "kunlunxin":
+        _install_kunlunxin_fla_alias()
+
+    if vendor_name == "tsingmicro":
+        # Only TXDA still requires the legacy runner. MUSA, Ascend, Enflame and
+        # GCU preserve upstream runner selection: MUSA runs the upstream V2
+        # runner through the torch.cuda -> torch.musa shim (see
+        # docs/usage/musa.md), and Enflame/GCU were adapted to V2 in their own
+        # 0.32 changes.
+        os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
+    if vendor_name == "nvidia":
+        return "vllm_fl.nvidia_platform.NvidiaPlatformFL"
 
     return "vllm_fl.platform.PlatformFL"
 
@@ -229,40 +348,8 @@ def _register_gdn_packed_decode_patch() -> bool:
     return patch_fn()
 
 
-def _patch_ascend_torch_accelerator() -> None:
-    """Install the Ascend memory shim in every general-plugin process."""
-    from vllm.platforms import current_platform
-
-    if (
-        current_platform.device_type == "npu"
-        and getattr(current_platform, "vendor_name", None) == "ascend"
-    ):
-        from vllm_fl.dispatch.backends.vendor.ascend.patches.patch_torch_accelerator import (
-            patch_torch_accelerator,
-        )
-
-        patch_torch_accelerator()
-
-
 def register_model():
-    """Register FL-specific models not yet upstream."""
-    _patch_ascend_torch_accelerator()
-
-    # General plugins are loaded independently in spawned model-inspection and
-    # worker processes, so all runtime compatibility hooks must be idempotent.
-    from vllm_fl.models.glm5.runtime import (
-        register_glm5_next_support,
-    )
-    from vllm_fl.patches.qwen3_5_text import apply_qwen3_5_text_patches
-    from vllm_fl.patches.qwen3_8_flash_next import (
-        apply_qwen3_8_flash_next_patches,
-    )
-
-    # GLM5-Next is intentionally registered only by its vLLM-0.24 adapter;
-    # the plugin main branch is ABI-pinned to that release line.
-    register_glm5_next_support()
-    apply_qwen3_5_text_patches()
-    apply_qwen3_8_flash_next_patches()
+    """Register FL runtime extensions after vLLM model discovery."""
 
     from vllm.platforms import current_platform
 
@@ -300,31 +387,60 @@ def register_model():
         install_arm_cpu_packed_w4a8()
         return
 
-    from vllm_fl.models.hy4.registration import register_hy_v4_support
-
-    register_hy_v4_support()
-
-    from vllm_fl.models.minimax_m3_registration import register_minimax_m3_support
-
-    register_minimax_m3_support()
-
     _register_flagcx_connector()
 
     # Register OOT quant kernels so kernel selection can find them
     register_quant_linear()
     register_router()
 
-    _register_gdn_packed_decode_patch()
+    from vllm_fl.utils import DeviceInfo
 
-    # Register GLM-5 (GlmMoeDsa) — config not yet upstream
-    try:
-        from vllm.transformers_utils.config import _CONFIG_REGISTRY
+    vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "iluvatar":
+        from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
+            install_worker_cleanup,
+        )
 
-        from vllm_fl.configs.glm_moe_dsa import GlmMoeDsaConfig
+        install_worker_cleanup()
 
-        _CONFIG_REGISTRY["glm_moe_dsa"] = GlmMoeDsaConfig
+    if vendor_name == "metax":
+        from vllm.model_executor.models import ModelRegistry
 
-        # from vllm_fl.patches.glm_moe_dsa import apply_model_patches as glm5_model
-        # glm5_model()
-    except Exception as e:
-        logger.error(f"Register GlmMoeDsa model error: {str(e)}")
+        module = "vllm_fl.models.qwen4_exp.metax.gpu.model"
+        for architecture in (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen3_8FlashNextForCausalLM",
+            "Qwen3_8FlashNextForConditionalGeneration",
+        ):
+            cls = architecture.replace("Qwen4Exp", "Qwen3_8FlashNext")
+            ModelRegistry.register_model(architecture, f"{module}:{cls}")
+
+    if vendor_name != "nvidia":
+        # NVIDIA's native vLLM 0.32 already preserves packed GDN beta precision.
+        _register_gdn_packed_decode_patch()
+
+    if vendor_name == "nvidia":
+        from vllm_fl.patches.minicpmo_audio import patch_minicpmo_audio_budget
+
+        # General plugins run before encoder budgets are built in the engine
+        # frontend and spawned workers, for both upstream model runners.
+        patch_minicpmo_audio_budget()
+
+    if vendor_name == "ascend":
+        # Import registers the ModelSlim quantization config before model
+        # configuration resolution in worker processes.
+        from vllm.model_executor.models import ModelRegistry
+
+        from vllm_fl.quantization import modelslim_w8a8  # noqa: F401
+
+        # Reuse vLLM's DeepSeek-V4 model and loader with an Ascend-only
+        # attention/cache adapter for the torch_npu empty build.
+        ModelRegistry.register_model(
+            "DeepseekV4ForCausalLM",
+            "vllm_fl.models.deepseek_v4:DeepseekV4ForCausalLM",
+        )
+        ModelRegistry.register_model(
+            "GlmMoeDsaForCausalLM",
+            "vllm_fl.models.glm_moe_dsa:GlmMoeDsaForCausalLM",
+        )

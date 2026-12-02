@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# PR CI Workflow
+# Pull request CI workflow
 #
 # Stage design (PR labels narrow the hardware stages; default is full):
 #   lint + build  — always run, no hardware required
@@ -35,7 +35,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 0.5.0-dev]
     types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths-ignore:
       - "**.md"
@@ -133,11 +133,12 @@ jobs:
           fi
       - id: detect
         run: |
-          CHANGED_ARG=""
           if [ -n "${{ steps.changed.outputs.file }}" ]; then
-            CHANGED_ARG="--changed-files ${{ steps.changed.outputs.file }}"
+            python3 .github/scripts/detect_platforms.py \
+              --changed-files "${{ steps.changed.outputs.file }}"
+          else
+            python3 .github/scripts/detect_platforms.py
           fi
-          python3 .github/scripts/detect_platforms.py $CHANGED_ARG
 
   # ============================================================
   # Job 4a–4h: Platform tests (PR stage)

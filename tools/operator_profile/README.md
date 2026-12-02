@@ -1,5 +1,42 @@
 # Operator Profiling
 
+## Branch compatibility
+
+This directory is migrated from `main` at
+`a696859b9aa528dfd5b21f5da3403fdc16bac4cd` to `0.4.0-dev`, which targets
+vLLM 0.28.0. It includes the original profiling workflow (`0f71890`, #422)
+and optional eager references (`ca6fb17`, #593).
+
+The workflow has four independent layers:
+
+1. `serve.sh` configures vLLM's native torch profiler. `profile.sh` controls
+   the measurement window through the native HTTP endpoints.
+2. `run_concurrent_requests.py` creates token-exact requests, reuses the
+   warmup prompt for measurement, and verifies completion usage.
+3. `extract_operator_shapes.py` streams plain or gzip PyTorch traces, selects
+   runtime rank 0, associates CPU APIs and kernels by `External id`, and checks
+   event/time conservation. `rule/rule_map.py` defines operator identities.
+   `eager_reference.py` optionally adds explicitly identified reference data.
+4. `generate_flagos_coverage.py` compares inventories using evidence rules in
+   `rule/rule_coverage.py`. With `--flaggems-oplist`, it imports the installed
+   FlagGems `FULL_CONFIG_BY_FUNC` registry to resolve ATen registrations.
+
+vLLM 0.28.0 retains the profiler configuration fields used by `serve.sh` and
+the `/start_profile` and `/stop_profile` endpoints. Both the native worker and
+this branch's FL worker use `get_worker_rank_suffix`, producing names such as
+`dp0_pp0_tp0_dcp0_ep0_rank0.<timestamp>.pt.trace.json.gz`. The extractor accepts
+these names and excludes `graph_capture_*` traces. The FL worker already
+records rank-0 FlagGems evidence at `FLAGGEMS_ENABLE_OPLIST_PATH`; no worker or
+dispatch changes are required for this migration.
+
+Use Linux with Bash, `curl`, `flock`, and Python 3.10 or later. Serving requires
+the branch's installed vLLM/plugin and a supported accelerator. Offline trace
+extraction uses only the Python standard library. Model support, kernel
+availability, and serving flags depend on the installed branch and hardware;
+the examples below must be adjusted to that environment.
+
+## Workflow
+
 This directory profiles one serving scenario at a time by using vLLM's native
 `/start_profile` and `/stop_profile` endpoints. It does not alter vLLM's rank
 policy: every rank profiles normally, while the offline extractor reads rank 0

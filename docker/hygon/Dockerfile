@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,132 +13,134 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-ARG HYGON_BASE_IMAGE=harbor.baai.ac.cn/plugin/hygon-dtk26.04-tree0.6.0hcu3.6-triton3.6.0-cxnone-plugin0.3.0-vllm0.24.0-cp310-pt2100-x64:202609041747
+# FlagOS 2.2 Hygon release image: DTK 26.04, Python 3.10, vendor Torch 2.9,
+# FlagGems 5.4.0 and FlagTree 0.7.0. Upstream vLLM 0.32 requires Python >= 3.11,
+# so .github/scripts/hygon/patch_vllm_py310.py adapts the source before the
+# empty wheel is built. See docs/usage/hygon.md#vllm-032-experimental-path.
+ARG HYGON_BASE_IMAGE=harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.2.0-0.3.0@sha256:40fcd205387f48339d6b6e143ccc9e9c1566e37ba26e73f07f0d9b13465c70f5
 
-# ---------- base stage ----------
+# An optional named context overrides this empty stage with a wheel-only directory.
+FROM scratch AS vllm_wheels
+
 FROM ${HYGON_BASE_IMAGE} AS base
-
-ARG VLLM_VERSION=0.24.0
-ARG PYTHON_VERSION=3.10
-ARG UBUNTU_VERSION=22.04
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG VLLM_VERSION=0.32.0
+ARG VLLM_SOURCE_SHA=5df63a7203cdb9328d824a27b682e77c7b9928be
+ARG PLUGIN_SOURCE_SHA
 ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
 
-ENV EDEBIAN_FRONTEND=noninteractive \
-    PYTORCH_MIOPEN_SUGGEST_NDHWC=1 \
-    ALLREDUCE_STREAM_WITH_COMPUTE=1 \
-    HIP_KERNEL_EVENT_SYSTENFENCE=1 \
-    HIP_PATH=/opt/dtk/hip \
-    CMAKE_PREFIX_PATH=/opt/hyhal:/opt/dtk/.hyhal/rocm_smi/:/opt/hyhal:/opt/dtk-26.04-DCC2602-0317/.hyhal/rocm_smi/: \
-    NCCL_NCHANNELS_PER_PEER=2 \
-    HYHAL_PATH=/opt/hyhal \
-    PYTHONPATH=/usr/local/: \
-    CPLUS_INCLUDE_PATH=/opt/dtk/dcc/gcvm/include:/opt/dtk/include:/opt/hyhal/include:/opt/dtk/llvm/include:/opt/dtk/dushmem/include:/opt/dtk/opencl/include:/opt/dtk/.hyhal/rocm_smi/include:/opt/dtk-26.04-DCC2602-0317/dcc/gcvm/include:/opt/dtk-26.04-DCC2602-0317/include:/opt/hyhal/include:/opt/dtk-26.04-DCC2602-0317/llvm/include:/opt/dtk-26.04-DCC2602-0317/dushmem/include:/opt/dtk-26.04-DCC2602-0317/opencl/include:/opt/dtk-26.04-DCC2602-0317/.hyhal/rocm_smi/include: \
-    LIBRARY_PATH=/opt/hyhal/lib:/opt/dtk/opencl/lib:/opt/dtk/dushmem/lib:/opt/dtk/.hyhal/rocm_smi/lib:/opt/hyhal/lib:/opt/dtk-26.04-DCC2602-0317/opencl/lib:/opt/dtk-26.04-DCC2602-0317/dushmem/lib:/opt/dtk-26.04-DCC2602-0317/.hyhal/rocm_smi/lib: \
-    DTKROOT=/opt/dtk \
+# Keep the vendor Python environment (/flagos), Torch, FlagGems, FlagTree and SDK
+# paths; the base image already exports LD_LIBRARY_PATH for DTK and HyHAL, and
+# PYTHONPATH=/opt/flagtree, which provides the FlagTree (Triton) distribution.
+# LD_LIBRARY_PATH is mirrored from /etc/profile.d/vendor.sh: GitHub Actions runs
+# container steps with `sh`, which ignores BASH_ENV, so a profile-only export
+# leaves `import torch` without libgalaxyhip.so.5. Keep both in sync.
+ENV DEBIAN_FRONTEND=noninteractive \
     ROCM_PATH=/opt/dtk \
-    LD_LIBRARY_PATH=/usr/local/lib/:/usr/local/lib64/:/opt/mpi/lib:/opt/hwloc/lib:/opt/dtk/dcc/gcvm/lib:/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk/dushmem/lib:/opt/dtk/opencl/lib:/opt/dtk/.hyhal/rocm_smi/lib:/opt/dtk-26.04-DCC2602-0317/dcc/gcvm/lib:/opt/dtk-26.04-DCC2602-0317/hip/lib:/opt/dtk-26.04-DCC2602-0317/llvm/lib:/opt/dtk-26.04-DCC2602-0317/lib:/opt/dtk-26.04-DCC2602-0317/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk-26.04-DCC2602-0317/dushmem/lib:/opt/dtk-26.04-DCC2602-0317/opencl/lib:/opt/dtk-26.04-DCC2602-0317/.hyhal/rocm_smi/lib: \
-    HIP_USE_GRAPH_QUEUE_POOL=1 \
-    PATH=/usr/local/bin:/opt/mpi/bin:/opt/hwloc/bin/:/opt/dtk/bin:/opt/dtk/llvm/bin:/opt/dtk/hip/bin:/opt/dtk/hip/bin/hipify:/opt/hyhal/bin:/opt/dtk/opencl/bin:/opt/dtk/.hyhal/rocm_smi/bin:/opt/dtk-26.04-DCC2602-0317/bin:/opt/dtk-26.04-DCC2602-0317/llvm/bin:/opt/dtk-26.04-DCC2602-0317/hip/bin:/opt/dtk-26.04-DCC2602-0317/hip/bin/hipify:/opt/hyhal/bin:/opt/dtk-26.04-DCC2602-0317/opencl/bin:/opt/dtk-26.04-DCC2602-0317/.hyhal/rocm_smi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    C_INCLUDE_PATH=/opt/dtk/dcc/gcvm/include:/opt/dtk/include:/opt/hyhal/include:/opt/dtk/llvm/include:/opt/dtk/opencl/include:/opt/dtk/.hyhal/rocm_smi/include:/opt/dtk-26.04-DCC2602-0317/dcc/gcvm/include:/opt/dtk-26.04-DCC2602-0317/include:/opt/hyhal/include:/opt/dtk-26.04-DCC2602-0317/llvm/include:/opt/dtk-26.04-DCC2602-0317/opencl/include:/opt/dtk-26.04-DCC2602-0317/.hyhal/rocm_smi/include: \
-    TRITON_HIP_CLANG_PATH=/opt/rocm/aillvm/bin/clang-18 \
+    HIP_PATH=/opt/dtk/hip \
+    DTKROOT=/opt/dtk \
+    HYHAL_PATH=/opt/hyhal \
+    LD_LIBRARY_PATH="/opt/dtk/dcc/gcvm/lib:/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk/dushmem/lib:/opt/dtk/opencl/lib:/opt/dtk/.hyhal/rocm_smi/lib:/opt/dtk/.hyhal/lib:/opt/dtk/.hyhal/lib64" \
     GEMS_VENDOR=hygon \
+    USE_FLAGGEMS=1 \
     VLLM_PLUGINS=fl \
-    VLLM_VENDOR=cuda
+    VLLM_VENDOR="" \
+    VIRTUAL_ENV=/flagos \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+    HYGON_FLAGGEMS_VERSION=5.4.0 \
+    HYGON_FLAGTREE_VERSION=0.7.0+hcu3.6
 
-# Prepare Python build tooling for editable source installs.
-# RUN python -m pip install --upgrade \
-#         ${INDEX_URL:+--index-url ${INDEX_URL}} \
-#         ${EXTRA_INDEX_URL:+--extra-index-url ${EXTRA_INDEX_URL}} \
-#         pip "setuptools<81" wheel setuptools-scm setuptools-rust
+# Repository-root context; copy only build inputs, never local credentials or .git.
+COPY .github/scripts/hygon/verify_install.py /opt/hygon/verify_install.py
+COPY .github/scripts/hygon/patch_vllm_py310.py /opt/hygon/patch_vllm_py310.py
+COPY .github/scripts/install_flaggems_vllm.py /opt/hygon/install_flaggems_vllm.py
+# The base image supplies FlagTree through PYTHONPATH; also expose it through a
+# site-packages path file so isolated (python -I) verification can find it.
+RUN printf '%s\n' /opt/flagtree \
+        > /flagos/lib/python3.10/site-packages/flagtree-opt.pth \
+    && python -I -B /opt/hygon/verify_install.py \
+        --static-only --write-vendor-snapshot /opt/hygon/vendor-base.json \
+    && python -I -B -m pip uninstall -y vllm vllm-plugin-fl
 
-# Replace the base image's vLLM with official vLLM built in empty mode.
-# RUN python -m pip uninstall -y vllm || true \
-#     && python -m pip cache remove vllm || true \
-#     && SITE_PACKAGES="$(python -c 'import site; print(site.getsitepackages()[0])')" \
-#     && find "${SITE_PACKAGES}" -maxdepth 1 \
-#         \( -name "vllm" -o -name "vllm-*.dist-info" -o -name "vllm-*.egg-info" \) \
-#         -exec rm -rf {} + 2>/dev/null || true \
-#     && rm -rf /opt/vllm-src/vllm \
-#     && mkdir -p /opt/vllm-src \
-#     && git clone https://github.com/vllm-project/vllm.git /opt/vllm-src/vllm \
-#     && cd /opt/vllm-src/vllm \
-#     && git checkout "v${VLLM_VERSION}" \
-#     && VLLM_TARGET_DEVICE=empty python -m pip install -v --no-build-isolation -e . --no-deps
+ARG VLLM_WHEEL_SHA256=""
 
+# Optional BuildKit secret git_config supplies a git-only proxy; it is never
+# copied to the image or passed in a build ARG/ENV. Direct Git needs no secret.
+# Default: build upstream from the released Git revision. An explicitly hashed
+# ordinary empty wheel can instead be provided by the vllm_wheels named context.
+# Empty mode has no CUDA/HIP _C;
+# optional Rust failures remain visible and precompiled downloads are disabled.
+RUN --mount=type=secret,id=git_config,target=/run/secrets/git_config,required=false \
+    --mount=type=bind,from=vllm_wheels,target=/run/vllm_wheels,ro \
+    test "$VLLM_VERSION" = 0.32.0 \
+    && mkdir -p /opt/hygon/wheels /opt/hygon/cargo /opt/hygon/rustup \
+    && shopt -s nullglob \
+    && wheels=(/run/vllm_wheels/*.whl) \
+    && if (( ${#wheels[@]} )); then \
+        [[ ${#wheels[@]} = 1 && "$VLLM_WHEEL_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+        && test "${wheels[0]##*/}" = 'vllm-0.32.0+empty-cp310-cp310-linux_x86_64.whl' \
+        && printf '%s  %s\n' "$VLLM_WHEEL_SHA256" "${wheels[0]}" | sha256sum -c - \
+        && python -I -S -B -c 'import email,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); names=z.namelist(); entries=[n for n in names if n.endswith(".dist-info/METADATA")]; assert len(entries)==1; m=email.message_from_bytes(z.read(entries[0])); assert m["Name"]=="vllm" and m["Version"]=="0.32.0+empty"; assert not any(n.startswith("vllm/_C") and n.endswith((".so",".pyd")) for n in names)' "${wheels[0]}" \
+        && cp "${wheels[0]}" /opt/hygon/wheels/; \
+    else \
+        test -z "$VLLM_WHEEL_SHA256" \
+        && GIT_CONFIG_GLOBAL=/run/secrets/git_config git clone --depth 1 --branch "v${VLLM_VERSION}" \
+            https://github.com/vllm-project/vllm.git /opt/vllm-src/vllm \
+        && test "$(git -C /opt/vllm-src/vllm rev-parse HEAD)" = "$VLLM_SOURCE_SHA" \
+        && python -I -B /opt/hygon/patch_vllm_py310.py /opt/vllm-src/vllm \
+        && env -u VLLM_VENDOR \
+            -u SETUPTOOLS_SCM_PRETEND_VERSION -u SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM \
+            -u VLLM_PRECOMPILED_WHEEL_LOCATION \
+            VLLM_TARGET_DEVICE=empty VLLM_USE_PRECOMPILED=0 \
+            VLLM_USE_PRECOMPILED_RUST=0 VLLM_DOCKER_BUILD_CONTEXT=0 \
+            VLLM_REQUIRE_RUST_FRONTEND=0 VLLM_VERSION_OVERRIDE=0.32.0+empty \
+            CARGO_NET_OFFLINE=true \
+            RUSTUP_AUTO_INSTALL=0 CARGO_HOME=/opt/hygon/cargo RUSTUP_HOME=/opt/hygon/rustup \
+            python -I -B -m pip wheel --no-deps --no-build-isolation --no-cache-dir \
+            --wheel-dir /opt/hygon/wheels /opt/vllm-src/vllm; \
+    fi \
+    && python -I -B -m pip install --no-deps --no-index --no-compile \
+        /opt/hygon/wheels/vllm-*.whl
+
+COPY pyproject.toml setup.py README.md LICENSE /opt/vllm-src/vllm-plugin-fl/
+COPY vllm_fl /opt/vllm-src/vllm-plugin-fl/vllm_fl
+# docker/build.sh supplies an archive of PLUGIN_SOURCE_SHA for these COPY inputs.
+# The installed package uses ordinary wheels, without an editable finder.
+RUN --mount=type=secret,id=git_config,target=/run/secrets/git_config,required=false \
+    [[ "$PLUGIN_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+    && env -u VLLM_VENDOR -u SETUPTOOLS_SCM_PRETEND_VERSION \
+        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_PLUGIN_FL="0.0.0+g${PLUGIN_SOURCE_SHA}" \
+        python -I -B -m pip wheel --no-deps --no-build-isolation --no-cache-dir \
+        --wheel-dir /opt/hygon/wheels /opt/vllm-src/vllm-plugin-fl \
+    && python -I -B -m pip install --no-deps --no-index --no-compile \
+        /opt/hygon/wheels/vllm_plugin_fl-*.whl \
+    && GIT_CONFIG_GLOBAL=/run/secrets/git_config \
+        PIP_INDEX_URL="${INDEX_URL}" PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
+        python -I -B /opt/hygon/install_flaggems_vllm.py \
+    && python -I -B /opt/hygon/verify_install.py --static-only \
+        --compare-vendor-snapshot /opt/hygon/vendor-base.json
+LABEL org.opencontainers.image.revision=${PLUGIN_SOURCE_SHA}
 WORKDIR /workspace
 
-# ---------- ci stage ----------
 FROM base AS ci
-
 ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
-ARG FLAGGEMS_VERSION=master
-
-# Install dev/test tools in the image instead of every CI job.
-RUN python -m pip install \
-        ${INDEX_URL:+--index-url ${INDEX_URL}} \
-        ${EXTRA_INDEX_URL:+--extra-index-url ${EXTRA_INDEX_URL}} \
-        pytest \
-        pytest-cov \
-        pytest-timeout \
-        pytest-json-report \
-        numpy \
-        requests \
-        openai \
-        decorator \
-        pyyaml \
-        sqlalchemy \
-        setuptools-scm \
-        scikit-build-core==0.11 \
-        compressed-tensors==0.17.0 \
-        pybind11 \
-        ninja \
-        cmake
-
-# Install FlagGems.
-# RUN rm -rf /opt/vllm-src/FlagGems \
-#     && mkdir -p /opt/vllm-src \
-#     && git clone https://github.com/flagos-ai/FlagGems /opt/vllm-src/FlagGems \
-#     && cd /opt/vllm-src/FlagGems \
-#     && git checkout "${FLAGGEMS_VERSION}" \
-#     && python -m pip install \
-#         ${INDEX_URL:+--index-url ${INDEX_URL}} \
-#         ${EXTRA_INDEX_URL:+--extra-index-url ${EXTRA_INDEX_URL}} \
-#         --no-build-isolation -e .
-
-
-# Install FlagTree
-# RUN rm -rf /opt/vllm-src/FlagTree \
-#     && mkdir -p /opt/vllm-src \
-#     && python3 -m pip uninstall -y triton \
-#     && RES="--index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple" \
-#     && python3.10 -m pip install flagtree===0.6.1+hcu3.6 $RES
-
-ENV TRITON_HIP_CLANG_PATH=/opt/rocm/aillvm/bin/clang-18
-
+# pytest-xdist is required: tests/run.py drives unit tests with ``pytest -n``.
+# Baking it in keeps setup.sh's fallback install from needing PyPI on the runner.
+RUN python -I -B -m pip install \
+        ${INDEX_URL:+--index-url "${INDEX_URL}"} \
+        ${EXTRA_INDEX_URL:+--extra-index-url "${EXTRA_INDEX_URL}"} \
+        pytest pytest-cov pytest-timeout pytest-json-report pytest-xdist \
+        ruff pre-commit \
+    && python -I -B /opt/hygon/verify_install.py --static-only \
+        --compare-vendor-snapshot /opt/hygon/vendor-base.json
 WORKDIR /workspace
 
-# ---------- dev stage ----------
-FROM base AS dev
-
-ARG INDEX_URL=https://pypi.org/simple
-ARG EXTRA_INDEX_URL
-
-RUN python -m pip install \
-        ${INDEX_URL:+--index-url ${INDEX_URL}} \
-        ${EXTRA_INDEX_URL:+--extra-index-url ${EXTRA_INDEX_URL}} \
-        pytest \
-        pytest-cov \
-        pytest-json-report \
-        ruff \
-        pre-commit \
-        ninja \
-        cmake
-
+FROM ci AS dev
 WORKDIR /workspace
 
-# ---------- release stage ----------
 FROM base AS release
-
 WORKDIR /workspace

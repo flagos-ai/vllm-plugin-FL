@@ -180,6 +180,7 @@ pytest -m gpu               # Only GPU tests
 pytest -m "not slow"        # Skip slow tests
 pytest -m e2e               # Only E2E tests
 pytest -m multi_gpu         # Only multi-GPU tests
+pytest -m serial            # Tests that must run without xdist
 ```
 
 ## Model YAML Config Format
@@ -393,6 +394,7 @@ def test_my_kernel(device):
 |---|---|
 | `@pytest.mark.gpu` | Requires a single GPU/accelerator |
 | `@pytest.mark.multi_gpu` | Requires multiple GPUs/accelerators |
+| `@pytest.mark.serial` | Must run without pytest-xdist |
 | `@pytest.mark.slow` | Long-running test |
 | `@pytest.mark.e2e` | End-to-end test |
 | `@pytest.mark.functional` | Functional test |

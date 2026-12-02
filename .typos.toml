@@ -21,11 +21,18 @@ extend-ignore-re = [
     "[0-9a-fA-F]{32,}",
 ]
 
+[default.extend-identifiers]
+constant_pad_nd = "constant_pad_nd"
+
 [default.extend-words]
 # ML / deep-learning terminology
+arange = "arange"
 rsqrt = "rsqrt"
 dout = "dout"
 bfloat = "bfloat"
+
+# Package names installed as dependencies
+certifi = "certifi"
 
 # Hardware / vendor terminology
 npu = "npu"

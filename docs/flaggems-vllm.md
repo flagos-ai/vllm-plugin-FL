@@ -1,97 +1,92 @@
-# FlagGems-vllm fused operators
+# FlagGems-vllm operators
 
-When enabled, selected FlagGems implementations dispatch fused activation,
-rotary, attention,
-and MoE operators through FlagGems-vllm. General ATen
-registration and RMS normalization continue to use FlagGems. Existing attention
-backend selection is preserved: the default service paths use upstream Triton
-or DeepSeek sparse attention unless FlagGems attention is explicitly selected.
+Compatible, explicit FlagGems operator imports use FlagGems-vllm directly.
+No environment variable or opt-in is required. `flag_gems.enable()` continues
+to own ATen registration. NVIDIA uses the full official vLLM 0.32 CUDA
+distribution and upstream V1/V2 runners. Its FlagGems development commit is
+`6fe7709e7717e49cf12bb00346719a0885f505fa`; the NVIDIA dispatch policy retains
+the ATen correctness exclusions, including floating `torch.arange` dtype inference
+and E8M0 storage operations. These provider issues also apply with native vLLM
+extensions installed. Other platforms keep their vendor settings.
 
-Install the pinned upstream source along with the plugin:
+## Install in the NVIDIA CI image
 
-```bash
-python3 -m pip install --no-deps --force-reinstall \
-  'flaggems-vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@80a8e9716abed1bac3fc0ba5fd4e9f650ae3f989'
-python3 -m pip install --no-build-isolation -e .
+Start with the image and runtime checks in the [NVIDIA guide](usage/nvidia.md):
+
+```text
+harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci
 ```
 
-CI installs commit `80a8e9716abed1bac3fc0ba5fd4e9f650ae3f989`
-(package version `0.3.0-dev1`) from
-[FlagGems-vllm #941](https://github.com/flagos-ai/FlagGems-vllm/pull/941), including
-library main and the merged
-[math shim fix #955](https://github.com/flagos-ai/FlagGems-vllm/pull/955). It includes
-the merged public `concat_mla_q` and graph-safe paged MQA logits APIs required
-by HY4, which are absent from v0.2.0, plus the portable math shim fix needed
-to import the package when a backend's core math lacks `pow` or `tanh`.
-It also contains public Hadamard reuse and mHC pre/post timing corrections for
-Kunlunxin, compile-time HC4 pre reduction dimensions, and optional FlagTree API
-handling for stock Triton. Kunlunxin QSA/cache row stores use a scalar
-validity guard so invalid slots perform no vector memory operation. HC4 pre
-tile pruning follows the hidden size on Kunlunxin; other vendor defaults and the
-original model-size candidate order are preserved.
-The source commit is fixed for reproducible installs; CI verifies pip's
-`direct_url.json` rather than accepting another checkout with the same version.
-
-Every hardware platform's CI setup calls the shared installer with its selected
-Python interpreter. It verifies the source commit in `direct_url.json` and keeps
-the existing Torch, Triton, FlagGems, vLLM, and NumPy versions. NVIDIA CI alone
-requires FlagGems 5.4.0 and sets `VLLM_FL_USE_FLAGGEMS_VLLM=1` by default.
-CUDA model gates run the same inference/serving cases in both `0` and `1`
-modes with the same dependencies, retaining the default serving regression.
-The fused kernel checks are scoped to NVIDIA CUDA; installing the package does
-not enable these kernels on the other platforms.
-
-FlagGems-vllm integration is disabled by default, even when the package is
-installed. Set `VLLM_FL_USE_FLAGGEMS_VLLM=1` before starting vLLM to enable it.
-Leaving the variable unset, or setting it to `0`, selects the existing FlagGems
-fused implementations and the in-tree INT8 quantization kernel. General
-`flag_gems.enable()` stays enabled by default in both modes. Restart the service
-when changing this variable. The enabled path does not silently substitute
-the old package when FlagGems-vllm is absent or a fused kernel fails. Existing
-operator dispatch policy remains responsible for backend selection. Clamped
-SwiGLU uses the fused package for alpha=1 and beta=0; other parameters use
-the existing native formula because the package does not implement them.
-
-Run the fused integration checks on CUDA:
+In a container with this checkout mounted at `/workspace/vllm-plugin-FL`:
 
 ```bash
-VLLM_PLUGINS=fl VLLM_FL_USE_FLAGGEMS_VLLM=1 \
-    python3 -m pytest tests/functional_tests/flaggems/test_vllm_package.py
+cd /workspace/vllm-plugin-FL
+bash .github/scripts/cuda/setup.sh
 ```
 
-Follow `tools/adaptation-gate-cases/README.md` for the full Qwen3.6 eager and
-graph text, image, and mixed request matrix. This main branch targets vLLM
-0.24.0; model architectures and the plugin ModelRunnerFL must be compatible
-with that vLLM installation. DeepSeek-V4-Flash is text-only, so the gate
-image and mixed-image scenarios do not apply to it. Run both gate text
-scenarios in eager and graph modes when validating that model.
+The installer pins FlagGems-vllm **v0.2.0**, commit
+`b5c2c2249319277ccda4d41aa0f65164bd9b2a19`. The release still reports package
+metadata `0.1.0`; the installer checks the Git repository and commit in
+`direct_url.json`. It installs with `--no-deps --no-build-isolation` and
+checks that the existing Torch, FlagTree/Triton, FlagGems, vLLM, and NumPy
+versions are preserved by that installer. The NVIDIA image preinstalls the
+package; CI setup verifies it without fetching or replacing a matching source.
+NVIDIA stack checks also verify the pinned FlagGems and FlagTree development
+wheels and the full vLLM CUDA distribution with its native extensions.
 
-The plugin enables selected fused activation CustomOps for Inductor so default
-CUDA graphs execute FlagGems-vllm kernels instead of compiling the native
-activation formula. Opaque Torch operators and fake implementations preserve
-full graph tracing. Explicit per-operator disables and OOT whitelist/blacklist
-settings remain effective; the CUDA graph mode is unchanged.
+The pinned FlagGems-vllm package is required for the migrated providers.
 
-DeepSeek-V4-Flash FP8 checkpoints require `--kv-cache-dtype fp8` with this
-vLLM version. The validation used tensor parallel size 4. Add `--enforce-eager`
-for eager mode and omit it for the default graph mode.
+## Confirm activation
 
-GDN migration is deferred: model GDN paths and the existing plugin adapters
-remain unchanged. The pinned source has kernel-dependent state layouts;
-converging that public contract belongs in the operator library before a future
-plugin migration.
+The worker logs the following once per process after successfully importing
+the package during FlagGems backend registration:
 
-Standard clamped SwiGLU uses the same dispatcher and selection policy as SiLU
-and GELU. Its public `custom_ops` name remains `silu_and_mul_with_clamp`; the
-replacement also accepts `SiluAndMulWithClamp` as an alias. Unsupported alpha
-and beta values retain the upstream native formula before fused execution.
-MetaX fused FA2 receives no descales for unquantized `auto` KV cache; quantized
-KV cache remains unsupported. A separate MetaX opt-in check validates this path.
-The operator library handles MetaX's optional TLE support itself and selects
-the portable `persistent_topk` implementation when TLE is unavailable. The plugin
-does not rewrite the library's imports or modify its installed files.
+```text
+FlagGems-vllm integration activated: package=...
+```
 
-NVIDIA compatibility exclusions are loaded automatically from `nvidia.yaml`.
-No deployment blacklist append or CUDA/NCCL workaround is required. Validate
-both modes with the original model gates when updating FlagGems or the fused
-dependency.
+This confirms provider activation. Per-operator dispatch policy can still
+select a vendor or reference implementation. Package installation or an
+export lookup alone does not prove that a model executed a particular kernel.
+
+## Migration scope
+
+Compatible activation, attention/cache, MLA, RoPE, MoE and fused-experts calls
+use existing FlagGems-vllm exports with the existing arguments. This migration
+adds no state-layout converters or composite fallback operators.
+
+Dynamic per-token INT8 quantization retains its baseline dispatch chain:
+FlagGems-vllm `scaled_int8_quant`, then the in-tree Triton implementation,
+then the PyTorch reference if dispatch falls back after an error. The local
+Triton kernel and the existing FlagGems-vllm entry are unchanged; neither is
+part of this interface migration.
+
+The migration changes the provider of existing explicit operator calls. It does
+not enable OOT activations, change `compilation_config.custom_ops`, or add
+custom compilation boundaries. Upstream vLLM and the existing dispatch policy
+continue to decide which operator entry points execute. Native activation
+formulas in graph mode are not forced through FlagGems-vllm.
+
+See [interfaces retained from FlagGems](flaggems-vllm-unsupported-ops.md) for
+missing or incompatible APIs. Device detection, runtime helpers, and the
+validated Ascend vendor paths retain their existing implementations.
+
+## CI and local verification
+
+Every platform's setup installs the pinned package. NVIDIA CI is enabled for
+the 0.32 adaptation; other backends remain disabled pending their adaptation.
+NVIDIA retains its pinned development dependencies; other platforms retain
+their vendor runtimes.
+CUDA E2E executes each original model/task/device group once with the direct
+FlagGems-vllm providers.
+
+Run the same tests without provider-selection environment variables:
+
+```bash
+python3 tests/run.py --platform cuda --scope unit
+python3 tests/run.py --platform cuda --scope functional
+```
+
+For real models, run the [adaptation gate](../tools/adaptation-gate-cases/README.md)
+in eager and graph modes. NVIDIA validation does not establish correctness on
+another vendor's runtime.

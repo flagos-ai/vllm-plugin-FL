@@ -1,4 +1,3 @@
-import os
 from functools import lru_cache
 from typing import Any
 
@@ -6,6 +5,7 @@ import torch
 
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_config
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
+    _trtllm_bf16_lora_supported,
     backend_to_kernel_cls,
     map_unquantized_backend,
 )
@@ -22,29 +23,175 @@ from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
     moe_kernel_quantize_input,
 )
-from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
-    FlashinferMoeBackend,
-)
+
+try:
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        FlashinferMoeBackend,
+    )
+except ImportError:
+    # vLLM 0.28 API compatibility (NOT MetaX-specific): >= 0.28 removed this
+    # enum (backend enums moved into fused_moe/oracle/* per quantisation
+    # type); the import is a plain version shim that keeps the module
+    # importable on any backend.  The shim class is only reached when a user
+    # explicitly sets VLLM_FLASHINFER_MOE_BACKEND, a path that is never taken
+    # on non-NVIDIA platforms.
+    class FlashinferMoeBackend:  # type: ignore[no-redef]
+        CUTLASS = "cutlass"
+        TENSORRT_LLM = "trtllm"
+
+        def __init__(self, value):
+            self.value = str(value).strip().lower()
+
+        def __eq__(self, other):
+            o = str(getattr(other, "value", other)).strip().lower()
+            return self.value == o or o in self.value
+
+        def __hash__(self):
+            return hash(self.value)
+
+        def __str__(self):
+            return self.value
+
+
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl
 
-import vllm_fl.envs as fl_envs
-from vllm_fl.dispatch import CachedOp
+from vllm_fl.dispatch import CachedOp, call_op, resolve_op
 from vllm_fl.ops.fused_moe.activation import apply_moe_activation
-from vllm_fl.utils import has_native_triton_moe, use_flaggems
+from vllm_fl.utils import get_oot_blacklist, use_flaggems
 
 _moe_align_block_size = CachedOp("moe_align_block_size")
 _invoke_fused_moe_triton_kernel = CachedOp("invoke_fused_moe_triton_kernel")
 _moe_sum = CachedOp("moe_sum")
-_fused_experts = CachedOp("fused_experts")
 
 logger = init_logger(__name__)
 
 
-def _get_current_platform():
-    """Resolve the platform after OOT plugin activation, not at import time."""
+# The compact-grouped MoE fast path is reached only through the *published*
+# FlagGems-vLLM entry point (``flaggems_vllm.fused_experts_impl``); the plugin
+# never imports FlagGems' private ``runtime.backend._tsingmicro`` tree. The gate
+# is capability-based rather than version-based: any provider that exports the
+# symbol is accepted, which keeps the pinned CI provider working even though its
+# ``__version__`` predates the release that renamed the export.
+
+
+def _public_fused_moe_module():
+    """Return the module that owns ``flaggems_vllm.fused_experts_impl``.
+
+    The capture-safe MoE meta patch installs helper hooks on that module; both
+    the call site and the patch resolve the module through this one function so
+    they can never drift onto different implementations.
+    """
+    try:
+        import sys
+
+        import flaggems_vllm
+
+        fn = getattr(flaggems_vllm, "fused_experts_impl", None)
+        if fn is None:
+            return None
+        return sys.modules.get(getattr(fn, "__module__", ""))
+    except Exception:
+        return None
+
+
+def _txda_fused_experts_impl(
+    *,
+    activation: str,
+    quant_config: Any,
+    per_channel_quant: bool,
+    apply_router_weight_on_input: bool,
+    expert_map: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    block_shape: list[int] | None,
+    w1_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    clamp_limit: float | None = None,
+    alpha: float | None = None,
+    beta: float | None = None,
+):
+    """Return the TXDA compact-grouped MoE entry point, or ``None``.
+
+    Deciding before any compute keeps this a capability check: the generic
+    dispatch path (or an error) is chosen up front instead of falling back
+    after a half-applied kernel.
+
+    The predicates mirror ``flag_gems``' own ``_use_compact_grouped_moe``:
+    only plain bf16/fp16 (or INT8-w8a16 with scales) plus silu-family
+    activations take the compact-grouped GEMM. Everything else returns
+    ``None`` so the caller uses the generic implementation.
+    """
     from vllm.platforms import current_platform
 
-    return current_platform
+    if current_platform.device_type != "txda":
+        return None
+    if not activation.startswith(("silu", "swiglu")):
+        return None
+    if apply_router_weight_on_input or expert_map is not None:
+        return None
+    if quant_config.use_fp8_w8a8 or quant_config.use_int8_w8a8:
+        return None
+    if quant_config.use_int4_w4a16:
+        return None
+    if block_shape is not None or a1_scale is not None or a2_scale is not None:
+        return None
+    if w1_bias is not None or w2_bias is not None:
+        return None
+    if per_channel_quant:
+        return None
+    if quant_config.use_int8_w8a16:
+        if w1_scale is None or w2_scale is None:
+            return None
+    elif w1_scale is not None or w2_scale is not None:
+        return None
+
+    # The provider's fused_experts_impl takes no clamp/alpha/beta arguments
+    # (checked against the pinned v0.2.0 signature). ``alpha``/``beta`` default
+    # to 1.0/0.0 and are only meaningful for SwiGLU-style activations, so the
+    # defaults are safe to ignore; a non-default value or any clamp limit would
+    # change the maths, so refuse the fast path instead of dropping them.
+    if clamp_limit is not None:
+        return None
+    if alpha is not None and float(alpha) != 1.0:
+        return None
+    if beta is not None and float(beta) != 0.0:
+        return None
+
+    # Capability check, not a version comparison: the published provider has
+    # exported ``fused_experts_impl`` across releases whose ``__version__``
+    # strings differ (the pinned CI provider reports ``0.1.0``), so the presence
+    # of the symbol is the only reliable signal.
+    try:
+        import flaggems_vllm
+    except Exception:
+        return None
+
+    # Only the published provider API is used: this symbol is re-exported by
+    # ``flaggems_vllm/__init__.py``. Importing FlagGems' private
+    # ``runtime.backend._tsingmicro`` module by path would tie the plugin to an
+    # unreleased internal layout.
+    fused_experts_impl = getattr(flaggems_vllm, "fused_experts_impl", None)
+    if fused_experts_impl is None:
+        logger.warning_once(
+            "FlagGems-vLLM %s does not export fused_experts_impl; using the "
+            "generic MoE path on TXDA.",
+            getattr(flaggems_vllm, "__version__", "?"),
+        )
+        return None
+    return fused_experts_impl
+
+
+def _should_use_fl_triton_experts() -> bool:
+    """Return whether the FL FlagGems MoE backend is enabled by policy."""
+    return (
+        (current_platform.is_cuda() or current_platform.is_out_of_tree())
+        and not current_platform.is_cpu()
+        and use_flaggems()
+        and "fused_moe" not in (get_oot_blacklist() or [])
+    )
 
 
 def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBackend]:
@@ -60,15 +207,13 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
     ) -> None:
         backends.append(backends.pop(backends.index(backend)))
 
-    runtime_platform = _get_current_platform()
-
-    if runtime_platform.is_rocm():
+    if current_platform.is_rocm():
         _AVAILABLE_BACKENDS = [
             UnquantizedMoeBackend.AITER,
             UnquantizedMoeBackend.TRITON,
             UnquantizedMoeBackend.BATCHED_TRITON,
         ]
-    elif runtime_platform.is_cuda():
+    elif current_platform.is_cuda():
         _AVAILABLE_BACKENDS = [
             UnquantizedMoeBackend.FLASHINFER_TRTLLM,
             UnquantizedMoeBackend.FLASHINFER_CUTLASS,
@@ -76,132 +221,92 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
             UnquantizedMoeBackend.BATCHED_TRITON,
         ]
 
+        # Match the v0.28.0 oracle: FlashInfer unquantized kernels are slower
+        # than Triton on Hopper.
+        if current_platform.is_device_capability_family(90):
+            _move_to_back(_AVAILABLE_BACKENDS, UnquantizedMoeBackend.FLASHINFER_TRTLLM)
+            _move_to_back(_AVAILABLE_BACKENDS, UnquantizedMoeBackend.FLASHINFER_CUTLASS)
+
         # HACK: Qwen3.5 has crash with FLASHINFER_CUTLASS BF16 if DEP.
         # Updating the oracle querying logic is out of the scope of this
         # PR. Need to fix the kernel or update structure in follow up.
         if moe_config.moe_parallel_config.dp_size > 1:
             _move_to_back(_AVAILABLE_BACKENDS, UnquantizedMoeBackend.FLASHINFER_CUTLASS)
 
-    elif runtime_platform.is_xpu():
+        if moe_config.activation == MoEActivation.SWIGLUOAI:
+            _move_to_back(_AVAILABLE_BACKENDS, UnquantizedMoeBackend.FLASHINFER_TRTLLM)
+            _move_to_back(_AVAILABLE_BACKENDS, UnquantizedMoeBackend.FLASHINFER_CUTLASS)
+
+    elif current_platform.is_xpu():
         _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.XPU]
-    elif runtime_platform.is_cpu():
+    elif current_platform.is_cpu():
         _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.CPU]
-    else:
-        # PlatformFL is intentionally OOT.  Unknown CUDA-alike vendors (for
-        # example Hygon) must not fall through to an unbound local or inherit
-        # NVIDIA-only FlashInfer candidates.  Triton is the portable fallback
-        # and keeps the backend choice fail-safe until a vendor adds a native
-        # expert implementation.
+    elif getattr(current_platform, "vendor_name", "") in ("iluvatar", "hygon"):
+        # TODO(corex): remove when PlatformFL is_cuda()/is_cuda_alike() is
+        # true. CoreX reports device_type=cuda but is_cuda()=False, so
+        # VLLM_FL_PREFER=vendor / USE_FLAGGEMS=0 hit UnboundLocalError here.
+        # Hygon DCUs report is_cuda()=False as well, so they hit the same
+        # UnboundLocalError whenever FlagGems is disabled.
         _AVAILABLE_BACKENDS = [
             UnquantizedMoeBackend.TRITON,
             UnquantizedMoeBackend.BATCHED_TRITON,
         ]
+    elif getattr(current_platform, "vendor_name", "") == "metax":
+        raise NotImplementedError(
+            "MetaX requires the FlagGems unquantized MoE backend: enable "
+            "USE_FLAGGEMS=1 with the FL FlagOS preference and allow fused_moe "
+            "in the OOT policy. No native MoE fallback is validated."
+        )
     return _AVAILABLE_BACKENDS
 
 
 ## Adopt from select_unquantized_moe_backend
 def select_unquantized_moe_backend_oot(
     moe_config: FusedMoEConfig,
-    *,
-    prefer_flaggems_experts: bool = False,
 ) -> tuple[UnquantizedMoeBackend, type[mk.FusedMoEExperts] | None]:
     """
     Select the primary Unquantized MoE backend.
     Note: Shape-specific fallbacks may still occur at runtime.
-
-    ``prefer_flaggems_experts`` is set only by the FusedMoEFL provider.  The
-    upstream-oracle fallback leaves it disabled so an OOT blacklist/whitelist
-    can genuinely return execution to vLLM's native expert implementation.
     """
 
-    # This module can be imported while vLLM is still resolving the OOT
-    # platform plugin.  Resolve the platform again at selection time instead
-    # of relying on the module-level object captured during plugin import.
-    runtime_platform = _get_current_platform()
-
-    if runtime_platform.is_cpu():
-        # TODO: migrate to MK structure.
-        return UnquantizedMoeBackend.CPU, None
-
-    if runtime_platform.is_tpu():
+    if current_platform.is_tpu():
         return UnquantizedMoeBackend.TPU, None
 
-    if getattr(runtime_platform, "device_type", None) == "npu":
+    if current_platform.device_type == "npu":
         parallel = moe_config.moe_parallel_config
         if (
             moe_config.is_lora_enabled
-            or parallel.enable_eplb
-            or parallel.pcp_size != 1
-            or (parallel.dp_size != 1 and not parallel.use_ep)
+            or parallel.use_ep
+            or parallel.dp_size != 1
             or parallel.use_batched_activation_format
         ):
             raise NotImplementedError(
-                "Ascend grouped MoE requires ordinary experts without LoRA/EPLB/PCP"
+                "Ascend grouped MoE currently requires non-EP, DP1 without LoRA"
             )
-        # Models may split tokens only inside their MoE blocks. The existing
-        # modular AgRs path then gathers/scatters on EP, followed by the model's
-        # TP gather. This is independent of compiler-level sequence parallelism.
-        if parallel.is_sequence_parallel and not (
-            parallel.use_ep
-            and parallel.dp_size > 1
-            and parallel.all2all_backend == "allgather_reducescatter"
-        ):
-            raise NotImplementedError(
-                "Ascend MoE token splitting requires DP EP AllGather"
-            )
-        if parallel.use_ep:
-            from vllm.config import get_current_vllm_config
-
-            vllm_config = get_current_vllm_config()
-            config = vllm_config.parallel_config
-            if vllm_config.compilation_config.pass_config.enable_sp:
-                raise NotImplementedError(
-                    "Ascend native EP does not support compiler SP"
-                )
-            if (
-                runtime_platform.dist_backend != "hccl"
-                or config.expert_placement_strategy != "linear"
-                or moe_config.num_experts % parallel.ep_size != 0
-                or (
-                    parallel.dp_size > 1
-                    and parallel.all2all_backend != "allgather_reducescatter"
-                )
-            ):
-                raise NotImplementedError(
-                    "Ascend EP requires HCCL AllGather and evenly partitioned linear experts"
-                )
         if moe_config.moe_backend not in ("auto", "triton"):
             raise NotImplementedError("Unsupported explicit Ascend MoE backend")
-        # Reuse the upstream modular weights/workspace/finalization contract;
-        # apply() below dispatches NPU computation to packaged torch_npu ops.
         return UnquantizedMoeBackend.TRITON, TritonExpertsFL
 
-    # Keep the FlagGems Triton path for both the default and an explicitly
-    # requested Triton backend.  Other explicit choices remain authoritative;
-    # in particular, do not make AITER/FlashInfer unreachable on AMD/NVIDIA.
-    rocm_aiter_requested = (
-        runtime_platform.is_rocm()
-        and (
-            envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE")
-        )
-        and envs.VLLM_ROCM_USE_AITER
-        and envs.VLLM_ROCM_USE_AITER_MOE
-    )
-    if (
-        prefer_flaggems_experts
-        and runtime_platform.is_out_of_tree()
-        and use_flaggems()
-        and (
-            moe_config.moe_backend == "triton"
-            or (moe_config.moe_backend == "auto" and not rocm_aiter_requested)
-        )
-    ):
+    # Accelerator OOT platforms use the FL Triton experts when FlagGems is
+    # enabled. CPU must continue into the v0.28 architecture-aware oracle.
+    if _should_use_fl_triton_experts():
         return UnquantizedMoeBackend.TRITON, TritonExpertsFL
 
     if moe_config.is_lora_enabled:
+        if _trtllm_bf16_lora_supported(moe_config):
+            from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
+                TrtLlmBf16LoRAExperts,
+            )
+
+            logger.info_once(
+                "Using TrtLlmBf16LoRAExperts Unquantized MoE LoRA backend "
+                "(TrtLlmBf16LoRAExperts)."
+            )
+            return UnquantizedMoeBackend.FLASHINFER_TRTLLM, TrtLlmBf16LoRAExperts
+        logger.info_once("Using TRITON Unquantized MoE LoRA backend")
         return UnquantizedMoeBackend.TRITON, backend_to_kernel_cls(
             UnquantizedMoeBackend.TRITON
-        )
+        )[0]
 
     # NOTE: the kernels are selected in the following order.
     AVAILABLE_BACKENDS = _get_priority_backends(moe_config)
@@ -212,6 +317,7 @@ def select_unquantized_moe_backend_oot(
     activation_format = (
         mk.FusedMoEActivationFormat.BatchedExperts
         if moe_config.moe_parallel_config.use_batched_activation_format
+        or moe_config.moe_backend == "batched_triton"
         else mk.FusedMoEActivationFormat.Standard
     )
 
@@ -240,17 +346,18 @@ def select_unquantized_moe_backend_oot(
         config: FusedMoEConfig,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[UnquantizedMoeBackend, type[mk.FusedMoEExperts] | None]:
-        k_cls = backend_to_kernel_cls(backend)
-        supported, reason = k_cls.is_supported_config(
-            k_cls, config, None, None, activation_format
-        )
-        if supported:
-            logger.info_once(_make_log_backend(backend))
-            return backend, k_cls
+        reason = None
+        for k_cls in backend_to_kernel_cls(backend):
+            supported, reason = k_cls.is_supported_config(
+                k_cls, config, None, None, activation_format
+            )
+            if supported:
+                logger.info_once(_make_log_backend(backend))
+                return backend, k_cls
         raise ValueError(_make_log_unsupported(backend, reason))
 
     runner_backend = moe_config.moe_backend
-    if runner_backend != "auto":
+    if runner_backend not in ("auto", "humming"):
         requested_backend = map_unquantized_backend(runner_backend)
         if (
             activation_format == mk.FusedMoEActivationFormat.BatchedExperts
@@ -260,57 +367,14 @@ def select_unquantized_moe_backend_oot(
 
         return _return_or_raise(requested_backend, moe_config, activation_format)
 
-    # Handle explicit FlashInfer FP16 configuration. vLLM 0.24 removed
-    # this legacy name from vllm.envs, so read it directly from os.environ.
-    if "VLLM_USE_FLASHINFER_MOE_FP16" in os.environ:
-        use_flashinfer_moe_fp16 = os.environ[
-            "VLLM_USE_FLASHINFER_MOE_FP16"
-        ].strip().lower() in ("1", "true")
-        if not use_flashinfer_moe_fp16:
-            if UnquantizedMoeBackend.FLASHINFER_TRTLLM in AVAILABLE_BACKENDS:
-                AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.FLASHINFER_TRTLLM)
-            if UnquantizedMoeBackend.FLASHINFER_CUTLASS in AVAILABLE_BACKENDS:
-                AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.FLASHINFER_CUTLASS)
-
-        elif envs.is_set("VLLM_FLASHINFER_MOE_BACKEND"):
-            # If user is explicit about backend, validate it.
-            # get_flashinfer_moe_backend() was removed in vllm 0.24.0; inline it.
-            fi_backend = FlashinferMoeBackend(os.environ["VLLM_FLASHINFER_MOE_BACKEND"])
-            if fi_backend == FlashinferMoeBackend.CUTLASS:
-                backend = UnquantizedMoeBackend.FLASHINFER_CUTLASS
-            elif fi_backend == FlashinferMoeBackend.TENSORRT_LLM:
-                backend = UnquantizedMoeBackend.FLASHINFER_TRTLLM
-            else:
-                raise ValueError(
-                    f"FlashInfer MOE backend {fi_backend} "
-                    "does not support unquantized MoE."
-                )
-            k_cls = backend_to_kernel_cls(backend)
-            return _return_or_raise(backend, moe_config, activation_format)
-        else:
-            # If the user is not explicit about the backend, try both.
-            for backend in [
-                UnquantizedMoeBackend.FLASHINFER_TRTLLM,
-                UnquantizedMoeBackend.FLASHINFER_CUTLASS,
-            ]:
-                k_cls = backend_to_kernel_cls(backend)
-                supported, reason = k_cls.is_supported_config(
-                    k_cls, moe_config, None, None, activation_format
-                )
-                if supported:
-                    logger.info_once(_make_log_backend(backend))
-                    return backend, k_cls
-                else:
-                    logger.debug_once(_make_log_unsupported(backend, reason))
-
-            raise NotImplementedError(
-                "Found VLLM_USE_FLASHINFER_MOE_FP16=1, but no "
-                "FlashInfer unquantized MoE backend supports the configuration."
-            )
-
     # Handle explicit AITER FP8 configuration.
     if envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE"):
-        if not envs.VLLM_ROCM_USE_AITER or not envs.VLLM_ROCM_USE_AITER_MOE:
+        skip_aiter_moe = (
+            not envs.VLLM_ROCM_USE_AITER
+            or not envs.VLLM_ROCM_USE_AITER_MOE
+            or rocm_aiter_ops.is_rdna_aiter_enabled()
+        )
+        if skip_aiter_moe:
             if UnquantizedMoeBackend.AITER in AVAILABLE_BACKENDS:
                 AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.AITER)
         else:
@@ -318,24 +382,19 @@ def select_unquantized_moe_backend_oot(
             return _return_or_raise(backend, moe_config, activation_format)
 
     for backend in AVAILABLE_BACKENDS:
-        k_cls = backend_to_kernel_cls(backend)
-        supported, reason = k_cls.is_supported_config(
-            k_cls, moe_config, None, None, activation_format
-        )
-        if supported:
-            logger.info_once(_make_log_backend(backend))
-            return backend, k_cls
+        for k_cls in backend_to_kernel_cls(backend):
+            supported, reason = k_cls.is_supported_config(
+                k_cls, moe_config, None, None, activation_format
+            )
+            if supported:
+                logger.info_once(_make_log_backend(backend))
+                return backend, k_cls
 
-        logger.debug_once(_make_log_unsupported(backend, reason))
+            logger.debug_once(_make_log_unsupported(backend, reason))
 
     raise NotImplementedError(
         "No Unquantized MoE backend supports the deployment configuration."
     )
-
-
-@lru_cache(maxsize=8)
-def _metax_moe_device_name(device_index):
-    return torch.cuda.get_device_name(device_index)
 
 
 def _prepare_expert_assignment(
@@ -367,9 +426,16 @@ def _prepare_expert_assignment(
     )
 
     if naive_block_assignment:
+        expert_ids = topk_ids.view(-1)
+        if getattr(current_platform, "vendor_name", None) == "metax":
+            # The GEMM's naive path recognizes -1 as a skipped route. Normalize
+            # every out-of-range ID without changing the router's own tensor.
+            expert_ids = torch.where(
+                (expert_ids >= 0) & (expert_ids < global_num_experts), expert_ids, -1
+            )
         return (
             None,
-            topk_ids.view(-1),
+            expert_ids,
             torch.full(
                 (1,),
                 topk_ids.numel() * config["BLOCK_SIZE_M"],
@@ -387,11 +453,17 @@ def _prepare_expert_assignment(
     )
 
 
+@lru_cache(maxsize=8)
+def _metax_moe_device_name(device_index):
+    return torch.cuda.get_device_name(device_index)
+
+
 class TritonExpertsFL(TritonExperts):
     def __init__(self, moe_config, quant_config):
         super().__init__(moe_config, quant_config)
+        self._qwen38_clear_invalid = None
         self._qwen38_silu_out = None
-        platform = _get_current_platform()
+        platform = current_platform
         if getattr(platform, "vendor_name", None) == "metax":
             from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.mctlass_moe import (
                 direct_outputs_supported,
@@ -399,18 +471,56 @@ class TritonExpertsFL(TritonExperts):
             )
 
             device = torch.device(moe_config.device)
-            if device.type == "cuda" and direct_outputs_supported(
-                moe_config, quant_config, _metax_moe_device_name(device.index)
+            if (
+                device.type == "cuda"
+                and self.activation_config.clamp_limit is None
+                and direct_outputs_supported(
+                    moe_config, quant_config, _metax_moe_device_name(device.index)
+                )
             ):
-                self._qwen38_silu_out = silu_activation_out
+                import flaggems_vllm
 
-    @property
-    def supports_output_buffer_alias(self):
-        return (
-            getattr(self, "_qwen38_silu_out", None) is not None
-            and self._lora_context is None
-            and self.gemm1_clamp_limit is None
+                self._qwen38_silu_out = silu_activation_out
+                self._qwen38_clear_invalid = getattr(
+                    flaggems_vllm, "zero_invalid_expert_outputs", None
+                )
+
+    def workspace_shapes(
+        self,
+        M,
+        N,
+        K,
+        topk,
+        global_num_experts,
+        local_num_experts,
+        expert_tokens_meta,
+        activation,
+    ):
+        workspace13, workspace2, output = super().workspace_shapes(
+            M,
+            N,
+            K,
+            topk,
+            global_num_experts,
+            local_num_experts,
+            expert_tokens_meta,
+            activation,
         )
+        if current_platform.device_type in ("npu", "txda"):
+            # Reserve prefill capacity before capture fixes workspace
+            # addresses and locks the shared workspace against growth.
+            # ``model_runner.capture_model`` calls ``lock_workspace()`` after
+            # capturing, so the workspace is frozen at ``M`` from the decode
+            # (capture) batch. A larger prefill batch — e.g. 16 concurrent
+            # requests x ~20 prompt tokens with ``--max-num-batched-tokens
+            # 512`` — then trips "Workspace is locked but allocation ...
+            # requires X MB, current size is Y MB". Sizing by the configured
+            # per-step token budget keeps every batch shape within the frozen
+            # buffer. TXDA shares the NPU constraint, so it opts in here too.
+            max_tokens = max(M, self.moe_config.max_num_tokens)
+            workspace13 = (max_tokens, *workspace13[1:])
+            workspace2 = (max_tokens, *workspace2[1:])
+        return workspace13, workspace2, output
 
     def apply(
         self,
@@ -430,66 +540,28 @@ class TritonExpertsFL(TritonExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        # FlagGems' fused_experts_impl only accepts the activation enum/string
-        # and therefore drops FusedMoEQuantConfig's gemm1_clamp_limit.  The
-        # decision is made from the MoE semantics (the clamp requirement) and
-        # the bound implementation's capability, not from any model or provider
-        # identity: a clamped model must never take a path that ignores the
-        # clamp, while an ordinary unclamped MoE keeps the fused fast path.
-        # vLLM's native Triton experts preserve the clamp, so bounded MoE stays
-        # on them when that ABI is available; other runtimes use the per-step
-        # FlagGems GEMMs plus the exact clamped activation below.
-        runtime_platform = _get_current_platform()
         if (
-            self.quant_config.gemm1_clamp_limit is not None
-            and runtime_platform.is_cuda()
-            and has_native_triton_moe()
+            hidden_states.device.type == "npu"
+            and self._lora_context is None
+            and self.quant_config.quant_dtype is None
+            and self.quant_config.weight_quant_dtype is None
         ):
-            return super().apply(
-                output,
-                hidden_states,
-                w1,
-                w2,
-                topk_weights,
-                topk_ids,
-                activation,
-                global_num_experts,
-                expert_map,
-                a1q_scale,
-                a2_scale,
-                workspace13,
-                workspace2,
-                expert_tokens_meta,
-                apply_router_weight_on_input,
-            )
-        if getattr(runtime_platform, "device_type", None) == "npu":
-            if self._lora_context is not None or self.gemm1_clamp_limit is not None:
-                raise NotImplementedError(
-                    "Ascend grouped MoE requires ordinary unquantized experts"
-                )
+            # v0.28 modular experts bypass the legacy fused_experts_impl patch.
+            # Generic Triton MoE kernels are not usable on Ascend 910C.
             output.copy_(
-                _fused_experts(
+                call_op(
+                    "grouped_moe_experts",
                     hidden_states,
                     w1,
                     w2,
                     topk_weights,
                     topk_ids,
                     activation=activation.value,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    global_num_experts=global_num_experts,
                     expert_map=expert_map,
-                    use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
-                    use_int8_w8a8=self.quant_config.use_int8_w8a8,
-                    use_int8_w8a16=self.quant_config.use_int8_w8a16,
-                    use_int4_w4a16=self.quant_config.use_int4_w4a16,
-                    per_channel_quant=self.per_act_token_quant,
-                    w1_scale=self.w1_scale,
-                    w2_scale=self.w2_scale,
-                    a1_scale=a1q_scale,
-                    a2_scale=a2_scale,
-                    block_shape=self.block_shape,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
                     w1_bias=self.w1_bias,
                     w2_bias=self.w2_bias,
+                    clamp_limit=self.activation_config.clamp_limit,
                 )
             )
             return
@@ -499,15 +571,13 @@ class TritonExpertsFL(TritonExperts):
         # plugin instead of entering the generic Triton two-GEMM pipeline.
         if (
             self._lora_context is None
-            and self.quant_config.gemm1_clamp_limit is None
-            and getattr(runtime_platform, "vendor_name", None) == "kunlunxin"
+            and getattr(current_platform, "vendor_name", None) == "kunlunxin"
         ):
-            from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.fused_moe.fused_moe import (
-                fused_experts_impl as klx_fused_experts_impl,
-            )
-
+            # Resolve directly so unsupported arguments propagate the original
+            # provider error without disabling it for later valid requests.
+            fused_experts = resolve_op("fused_experts")
             output.copy_(
-                klx_fused_experts_impl(
+                fused_experts(
                     hidden_states,
                     w1,
                     w2,
@@ -537,17 +607,13 @@ class TritonExpertsFL(TritonExperts):
         # Fast path (no LoRA, NVIDIA only): single fused FlagGems call.
         if (
             self._lora_context is None
-            and runtime_platform.is_cuda()
-            and activation == MoEActivation.SILU
-            and self.quant_config.gemm1_clamp_limit is None
+            and current_platform.is_cuda()
+            and self._qwen38_silu_out is None
         ):
-            if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-                import flaggems_vllm as fused_ops
-            else:
-                import flag_gems as fused_ops
+            from flaggems_vllm import fused_experts_impl
 
             output.copy_(
-                fused_ops.fused_experts_impl(
+                fused_experts_impl(
                     hidden_states,
                     w1,
                     w2,
@@ -574,6 +640,100 @@ class TritonExpertsFL(TritonExperts):
             )
             return
 
+        # TXDA fast path: a single fused FlagGems call using the TX81-native
+        # compact-grouped MoE. The generic Triton fused_moe_kernel (tl.dot)
+        # produces wrong values on TXDA, so the dispatch reference fallback is
+        # unusable; this routes through FlagGems' TX81 fused_experts_impl,
+        # which selects _moe_compact_grouped_gemm for bf16+silu.
+        if self._lora_context is None and current_platform.device_type == "txda":
+            txda_fused_experts_impl = _txda_fused_experts_impl(
+                activation=activation.value,
+                quant_config=self.quant_config,
+                per_channel_quant=self.per_act_token_quant,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                expert_map=expert_map,
+                a1_scale=a1q_scale,
+                a2_scale=a2_scale,
+                block_shape=self.block_shape,
+                w1_bias=self.w1_bias,
+                w2_bias=self.w2_bias,
+                w1_scale=self.w1_scale,
+                w2_scale=self.w2_scale,
+                clamp_limit=self.activation_config.clamp_limit,
+                alpha=self.activation_config.alpha,
+                beta=self.activation_config.beta,
+            )
+            if txda_fused_experts_impl is not None:
+                # The on-device meta builder needs the expert count; the weight
+                # The on-device meta builder needs the expert count; the weight
+                # shape is not visible to it, so publish it here. The builder
+                # lives in the module that owns the public
+                # ``flaggems_vllm.fused_experts_impl`` symbol; resolve it from
+                # that symbol so the plugin never hardcodes the provider's
+                # internal layout.
+                _fx_mod = _public_fused_moe_module()
+                _publish = (
+                    getattr(_fx_mod, "_fl_txda_set_num_experts", None)
+                    if _fx_mod is not None
+                    else None
+                )
+                if _publish is not None and global_num_experts > 0:
+                    _publish(global_num_experts)
+                # clamp/alpha/beta are not part of the provider signature; the
+                # gate above rejects those configurations instead of dropping
+                # them here.
+                output.copy_(
+                    txda_fused_experts_impl(
+                        hidden_states,
+                        w1,
+                        w2,
+                        topk_weights,
+                        topk_ids,
+                        inplace=False,
+                        activation=activation.value,
+                        apply_router_weight_on_input=apply_router_weight_on_input,
+                        use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+                        use_int8_w8a8=self.quant_config.use_int8_w8a8,
+                        use_int8_w8a16=self.quant_config.use_int8_w8a16,
+                        use_int4_w4a16=self.quant_config.use_int4_w4a16,
+                        per_channel_quant=self.per_act_token_quant,
+                        global_num_experts=global_num_experts,
+                        expert_map=expert_map,
+                        w1_scale=self.w1_scale,
+                        w2_scale=self.w2_scale,
+                        a1_scale=a1q_scale,
+                        a2_scale=a2_scale,
+                        block_shape=self.block_shape,
+                        w1_bias=self.w1_bias,
+                        w2_bias=self.w2_bias,
+                    )
+                )
+                return
+            # The gate rejected this configuration. Falling through is not an
+            # option on TXDA: the generic Triton ``fused_moe_kernel`` uses
+            # ``tl.dot``, which this same method documents as producing wrong
+            # values here. Reject before any compute instead of running a
+            # known-bad kernel (or the unusable reference fallback). There is
+            # deliberately no environment switch to bypass this: the generic
+            # path is known to compute wrong values on TXDA, so forcing it
+            # would turn a clear error into silent corruption.
+            raise ValueError(
+                "TXDA MoE has no verified kernel for this configuration "
+                f"(activation={activation.value!r}, "
+                f"quant={self.quant_config.quant_dtype!r}, "
+                f"per_channel_quant={self.per_act_token_quant}, "
+                f"block_shape={self.block_shape}, "
+                f"apply_router_weight_on_input="
+                f"{apply_router_weight_on_input}, "
+                "expert_map="
+                f"{'yes' if expert_map is not None else 'no'}). "
+                "The FlagGems compact-grouped TXDA path requires "
+                "silu-family activation, no expert map, no "
+                "router-weight-on-input and plain bf16/fp16 or "
+                "INT8-w8a16 with scales. Adjust the model or quantization "
+                "to a supported combination."
+            )
+
         # LoRA path: step-by-step pipeline (call_op dispatch) so LoRA
         # adapters can be injected between GEMM1/activation/GEMM2.
         # Check constraints.
@@ -594,6 +754,7 @@ class TritonExpertsFL(TritonExperts):
             torch.bfloat16,
             torch.float8_e4m3fn,
             torch.float8_e4m3fnuz,
+            torch.int8,
         ]
 
         E, num_tokens, N, K, top_k_num = self.moe_problem_size(
@@ -614,10 +775,8 @@ class TritonExpertsFL(TritonExperts):
 
         config_gemm1, config_gemm2 = config, config
         closed_moe_eligible = False
-        if (
-            getattr(runtime_platform, "vendor_name", None) == "metax"
-            and hidden_states.device.type == "cuda"
-        ):
+        runtime_platform = current_platform
+        if self._qwen38_silu_out is not None:
             from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.moe_launch import (
                 select_stage_configs,
             )
@@ -642,7 +801,7 @@ class TritonExpertsFL(TritonExperts):
                     or self.quant_config.use_int8_w8a8
                     or self.quant_config.use_int8_w8a16
                     or self.quant_config.use_int4_w4a16
-                    or self.gemm1_clamp_limit is not None
+                    or self.activation_config.clamp_limit is not None
                 ),
                 has_lora=self._lora_context is not None,
                 has_bias=self.w1_bias is not None or self.w2_bias is not None,
@@ -664,7 +823,7 @@ class TritonExpertsFL(TritonExperts):
                 or self.quant_config.use_int8_w8a8
                 or self.quant_config.use_int8_w8a16
                 or self.quant_config.use_int4_w4a16
-                or self.gemm1_clamp_limit is not None,
+                or self.activation_config.clamp_limit is not None,
                 self._lora_context is not None,
                 self.w1_bias is not None or self.w2_bias is not None,
                 expert_map,
@@ -681,6 +840,7 @@ class TritonExpertsFL(TritonExperts):
         elif (
             hidden_states.dtype == torch.float8_e4m3fn
             or hidden_states.dtype == torch.float8_e4m3fnuz
+            or hidden_states.dtype == torch.int8
         ):
             compute_type = tl.bfloat16
         else:
@@ -786,17 +946,22 @@ class TritonExpertsFL(TritonExperts):
                 top_k_num=top_k_num,
             )
 
-        apply_moe_activation(
-            activation,
-            intermediate_cache2,
-            intermediate_cache1.view(-1, N),
-            clamp_limit=self.quant_config.gemm1_clamp_limit,
-            alpha=self.gemm1_alpha,
-            beta=self.gemm1_beta,
-            silu_out=(
-                self._qwen38_silu_out if self.supports_output_buffer_alias else None
-            ),
-        )
+        if (
+            self._qwen38_silu_out is not None
+            and self._lora_context is None
+            and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+        ):
+            self._qwen38_silu_out(intermediate_cache1.view(-1, N), intermediate_cache2)
+        else:
+            apply_moe_activation(
+                activation,
+                intermediate_cache2,
+                intermediate_cache1.view(-1, N),
+                activation_config=self.activation_config,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+            )
 
         a2q_scale: torch.Tensor | None = None
 
@@ -875,6 +1040,13 @@ class TritonExpertsFL(TritonExperts):
             )
 
         # separate function is required for MoE + LoRA
+        if getattr(current_platform, "vendor_name", None) == "metax":
+            from vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size import (
+                zero_invalid_expert_outputs,
+            )
+
+            clear_invalid = self._qwen38_clear_invalid or zero_invalid_expert_outputs
+            clear_invalid(intermediate_cache3, topk_ids, global_num_experts, expert_map)
         self.moe_sum(intermediate_cache3, output)
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:

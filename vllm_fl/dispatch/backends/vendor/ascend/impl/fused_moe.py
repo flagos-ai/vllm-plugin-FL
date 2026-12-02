@@ -4,14 +4,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Optional
 
 import torch
 import torch.nn.functional as F
 import torch_npu
 
 
-def topk_softmax(topk_weights, topk_ids, token_expert_indices, gating_output, renormalize):
+def fused_topk(
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    indices_type: torch.dtype | None,
+    scoring_func: str,
+    padding_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Route NPU rows without the CUDA-only vLLM top-k operators."""
+    logits = gating_output.float()
+    if scoring_func == "softmax":
+        scores = logits.softmax(dim=-1)
+    elif scoring_func == "sigmoid":
+        scores = logits.sigmoid()
+    else:
+        raise ValueError(f"Unsupported scoring function: {scoring_func}")
+    weights, ids = scores.topk(topk, dim=-1)
+    if renormalize:
+        denominator = weights.sum(dim=-1, keepdim=True)
+        weights = weights / torch.where(
+            denominator > 0, denominator, torch.ones_like(denominator)
+        )
+    ids = ids.to(torch.int32 if indices_type is None else indices_type)
+    if padding_mask is not None:
+        padded = padding_mask[: logits.shape[0]].unsqueeze(-1)
+        ids = torch.where(padded, -1, ids)
+        weights = torch.where(padded, 0.0, weights)
+    # Match vLLM's source-row scratch indexing: k_idx * num_rows + row_idx.
+    rows = torch.arange(logits.shape[0], device=logits.device, dtype=torch.int32)
+    slots = torch.arange(topk, device=logits.device, dtype=torch.int32)
+    token_expert_indices = rows[:, None] + slots[None, :] * logits.shape[0]
+    return weights, ids, token_expert_indices
+
+
+def topk_softmax(
+    topk_weights, topk_ids, token_expert_indices, gating_output, renormalize
+):
     """Tensor reference for FL's softmax router; its scratch output is unused."""
     scores = gating_output.float().softmax(dim=-1)
     weights, indices = scores.topk(topk_weights.shape[-1], dim=-1)
@@ -20,6 +55,24 @@ def topk_softmax(topk_weights, topk_ids, token_expert_indices, gating_output, re
     topk_weights.copy_(weights)
     topk_ids.copy_(indices.to(topk_ids.dtype))
     return topk_weights, topk_ids
+
+
+def _prepare_native_routes(hidden_states, topk_ids, topk_weights, num_experts):
+    """Keep invalid routes out of the init-routing/unpermute index contract.
+
+    init_routing_v2 accepts negative expert IDs, but its invalid expanded rows
+    are not a valid permutation for token_unpermute. Map those slots to a
+    real expert with zero probability so the native permutation stays total.
+    Entirely padded rows use zero input, including when their unused buffer
+    contains NaNs. All shapes remain static for the existing graph path.
+    """
+    valid_routes = (topk_ids >= 0) & (topk_ids < num_experts)
+    valid_tokens = valid_routes.any(dim=-1, keepdim=True)
+    return (
+        hidden_states.masked_fill(~valid_tokens, 0),
+        topk_ids.masked_fill(~valid_routes, 0).to(torch.int32),
+        topk_weights.masked_fill(~valid_routes, 0),
+    )
 
 
 def _torch_fused_experts_impl(
@@ -32,9 +85,9 @@ def _torch_fused_experts_impl(
     activation: str = "silu",
     apply_router_weight_on_input: bool = False,
     global_num_experts: int = -1,
-    expert_map: torch.Tensor|None = None,
+    expert_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Unquantized local-expert routing and GMM using packaged torch_npu ops.
+    """Unquantized, non-EP routing and GMM using packaged torch_npu ops.
 
     Mirrors current vLLM-Ascend AllGather dispatch/MLP/combine semantics.
     Routing produces fixed-size expanded tensors; no host reads or dynamic
@@ -42,23 +95,8 @@ def _torch_fused_experts_impl(
     """
     num_tokens = hidden_states.size(0)
     num_experts = w1.size(0)
-    first_expert = 0
-    if expert_map is not None:
-        from vllm.distributed import get_ep_group
-
-        group = get_ep_group()
-        total_experts = expert_map.numel()
-        if (global_num_experts not in (-1, total_experts)
-                or total_experts != num_experts * group.world_size):
-            raise NotImplementedError("Ascend EP requires evenly partitioned experts")
-        first_expert = group.rank_in_group * num_experts
-        global_num_experts = total_experts
-        # Keep global IDs for routing; each rank contributes only its experts.
-        topk_weights = topk_weights * (expert_map[topk_ids.long()] != -1)
-    elif global_num_experts not in (-1, num_experts):
-        raise NotImplementedError("Sharded Ascend experts require an expert map")
-    else:
-        global_num_experts = num_experts
+    if expert_map is not None or global_num_experts not in (-1, num_experts):
+        raise NotImplementedError("Ascend grouped MoE requires all experts locally")
     if apply_router_weight_on_input:
         raise NotImplementedError("Ascend grouped MoE requires output router weights")
     if activation not in ("silu", "gelu", "gelu_tanh", "silu_no_mul", "gelu_no_mul"):
@@ -66,57 +104,58 @@ def _torch_fused_experts_impl(
     if num_tokens == 0:
         return hidden_states if inplace else torch.empty_like(hidden_states)
 
+    routed_input, native_ids, native_weights = _prepare_native_routes(
+        hidden_states, topk_ids, topk_weights, num_experts
+    )
+
     # The current rc1 dispatcher uses count-mode expert tokens and pairs its
     # init-routing interface with token_unpermute (not finalize_routing).
-    # Use global IDs with a contiguous local range, including nonzero offsets.
+    # BF16 needs no custom quantization/routing extension.
     routed, row_indices, expert_tokens, _ = torch_npu.npu_moe_init_routing_v2(
-        hidden_states,
-        topk_ids.to(torch.int32),
+        routed_input,
+        native_ids,
         active_num=num_tokens * topk_ids.size(1),
-        expert_num=global_num_experts,
+        expert_num=num_experts,
         expert_tokens_num_type=1,
         expert_tokens_num_flag=True,
-        active_expert_range=[first_expert, first_expert + num_experts],
+        active_expert_range=[0, num_experts],
         quant_mode=-1,
     )
     group_list = expert_tokens.to(torch.int64)
     # vLLM retains [E, N, K] weights. GMM expects [E, K, N]; match
     # current rc1 moe_mlp.py's need_trans path without rewriting parameters.
     gate_up = torch_npu.npu_grouped_matmul(
-        x=[routed], weight=[w1.transpose(1, 2)], split_item=2,
-        group_list_type=1, group_type=0, group_list=group_list,
+        x=[routed],
+        weight=[w1.transpose(1, 2)],
+        split_item=2,
+        group_list_type=1,
+        group_type=0,
+        group_list=group_list,
     )[0]
     if activation == "silu":
         activated = torch_npu.npu_swiglu(gate_up)
     elif activation in ("gelu", "gelu_tanh"):
         gate, up = gate_up.chunk(2, dim=-1)
-        activated = F.gelu(
-            gate, approximate="tanh" if activation == "gelu_tanh" else "none"
-        ) * up
+        activated = (
+            F.gelu(gate, approximate="tanh" if activation == "gelu_tanh" else "none")
+            * up
+        )
     elif activation == "silu_no_mul":
         activated = F.silu(gate_up)
     else:
         activated = F.gelu(gate_up)
     expert_output = torch_npu.npu_grouped_matmul(
-        x=[activated], weight=[w2.transpose(1, 2)], split_item=2,
-        group_list_type=1, group_type=0, group_list=group_list,
+        x=[activated],
+        weight=[w2.transpose(1, 2)],
+        split_item=2,
+        group_list_type=1,
+        group_type=0,
+        group_list=group_list,
     )[0]
-    if expert_map is not None:
-        # Only the compact local-route prefix is defined by GMM. Unpermute
-        # must not expose stale/NaN tail storage even with a zero probability.
-        valid_rows = torch.arange(
-            expert_output.size(0), device=expert_output.device
-        ) < group_list.sum()
-        expert_output = torch.where(valid_rows[:, None], expert_output, 0)
-        # Native v2 marks remote routes as -1. abs(-1) would read row 1,
-        # which is out of bounds when N * topk == 1; use a safe masked row.
-        sorted_indices = row_indices.clamp_min(0)
-    else:
-        sorted_indices = torch.abs(row_indices)
     result = torch_npu.npu_moe_token_unpermute(
         permuted_tokens=expert_output,
-        sorted_indices=sorted_indices,
-        probs=topk_weights,
+        sorted_indices=torch.abs(row_indices),
+        probs=native_weights,
     )
     if inplace:
         hidden_states.copy_(result)
@@ -139,22 +178,36 @@ def fused_experts_impl(
     use_int4_w4a16: bool = False,
     per_channel_quant: bool = False,
     global_num_experts: int = -1,
-    expert_map: Optional[torch.Tensor] = None,
-    w1_scale: Optional[torch.Tensor] = None,
-    w2_scale: Optional[torch.Tensor] = None,
-    w1_zp: Optional[torch.Tensor] = None,
-    w2_zp: Optional[torch.Tensor] = None,
-    a1_scale: Optional[torch.Tensor] = None,
-    a2_scale: Optional[torch.Tensor] = None,
-    block_shape: Optional[list[int]] = None,
-    w1_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    expert_map: torch.Tensor | None = None,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    w1_zp: torch.Tensor | None = None,
+    w2_zp: torch.Tensor | None = None,
+    a1_scale: torch.Tensor | None = None,
+    a2_scale: torch.Tensor | None = None,
+    block_shape: list[int] | None = None,
+    w1_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16,
-            per_channel_quant)) or any(value is not None for value in (
-                w1_scale, w2_scale, w1_zp, w2_zp, a1_scale, a2_scale,
-                block_shape, w1_bias, w2_bias)):
-        raise NotImplementedError("Ascend grouped MoE supports unquantized, bias-free weights")
+    if any(
+        (use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16, per_channel_quant)
+    ) or any(
+        value is not None
+        for value in (
+            w1_scale,
+            w2_scale,
+            w1_zp,
+            w2_zp,
+            a1_scale,
+            a2_scale,
+            block_shape,
+            w1_bias,
+            w2_bias,
+        )
+    ):
+        raise NotImplementedError(
+            "Ascend grouped MoE supports unquantized, bias-free weights"
+        )
     # Check constraints.
     if use_int4_w4a16:
         assert hidden_states.size(1) // 2 == w1.size(2), "Hidden size mismatch"

@@ -31,6 +31,7 @@ classifiers = [
 ]
 dependencies = [
     "pyyaml",
+    "modelscope",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
@@ -43,22 +44,19 @@ fl = "vllm_fl:register_model"
 Homepage = "https://github.com/flagos-ai/vllm-plugin-FL"
 
 [project.optional-dependencies]
-glm5 = [
-    "flaggems_vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@80a8e9716abed1bac3fc0ba5fd4e9f650ae3f989",
-    "tilelang==0.1.9",
-]
 test = [
     "pytest",
     "pytest-cov",
     "pytest-timeout",
-    "pytest-json-report",
     "pytest-xdist>=3.0.0",
+    "pytest-json-report",
     "numpy",
     "requests",
     "openai",
     "decorator",
-    "vllm[audio]==0.24.0",
-    "modelscope>=1.18.1",
+    # NVIDIA uses the official CUDA distribution; other backends may preinstall
+    # their 0.32.0 local-version wheel before installing test dependencies.
+    "vllm[audio]==0.32.0",
 ]
 
 [tool.setuptools_scm]
@@ -110,6 +108,7 @@ python_functions = ["test_*"]
 markers = [
     "gpu: marks tests as requiring single GPU (deselect with '-m \"not gpu\"')",
     "multi_gpu: marks tests as requiring multiple GPUs",
+    "serial: marks tests that must not run under pytest-xdist",
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",
     "e2e: marks tests as end-to-end tests",

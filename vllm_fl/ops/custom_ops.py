@@ -1,7 +1,6 @@
 # Copyright (c) 2025 BAAI. All rights reserved.
 
 import logging
-import sys
 
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 
@@ -17,25 +16,24 @@ logger = logging.getLogger(__name__)
 # when looking up the OOT op (typically the base class name).
 # item example as follows:
 # op_name: (class, registration_name of vllm's CustomOp.register_oot)
-# fused_moe is handled separately because vLLM exposes it as a factory function.
+# note: cannot control inner gems op of UnquantizedFusedMoEMethodFL via env variable.
 OOT_OPS = {
     "silu_and_mul": (SiluAndMulFL, "SiluAndMul"),  # noqa F405
-    "silu_and_mul_with_clamp": (SiluAndMulWithClampFL, "SiluAndMulWithClamp"),  # noqa F405
     "gelu_and_mul": (GeluAndMulFL, "GeluAndMul"),  # noqa F405
     "rms_norm": (RMSNormFL, "RMSNorm"),  # noqa F405
     "rotary_embedding": (RotaryEmbeddingFL, "RotaryEmbedding"),  # noqa F405
     # NOTE: fused_moe is NOT registered via PluggableLayer/CustomOp.register_oot.
-    # In vllm >= 0.24.0, FusedMoE is a factory function (not a class), so the
+    # In vLLM 0.28.0, FusedMoEFactory is a function (not a class), so the
     # PluggableLayer OOT path is incompatible.  Instead, FusedMoEFL is injected
     # via monkey-patch in register_oot_ops() below.
-    # "fused_moe": (FusedMoEFL, "FusedMoE"),
+    # "fused_moe": (FusedMoEFactoryFL, "FusedMoEFactory"),
     # unquantized_fused_moe_method is also handled via FusedMoEFL factory —
     # no separate registration needed.
     # "unquantized_fused_moe_method": (UnquantizedFusedMoEMethodFL, "UnquantizedFusedMoEMethod"),
 }
 
 
-def _patch_unquantized_moe_oracle(*, prefer_flaggems_experts: bool) -> None:
+def _patch_unquantized_moe_oracle() -> None:
     """
     Monkey-patch the upstream select_unquantized_moe_backend so it does not
     short-circuit to (OOT, None) on our platform.  Instead it falls through
@@ -48,26 +46,14 @@ def _patch_unquantized_moe_oracle(*, prefer_flaggems_experts: bool) -> None:
     """
     import vllm.model_executor.layers.fused_moe.oracle.unquantized as _oracle_mod
 
-    from vllm_fl.ops.fused_moe.fused_moe_utils import (
-        select_unquantized_moe_backend_oot,
-    )
+    from vllm_fl.ops.fused_moe.fused_moe_utils import select_unquantized_moe_backend_oot
 
-    def select_backend(moe_config):
-        return select_unquantized_moe_backend_oot(
-            moe_config,
-            prefer_flaggems_experts=prefer_flaggems_experts,
-        )
-
-    _oracle_mod.select_unquantized_moe_backend = select_backend
+    _oracle_mod.select_unquantized_moe_backend = select_unquantized_moe_backend_oot
     # Also patch the import in unquantized_fused_moe_method module
     import vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method as _method_mod
 
-    _method_mod.select_unquantized_moe_backend = select_backend
-    logger.info(
-        "Patched select_unquantized_moe_backend for OOT execution "
-        "(prefer_flaggems_experts=%s)",
-        prefer_flaggems_experts,
-    )
+    _method_mod.select_unquantized_moe_backend = select_unquantized_moe_backend_oot
+    logger.info("Patched select_unquantized_moe_backend to bypass OOT short-circuit")
 
 
 def register_oot_ops(whitelist: list[str] | None = None) -> None:
@@ -96,7 +82,7 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
     # Check if OOT registration is enabled
     if not is_oot_enabled():
         # Patch the upstream oracle so in-tree FusedMoE works on this platform.
-        _patch_unquantized_moe_oracle(prefer_flaggems_experts=False)
+        _patch_unquantized_moe_oracle()
         return
 
     # Get blacklist (from env var or platform config)
@@ -111,20 +97,13 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
     else:
         ops_to_register = list(OOT_OPS.keys())
 
-    # FusedMoE is not present in OOT_OPS because it is a factory, but it still
-    # follows the same whitelist/blacklist policy as registered OOT classes.
-    active_whitelist = env_whitelist if env_whitelist is not None else whitelist
-    fused_moe_enabled = (
-        active_whitelist is None or "fused_moe" in active_whitelist
-    ) and "fused_moe" not in blacklist
-
-    # Apply blacklist to class-based OOT ops.
+    # Apply blacklist
     ops_to_register = [op for op in ops_to_register if op not in blacklist]
 
-    # If fused_moe is excluded (blacklisted or not in the active whitelist),
-    # patch the upstream oracle so in-tree FusedMoE works on OOT platforms.
-    if not fused_moe_enabled:
-        _patch_unquantized_moe_oracle(prefer_flaggems_experts=False)
+    # If fused_moe is excluded (blacklisted or not in whitelist), patch the
+    # upstream oracle so the in-tree FusedMoE doesn't crash on OOT platforms.
+    if "fused_moe" not in ops_to_register:
+        _patch_unquantized_moe_oracle()
 
     for op_name in ops_to_register:
         if op_name not in OOT_OPS:
@@ -144,36 +123,31 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
             )
         else:
             CustomOp.register_oot(_decorated_op_cls=op_cls, name=registration_name)
-            if op_name == "silu_and_mul_with_clamp":
-                # The OOT lookup key is a class name; public controls use the
-                # upstream snake_case name. The replacement accepts both aliases.
-                op_cls.name = op_name
+        # Apply Ascend NPU monkey-patches if running on NPU.
+        # These replace upstream module-level functions (e.g. in qwen3_next) with
+        # Ascend implementations that bypass the CustomOp/dispatch path.
+        from vllm.platforms import current_platform
 
-    # Apply platform-specific monkey-patches unconditionally (outside the OOT
-    # registration loop) so they run even when the whitelist is empty or all ops
-    # are excluded. Each patch function is idempotent.
-    from vllm.platforms import current_platform
+        if current_platform.device_type == "npu":
+            from vllm_fl.dispatch.backends.vendor.ascend.patch import (
+                apply_ascend_patches,
+            )
 
-    # Apply Ascend NPU monkey-patches if running on NPU.
-    # These replace upstream module-level functions (e.g. in qwen3_next) with
-    # Ascend implementations that bypass the CustomOp/dispatch path.
-    if current_platform.device_type == "npu":
-        from vllm_fl.dispatch.backends.vendor.ascend.patch import apply_ascend_patches
+            apply_ascend_patches()
 
-        apply_ascend_patches()
+        # Apply Sunrise/PTPU monkey-patches if running on PTPU.
+        if current_platform.device_type == "ptpu":
+            from vllm_fl.dispatch.backends.vendor.sunrise.patch import (
+                apply_sunrise_patches,
+            )
 
-    # Apply Sunrise/PTPU monkey-patches if running on PTPU.
-    if current_platform.device_type == "ptpu":
-        from vllm_fl.dispatch.backends.vendor.sunrise.patch import apply_sunrise_patches
+            apply_sunrise_patches()
 
-        apply_sunrise_patches()
+        # Apply GCU monkey-patches (Triton grid limits, etc.).
+        if getattr(current_platform, "vendor_name", None) in ("gcu", "enflame"):
+            from vllm_fl.dispatch.backends.vendor.gcu.patch import apply_gcu_patches
 
-    # Apply GCU monkey-patches (Triton grid limits, etc.).
-    if getattr(current_platform, "vendor_name", None) in ("gcu", "enflame"):
-        from vllm_fl.dispatch.backends.vendor.gcu.patch import apply_gcu_patches
-
-        apply_gcu_patches()
-
+            apply_gcu_patches()
     # Kunlunxin patches must run even when no OOT operator was selected.
     from vllm_fl.dispatch.config.utils import get_platform_name
 
@@ -184,52 +158,49 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
 
         apply_kunlunxin_patches()
 
-    # --- FusedMoE monkey-patch (vllm >= 0.24.0) ---
-    # FusedMoE is a factory function in vllm 0.24.0+, not a PluggableLayer
+    # --- FusedMoEFactory monkey-patch (vLLM 0.28.0) ---
+    # FusedMoEFactory is a function, not a PluggableLayer
     # subclass, so it cannot be registered via CustomOp/PluggableLayer.register_oot.
     # Instead we replace the factory function in the two places vllm imports it
     # from, so all model code transparently gets FusedMoEFL.
-    if fused_moe_enabled:
-        # Some model modules import the upstream FusedMoE factory before the
-        # WorkerFL constructor runs.  Patching only the package-level factory
-        # cannot rewrite those already-bound symbols.  Patch the method's
-        # backend oracle as the authoritative v0.24 path as well, so both new
-        # and already-imported factories select TritonExpertsFL.
-        _patch_unquantized_moe_oracle(prefer_flaggems_experts=True)
+    if "fused_moe" not in (blacklist or []):
         _patch_fused_moe_factory()
 
 
 def _patch_fused_moe_factory() -> None:
-    """Replace the FusedMoE factory function with FusedMoEFL in all relevant
-    vllm modules so that model code picks up the FL version automatically."""
+    """Replace ``FusedMoEFactory`` without losing target-version semantics."""
+    import sys
+
     import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
     import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
 
-    if getattr(_fused_moe_layer, "FusedMoE", None) is FusedMoEFL:  # noqa F405
+    # vLLM 0.28 API compatibility (NOT MetaX-specific): 0.28 renamed this
+    # factory to FusedMoEFactory and kept FusedMoE as a deprecated alias, so
+    # patch both names.  This is a backend-agnostic rename shim -- every
+    # vendor goes through it, not just metax.
+    _names = ("FusedMoE", "FusedMoEFactory")
+    if any(
+        getattr(_fused_moe_layer, _n, None) in (FusedMoEFL, FusedMoEFactoryFL)
+        for _n in _names
+    ):
         # Already patched — idempotent.
         return
+    originals = {_n: getattr(_fused_moe_layer, _n, None) for _n in _names}
+    for _mod in (_fused_moe_layer, _fused_moe_pkg):
+        for _n in _names:
+            if hasattr(_mod, _n):
+                setattr(_mod, _n, FusedMoEFactoryFL)
 
-    native_factory = _fused_moe_layer.FusedMoE
-
-    # Model modules such as qwen3_next may execute
-    # ``from vllm...fused_moe import FusedMoE`` during registry inspection,
-    # before WorkerFL installs OOT operators.  Replacing only the defining
-    # modules leaves those already-bound globals pointing at the native
-    # factory.  Rewrite exact identity matches in loaded vLLM model modules;
-    # do not touch unrelated callables that merely share the same name.
-    patched_model_modules = 0
-    for module_name, module in tuple(sys.modules.items()):
-        if not module_name.startswith("vllm.model_executor.models."):
+    # Model modules can import the factory before worker initialization. Patch
+    # those cached module globals as well, but only when they still point to
+    # the exact upstream object. Inspect stored globals directly: getattr on
+    # lazy modules (for example transformers) can import unrelated models.
+    for module in tuple(sys.modules.values()):
+        if module is None:
             continue
-        if getattr(module, "FusedMoE", None) is native_factory:
-            setattr(module, "FusedMoE", FusedMoEFL)  # noqa F405
-            patched_model_modules += 1
+        for _n in _names:
+            _orig = originals.get(_n)
+            if _orig is not None and vars(module).get(_n) is _orig:
+                setattr(module, _n, FusedMoEFactoryFL)
 
-    # Patch defining modules for imports that occur after this point.
-    _fused_moe_layer.FusedMoE = FusedMoEFL  # noqa F405
-    _fused_moe_pkg.FusedMoE = FusedMoEFL  # noqa F405
-    logger.info(
-        "Monkey-patched FusedMoE factory -> FusedMoEFL "
-        "(already-bound model modules=%d)",
-        patched_model_modules,
-    )
+    logger.info("Monkey-patched FusedMoE/FusedMoEFactory -> FusedMoEFL")

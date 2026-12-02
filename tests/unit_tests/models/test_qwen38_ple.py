@@ -10,7 +10,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _qwen38_cpu import ROOT, ngram, ple, worker
+
+from ._qwen38_cpu import ROOT, ngram, ple, worker
 
 
 def hash_oracle(ids, starts, contexts, multipliers, sizes, offsets, heads, eos):
@@ -295,7 +296,7 @@ def test_uva_weight_fragments_wait_for_outer_completion(monkeypatch):
 def shared_load_buffer():
     path = (
         Path(__file__).resolve().parents[3]
-        / "vllm_fl/models/qwen3_8_flash_next/host_lookup.py"
+        / "vllm_fl/models/qwen4_exp/metax/host_lookup.py"
     )
     spec = importlib.util.spec_from_file_location("qwen_shared_buffer_cpu", path)
     module = importlib.util.module_from_spec(spec)
@@ -404,68 +405,16 @@ def test_committed_context_excludes_rejected_draft_suffix():
         worker.committed_context_cpu(history, [6], 2, 0)
 
 
-@pytest.mark.parametrize("k", [1, 2, 3])
-def test_zero_draft_decode_keeps_restore_path_and_prefill_does_not(k):
-    counts = worker.spec_decode_counts(
-        [1, k + 1, 1, 8, 0], [False, False, True, True, False], k
-    )
-    assert counts.tolist() == [0, k, -1, -1, -1]
-
-
-def test_mrv1_metadata_context_restores_after_builder_error():
-    class Runner:
-        def _init_model_kwargs(self):
-            return {}
-
-        def _dummy_run(self, n):
-            return n
-
-        def _build_attention_metadata(self, **kwargs):
-            accepted, draft_counts = worker.get_ple_spec_metadata()
-            assert accepted is self.num_accepted_tokens.gpu
-            assert draft_counts is self.num_decode_draft_tokens.cpu
-            assert kwargs["use_spec_decode"] is True
-            raise RuntimeError("builder failure")
-
-    worker.install_qwen38_runner_hooks(Runner)
-    runner = Runner.__new__(Runner)
-    runner.model_config = SimpleNamespace(
-        hf_text_config=SimpleNamespace(
-            supports_qwen38_ngram_context=True,
-            ple_layer_ids=[2],
-        )
-    )
-    runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
-    runner.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-        cache_config=SimpleNamespace(
-            mamba_cache_mode="none", enable_prefix_caching=False
-        ),
-        scheduler_config=SimpleNamespace(
-            async_scheduling=False, max_num_batched_tokens=2048
-        ),
-        additional_config={},
-    )
-    runner.num_accepted_tokens = SimpleNamespace(gpu=torch.tensor([2, 1]))
-    runner.num_decode_draft_tokens = SimpleNamespace(cpu=torch.tensor([1, 0]))
-    previous = ("outer context",)
-    token = worker._ple_spec_context.set(previous)
-    try:
-        with pytest.raises(RuntimeError, match="builder failure"):
-            runner._build_attention_metadata(for_cudagraph_capture=True)
-        assert worker.get_ple_spec_metadata() is previous
-    finally:
-        worker._ple_spec_context.reset(token)
-
-
 def test_prefill_tail_cannot_alias_k1_decode_graph(monkeypatch):
     from types import SimpleNamespace as NS
 
     import numpy as np
-    from _qwen38_cpu import worker
+
+    from ._qwen38_cpu import worker
 
     class Runner:
         def __init__(self):
+            self.vllm_config = NS(additional_config={})
             self.model_config = NS(
                 hf_text_config=NS(supports_qwen38_ngram_context=True, ple_layer_ids=[2])
             )
@@ -631,7 +580,7 @@ def test_shared_allocation_failure_closes_file_and_descriptor(
 
     spec = importlib.util.spec_from_file_location(
         "qwen_allocation_failure_" + classname,
-        ROOT / "vllm_fl/models/qwen3_8_flash_next" / filename,
+        ROOT / "vllm_fl/models/qwen4_exp/metax" / filename,
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -679,7 +628,7 @@ def test_checkpoint_cache_release_scope_and_noop(tmp_path, monkeypatch):
     import os
     from pathlib import Path
 
-    from _qwen38_cpu import loading
+    from ._qwen38_cpu import loading
 
     files = {name: tmp_path / name for name in ("a.safetensors", "b.safetensors")}
     for name, path in files.items():
@@ -717,7 +666,7 @@ def test_checkpoint_cache_release_failure_closes_files(tmp_path, monkeypatch, fa
     import json
     import os
 
-    from _qwen38_cpu import loading
+    from ._qwen38_cpu import loading
 
     root = tmp_path / "checkpoint"
     root.mkdir()

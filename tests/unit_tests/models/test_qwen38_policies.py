@@ -17,7 +17,8 @@ from types import ModuleType, SimpleNamespace, SimpleNamespace as NS
 import pytest
 import torch
 import torch.nn.functional as F
-from _qwen38_cpu import ROOT, declarations, sampling_metadata
+
+from ._qwen38_cpu import ROOT, declarations, sampling_metadata
 
 hotspot_VENDOR = ROOT / "vllm_fl/dispatch/backends/vendor/metax/impl/qwen3_8_flash_next"
 
@@ -56,7 +57,7 @@ optimized_moe = optimized_load_vendor_policy(
 
 
 optimized_rows = declarations(
-    ROOT / "vllm_fl/models/qwen3_8_flash_next/common/qsa_packing.py",
+    ROOT / "vllm_fl/models/qwen4_exp/metax/common/qsa_packing.py",
     "qwen_review_packing",
     names={"qsa_pack_row_groups"},
 )
@@ -318,7 +319,7 @@ def test_silu_out_passes_original_views_and_supplied_destination(monkeypatch, st
 
 
 def projection__leaf(monkeypatch, name, filename):
-    path = ROOT / "vllm_fl/models/qwen3_8_flash_next" / filename
+    path = ROOT / "vllm_fl/models/qwen4_exp/metax" / filename
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, module)
@@ -436,7 +437,7 @@ def test_vendor_fallback_initializes_output_before_call(monkeypatch, packed):
 
 
 def test_hc_callback_and_none_fallback_preserve_checkpoint_and_values():
-    path = ROOT / "vllm_fl/models/qwen3_8_flash_next/common/hyperconnection.py"
+    path = ROOT / "vllm_fl/models/qwen4_exp/metax/common/hyperconnection.py"
     hc = declarations(
         path,
         "_hc_small_callback_cpu",
@@ -484,7 +485,7 @@ def test_hc_callback_and_none_fallback_preserve_checkpoint_and_values():
 
 
 def test_tuning_readers_do_not_share_mutable_configuration():
-    from _qwen38_cpu import _limits
+    from ._qwen38_cpu import _limits
 
     first = _limits.load_tuning_config()
     second = _limits.load_tuning_config()
@@ -497,7 +498,7 @@ def test_tuning_readers_do_not_share_mutable_configuration():
 native_VENDOR = ROOT / "vllm_fl/dispatch/backends/vendor/metax/impl/qwen3_8_flash_next"
 
 
-native_COMMON = ROOT / "vllm_fl/models/qwen3_8_flash_next/common"
+native_COMMON = ROOT / "vllm_fl/models/qwen4_exp/metax/common"
 
 
 native_packing = declarations(
@@ -727,7 +728,7 @@ def test_indexer_empty_batch_is_valid():
 
 
 width_width = declarations(
-    ROOT / "vllm_fl/models/qwen3_8_flash_next/common/qsa_cache.py",
+    ROOT / "vllm_fl/models/qwen4_exp/metax/common/qsa_cache.py",
     "qwen38_width_cpu",
     namespace={"PreparedQSAForwardMetadata": NS},
     names={
@@ -789,7 +790,7 @@ def test_graph_key_rejects_inconsistent_layer_widths():
         )
 
 
-binding_SOURCE = ROOT / "vllm_fl/models/qwen3_8_flash_next/common/qsa_cache.py"
+binding_SOURCE = ROOT / "vllm_fl/models/qwen4_exp/metax/common/qsa_cache.py"
 
 
 def binding_cache_type():
@@ -851,10 +852,10 @@ def test_legacy_assignment_views_track_rebinding_and_padding():
 def test_optional_hook_validates_and_text_cache_has_no_positions():
     cache = binding_cache_type()(head_size=128, cache_rope_positions=False)
     data = torch.zeros(2, 4, 1, 128, dtype=torch.bfloat16)
-    cache.bind_kv_cache(data)
+    cache.bind_kv_cache(data.transpose(1, 2))
     assert cache.rope_position_cache is None
     assert cache.key_cache.data_ptr() == data.data_ptr()
     with pytest.raises(ValueError, match="packed BF16"):
-        cache.bind_kv_cache(data.float())
-    with pytest.raises(ValueError, match="QSA raw cache"):
+        cache.bind_kv_cache(data.float().transpose(1, 2))
+    with pytest.raises(ValueError, match="QSA raw storage"):
         cache.bind_kv_cache(data.squeeze(2))

@@ -6,9 +6,28 @@ FlagGems rotary embedding operator implementations.
 
 from __future__ import annotations
 
+import functools
+import inspect
+
 import torch
 
-import vllm_fl.envs as fl_envs
+from vllm.platforms import current_platform
+
+if current_platform.device_type == "musa":
+    # Absolute import: the FlagGems rotary tests and the MUSA unit tests load
+    # this module from its file path, where a relative import has no parent
+    # package.
+    from vllm_fl.dispatch.backends.flaggems.impl.musa_ops import (
+        rotary_embedding as musa_rotary_embedding,
+    )
+
+
+@functools.cache
+def _supports_inplace_argument(fn) -> bool:
+    try:
+        return "inplace" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def rotary_embedding_flaggems(
@@ -17,7 +36,7 @@ def rotary_embedding_flaggems(
     key: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    position_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
     rotary_interleaved: bool = False,
     inplace: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -37,83 +56,102 @@ def rotary_embedding_flaggems(
     Returns:
         Tuple of (embedded_query, embedded_key)
     """
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import apply_rotary_pos_emb as gems_rope_forward
-    else:
-        from flag_gems.modules.rotary_embedding import gems_rope_forward
+    import flag_gems
+    from flag_gems.config import use_c_extension
 
-    return gems_rope_forward(
+    if (
+        current_platform.device_type == "musa"
+        and query.device.type == "musa"
+        and key.device.type == "musa"
+        and torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and not use_c_extension
+    ):
+        return musa_rotary_embedding(
+            query, key, cos, sin, position_ids, rotary_interleaved, inplace
+        )
+
+    # The official Ascend implementation in the qwen-vllm_for_ascend branch
+    # exposes a six-argument apply_rotary_pos_emb without ``inplace``.  The
+    # common Gems wrapper assumes the seven-argument API when the C extension
+    # is disabled, even for inplace=False, so call the backend implementation
+    # directly in that case. Keep the caller's mutation contract: this kernel
+    # always allocates outputs, and inplace=True requires copying them back.
+    if (
+        getattr(flag_gems, "vendor_name", None) == "ascend"
+        and not use_c_extension
+        and not _supports_inplace_argument(flag_gems.apply_rotary_pos_emb)
+    ):
+        # The pinned Ascend kernel addresses its outputs with the input
+        # strides, even though it allocates them with empty_like(). Packed
+        # QKV/partial-RoPE views can have gaps that empty_like() removes.
+        # Pass compact work tensors so the input and output strides agree.
+        query_work = query.contiguous()
+        key_work = key.contiguous()
+        q_embed, k_embed = flag_gems.apply_rotary_pos_emb(
+            query_work,
+            key_work,
+            cos,
+            sin,
+            position_ids,
+            rotary_interleaved,
+        )
+        if inplace:
+            if q_embed is not query:
+                query.copy_(q_embed)
+            if k_embed is not key:
+                key.copy_(k_embed)
+            return query, key
+        return q_embed, k_embed
+
+    from flaggems_vllm import apply_rotary_pos_emb as gems_rope_forward
+
+    # The pinned FlagGems-vllm GCU in-place split-half kernel corrupts values
+    # for both compact and packed Q/K views. Its out-of-place path preserves
+    # the same dtype and arithmetic, so copy those outputs back to retain the
+    # caller's storage/stride contract. Remove this adapter once the native
+    # GCU in-place provider passes the split-half value/mutation regression.
+    if query.device.type == "gcu" and inplace and not rotary_interleaved:
+        q_embed, k_embed = gems_rope_forward(
+            query,
+            key,
+            cos,
+            sin,
+            position_ids=position_ids,
+            rotary_interleaved=rotary_interleaved,
+            inplace=False,
+        )
+        query.copy_(q_embed)
+        key.copy_(k_embed)
+        return query, key
+
+    # The NVIDIA inplace kernel can overwrite a rotation partner before
+    # another warp loads it. Compute both outputs before copying either back,
+    # preserving packed/partial-RoPE views and the caller's mutation contract.
+    nvidia_inplace = inplace and getattr(flag_gems, "vendor_name", None) == "nvidia"
+    # T-Head PPU's in-place split-half kernel has the same read/write race on
+    # contiguous Q/K; packed views take the safe non-contiguous path. Compute
+    # out of place and copy back so both layouts keep the caller's values,
+    # tensors and strides.
+    thead_inplace = inplace and getattr(flag_gems, "vendor_name", None) == "thead"
+    result = gems_rope_forward(
         query,
         key,
         cos,
         sin,
         position_ids=position_ids,
         rotary_interleaved=rotary_interleaved,
-        inplace=inplace,
+        inplace=inplace and not (nvidia_inplace or thead_inplace),
     )
+    if nvidia_inplace or thead_inplace:
+        q_embed, k_embed = result
+        query.copy_(q_embed)
+        key.copy_(k_embed)
+        return query, key
+    if inplace and getattr(flag_gems, "vendor_name", None) == "ascend":
+        from vllm_fl.dispatch.backends.vendor.ascend.impl.rotary import (
+            restore_flaggems_rotary_inplace,
+        )
 
-
-def apply_rotary_emb_flaggems(
-    obj, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> torch.Tensor:
-    """Adapt single-tensor ApplyRotaryEmb to the existing Q/K FlagGems op."""
-    rotary_dim = cos.shape[-1] * 2
-    if cos.shape != sin.shape:
-        raise ValueError("cos and sin must have the same shape")
-    if rotary_dim > x.shape[-1]:
-        raise ValueError("rotary_dim must not exceed head_dim")
-    if x.ndim not in (3, 4):
-        raise ValueError("ApplyRotaryEmb expects a 3-D or 4-D input")
-    if rotary_dim == 0:
-        return x
-
-    rotary_input = x[..., :rotary_dim]
-    if x.ndim == 3:
-        rotary_input = rotary_input.unsqueeze(0)
-    batch_size, seq_len = rotary_input.shape[:2]
-
-    if cos.ndim == 2:
-        if cos.shape[0] == 1:
-            cos = cos.expand(seq_len, -1)
-            sin = sin.expand(seq_len, -1)
-        elif cos.shape[0] < seq_len:
-            raise ValueError("cos/sin cache is shorter than the input sequence")
-        cos = cos[:seq_len]
-        sin = sin[:seq_len]
-        position_ids = None
-    elif cos.ndim == 3:
-        cos = cos.expand(batch_size, seq_len, -1)
-        sin = sin.expand(batch_size, seq_len, -1)
-        cos = cos.reshape(batch_size * seq_len, -1)
-        sin = sin.reshape(batch_size * seq_len, -1)
-        position_ids = torch.arange(
-            batch_size * seq_len, device=x.device, dtype=torch.int32
-        ).reshape(batch_size, seq_len)
-    else:
-        raise ValueError("cos/sin must be 2-D or 3-D")
-
-    if obj.enable_fp32_compute:
-        rotary_input = rotary_input.float()
-    rotary_input = rotary_input.contiguous()
-    cos = cos.to(dtype=rotary_input.dtype).contiguous()
-    sin = sin.to(dtype=rotary_input.dtype).contiguous()
-
-    # FlagGems requires both Q and K. One head of Q supplies the unused K
-    # result; the out-of-place call keeps the input and unrotated tail intact.
-    rotated, _ = rotary_embedding_flaggems(
-        obj,
-        rotary_input,
-        rotary_input[:, :, :1, :],
-        cos,
-        sin,
-        position_ids,
-        rotary_interleaved=not obj.is_neox_style,
-        inplace=False,
-    )
-    if x.ndim == 3:
-        rotated = rotated.squeeze(0)
-    if obj.enable_fp32_compute:
-        rotated = rotated.to(x.dtype)
-    if rotary_dim == x.shape[-1]:
-        return rotated
-    return torch.cat((rotated, x[..., rotary_dim:]), dim=-1)
+        return restore_flaggems_rotary_inplace(query, key, result)
+    return result

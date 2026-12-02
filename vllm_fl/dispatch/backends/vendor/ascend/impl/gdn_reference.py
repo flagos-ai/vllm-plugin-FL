@@ -11,15 +11,17 @@ numerical computation, not model metadata, cache allocation or graph lifetime.
 import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
 from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
-    causal_conv1d_torch,
+    causal_conv1d_fn_cpu,
     causal_conv1d_update_torch,
 )
 
 
 def _prepare_qkv(x, num_key_heads, num_value_heads, head_k_dim, head_v_dim):
     q, k, v = torch.split(
-        x, [num_key_heads * head_k_dim] * 2 + [num_value_heads * head_v_dim],
+        x,
+        [num_key_heads * head_k_dim] * 2 + [num_value_heads * head_v_dim],
         dim=-1,
     )
     q = q.reshape(-1, num_key_heads, head_k_dim)
@@ -43,9 +45,24 @@ def _gating(a, b, A_log, dt_bias, *, packed_beta):
 
 
 def gdn_decode(
-    x, a, b, indices, conv_state, ssm_state, output, *,
-    conv_weights, conv_bias, activation, A_log, dt_bias,
-    num_key_heads, num_value_heads, head_k_dim, head_v_dim, packed_beta,
+    x,
+    a,
+    b,
+    indices,
+    conv_state,
+    ssm_state,
+    output,
+    *,
+    conv_weights,
+    conv_bias,
+    activation,
+    A_log,
+    dt_bias,
+    num_key_heads,
+    num_value_heads,
+    head_k_dim,
+    head_v_dim,
+    packed_beta,
 ):
     """Update one token per lane; indices <=0 are inactive padded lanes."""
     indices = indices.long()
@@ -59,9 +76,7 @@ def gdn_decode(
     conv_state.index_copy_(
         0, slots, torch.where(valid[:, None, None], conv_new, conv_old)
     )
-    q, k, v = _prepare_qkv(
-        x, num_key_heads, num_value_heads, head_k_dim, head_v_dim
-    )
+    q, k, v = _prepare_qkv(x, num_key_heads, num_value_heads, head_k_dim, head_v_dim)
     old = ssm_state.index_select(0, slots)
     state = torch.where(valid[:, None, None, None], old, 0).float()
     g, beta = _gating(a, b, A_log, dt_bias, packed_beta=packed_beta)
@@ -76,27 +91,50 @@ def gdn_decode(
 
 
 def gdn_prefill(
-    x, a, b, cache_index, has_initial_state, conv_state, ssm_state, output, *,
-    conv_weights, conv_bias, activation, A_log, dt_bias,
-    num_key_heads, num_value_heads, head_k_dim, head_v_dim,
+    x,
+    a,
+    b,
+    cache_index,
+    has_initial_state,
+    conv_state,
+    ssm_state,
+    output,
+    *,
+    conv_weights,
+    conv_bias,
+    activation,
+    A_log,
+    dt_bias,
+    num_key_heads,
+    num_value_heads,
+    head_k_dim,
+    head_v_dim,
 ):
     """Update one prefill sequence and its supplied [H,V,K] recurrent row."""
-    x = causal_conv1d_torch(
-        x.T, conv_weights, conv_bias, conv_state,
+    x = causal_conv1d_fn_cpu(
+        x.T,
+        conv_weights,
+        conv_bias,
+        conv_state,
         torch.tensor([0, x.shape[0]], device=x.device),
-        cache_index, has_initial_state, activation,
+        cache_index,
+        has_initial_state,
+        activation,
     ).T
-    q, k, v = _prepare_qkv(
-        x, num_key_heads, num_value_heads, head_k_dim, head_v_dim
-    )
+    q, k, v = _prepare_qkv(x, num_key_heads, num_value_heads, head_k_dim, head_v_dim)
     q, k = q.to(x.dtype), k.to(x.dtype)
     g, beta = _gating(a, b, A_log, dt_bias, packed_beta=False)
     initial = torch.where(has_initial_state[0], ssm_state, 0).float()
     initial = initial.transpose(-1, -2).unsqueeze(0)
     result, final = torch_chunk_gated_delta_rule(
-        q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0),
-        g.unsqueeze(0), beta.unsqueeze(0), initial_state=initial,
-        output_final_state=True, use_qk_l2norm_in_kernel=False,
+        q.unsqueeze(0),
+        k.unsqueeze(0),
+        v.unsqueeze(0),
+        g.unsqueeze(0),
+        beta.unsqueeze(0),
+        initial_state=initial,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=False,
     )
     output.copy_(result.squeeze(0).to(output.dtype))
     ssm_state.copy_(final.squeeze(0).transpose(-1, -2).to(ssm_state.dtype))

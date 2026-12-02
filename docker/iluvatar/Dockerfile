@@ -12,15 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# vLLM 0.24 image for Iluvatar BI-V150, layered on the validated CoreX 4.5
-# stack supplied for vLLM 0.24. Keep the packaged vendor software matrix.
-ARG ILUVATAR_BASE_IMAGE=harbor.baai.ac.cn/plugin/iluvatar-corex4.5.0-flagtree0.6.0-triton3.6.0-cxnone-vllm_fl0.24.0:20260909
+# Extend the published 0.32 CoreX stack without replacing its runtime packages.
+# This Dockerfile is not the recipe that originally produced the published image.
+ARG ILUVATAR_BASE_IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-ci
 
 # ---------- base stage ----------
 FROM ${ILUVATAR_BASE_IMAGE} AS base
 
 ARG ILUVATAR_BASE_IMAGE
-ARG VLLM_VERSION=0.24.0
+ARG VLLM_VERSION=0.32.0
 ARG TORCH_VERSION=2.10.0
 ARG DRIVER_VERSION=4.5.0
 ARG BUILD_DATE=unknown
@@ -30,7 +30,7 @@ ARG IMAGE_STAGE=dev
 ARG SOURCE_URL=https://github.com/flagos-ai/vllm-plugin-FL
 
 LABEL org.opencontainers.image.title="vllm-plugin-fl" \
-      org.opencontainers.image.description="Iluvatar BI-V150 image for vllm-plugin-FL (vLLM 0.24)" \
+      org.opencontainers.image.description="Iluvatar BI-V150 image for vllm-plugin-FL (vLLM 0.32)" \
       org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.revision="${VCS_REF}" \
@@ -46,30 +46,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     VLLM_PLUGINS=fl \
     GEMS_VENDOR=iluvatar
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        curl \
-        git \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN ln -sf "$(command -v python3.12)" /usr/local/bin/python \
-    && python -m pip --version
-
-RUN python -m pip install --no-cache-dir \
-        "setuptools>=77.0.3,<81.0.0" \
-        wheel \
-        setuptools-scm \
-        setuptools-rust \
-        "cloudpickle>=3.1.0" \
-        scikit-build-core==0.11 \
-        pybind11 \
-        ninja \
-        cmake
-
-# Metadata-only validation avoids initializing the CoreX driver during build.
-RUN python - <<'PY'
+RUN env -u PYTHONPATH python - <<'PY'
 from importlib.metadata import PackageNotFoundError, version
 
 def dist(*names):
@@ -84,10 +61,10 @@ vllm = dist("vllm")
 torch = dist("torch")
 flag_gems = dist("flag-gems", "flag_gems")
 
-assert vllm.startswith("0.24"), vllm
+assert vllm.startswith("0.32.0"), vllm
 assert "empty" in vllm, vllm
 assert torch.startswith("2.10"), torch
-assert flag_gems.startswith("5.3"), flag_gems
+assert flag_gems.startswith("5.5.0"), flag_gems
 print(f"vLLM {vllm} / torch {torch} / FlagGems {flag_gems} - base stack OK")
 PY
 
@@ -109,6 +86,7 @@ WORKDIR /workspace
 FROM dev AS ci
 
 RUN python -m pip install --no-cache-dir \
+        "pytest-xdist>=3.0.0" \
         pytest-timeout \
         pytest-metadata \
         requests \

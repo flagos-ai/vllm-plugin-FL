@@ -4,31 +4,43 @@
 set -euo pipefail
 
 : "${VLLM_PLUGINS:?VLLM_PLUGINS is not set}"
+: "${TOPS_VISIBLE_DEVICES:?TOPS_VISIBLE_DEVICES is not set}"
 
 git config --global --add safe.directory "$(pwd)"
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   for name in \
     VLLM_PLUGINS \
+    TOPS_VISIBLE_DEVICES \
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS \
     TORCH_GCU_ENABLE_INT64_AND_UINT64 \
     ENABLE_I64_CHECK \
     TORCHGCU_INDUCTOR_ENABLE; do
-    echo "${name}=${!name}" >> "${GITHUB_ENV}"
+    echo "${name}=${!name:-}" >> "${GITHUB_ENV}"
   done
 fi
 
-# The vendor runtime, vLLM, and FlagGems come from the pinned base image.
-python -m pip install --no-build-isolation --no-deps -e .
-python -m pip install --extra-index-url https://pypi.org/simple "pytest-xdist>=3.0.0"
+# Preserve the image's vendor SDK, vLLM and flaggems-vllm. Older CI image
+# digests lack xdist, which tests/run.py and session-finish probes require.
+# Resolve only this test tool (and execnet), never the project's runtime extras.
+# The SDK's private pip index lacks xdist; override it for this command only.
+python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple 'pytest-xdist>=3.0.0,<4'
 
-python .github/scripts/install_flaggems_vllm.py
+# Reinstall only the checked-out plugin without resolving image dependencies.
+unset PYTHONPATH
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+  echo 'PYTHONPATH=' >> "${GITHUB_ENV}"
+fi
+
+python -m pip install --no-build-isolation --no-deps -e .
 
 python - <<'PY'
 import flag_gems
 import torch
 import torch_gcu  # noqa: F401
+import pandas  # noqa: F401
 import vllm
+import vllm.tool_parsers.utils  # noqa: F401
 import vllm_fl
 
 print(f"vLLM import ok: {vllm.__version__}")

@@ -75,6 +75,7 @@ def pytest_configure(config):
     for line in [
         "gpu: marks tests as requiring a single GPU / accelerator",
         "multi_gpu: marks tests as requiring multiple GPUs / accelerators",
+        "serial: marks tests that must not run under pytest-xdist",
         "slow: marks tests as slow (deselect with '-m \"not slow\"')",
         "integration: marks tests as integration tests",
         "e2e: marks tests as end-to-end tests",

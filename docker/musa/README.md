@@ -1,63 +1,45 @@
-# MUSA CI image (vLLM 0.24)
+# MUSA runtime image
 
-The MUSA CI image for the vLLM 0.24 line wraps the FlagOS-packaged Moore
-Threads stack:
+The MUSA Docker target builds on the pinned FlagOS 2.2 runtime for Moore Threads
+and adds the vLLM 0.32.0 empty wheel used by this plugin:
 
 ```text
-harbor.baai.ac.cn/plugin/musa-ph1.4.3.5-tree0.6.1a2-triton3.6.0-cxnone-plugin0.3.0-vllm0.24.0-cp310-pt290-x64@sha256:6f7c2209c76166c4033bf7693bf5164ed6aee96c1020307b1bd358993c69ac87
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa4.3.6:2.2.0
 ```
 
-The base provides MUSA 4.3.5, torch 2.9.0 + torch_musa 2.9.0, vLLM 0.24.0
-(empty-device build), and FlagGems 5.3.2.post1.dev22 (`b1f939eb5`). `Dockerfile`
-installs `flagtree==0.6.1a2+mthreads3.6` (Triton 3.6.0) by default after removing
-conflicting compiler distributions, replaces the base's plugin with the
-repository's `vllm-plugin-fl` package, adds build
-tooling and CI test dependencies, and fails the build if the base does not
-carry the expected vendor stack. The resulting dev, CI, and release images
-work without mounting a source checkout. The v0.20.2 image that wrapped Moore
-Threads' own registry image directly is kept as `Dockerfile.v0.20.2`.
+The base image provides Python 3.10, Torch / TorchMUSA 2.9.0, MUSA SDK 4.3.6,
+FlagTree 0.7.0 (`mthreads3.6`, which supplies Triton 3.6.0) and FlagGems 5.4.0.
+The Dockerfile installs vLLM as an empty build (`VLLM_TARGET_DEVICE=empty`) with
+`--ignore-requires-python --no-deps` so pip cannot replace the vendor stack, then
+back-fills the Python 3.11-only names vLLM 0.32 imports at module load through the
+`.pth` shim in this directory. `websockets` is held at 16.0: 17.x requires Python
+3.11 and its typing module raises on import here, which breaks uvicorn's websocket
+protocol before the API server binds.
 
-## Build and push
-
-From the repository root:
+`dev`, `ci` and `release` retain the common Docker target interface. They do not
+rebuild the vendor runtime or change its dependencies. For example:
 
 ```bash
-IMAGE_TAG="v0.24.0-musa-ci-$(git rev-parse --short HEAD)"
-docker/build.sh --platform musa --target ci --image-tag "$IMAGE_TAG" \
-  --image-name harbor.baai.ac.cn/plugin/vllm-plugin-fl
-
-docker push "harbor.baai.ac.cn/plugin/vllm-plugin-fl:$IMAGE_TAG"
+./docker/build.sh --platform musa --target ci
 ```
 
-`.github/configs/musa.yml` pins the published CI image by tag and digest. The
-MUSA platform is enabled in `.github/configs/platforms.yml`.
+The default CI output is:
 
-## Validate on a MUSA host before enabling CI
-
-```bash
-# 1. Hardware check (mthreads-gmi must be on PATH inside the container).
-bash .github/scripts/musa/check.sh
-
-# 2. Verify the preinstalled plugin and stack imports. In CI, setup.sh also
-#    installs the checkout editable so pull-request changes override it.
-GEMS_VENDOR=mthreads VLLM_PLUGINS=fl MTHREADS_VISIBLE_DEVICES=all \
-  bash .github/scripts/musa/setup.sh
-
-# 3. Run the same suites CI would run.
-python tests/run.py --platform musa --scope unit
-python tests/run.py --platform musa --scope functional
-python tests/run.py --platform musa --scope e2e
+```text
+harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-musa-ci
 ```
 
-E2E cases (`tests/platforms/musa.yaml`, device `s5000`) expect model files
-under `/data/models/` (e.g. the Qwen3.6 cases used by the 0.24 line).
+The image deliberately does **not** contain the plugin. CI installs the checked-out
+plugin, `pytest-xdist` and `flaggems-vllm` at job time through
+[`.github/scripts/musa/setup.sh`](../../.github/scripts/musa/setup.sh), which then
+asserts the pinned dependency tuple (vLLM 0.32, FlagGems 5.4, FlagTree 0.7,
+Triton 3.6, torch 2.9) before running any test. That runtime install needs network
+access to GitHub and PyPI; preinstalling those two packages is possible if a runner
+is offline.
 
-## Switching the vendor stack
+CI runs the existing unit, functional, inference, serving and benchmark suites in
+each applicable job's allocated four-device container. A successful image build
+does not certify the current plugin source or hardware execution.
 
-When Moore Threads publishes a refreshed stack, rebuild without touching the
-Dockerfile:
-
-```bash
-MUSA_BASE_IMAGE=harbor.baai.ac.cn/<project>/<new-stack-image>:<tag> \
-  docker/build.sh --platform musa --target ci --image-tag v0.24.0-musa-ci
-```
+See the [MUSA usage guide](../../docs/usage/musa.md) for installation,
+configuration, issue handling and a complete server/request example.

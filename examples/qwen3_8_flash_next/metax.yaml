@@ -32,11 +32,9 @@ additional-config:
   qwen38_qsa_long_context: true
   qwen38_qsa_native_attention: true
   qwen38_reuse_gdn_metadata: true
+  qwen38_reuse_static_metadata: true
   qwen38_gdn_host_metadata: true
   qwen38_ple_cpu_metadata: true
   qwen38_tuning_profile: true
-host: "127.0.0.1"
-port: 18170
-served-model-name: "qwen38"
 
 safetensors-load-strategy: "lazy"

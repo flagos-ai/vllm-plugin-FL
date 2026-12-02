@@ -1,20 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Graph-external PLE preparation and speculative state hooks for vLLM 0.24."""
+"""Graph-external PLE preparation for the vLLM 0.32 MetaX runner."""
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 from functools import wraps
 
 import numpy as np
 
-from .qwen3_8_flash_next_ple import _mrv1_prepare, _validate_base
+from .qwen3_8_flash_next_ple import _mrv1_prepare
 from .qwen3_8_flash_next_sampling import install_sampling_contract
-
-_ple_spec_context: ContextVar[tuple | None] = ContextVar(
-    "qwen38_ple_spec", default=None
-)
 
 
 def is_metax():
@@ -24,30 +19,70 @@ def is_metax():
     return getattr(current_platform, "vendor_name", None) == "metax"
 
 
-def get_ple_spec_metadata():
-    return _ple_spec_context.get()
-
-
-def spec_decode_counts(query_lengths, is_prefilling, num_spec):
-    """Include zero-draft decodes so the previous accepted offset is applied."""
-    lengths = np.asarray(query_lengths, dtype=np.int32)
-    prefill = np.asarray(is_prefilling, dtype=np.bool_)
-    if lengths.shape != prefill.shape or np.any(lengths < 0):
-        raise ValueError("inconsistent request lengths/prefill flags")
-    counts = np.full(lengths.shape, -1, dtype=np.int32)
-    decode = ~prefill & (lengths > 0) & (lengths <= num_spec + 1)
-    counts[decode] = lengths[decode] - 1
-    return counts
-
-
 def _uses_ple(runner):
     if not is_metax():
         return False
     config = runner.model_config.hf_text_config
     return bool(
-        getattr(config, "supports_qwen38_ngram_context", False)
+        (
+            getattr(config, "supports_qwen38_ngram_context", False)
+            or getattr(config, "model_type", None) in {"qwen4_exp", "qwen4_exp_text"}
+        )
         and getattr(config, "ple_layer_ids", ())
     )
+
+
+def _install_static_block_table_reuse(runner):
+    """Reuse identical active CPU rows only for the same unmodified GPU buffer."""
+    if not runner.vllm_config.additional_config.get(
+        "qwen38_reuse_static_metadata", False
+    ):
+        return
+    import torch
+
+    owner = runner.input_batch.block_table
+    if getattr(runner, "_qwen38_static_tables_owner", None) is owner:
+        return
+    for table in owner.block_tables:
+        if getattr(table, "_qwen38_commit_cached", False):
+            continue
+        original = table.commit_block_table
+        cache = {}
+
+        @wraps(original)
+        def commit(num_reqs, _table=table, _original=original, _cache=cache):
+            buffer = _table.block_table
+            source = buffer.np[:num_reqs]
+            gpu = buffer.gpu
+            versioned = not gpu.is_inference()
+            stream = torch.cuda.current_stream(gpu.device).cuda_stream
+            snapshot = _cache.get("snapshot")
+            if (
+                versioned
+                and _cache.get("gpu") is gpu
+                and _cache.get("version") == gpu._version
+                and _cache.get("stream") == stream
+                and snapshot is not None
+                and source.shape == snapshot.shape
+                and np.array_equal(source, snapshot)
+            ):
+                return None
+            result = _original(num_reqs)
+            if versioned:
+                # Retaining the GPU owner prevents allocator address reuse.
+                _cache.update(
+                    gpu=gpu,
+                    version=gpu._version,
+                    snapshot=source.copy(),
+                    stream=stream,
+                )
+            else:
+                _cache.clear()
+            return result
+
+        table.commit_block_table = commit
+        table._qwen38_commit_cached = True
+    runner._qwen38_static_tables_owner = owner
 
 
 def install_qwen38_runner_hooks(runner_cls):
@@ -68,23 +103,23 @@ def install_qwen38_runner_hooks(runner_cls):
     @wraps(original_init)
     def runner_init(self, *args, **kwargs):
         config = kwargs.get("vllm_config", args[0] if args else None)
-        if config is not None:
+        if config is not None and is_metax():
             text_config = config.model_config.hf_text_config
-            spec_config = config.speculative_config
-            if (
-                is_metax()
-                and getattr(text_config, "supports_qwen38_ngram_context", False)
-                and spec_config is not None
-                and spec_config.method == "mtp"
-            ):
-                from vllm_fl.patches.qwen3_8_flash_next_mtp import (
-                    install_qwen38_mtp_runtime_compat,
+            if getattr(text_config, "model_type", None) in {
+                "qwen4_exp",
+                "qwen4_exp_text",
+            } and getattr(text_config, "ple_layer_ids", ()):
+                if config.speculative_config is not None:
+                    raise NotImplementedError("Qwen3.8 on MetaX requires MTP off")
+                from vllm_fl.dispatch.backends.vendor.metax.patches.topk_topp_sampler import (
+                    install_metax_sampling_patches,
                 )
 
-                install_qwen38_mtp_runtime_compat()
+                install_metax_sampling_patches()
         result = original_init(self, *args, **kwargs)
         if _uses_ple(self):
             install_sampling_contract(self.input_batch)
+            _install_static_block_table_reuse(self)
         return result
 
     @wraps(original_kwargs)
@@ -92,6 +127,7 @@ def install_qwen38_runner_hooks(runner_cls):
         result = original_kwargs(self, *args, **kwargs)
         if _uses_ple(self):
             install_sampling_contract(self.input_batch)
+            _install_static_block_table_reuse(self)
             result.update(_mrv1_prepare(self))
         return result
 
@@ -110,39 +146,14 @@ def install_qwen38_runner_hooks(runner_cls):
     def attention_metadata(self, *args, **kwargs):
         if not _uses_ple(self):
             return original_attn(self, *args, **kwargs)
-        if self.speculative_config is None:
-            if self.vllm_config.additional_config.get(
-                "qwen38_fused_qsa_metadata", False
-            ):
-                from vllm_fl.models.qwen3_8_flash_next.common.qsa_packing import (
-                    qsa_metadata_build_scope,
-                )
+        if self.vllm_config.additional_config.get("qwen38_fused_qsa_metadata", False):
+            from vllm_fl.models.qwen4_exp.metax.common.qsa_packing import (
+                qsa_metadata_build_scope,
+            )
 
-                with qsa_metadata_build_scope():
-                    return original_attn(self, *args, **kwargs)
-            return original_attn(self, *args, **kwargs)
-        _validate_base(self.vllm_config, require_sync=True)
-        if not kwargs.get("for_cudagraph_capture", False):
-            nreq = self.input_batch.num_reqs
-            lengths = np.diff(self.query_start_loc.np[: nreq + 1])
-            prefill = (
-                self.input_batch.num_computed_tokens_cpu[:nreq]
-                < self.input_batch.num_prompt_tokens[:nreq]
-            )
-            counts = spec_decode_counts(
-                lengths, prefill, self.speculative_config.num_speculative_tokens
-            )
-            self.num_decode_draft_tokens.np.fill(-1)
-            self.num_decode_draft_tokens.np[:nreq] = counts
-            self.num_decode_draft_tokens.copy_to_gpu()
-        kwargs["use_spec_decode"] = True
-        token = _ple_spec_context.set(
-            (self.num_accepted_tokens.gpu, self.num_decode_draft_tokens.cpu)
-        )
-        try:
-            return original_attn(self, *args, **kwargs)
-        finally:
-            _ple_spec_context.reset(token)
+            with qsa_metadata_build_scope():
+                return original_attn(self, *args, **kwargs)
+        return original_attn(self, *args, **kwargs)
 
     if original_dispatch is not None:
 
@@ -152,6 +163,7 @@ def install_qwen38_runner_hooks(runner_cls):
             uses_ple = _uses_ple(self)
             if uses_ple:
                 install_sampling_contract(self.input_batch)
+                _install_static_block_table_reuse(self)
             if uses_ple and getattr(self, "_qwen38_dummy_tokens", None) is None:
                 nreq = kwargs.get("num_reqs", args[1] if len(args) > 1 else 0)
                 batch = self.input_batch
@@ -174,7 +186,7 @@ def install_qwen38_runner_hooks(runner_cls):
         )
         if not enabled:
             return original_capture(self, *args, **kwargs)
-        from vllm_fl.models.qwen3_8_flash_next.common.qsa_cache import (
+        from vllm_fl.models.qwen4_exp.metax.common.qsa_cache import (
             qsa_capture_columns,
         )
 

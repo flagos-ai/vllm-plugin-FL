@@ -230,6 +230,17 @@ def _run_multimodal_test(llm: LLM, sampling_params: SamplingParams) -> None:
 
         print(f"  [{gen.modality} count={asset_count}] Q: {question}")
         print(f"  Output: {text!r}")
+        assert text.strip(), f"Empty output for prompt[{i}]: {question}"
+
+        # A successful generation call alone also accepts random-weight output.
+        # Multimodal cases can require keywords from the answer or transcription.
+        expected = prompt_cfg.get("expected", [])
+        if isinstance(expected, str):
+            expected = [expected]
+        for keyword in expected:
+            assert keyword.casefold() in text.casefold(), (
+                f"Expected {keyword!r} in output for prompt[{i}], got: {text!r}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +265,24 @@ def test_inference(combo: dict) -> None:
 
     # Build LLM kwargs with parametrize overrides
     llm_kwargs = _CFG.engine_kwargs(**combo)
+    assert llm_kwargs.get("load_format") != "dummy", (
+        "E2E inference requires checkpoint weights; load_format='dummy' "
+        "generates random-weight output."
+    )
+
+    check_mamba_align = (
+        _PLATFORM == "kunlunxin"
+        and _DEVICE == "p800"
+        and _MODEL == "qwen3_6"
+        and _CASE in {"27b_tp4_eager", "27b_tp4_graph"}
+    )
+    if check_mamba_align:
+        from tests.e2e_tests.inference.test_kunlunxin_mamba_align import (
+            MAMBA_CACHE_WORKER_EXTENSION,
+            assert_mamba_align_prefix_reuse,
+        )
+
+        llm_kwargs["worker_extension_cls"] = MAMBA_CACHE_WORKER_EXTENSION
 
     # For multimodal: inject limit_mm_per_prompt
     max_assets = _get_max_asset_count()
@@ -285,6 +314,8 @@ def test_inference(combo: dict) -> None:
             _run_text_test(llm, sampling_params)
         else:
             _run_multimodal_test(llm, sampling_params)
+        if check_mamba_align:
+            assert_mamba_align_prefix_reuse(llm)
     finally:
         if llm is not None:
             # Explicitly shut down the engine core so that the executor calls

@@ -8,16 +8,22 @@ dispatch module's __init__.py, ensuring the full dispatch pipeline
 works correctly from call_op -> manager -> registry -> implementation.
 """
 
+import importlib
 import os
+import sys
+import weakref
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm_fl.dispatch import (
     PREFER_REFERENCE,
     PREFER_VENDOR,
     BackendImplKind,
     BackendPriority,
+    CachedOp,
     OpImpl,
     SelectionPolicy,
     call_op,
@@ -26,6 +32,7 @@ from vllm_fl.dispatch import (
     reset_global_policy,
     resolve_op,
     set_global_policy,
+    warmup_cached_ops,
     with_preference,
 )
 
@@ -76,6 +83,86 @@ class TestCallOp:
 
         with pytest.raises(RuntimeError, match="No available implementation"):
             call_op("nonexistent_op", 1)
+
+    def test_cached_op_resolves_before_fullgraph_dynamo_trace(self):
+        manager = get_default_manager()
+        manager._state.initialized = True
+        manager._state.init_pid = os.getpid()
+        manager.registry.register_impl(
+            OpImpl(
+                op_name="compile_test_op",
+                impl_id="reference.compile_test",
+                kind=BackendImplKind.REFERENCE,
+                fn=torch.sin,
+            )
+        )
+
+        cached_op = CachedOp("compile_test_op")
+        warmup_cached_ops(manager)
+        assert cached_op._impl is not None
+
+        compiled = torch.compile(
+            lambda x: cached_op(x) + 1,
+            backend="eager",
+            fullgraph=True,
+        )
+        actual = compiled(torch.ones(2))
+
+        torch.testing.assert_close(actual, torch.sin(torch.ones(2)) + 1)
+
+    def test_warmup_discovers_cached_ops_before_snapshot(self, monkeypatch):
+        dispatch = importlib.import_module("vllm_fl.dispatch")
+
+        cached_ops = weakref.WeakSet()
+        discovered = []
+        manager = SimpleNamespace(policy_epoch=7)
+
+        def ensure_initialized():
+            discovered.append(CachedOp("discovered_during_initialization"))
+
+        manager.ensure_initialized = ensure_initialized
+        manager._resolve_impl = lambda op_name: SimpleNamespace(
+            op_name=op_name,
+            impl_id="reference.discovered",
+        )
+        manager._record_first_use = lambda op_name, impl: None
+        monkeypatch.setattr(dispatch, "_CACHED_OPS", cached_ops)
+
+        warmup_cached_ops(manager)
+
+        assert discovered[0]._impl.impl_id == "reference.discovered"
+
+    def test_cached_op_registry_does_not_retain_instances(self, monkeypatch):
+        import gc
+
+        dispatch = importlib.import_module("vllm_fl.dispatch")
+
+        cached_ops = weakref.WeakSet()
+        monkeypatch.setattr(dispatch, "_CACHED_OPS", cached_ops)
+        cached_op = CachedOp("temporary")
+        cached_op_ref = weakref.ref(cached_op)
+        assert len(cached_ops) == 1
+
+        del cached_op
+        gc.collect()
+
+        assert cached_op_ref() is None
+        assert len(cached_ops) == 0
+
+    def test_warmup_propagates_manager_initialization_failure(self, monkeypatch):
+        dispatch = importlib.import_module("vllm_fl.dispatch")
+
+        cached_ops = weakref.WeakSet()
+        manager = SimpleNamespace()
+
+        def fail_initialization():
+            raise RuntimeError("discovery failed")
+
+        manager.ensure_initialized = fail_initialization
+        monkeypatch.setattr(dispatch, "_CACHED_OPS", cached_ops)
+
+        with pytest.raises(RuntimeError, match="discovery failed"):
+            warmup_cached_ops(manager)
 
     def test_call_op_uses_default_manager(self):
         manager = get_default_manager()
@@ -420,6 +507,58 @@ class TestCallOpIntegration:
 
         # Fallback must not have been attempted
         assert call_sequence == ["failing"]
+
+    @pytest.mark.parametrize("op_name", ["rms_norm", "rotary_embedding"])
+    @pytest.mark.parametrize("cached", [False, True])
+    @pytest.mark.parametrize("strict_override", [None, "0"])
+    def test_amd_in_place_failure_is_never_retried(
+        self, monkeypatch, op_name, cached, strict_override
+    ):
+        monkeypatch.delenv("VLLM_FL_CONFIG", raising=False)
+        monkeypatch.delenv("VLLM_FL_STRICT", raising=False)
+        if strict_override is not None:
+            monkeypatch.setenv("VLLM_FL_STRICT", strict_override)
+        platforms = ModuleType("vllm.platforms")
+        platforms.current_platform = SimpleNamespace(vendor_name="amd")
+        monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
+        manager = get_default_manager()
+        manager._state.initialized = True
+        manager._state.init_pid = os.getpid()
+        failure = RuntimeError("failure after writing the input")
+
+        def primary(value):
+            value.add_(1)
+            raise failure
+
+        def fallback(value):
+            value.add_(1)
+            return value
+
+        manager.registry.register_impl(
+            OpImpl(
+                op_name=op_name,
+                impl_id="default.amd-test",
+                kind=BackendImplKind.DEFAULT,
+                fn=primary,
+            )
+        )
+        manager.registry.register_impl(
+            OpImpl(
+                op_name=op_name,
+                impl_id="reference.amd-test",
+                kind=BackendImplKind.REFERENCE,
+                fn=fallback,
+            )
+        )
+        value = torch.zeros(1)
+        with pytest.raises(RuntimeError) as error:
+            if cached:
+                CachedOp(op_name)(value)
+            else:
+                call_op(op_name, value)
+
+        assert error.value is failure
+        torch.testing.assert_close(value, torch.ones_like(value))
 
     def test_vendor_filtering(self):
         """Test that vendor filtering works through call_op."""
