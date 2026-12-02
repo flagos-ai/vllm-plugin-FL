@@ -67,12 +67,12 @@ with MACA 3.10.1.11, which requires host driver 3.100.1.
 
 [metax-runtime]: https://flagos-ai.github.io/release-info/zh-cn/runtime/metax-maca3.10.1.11/
 
-To build the candidate SVT image locally:
+Build the candidate CI image on a C550 host:
 
 ```bash
-bash docker/build.sh --platform metax --target test \
-  --image-name vllm-plugin-fl --image-tag v0.32.0-metax-test
-export IMAGE=vllm-plugin-fl:v0.32.0-metax-test
+bash docker/build.sh --platform metax --target ci \
+  --image-name vllm-plugin-fl --image-tag v0.32.0-metax-maca3.10.1.11-dev
+export IMAGE=vllm-plugin-fl:v0.32.0-metax-maca3.10.1.11-dev
 ```
 
 The build installs vLLM non-editably in empty mode, retains the base's native
@@ -115,9 +115,8 @@ FlagTree compiler.
 
 Cold tuning can also occur on the first request for a new matrix shape. Set the
 positive execution-RPC timeout shown above before the service imports vLLM.
-This setting is separate from HTTP client timeouts. The CI setup script exports
-it for later job steps while retaining an explicit user value; it does not
-require another FlagGems or FlagTree revision.
+This setting is separate from HTTP client timeouts. The Runtime-based CI image
+provides this default through its container environment.
 
 ## Start an isolated container
 

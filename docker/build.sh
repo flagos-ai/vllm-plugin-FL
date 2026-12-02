@@ -104,7 +104,7 @@ Build the vllm-plugin-FL Docker image.
 
 OPTIONS:
     --platform PLATFORM    Platform to build: cuda, ascend, hygon, thead, metax, musa, enflame, kunlunxin, amd (default: ${PLATFORM})
-    --target TARGET        Build target: dev, ci, release (or test for MetaX) (default: ${TARGET})
+    --target TARGET        Build target: dev, ci, release (default: ${TARGET})
     --image-name NAME      Image repository (default: ${IMAGE_NAME}; Ascend: harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend)
     --image-tag TAG        Image tag (default: auto-generated)
     --index-url URL        PyPI index URL (for custom mirrors)
@@ -245,9 +245,8 @@ done
 # Validate
 # ==============================================================================
 
-if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "release" ]] \
-    && [[ "${PLATFORM}" != "metax" || "${TARGET}" != "test" ]]; then
-    err "Invalid target '${TARGET}'. Use 'dev', 'ci', or 'release', or 'test' for MetaX."
+if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "release" ]]; then
+    err "Invalid target '${TARGET}'. Must be 'dev', 'ci', or 'release'."
 fi
 
 if ! command -v docker &>/dev/null; then
@@ -271,7 +270,6 @@ fi
 
 # Platform-specific build args and auto-tag
 BUILD_ARGS=()
-BUILD_TARGET="${TARGET}"
 
 if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
     # The CI recipe preserves the official 0.32 CUDA stack. Other CUDA targets
@@ -382,8 +380,8 @@ elif [[ "${PLATFORM}" == "thead" ]]; then
     fi
 elif [[ "${PLATFORM}" == "metax" ]]; then
     case "${TARGET}" in
-        ci) BUILD_TARGET=dev ;;
-        release) BUILD_TARGET=test ;;
+        ci) TARGET=dev ;;
+        release) TARGET=test ;;
     esac
     PYTHON_VERSION="${METAX_PYTHON_VERSION}"
     VLLM_VERSION="${METAX_VLLM_VERSION}"
@@ -395,7 +393,7 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
     [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
     [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${BUILD_TARGET}"
+        IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "musa" ]]; then
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
@@ -463,7 +461,7 @@ FULL_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
 
 msg "Building image: ${FULL_IMAGE}"
 msg "  Platform:       ${PLATFORM}"
-msg "  Target:         ${BUILD_TARGET}"
+msg "  Target:         ${TARGET}"
 if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
     msg "  Stack:          official vLLM 0.32.0 CUDA 12.9 / native extensions / FlagTree 317a0249 / FlagGems 6fe7709e7717"
 elif [[ "${PLATFORM}" == "cuda" ]]; then
@@ -505,7 +503,7 @@ msg ""
 docker_build() {
     docker build \
         -f "${DOCKERFILE}" \
-        --target "${BUILD_TARGET}" \
+        --target "${TARGET}" \
         "${BUILD_ARGS[@]}" \
         "${BUILD_SECRET_ARGS[@]+"${BUILD_SECRET_ARGS[@]}"}" \
         ${NO_CACHE} \

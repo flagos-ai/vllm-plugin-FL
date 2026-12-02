@@ -20,7 +20,10 @@ ARG FLAGOS_METAX_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-me
 FROM ${BUILD_BASE_IMAGE} AS base
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONPATH=/opt/flagtree
+    PYTHONPATH=/opt/flagtree \
+    GEMS_VENDOR=metax \
+    VLLM_PLUGINS=fl \
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
@@ -77,7 +80,6 @@ RUN PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
         "pytest-xdist>=3.0.0" \
         pytest-cov \
         pytest-timeout \
-        pytest-metadata \
         pytest-json-report \
         "scipy==1.14.1" \
         av \
@@ -86,8 +88,6 @@ RUN PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
         "mistral_common[audio]" \
         decorator \
         modelscope \
-        ruff \
-        pre-commit \
         cmake \
         "setuptools>=77.0.3,<81.0.0" \
         "setuptools-scm>=8.0" \

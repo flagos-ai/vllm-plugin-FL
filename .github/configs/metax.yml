@@ -39,7 +39,5 @@ container_options: >-
   --group-add video
   --env CUDA_VISIBLE_DEVICES
   --env MACA_VISIBLE_DEVICES
-  --env VLLM_USE_V2_MODEL_RUNNER=1
-  --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
   --env GEMS_VENDOR=metax
   --env VLLM_PLUGINS=fl
