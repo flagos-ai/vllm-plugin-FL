@@ -8,7 +8,7 @@ import dataclasses
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext, suppress
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import patch
 
 import torch
@@ -26,6 +26,9 @@ from vllm.forward_context import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
+
+if TYPE_CHECKING:
+    from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
 
 logger = init_logger(__name__)
 
@@ -129,7 +132,112 @@ def _weak_ref_gcu_tensors(value: Any) -> Any:
     return value
 
 
+def _borrow_metax_tensor_storage(value: torch.Tensor) -> torch.Tensor:
+    """Rebuild graph-owned tensor metadata without owning its allocation.
+
+    PyTorch's cudagraph_trees uses the same storage constructor: the new
+    StorageImpl contains a bare DataPtr with no owning context or deleter.
+    These aliases are valid only while the captured graph owns its pool.
+    """
+    construct_storage = getattr(torch._C, "_construct_storage_from_data_pointer", None)
+    if not callable(construct_storage):
+        raise RuntimeError(
+            "MetaX graph weak references require "
+            "torch._C._construct_storage_from_data_pointer. "
+            "Use the documented torch 2.10 MACA runtime or disable graph mode."
+        )
+
+    storage = value.untyped_storage()
+    metadata = {
+        "nbytes": storage.nbytes(),
+        "data_ptr": storage.data_ptr(),
+        "size": value.shape,
+        "stride": value.stride(),
+        "dtype": value.dtype,
+        "device": value.device,
+        "storage_offset": value.storage_offset(),
+    }
+    borrowed_storage = construct_storage(
+        metadata["data_ptr"], metadata["device"], metadata["nbytes"]
+    )
+    construct_tensor = getattr(
+        torch._C, "_construct_CUDA_Tensor_From_Storage_And_Metadata", None
+    )
+    if value.device.type == "cuda" and callable(construct_tensor):
+        result = construct_tensor(metadata, borrowed_storage)
+    else:
+        # Zero elements allocate no device memory. set_ installs only the
+        # borrowed storage and view metadata, including the original offset.
+        result = torch.empty(0, dtype=value.dtype, device=value.device).set_(
+            borrowed_storage,
+            metadata["storage_offset"],
+            metadata["size"],
+            metadata["stride"],
+        )
+    if value.is_conj():
+        torch._C._set_conj(result, True)
+    if value.is_neg():
+        torch._C._set_neg(result, True)
+    result.requires_grad_(value.requires_grad)
+    return result
+
+
+def _weak_ref_metax_tensor(value: torch.Tensor) -> torch.Tensor:
+    if value.device.type != "cuda":
+        return value
+
+    for namespace in ("_C", "vllm_fl"):
+        try:
+            has_native = torch._C._dispatch_has_kernel_for_dispatch_key(
+                f"{namespace}::weak_ref_tensor", "CUDA"
+            )
+        except RuntimeError:
+            has_native = False
+        # The empty wheel has a Composite placeholder that raises. A schema
+        # or Meta registration is insufficient evidence of a native kernel.
+        if has_native:
+            return getattr(torch.ops, namespace).weak_ref_tensor(value)
+    return _borrow_metax_tensor_storage(value)
+
+
+def _weak_ref_metax_tensors(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return _weak_ref_metax_tensor(value)
+    if isinstance(value, list):
+        return [_weak_ref_metax_tensors(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_weak_ref_metax_tensors(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _weak_ref_metax_tensors(item) for key, item in value.items()}
+
+    from vllm.sequence import IntermediateTensors
+
+    if isinstance(value, IntermediateTensors):
+        return IntermediateTensors(
+            {key: _weak_ref_metax_tensors(item) for key, item in value.tensors.items()}
+        )
+    return value
+
+
 def weak_ref_tensors(value: Any) -> Any:
+    if (
+        current_platform.device_type == "cuda"
+        and getattr(current_platform, "vendor_name", None) == "metax"
+    ):
+        # Keep missing native weak refs away from the generic exception path,
+        # whose identity fallback would retain captured graph allocations.
+        return _weak_ref_metax_tensors(value)
+
+    if (
+        current_platform.device_type == "cuda"
+        and getattr(current_platform, "vendor_name", None) == "iluvatar"
+    ):
+        from vllm_fl.dispatch.backends.vendor.iluvatar.graph import (
+            _weak_ref_iluvatar_tensors,
+        )
+
+        return _weak_ref_iluvatar_tensors(value)
+
     if current_platform.device_type == "npu":
         # The empty vLLM wheel registers torch.ops._C.weak_ref_tensor as an
         # identity. torch_npu's private primitive creates the real weak tensor
@@ -152,7 +260,7 @@ def weak_ref_tensors(value: Any) -> Any:
 
 
 def _graph_capture_stream() -> Any:
-    if current_platform.device_type in ("musa", "npu"):
+    if current_platform.device_type in ("musa", "npu", "gcu", "txda"):
         # Native accelerator contexts do not update vLLM's CUDA stream cache.
         # Read the active accelerator side stream directly during capture.
         return current_platform.torch_device_fn.current_stream()
@@ -172,7 +280,7 @@ class Graph:
     elif current_platform.device_type == "ptpu":
         graph = torch.ptpu.PTPUGraph
     elif current_platform.device_type == "txda":
-        graph = None
+        graph = torch.txda.TXDAGraph
     else:
         raise NotImplementedError("not support graph")
 
@@ -206,6 +314,23 @@ class GraphOptions:
     debug_log_enable: bool = True
     gc_disable: bool = False
     weak_ref_output: bool = True
+
+
+def make_metax_graph_wrapper(
+    runnable: Callable,
+    vllm_config: VllmConfig,
+    runtime_mode: CUDAGraphMode,
+    cudagraph_options: "CUDAGraphOptions | None" = None,
+    graph_runtime: Any | None = None,
+) -> "CUDAGraphWrapper | GraphWrapper":
+    """Build the wrapper from the config passed by the upstream compiler."""
+    if vllm_config.use_v2_model_runner:
+        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+        return CUDAGraphWrapper(runnable, vllm_config, runtime_mode, cudagraph_options)
+    return GraphWrapper(
+        runnable, vllm_config, runtime_mode, cudagraph_options, graph_runtime
+    )
 
 
 class GraphWrapper:
@@ -331,6 +456,32 @@ class GraphWrapper:
         # validate that cudagraph capturing is legal at this point.
         validate_cudagraph_capturing_enabled()
 
+        # FL-specific (txda only): TXDA needs one eager warmup iteration
+        # before capture so flaggems/triton kernels are compiled and their
+        # runtime modules are loaded outside the capture stream; a first
+        # launch during capture is rejected by the runtime
+        # (txLaunchKernel err=0x47000003).
+        #
+        # The capture-safe operator rewrites must be installed *before* that
+        # warmup: they add device work the unpatched path never executes (e.g.
+        # ``split_ba`` allocates a scalar ``torch.zeros`` and adds it to
+        # materialise a strided view). If those kernels are first compiled
+        # inside the capture, the tuner's device sync invalidates the stream:
+        #
+        #   [libentry] config BLOCK_SIZE: ... failed to compile:
+        #   TXDA error: (txDeviceSynchronize()) = Operation not permitted
+        #   while the stream is capturing.
+        #
+        # Installing first makes the warmup exercise the same call graph the
+        # capture records, so every kernel is compiled/tuned eagerly.
+        if current_platform.device_type == "txda":
+            from vllm_fl.dispatch.backends.vendor.txda.patches.capture_safe_ops import (
+                install_capture_safe_ops,
+            )
+
+            install_capture_safe_ops()
+            self.runnable(*args, **kwargs)
+
         input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
         entry.input_addresses = input_addresses
         capture_inputs = self._capture_inputs(entry, args, kwargs)
@@ -364,6 +515,29 @@ class GraphWrapper:
 
                 get_offloader().sync_prev_onload()
 
+            # FL-specific (txda only): torch_txda's ExchangeDevice ->
+            # txSetDevice resets the current stream to the device default
+            # stream, and flaggems wraps every triton kernel launch in a
+            # device guard — without neutralizing it during capture, kernels
+            # are diverted to the default stream and the capture is
+            # corrupted. The default "global" capture_error_mode also makes
+            # the tsingmicro triton launcher reject kernel launches
+            # (txLaunchKernel err=0x47000003); "relaxed" captures and
+            # replays correctly. Other platforms take the exact previous
+            # capture path.
+            capture_ctx = nullcontext()
+            capture_kwargs: dict[str, Any] = {}
+            if current_platform.device_type == "txda":
+                from vllm_fl.dispatch.backends.vendor.txda.patch import (
+                    capture_guard_context,
+                )
+
+                capture_ctx = capture_guard_context()
+                capture_kwargs["capture_error_mode"] = "relaxed"
+                # The capture-safe operator rewrites were already installed
+                # before the eager warmup at the top of this method, so the
+                # warmup compiled their kernels outside the capture stream.
+
             # FL-specific: use platform-agnostic graph capture while
             # preserving the explicit stream used by vLLM v0.28.0.
             capture_scope = (
@@ -373,10 +547,12 @@ class GraphWrapper:
             )
             with (
                 capture_scope,
+                capture_ctx,
                 current_platform.torch_device_fn.graph(
                     graph,
                     pool=self.graph_pool,
                     stream=_graph_capture_stream(),
+                    **capture_kwargs,
                 ),
             ):
                 output = self.runnable(*args, **kwargs)

@@ -146,10 +146,12 @@ def _is_metax_backend() -> bool:
 
 def _patch_custom_ops():
     """Register fallback schemas when neither vLLM extension ABI is present."""
-    # On MetaX the maca mcoplib._C already registered every _C operator.
-    # Importing vLLM's own vllm._C .so on top of it raises a
-    # duplicate-registration c10::Error, so skip the probe entirely.
+    # Load MetaX's native ops before filling gaps in the 0.32 empty wheel.
+    # Probing vllm._C on top of mcoplib can duplicate native registrations.
     if _is_metax_backend():
+        from vllm_fl.ops._C_ops_registry import register_op_schemas
+
+        register_op_schemas()
         logger.debug(
             "[vllm_fl] MetaX backend owns torch.ops._C; skipping vllm._C import"
         )
@@ -193,6 +195,23 @@ def _init_vendor_device():
         )
 
         _patch_xpu_get_device()
+    elif vendor_name == "hygon":
+        from vllm_fl.dispatch.backends.vendor.hygon.patch import (
+            apply_hygon_patches,
+        )
+
+        apply_hygon_patches()
+
+    if vendor_name == "amd":
+        # vLLM's bundled triton_kernels import AMD architecture predicates that
+        # FlagTree's target_info does not define. Without them every path that
+        # touches those kernels fails to import, which takes out MoE models
+        # while dense ones still serve. Must precede the model layer imports.
+        from vllm_fl.patches.flagtree_target_info import (
+            apply_flagtree_target_info,
+        )
+
+        apply_flagtree_target_info()
 
 
 def _install_metax_compat():
@@ -248,6 +267,10 @@ def register():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "kunlunxin":
+        # vLLM's padding-aware route calls the CUDA-only _moe_C op.
+        os.environ["VLLM_MOE_SKIP_PADDING"] = "0"
+
     if vendor_name != "nvidia":
         # Other accelerators still use EMPTY wheels. NVIDIA uses upstream's
         # native CUDA extensions and must not replace failed imports with stubs.
@@ -266,9 +289,12 @@ def register():
     if vendor_name == "kunlunxin":
         _install_kunlunxin_fla_alias()
 
-    if vendor_name in ("ascend", "mthreads", "enflame", "gcu", "tsingmicro"):
-        # These backends use ModelRunnerFL; choose it before VllmConfig reads
-        # model defaults for the upstream V2 runner.
+    if vendor_name == "tsingmicro":
+        # Only TXDA still requires the legacy runner. MUSA, Ascend, Enflame and
+        # GCU preserve upstream runner selection: MUSA runs the upstream V2
+        # runner through the torch.cuda -> torch.musa shim (see
+        # docs/usage/musa.md), and Enflame/GCU were adapted to V2 in their own
+        # 0.32 changes.
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
     if vendor_name == "nvidia":
         return "vllm_fl.nvidia_platform.NvidiaPlatformFL"
@@ -370,6 +396,13 @@ def register_model():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "iluvatar":
+        from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
+            install_worker_cleanup,
+        )
+
+        install_worker_cleanup()
+
     if vendor_name != "nvidia":
         # NVIDIA's native vLLM 0.32 already preserves packed GDN beta precision.
         _register_gdn_packed_decode_patch()

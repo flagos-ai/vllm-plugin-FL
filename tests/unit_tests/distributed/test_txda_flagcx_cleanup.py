@@ -14,6 +14,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+
+# These probes construct TXDA streams through vllm_fl's FlagCX wrapper, which
+# calls torch.txda directly. On every other vendor the module does not exist,
+# so the tests can only run where the TXDA runtime is installed.
+if not hasattr(torch, "txda"):
+    pytest.skip("TXDA runtime is not installed", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -94,6 +101,7 @@ def loaded():
         "ReduceOp": SimpleNamespace(SUM="sum"),
         "FLAGCXLibrary": Mock(),
         "flagcxComm_t": ctypes.c_void_p,
+        "_flagcx_wheel_library": None,
         "logger": logging.getLogger("test.txda.flagcx.cleanup"),
         "_TXDA_ABORT_TIMEOUT_SECONDS": 0.03,
     }
@@ -175,6 +183,32 @@ def test_warmup_failure_aborts_created_txda_handle(loaded, monkeypatch):
     assert abort.call_count == 1
     assert comm.disabled and not comm.available and comm.comm is None
     library.flagcxCommDestroy.assert_not_called()
+
+
+@pytest.mark.parametrize("device", ["txda:0", "cuda:0", "npu:0"])
+def test_warmup_output_stays_alive_until_stream_finishes(loaded, monkeypatch, device):
+    class Output:
+        pass
+
+    references = {}
+
+    def all_reduce(self, data):
+        output = Output()
+        references["output"] = weakref.ref(output)
+        return output
+
+    def synchronize():
+        assert references["output"]() is not None
+
+    stream = SimpleNamespace(synchronize=synchronize)
+    loaded.namespace["FLAGCXLibrary"].return_value = Library(Mock(return_value=0))
+    monkeypatch.setattr(loaded.cls, "_current_stream", lambda self: stream)
+    monkeypatch.setattr(loaded.cls, "all_reduce", all_reduce)
+
+    comm = loaded.cls(Group(), device, library_path="unused")
+
+    assert comm.available and not comm.disabled
+    assert references["output"]() is None
 
 
 def test_abort_uses_exact_c_abi_and_device_once(loaded):

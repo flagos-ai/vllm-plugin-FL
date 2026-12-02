@@ -61,6 +61,15 @@ def execute(nodes, namespace):
 
 LOGGER = SimpleNamespace(info=lambda *args: None, warning_once=lambda *args: None)
 CONFIG_NS = {"enum": enum, "logger": LOGGER}
+
+# MUSA splits the torch_musa MCCL collectives out of every captured region.
+C10D_SPLIT_OPS = [
+    "_c10d_functional::all_reduce_",
+    "_c10d_functional::all_reduce",
+    "_c10d_functional::reduce_scatter",
+    "_c10d_functional::all_gather_into_tensor",
+    "_c10d_functional::wait_tensor",
+]
 config_path = UPSTREAM / "config/compilation.py"
 execute(
     [node(config_path, "CompilationMode"), node(config_path, "CUDAGraphMode")],
@@ -168,12 +177,25 @@ def fixture(
     **passes,
 ):
     config = ConfigContract()
+    config.decoder_replay_cudagraph_capture_sizes = []
     config.mode = Mode.VLLM_COMPILE if compile_mode is None else compile_mode
     config.cudagraph_mode = GraphMode.PIECEWISE if graph_mode is None else graph_mode
     config.compile_sizes = None
     config.inductor_compile_config = {}
     config.splitting_ops = split
     config.use_inductor_graph_partition = inductor
+    # vLLM 0.32 fields read by CompilationConfig.__post_init__ (the stub
+    # executes upstream's real defaults).
+    config.cudagraph_mm_encoder = False
+    config.encoder_cudagraph_token_budgets = []
+    config.encoder_cudagraph_max_vision_items_per_batch = 0
+    config.encoder_cudagraph_max_frames_per_batch = None
+    config.decoder_replay_cudagraph_capture_sizes = []
+    config.decoder_replay_trim_threshold = 768
+    config.cudagraph_decoder_replay = True
+    config.ir_enable_torch_wrap = False
+    config.compile_ranges_endpoints = [8192]
+    config.max_cudagraph_capture_size = 0
     config.pass_config = SimpleNamespace(
         **{
             "fuse_attn_quant": False,
@@ -349,8 +371,18 @@ def test_real_compile_config_default_preserves_graph_contract(
         assert config.backend == expected_backend
         assert config.mode is Mode.VLLM_COMPILE
         assert config.cudagraph_mode is GraphMode.PIECEWISE
-        assert config.cudagraph_capture_sizes is capture_sizes
-        assert tuple(config.cudagraph_capture_sizes) == expected_sizes
+        if device == "musa":
+            # torch_musa does not share the graph pool, so the ladder is
+            # thinned: at most 10 sizes, ordered, unique and a subset of the
+            # configured ladder that still keeps the largest batch size.
+            sizes = config.cudagraph_capture_sizes
+            assert len(sizes) <= 10
+            assert sizes == sorted(set(sizes))
+            assert set(sizes) <= set(capture_sizes)
+            assert sizes[-1] == capture_sizes[-1]
+        else:
+            assert config.cudagraph_capture_sizes is capture_sizes
+            assert tuple(config.cudagraph_capture_sizes) == expected_sizes
         assert config.use_inductor_graph_partition is False
         assert config.is_attention_compiled_piecewise()
     if device == "musa":
@@ -420,11 +452,16 @@ def test_defaults_and_upstream_second_initialization(moe, expected_dp):
     config = vconfig.compilation_config
     attention_before = list(ConfigContract._attention_ops)
     platform.check_and_update_config(vconfig)
-    assert config.splitting_ops == attention_before + [
-        "vllm::unified_kv_cache_update",
-        "vllm::unified_mla_kv_cache_update",
-        "vllm::all_reduce",
-    ]
+    assert (
+        config.splitting_ops
+        == attention_before
+        + [
+            "vllm::unified_kv_cache_update",
+            "vllm::unified_mla_kv_cache_update",
+            "vllm::all_reduce",
+        ]
+        + C10D_SPLIT_OPS
+    )
     assert calls == [
         (
             (),
@@ -448,23 +485,48 @@ def test_explicit_list_keeps_identity_and_existing_order():
     platform.check_and_update_config(vconfig)
     platform.check_and_update_config(vconfig)
     assert vconfig.compilation_config.splitting_ops is original
-    assert original == ["custom::boundary", "vllm::all_reduce"]
+    assert original[:2] == ["custom::boundary", "vllm::all_reduce"]
+    assert original[2:] == C10D_SPLIT_OPS
 
 
 @pytest.mark.parametrize(
-    "passes,expected",
+    "passes",
     [
-        ({}, GraphMode.NONE),
-        ({"fuse_attn_quant": True}, GraphMode.FULL),
-        ({"enable_sp": True}, GraphMode.FULL),
-        ({"fuse_gemm_comms": True}, GraphMode.FULL),
+        {},
+        {"fuse_attn_quant": True},
+        {"enable_sp": True},
+        {"fuse_gemm_comms": True},
     ],
 )
-def test_initializer_graph_mode_changes_are_preserved(passes, expected):
-    platform, vconfig, _ = fixture(split=[] if not passes else None, **passes)
+def test_initializer_graph_mode_changes_are_preserved(passes):
+    if not passes:
+        # Explicit contract for the bare configuration: no passes and no SP
+        # means no piecewise graph and no splitting ops, regardless of what
+        # the upstream initializer decides.
+        platform, vconfig, _ = fixture(split=[])
+        platform.check_and_update_config(vconfig)
+        assert vconfig.compilation_config.cudagraph_mode is GraphMode.NONE
+        assert vconfig.compilation_config.splitting_ops == []
+        vconfig.compilation_config.set_splitting_ops_for_v1(
+            "allgather_reducescatter", 3
+        )
+        assert vconfig.compilation_config.cudagraph_mode is GraphMode.NONE
+        return
+
+    _, reference, _ = fixture(split=None, **passes)
+    reference.compilation_config.set_splitting_ops_for_v1("allgather_reducescatter", 3)
+    expected = reference.compilation_config.cudagraph_mode
+    expected_ops = list(reference.compilation_config.splitting_ops)
+    if expected.has_piecewise_cudagraphs() and "vllm::all_reduce" not in expected_ops:
+        expected_ops.append("vllm::all_reduce")
+    platform, vconfig, _ = fixture(split=None, **passes)
     platform.check_and_update_config(vconfig)
     assert vconfig.compilation_config.cudagraph_mode is expected
-    assert vconfig.compilation_config.splitting_ops == []
+    # Under a piecewise graph MUSA also splits out the c10d collectives vLLM
+    # 0.32 lowers TP to, so MCCL never runs while a region is being recorded.
+    if expected.has_piecewise_cudagraphs():
+        expected_ops = expected_ops + C10D_SPLIT_OPS
+    assert vconfig.compilation_config.splitting_ops == expected_ops
     vconfig.compilation_config.set_splitting_ops_for_v1("allgather_reducescatter", 3)
     assert vconfig.compilation_config.cudagraph_mode is expected
 

@@ -26,7 +26,9 @@ device_overrides:
       - qwen3_6/35b_a3b_tp4_eager
       - qwen3_6/35b_a3b_tp4_graph
     llm:
-      gpu_memory_utilization: 0.80
+      # The V2 runner warms up kernels that need extra temporary device
+      # memory (FlagGems radix-sort); 0.8 leaves too little and OOMs.
+      gpu_memory_utilization: 0.60
       trust_remote_code: true
 
 env_defaults:
@@ -51,7 +53,7 @@ s5000:
             - 27b_tp4_graph
             - 35b_a3b_tp4_eager
             - 35b_a3b_tp4_graph
-        serving:
+        adaptation_gate:
           qwen3_6:
             - 27b_tp4_eager
             - 27b_tp4_graph
@@ -70,6 +72,7 @@ s5000:
         serving:
           qwen3:
             - 06b_tp1_graph
+        adaptation_gate:
           qwen3_6:
             - 27b_tp4_eager
             - 27b_tp4_graph
@@ -83,6 +86,7 @@ s5000:
       e2e:
         inference: 180
         serving: 180
+        adaptation_gate: 180
         concurrent: 180
     functional:
       include: "*"

@@ -39,6 +39,33 @@ def test_unknown_platform_keeps_no_config():
     assert load_platform_config("unknown_platform") is None
 
 
+def test_kunlunxin_policy_keeps_only_known_kernel_exclusions():
+    config = load_platform_config("kunlunxin")
+    assert "flagos_whitelist" not in config
+    assert config["flagos_blacklist"] == [
+        "pow_scalar",
+        "copy_",
+        "_scaled_dot_product_attention_math",
+        "_safe_softmax",
+        "where_self_out",
+        "zeros",
+        "zero_",
+        "nonzero",
+        "argmax",
+        "sort",
+        "sort_stable",
+        "lt",
+        "le",
+        "softmax",
+        "cumsum_out",
+    ]
+
+
+def test_kunlunxin_routes_decoder_attention_to_the_vendor_backend():
+    config = load_platform_config("kunlunxin")
+    assert config["op_backends"]["attention_backend"] == ["vendor:kunlunxin"]
+
+
 def _platform_with_capability(major: int, minor: int = 0):
     return SimpleNamespace(
         get_device_capability=lambda: SimpleNamespace(major=major, minor=minor)
@@ -66,6 +93,9 @@ def test_gcu_vendor_alias_loads_enflame_native_config():
         "index_put_",
         "_index_put_impl_",
         "mm_out",
+        "slice",
+        "fill_scalar_",
+        "cumsum_out",
     ]
 
 
@@ -96,6 +126,9 @@ def test_enflame_default_policy_keeps_unsupported_variants_native(monkeypatch):
                     "index_put_",
                     "_index_put_impl_",
                     "mm_out",
+                    "slice",
+                    "fill_scalar_",
+                    "cumsum_out",
                 ],
             )
             assert use_flaggems_op("index_put_") is False
@@ -103,6 +136,9 @@ def test_enflame_default_policy_keeps_unsupported_variants_native(monkeypatch):
             # Native GCU index_fill_ aborts for penalty int32 rows / int64 indices.
             assert use_flaggems_op("index_fill_") is True
             assert use_flaggems_op("index_fill") is True
+            assert use_flaggems_op("cumsum_out") is False
+            assert use_flaggems_op("cumsum") is True
+            assert use_flaggems_op("slice") is False
             assert use_flaggems_op("mm_out") is False
             assert use_flaggems_op("mm") is True
             assert use_flaggems_op("index_put") is True

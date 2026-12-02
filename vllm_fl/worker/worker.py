@@ -5,6 +5,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A GPU worker class adapted for the FL out-of-tree platform."""
 
+# Re-publish vLLM v0.28 helpers that were removed in v0.32 before any vllm
+# module that uses them is imported. The V2 path loads this module directly,
+# so the shim installed by model_runner.py is not guaranteed to be in place.
+# The shim is idempotent and a no-op when the installed vLLM ships the names.
+from vllm_fl.patches.worker_symbols_032 import apply_worker_symbols_032
+
+apply_worker_symbols_032()
+
 import gc
 import os
 import time
@@ -14,7 +22,6 @@ from datetime import timedelta
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -98,7 +105,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
-from vllm.v1.worker.utils import is_residual_scattered_for_sp, request_memory
+from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -117,6 +124,98 @@ def _num_workspace_lanes(vllm_config: VllmConfig, use_v2_model_runner: bool) -> 
     )
 
 
+_CUDA_TO_MUSA_FOR_V2 = {
+    "Stream": "Stream",
+    "Event": "Event",
+    "stream": "stream",
+    "current_stream": "current_stream",
+    "set_stream": "set_stream",
+    "graph": "graph",
+    "CUDAGraph": "MUSAGraph",
+    "current_blas_handle": "current_blas_handle",
+    "synchronize": "synchronize",
+    "set_device": "set_device",
+    "current_device": "current_device",
+    "device_count": "device_count",
+    "device": "device",
+    "device_of": "device_of",
+    "get_device_properties": "get_device_properties",
+    "_get_device_properties": "get_device_properties",
+}
+
+
+def _install_v2_runner_compat() -> None:
+    """Adapt the upstream V2 runner internals to torch_musa.
+
+    torch_musa is built against a CUDA-less torch, so every ``torch.cuda``
+    attribute the V2 runner drives is a stub that raises "PyTorch was compiled
+    without CUDA support". Bind the names the V2 runner actually uses to their
+    ``torch.musa`` counterparts, and force the explicit-copy buffer path
+    because MUSA can pin host memory but cannot map it into the device address
+    space.
+
+    ``torch.cuda.is_available`` is deliberately left untouched:
+    ``torch._dynamo`` consults it and would then save CUDA RNG state through
+    the stubbed ``_lazy_init``.
+
+    Remove this once the torch_musa build, or upstream vLLM, routes the V2
+    runner through the vendor device abstraction.
+    """
+    musa = getattr(torch, "musa", None)
+    if musa is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            return
+    except Exception:
+        # torch_musa raises instead of returning False on some builds; a
+        # raising stub means CUDA is unusable, so fall through to MUSA.
+        pass
+
+    for cuda_name, musa_name in _CUDA_TO_MUSA_FOR_V2.items():
+        impl = getattr(musa, musa_name, None)
+        if impl is not None:
+            setattr(torch.cuda, cuda_name, impl)
+
+    from vllm.v1.worker.gpu import buffer_utils
+
+    buffer_utils.is_uva_available = lambda: False
+
+    _install_v2_dispatch_warmup()
+
+
+def _install_v2_dispatch_warmup() -> None:
+    """Resolve every dispatch op before the first compiled V2 forward.
+
+    The V2 runner traces the model forward with ``fullgraph=True``, so Dynamo
+    cannot fall back to eager for the per-op dispatcher.  ``CachedOp`` only
+    caches after its first lookup, and the lookup path (process lock, PID
+    check, policy epoch, registry scan) is not traceable.  Warm the cache on
+    the first dummy run, which is where vLLM triggers compilation.
+
+    Remove this together with ``_install_v2_runner_compat``.
+    """
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    if getattr(GPUModelRunner._dummy_run, "_fl_dispatch_warmup", False):
+        return
+
+    orig_dummy_run = GPUModelRunner._dummy_run
+    warmed = False
+
+    def _dummy_run_with_dispatch_warmup(self, *args, **kwargs):
+        nonlocal warmed
+        if not warmed:
+            warmed = True
+            from vllm_fl.dispatch import warmup_cached_ops
+
+            warmup_cached_ops()
+        return orig_dummy_run(self, *args, **kwargs)
+
+    _dummy_run_with_dispatch_warmup._fl_dispatch_warmup = True
+    GPUModelRunner._dummy_run = _dummy_run_with_dispatch_warmup
+
+
 def _normalize_process_group_backend(backend: str) -> str:
     """Return the torch.distributed backend for the active platform."""
     if current_platform.device_type == "ptpu" and backend in {"flagcx", "nccl"}:
@@ -125,6 +224,10 @@ def _normalize_process_group_backend(backend: str) -> str:
         # CommunicatorFL uses FlagCX for tensor-parallel collectives; torch
         # process groups still use the NPU's native backend.
         return "hccl"
+    if backend == "flagcx" and getattr(current_platform, "vendor_name", None) == "amd":
+        # Keep Torch process groups on RCCL. CommunicatorFL submits TP
+        # collectives to FlagCX directly, including during HIP graph capture.
+        return "nccl"
     return backend
 
 
@@ -214,7 +317,6 @@ class WorkerFL(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-
         # GCU (Enflame): the torch_gcu Triton build JIT-compiles flag_gems
         # kernels inside spawned workers; when every rank shares the default
         # Triton cache directory, concurrent compilation of the same kernel
@@ -240,9 +342,11 @@ class WorkerFL(WorkerBase):
             distributed_init_method=distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
-        # ModelRunnerFL implements vLLM's v1 runner; 0.28 warmup code uses
-        # this flag to select the matching block-table and KV-cache kernels.
-        self.use_v2_model_runner = False
+        # Follow the upstream selection (V2 unless the config or the platform
+        # rules it out). Vendors that only ship the V1 ModelRunnerFL reject V2
+        # in PlatformFL.check_and_update_config, so the value seen here is
+        # already the runner this process is going to build.
+        self.use_v2_model_runner = vllm_config.use_v2_model_runner
 
         # Hybrid models (mamba/linear attention + full attention) keep the
         # attention KV cache in the fused [2, blocks, ...] layout on Kunlunxin.
@@ -285,7 +389,6 @@ class WorkerFL(WorkerBase):
         self.profiler: Any | None = None
         self.profiler_config = vllm_config.profiler_config
 
-        self.use_v2_model_runner = vllm_config.use_v2_model_runner
         # pending non-blocking PP send work from the previous iteration
         self._pp_send_work: list[Handle] = []
 
@@ -549,14 +652,64 @@ class WorkerFL(WorkerBase):
 
         # Construct the model runner
         if self.use_v2_model_runner:
-            from vllm.v1.worker.gpu.model_runner import (
-                GPUModelRunner as GPUModelRunnerV2,
-            )
+            vendor = getattr(current_platform, "vendor_name", None)
+            if current_platform.device_type == "npu":
+                from vllm_fl.dispatch.backends.vendor.ascend.patches import (
+                    ascend_v2_device,
+                )
+
+                ascend_v2_device.install_ascend_v2_device_shims()
+                from vllm_fl.dispatch.backends.vendor.ascend.worker.model_runner_v2 import (
+                    GPUModelRunnerFLV2 as GPUModelRunnerV2,
+                )
+            else:
+                if vendor == "metax":
+                    from vllm_fl.worker.metax_v2 import prepare_metax_v2_runtime
+
+                    prepare_metax_v2_runtime(self.vllm_config)
+                elif vendor == "amd":
+                    from vllm_fl.dispatch.backends.vendor.amd.v2_runner_compat import (
+                        install_v2_runner_compat,
+                    )
+
+                    install_v2_runner_compat()
+                elif getattr(current_platform, "device_type", "") == "txda":
+                    # TXDA adaptations for the upstream V2 runner; see
+                    # vllm_fl/dispatch/backends/vendor/txda/patches/.
+                    from vllm_fl.dispatch.backends.vendor.txda.patches import (
+                        v2_runner_compat as txda_v2_runner_compat,
+                    )
+
+                    txda_v2_runner_compat.install_v2_runner_compat()
+                elif vendor == "thead":
+                    # Platform-side adaptations for the upstream V2 runner; see
+                    # vllm_fl/dispatch/backends/vendor/thead/patches/.
+                    from vllm_fl.dispatch.backends.vendor.thead.patches import (
+                        v2_runner_compat,
+                    )
+
+                    v2_runner_compat.install_v2_runner_compat()
+                elif current_platform.device_type == "musa":
+                    _install_v2_runner_compat()
+                from vllm.v1.worker.gpu.model_runner import (
+                    GPUModelRunner as GPUModelRunnerV2,
+                )
+
+            if getattr(current_platform, "vendor_name", None) == "iluvatar":
+                from vllm_fl.dispatch.backends.vendor.iluvatar.worker.model_runner_v2 import (
+                    IluvatarGPUModelRunnerV2 as GPUModelRunnerV2,
+                )
 
             # HACK(woosuk): This is a temporary fix to avoid type errors.
             self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
                 self.vllm_config, self.device
             )
+            if vendor == "metax":
+                init_logger("vllm.metax_v2").info_once(
+                    "MetaX V2 model runner: %s.%s",
+                    type(self.model_runner).__module__,
+                    type(self.model_runner).__qualname__,
+                )
         else:
             from vllm_fl.worker.model_runner import ModelRunnerFL
 
@@ -581,6 +734,16 @@ class WorkerFL(WorkerBase):
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
+        if (
+            self.use_v2_model_runner
+            and getattr(current_platform, "vendor_name", None) == "metax"
+            and self.vllm_config.compilation_config.mode != CompilationMode.NONE
+        ):
+            # ModelRunnerFL normally resolves CachedOps before Dynamo tracing.
+            # Upstream V2 does not know FL's lazy dispatch registry.
+            from vllm_fl.dispatch import warmup_cached_ops
+
+            warmup_cached_ops()
         if self.vllm_config.weight_transfer_config is not None:
             self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
                 self.vllm_config.weight_transfer_config,
@@ -588,6 +751,13 @@ class WorkerFL(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+        if (
+            self.device.type == "npu"
+            or getattr(current_platform, "vendor_name", "") == "metax"
+        ):
+            # Keep the Dynamo thread guard stable from graph warmup to serving.
+            set_torch_threads_for_runtime()
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
@@ -636,10 +806,25 @@ class WorkerFL(WorkerBase):
 
         maybe_apply_startup_plan(self)
 
+        is_amd = getattr(current_platform, "vendor_name", None) == "amd"
+        if is_amd:
+            # The upstream V2 runner can compile during either profile_run.
+            from vllm_fl.dispatch import warmup_cached_ops
+
+            warmup_cached_ops(amd_compile=True)
+
+        # The first compile uses the active config to select the graph wrapper
+        # whose registry the upstream V2 graph profiler manages.
+        profile_config = (
+            set_current_vllm_config(self.vllm_config)
+            if is_amd and self.use_v2_model_runner
+            else nullcontext()
+        )
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
-            self.model_runner.profile_run()
+            with profile_config:
+                self.model_runner.profile_run()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -662,10 +847,13 @@ class WorkerFL(WorkerBase):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
-        with memory_profiling(
-            self.init_snapshot,
-            weights_memory=int(self.model_runner.model_memory_usage),
-        ) as profile_result:
+        with (
+            memory_profiling(
+                self.init_snapshot,
+                weights_memory=int(self.model_runner.model_memory_usage),
+            ) as profile_result,
+            profile_config,
+        ):
             self.model_runner.profile_run()
 
         # Profile CUDA graph memory if graphs will be captured.
@@ -675,18 +863,36 @@ class WorkerFL(WorkerBase):
         # torch.cuda handle the live capture path already uses on ROCm.
         # XPU stays excluded (see #39977).
         cudagraph_memory_estimate = 0
+        # ``is_cuda_alike`` already covers CUDA and ROCm; keeps MUSA, Metax and
+        # the other graph-capable vendors that relied on it. TXDA and Kunlunxin
+        # run graphs off the accelerator stream but still need the budget, so
+        # they are added to the original condition rather than replacing it.
         if (
-            current_platform.is_cuda_alike()
+            (
+                current_platform.is_cuda_alike()
+                or getattr(current_platform, "vendor_name", None) == "kunlunxin"
+                or current_platform.device_type == "txda"
+            )
             and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         ):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+
+        # Platforms that the upstream estimator cannot cover reserve their own
+        # headroom; everything else keeps the original budget.
+        vendor_cudagraph_headroom = 0
+        if getattr(current_platform, "vendor_name", "") == "hygon":
+            from vllm_fl.dispatch.backends.vendor.hygon.worker import (
+                cudagraph_memory_headroom,
+            )
+
+            vendor_cudagraph_headroom = cudagraph_memory_headroom(self.vllm_config)
 
         # Respect the opt-in flag as originally designed.
         cudagraph_memory_estimate_applied = (
             cudagraph_memory_estimate
             if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
             else 0
-        )
+        ) + vendor_cudagraph_headroom
 
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
@@ -843,7 +1049,21 @@ class WorkerFL(WorkerBase):
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self.model_runner.get_kv_cache_spec()
+        # The upstream V2 path calls this outside any config context, but the
+        # TXDA attention backend resolves its supported kernel block sizes
+        # through get_current_vllm_config(). Enter the context there so the V2
+        # runner sees the configuration this worker was built with; every
+        # other backend keeps the upstream call unchanged.
+        if current_platform.device_type != "txda":
+            return self.model_runner.get_kv_cache_spec()
+        with set_current_vllm_config(self.vllm_config):
+            return self.model_runner.get_kv_cache_spec()
+
+    def get_supported_kv_cache_layouts(self) -> list[str]:
+        # This RPC is outside WorkerWrapperBase's init/load contexts. Ascend
+        # selects planar or dense hybrid layouts from the current model config.
+        with set_current_vllm_config(self.vllm_config):
+            return super().get_supported_kv_cache_layouts()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.
@@ -875,13 +1095,25 @@ class WorkerFL(WorkerBase):
         with self._maybe_get_memory_pool_context(tag="kv_cache"):
             self.model_runner.initialize_kv_cache(kv_cache_config)
 
-        if self.model_config.enable_return_routed_experts:
-            self.model_runner.init_routed_experts_capturer()
+        # vLLM 0.32 moved the flag to ``VllmConfig.aux_output_config``; the
+        # ModelConfig field only exists on older builds. Only ``ModelRunnerFL``
+        # has the capturer hook: the V2 runner owns routed-expert output through
+        # the AuxOutput connector it creates inside ``initialize_kv_cache`` and
+        # exposes no ``init_routed_experts_capturer``.
+        if not self.use_v2_model_runner:
+            aux_output_config = getattr(self.vllm_config, "aux_output_config", None)
+            routed_experts_source = (
+                aux_output_config
+                if aux_output_config is not None
+                else self.model_config
+            )
+            if getattr(routed_experts_source, "enable_return_routed_experts", False):
+                self.model_runner.init_routed_experts_capturer()
 
         # Build KV-zero metadata outside the CuMem pool so the bookkeeping
         # GPU tensors (seg_addrs, block-id buffers) use the standard PyTorch
         # allocator and are not discarded during sleep/wake cycles.
-        if kv_cache_config.needs_kv_cache_zeroing and hasattr(
+        if getattr(kv_cache_config, "needs_kv_cache_zeroing", False) and hasattr(
             self.model_runner, "_init_kv_zero_meta"
         ):
             self.model_runner._init_kv_zero_meta()
@@ -1065,10 +1297,23 @@ class WorkerFL(WorkerBase):
         # compilations that would cause latency spikes during inference.
         from vllm.utils.jit_monitor import activate as activate_jit_monitor
 
-        activate_jit_monitor(
-            mode=self.observability_config.jit_monitor_mode,
-            verbose=self.observability_config.jit_monitor_verbose,
+        # Ascend, MetaX and Kunlunxin permit runtime JIT without kernel warmup.
+        is_ascend_or_metax = (
+            self.device.type == "npu"
+            or getattr(current_platform, "vendor_name", None) == "metax"
         )
+        jit_monitor_requires_warmup = (
+            is_ascend_or_metax
+            or getattr(current_platform, "vendor_name", None) == "kunlunxin"
+        )
+        if (
+            not jit_monitor_requires_warmup
+            or self.vllm_config.kernel_config.enable_jit_warmup
+        ):
+            activate_jit_monitor(
+                mode=self.observability_config.jit_monitor_mode,
+                verbose=self.observability_config.jit_monitor_verbose,
+            )
 
         # Freeze the worker heap so the GC won't scan static objects
         # (model weights, KV caches, CUDA graphs) during inference.
@@ -1079,9 +1324,8 @@ class WorkerFL(WorkerBase):
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
         enable_gpu_sync_check()
 
-        # Startup is done; steady-state serving gets no benefit from torch
-        # intra-op parallelism.
-        set_torch_threads_for_runtime()
+        if not is_ascend_or_metax:
+            set_torch_threads_for_runtime()
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
@@ -1278,39 +1522,7 @@ class WorkerFL(WorkerBase):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         all_gather_tensors = {}
-        compilation_config = self.vllm_config.compilation_config
-        parallel_config = self.vllm_config.parallel_config
-
-        if (
-            parallel_config.pipeline_parallel_size > 1
-            and compilation_config.pass_config.enable_sp
-            and forward_pass
-        ):
-            # currently only supported by V1 GPUModelRunner
-            assert not self.use_v2_model_runner
-            num_scheduled_tokens_np = np.array(
-                list(scheduler_output.num_scheduled_tokens.values()),
-                dtype=np.int32,
-            )
-            # TODO(lucas): This is pretty gross; ideally we should only ever call
-            # `_determine_batch_execution_and_padding` once (will get called again
-            # in `execute_model`) but this requires a larger refactor of PP.
-            _, batch_desc, _, _, _ = (
-                self.model_runner._determine_batch_execution_and_padding(
-                    num_tokens=num_scheduled_tokens,
-                    num_reqs=len(num_scheduled_tokens_np),
-                    num_scheduled_tokens_np=num_scheduled_tokens_np,
-                    max_num_scheduled_tokens=num_scheduled_tokens_np.max(),
-                    use_cascade_attn=False,  # TODO(lucas): Handle cascade attention
-                )
-            )
-            all_gather_tensors = {
-                "residual": not is_residual_scattered_for_sp(
-                    self.vllm_config, batch_desc.num_tokens
-                )
-            }
 
         if forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
@@ -1354,6 +1566,9 @@ class WorkerFL(WorkerBase):
             all_gather_group=get_tp_group(),
             all_gather_tensors=all_gather_tensors,
         )
+
+        if self.use_v2_model_runner and self.model_runner.is_pooling_model:
+            self.model_runner.pool()
 
         return None
 
@@ -1620,7 +1835,11 @@ def init_worker_distributed_environment(
 ) -> None:
     """Initialize the distributed environment."""
     parallel_config = vllm_config.parallel_config
-    from vllm.model_executor.layers.batch_invariant import init_batch_invariance
+    # vLLM 0.32 keeps the module under ``determinism``; the 0.28 location
+    # (``layers.batch_invariant``) no longer exists.
+    from vllm.model_executor.determinism.batch_invariant import (
+        init_batch_invariance,
+    )
 
     init_batch_invariance()
     override_envs_for_eplb(

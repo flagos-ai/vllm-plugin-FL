@@ -30,6 +30,11 @@ def _load_registry(monkeypatch, schemas, *, native=False):
     spec = importlib.util.spec_from_file_location("op_schema_registry_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # An earlier full-suite test may have populated torch.ops._C. These tests
+    # exercise their explicit fake native extension and unique schema namespaces,
+    # so the process-wide capability probe must not bypass either code path.
+    monkeypatch.setattr(module, "_C_ops_present", lambda: False)
+    monkeypatch.setattr(module, "_is_metax_backend", lambda: False)
     return module
 
 
@@ -48,6 +53,9 @@ def test_registers_same_name_and_overloads_in_separate_namespaces(monkeypatch):
     existing = torch.library.Library(regular, "FRAGMENT")
     existing.define(schemas[0][1])
     registry = _load_registry(monkeypatch, schemas)
+    # The dedicated skip-path test covers the bail-out; keep this test
+    # independent of _C ops registered earlier in the same process.
+    monkeypatch.setattr(registry, "_C_ops_present", lambda: False)
     try:
         registry.register_op_schemas()
         libraries = registry.register_op_schemas._libs
@@ -77,11 +85,19 @@ def test_native_extension_skips_all_fallback_registration(monkeypatch):
     assert not hasattr(registry.register_op_schemas, "_libs")
 
 
+def test_existing_native_ops_skip_fallback_registration(monkeypatch):
+    registry = _load_registry(monkeypatch, [("_C", "invalid schema")])
+    monkeypatch.setattr(registry, "_C_ops_present", lambda: True)
+    registry.register_op_schemas()
+    assert not hasattr(registry.register_op_schemas, "_libs")
+
+
 def test_optional_native_exclusion_is_limited_to_c_namespace(monkeypatch):
     name = "optional_test_" + uuid.uuid4().hex
     cache = "schema_test_cache_" + uuid.uuid4().hex
     schema = f"{name}(Tensor input) -> Tensor"
     registry = _load_registry(monkeypatch, [("_C", schema), (cache, schema)])
+    monkeypatch.setattr(registry, "_C_ops_present", lambda: False)
     monkeypatch.setattr(
         registry,
         "_OPTIONAL_NATIVE_ONLY_OPS",

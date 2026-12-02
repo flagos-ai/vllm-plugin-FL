@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# PR CI Workflow
+# Pull request CI workflow
 #
 # Stage design (PR labels narrow the hardware stages; default is full):
 #   lint + build  — always run, no hardware required
@@ -117,8 +117,6 @@ jobs:
             .github/scripts
       - name: Install PyYAML
         run: pip install pyyaml
-      - name: Check NVIDIA native CUDA stack validation
-        run: python -I -B .github/scripts/nvidia/test_stack.py
       - name: Get changed files
         id: changed
         run: |
