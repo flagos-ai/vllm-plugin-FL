@@ -1,13 +1,13 @@
 # MUSA runtime image
 
-The MUSA Docker target builds on the pinned FlagOS 2.2 runtime for Moore Threads
+The MUSA Docker target builds on the pinned FlagOS 2.3 runtime for Moore Threads
 and adds the vLLM 0.32.0 empty wheel used by this plugin:
 
 ```text
-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa4.3.6:2.2.0
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
 ```
 
-The base image provides Python 3.10, Torch / TorchMUSA 2.9.0, MUSA SDK 4.3.6,
+The base image provides Python 3.10, Torch / TorchMUSA 2.9.1, MUSA SDK 5.2.0,
 FlagTree 0.7.0 (`mthreads3.6`, which supplies Triton 3.6.0) and FlagGems 5.4.0.
 The Dockerfile installs vLLM as an empty build (`VLLM_TARGET_DEVICE=empty`) with
 `--ignore-requires-python --no-deps` so pip cannot replace the vendor stack, then
