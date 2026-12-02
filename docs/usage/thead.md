@@ -1,8 +1,69 @@
 # T-Head PPU Deployment Guide
 
-See [CI configuration](#ci-configuration) for the current FlagOS Runtime 2.3.0
-image recipe. The application-image deployment and acceptance records below
-refer to the earlier image.
+## Software stack
+
+The current ZW810E CI image extends FlagOS Runtime 2.3.0 for PPU 2.2.1.
+The image build and the CI setup script each pin part of the stack.
+
+| Component | Current CI image or setup |
+|---|---|
+| Accelerator | T-Head PPU-ZW810E, with at least four devices visible to the job |
+| Base runtime | FlagOS Runtime `2.3.0`, PPU `2.2.1` |
+| Python | `3.12.13` in the #844 Functional test process |
+| vLLM | `0.32.0+flagos` |
+| PyTorch and FlagTree/Triton | Vendor builds from the base runtime. CI checks that Triton imports from `/opt/flagtree`. |
+| FlagGems | `5.5.0.dev20261129` |
+| FlagGems-vLLM | Image: `0.3.0.dev20261129`. CI setup installs source commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19` (wheel metadata `0.1.0`). |
+| PPU FlashAttention | `flash-attn-3==3.0.0+v0.2.0.ppu2.2.1` |
+| FL plugin | CI installs the checkout in editable mode in the runtime Python environment. |
+| Model runner | CI sets `VLLM_USE_V2_MODEL_RUNNER=1` and `USE_FLAGTUNE=0`. |
+
+See the [Dockerfile](../../docker/thead/Dockerfile),
+[CI setup script](../../.github/scripts/thead/setup.sh), and
+[#844 Functional log](https://github.com/flagos-ai/vllm-plugin-FL/actions/runs/46807345949/job/143209593441)
+for the image pins and the packages used during setup.
+
+## CI configuration
+
+The [T-Head runner configuration](../../.github/configs/thead.yml) selects the
+ZW810E runner, mounts models at `/data/models`, and pins the published image:
+
+```bash
+export PPU_IMAGE="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b"
+docker pull "$PPU_IMAGE"
+```
+
+For a local CI run, start that image with the device and container options
+from the runner configuration, a writable checkout, and the model mount.
+Set `CUDA_VISIBLE_DEVICES` to the allocated cards before starting the
+container. At least four idle cards must be visible. From the checkout root
+inside the container, use one Bash session:
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1 USE_FLAGTUNE=0
+export VLLM_ENGINE_ITERATION_TIMEOUT_S=72000 VLLM_RPC_TIMEOUT=72000000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200
+source .github/scripts/thead/setup.sh
+bash .github/scripts/thead/check.sh
+python tests/run.py --platform thead --device zw810e --scope unit
+python tests/run.py --platform thead --device zw810e --scope functional
+python tests/run.py --platform thead --device zw810e --scope e2e --stage pr
+python tests/run.py --platform thead --device zw810e --scope benchmark --stage pr
+```
+
+### Build the CI image
+
+```bash
+bash docker/build.sh --platform thead --target ci \
+  --image-name harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl \
+  --image-tag v0.32.0-thead-dev
+```
+
+## Earlier application-image deployment
+
+The following deployment steps reproduce the earlier `v0.32.0-thead-ci`
+application image and its `0.32.0+empty` stack. Use the
+[CI configuration](#ci-configuration) above for the FlagOS Runtime 2.3.0 image.
 
 This guide runs vLLM with the FL plugin on T-Head PPU hardware using the
 prepared runtime below. FlagGems is installed as a complete ordinary wheel from
@@ -11,11 +72,9 @@ the pinned upstream commit, which includes merged
 match the vendor PPU runtime. For a custom image, preserve the vendor
 PyTorch/SDK and follow section 3; ordinary CUDA wheels do not reproduce this stack.
 
-## Software stack
+### Earlier software stack
 
-The updated image uses the following stack. Acceptance of the complete upstream
-FlagGems wheel is pending the T-Head CI run; earlier results are recorded
-separately below.
+See [recorded acceptance](#recorded-acceptance) for results from the earlier stack.
 
 | Component | Version or configuration |
 |---|---|
@@ -50,7 +109,7 @@ has a T-Head vendor registration. Text paged attention uses the vendor
 `flash_attn_3` bridge; the vision encoder also needs the corrected FlagGems
 SDPA path. Passing text attention tests alone does not validate image inference.
 
-## 1. Check the host and vendor runtime
+### 1. Check the host and vendor runtime
 
 Use the published runtime image:
 
@@ -105,7 +164,7 @@ card into a container does not reserve it. Keep long installs, builds, and
 experiments in dedicated `tmux` sessions so that an SSH disconnect does not
 terminate them; retain the session logs and exit status.
 
-## 2. Mount devices, source, and models
+### 2. Mount devices, source, and models
 
 `PPU_IMAGE` defaults to the versioned image tag without replacing an existing
 selection. Set it to your own vendor image when following the self-build path.
@@ -155,7 +214,7 @@ filesystem such as FUSE that does not support the Unix-domain sockets needed
 by multiprocessing. Using such a mount for temporary sockets failed during
 validation.
 
-## 3. Prepare the Python stack without replacing vendor packages
+### 3. Prepare the Python stack without replacing vendor packages
 
 For the published image, select its supplied ordinary environment and verify
 the package hashes/providers:
@@ -244,7 +303,7 @@ a different PyTorch version; they are not permission to replace the vendor PPU b
 `--no-deps` install alone does not prove that all runtime dependencies or vendor
 ABI requirements have been met.
 
-### Install the complete upstream FlagGems wheel
+#### Install the complete upstream FlagGems wheel
 
 Build the pinned upstream commit in a separate environment, then install its
 ordinary wheel into the active runtime. Keep Git history and tags: the project
@@ -269,7 +328,7 @@ packages. Do not use the `[thead]` extra or run `flaggems-setup`: this upstream
 revision's extra pins an older FlagTree version. Keep the installed PPU
 FlagTree `0.7.0+ppu3.6` and vendor PyTorch stack unchanged.
 
-### Package a reusable runtime image
+#### Package a reusable runtime image
 
 A distributable image must contain the ordinary installed Python packages,
 including the complete FlagGems wheel, and the vendor runtime in its own
@@ -299,7 +358,7 @@ variables. After producing an image, run its CPU-only
 `/opt/thead/verify-image.py --full` through the image Python to check package
 hashes and actual providers before inference validation.
 
-## 4. Select the runtime and free cards
+### 4. Select the runtime and free cards
 
 Use one writable cache root per software stack and reuse it between serial
 experiments. Do not reuse a different FlagGems/FlagTree stack's compilation
@@ -366,7 +425,7 @@ Confirm that Torch is still the vendor package, Triton comes from the private
 FlagTree installation, and FlagGems resolves to the installed ordinary wheel.
 Check its distribution version against the image's build record.
 
-## 5. Start eager and graph services serially
+### 5. Start eager and graph services serially
 
 Run long commands through `tmux` on the Docker host. For example, save the
 service command below as `/work/serve-thead.sh` inside the container, including
@@ -409,7 +468,7 @@ The first startup/request can take minutes for kernel autotuning, compilation,
 and graph capture. Follow logs and wait for `/v1/models`; model loading alone
 is not readiness. Retain complete logs instead of truncating autotuning output.
 
-## 6. Run unit tests and the original adaptation Gate
+### 6. Run unit tests and the original adaptation Gate
 
 Stop model services before GPU unit tests. Select an idle card and run the
 checked-in T-Head cache and attention tests through the same interpreter:
@@ -424,8 +483,7 @@ python -I -B -m pytest -o addopts= -p no:cacheprovider -ra \
 
 A missing PPU vendor wheel or a skipped GPU test is not an acceptance pass.
 The two files above cover 5 CPU cache cases and 45 GPU cache/attention cases.
-The CI unit runner also includes the shared reference operator tests, as
-described below.
+The earlier CI unit runner also included shared reference operator tests.
 
 For each running service, use the
 [adaptation Gate cases](../../tools/adaptation-gate-cases/README.md). Set
@@ -461,43 +519,10 @@ contain at least 256 characters and the required terms in order; the other
 requests retain their exact answer/OCR checks. All ten checks must pass for
 every response, including repetition, encoding, and control-character checks.
 
-## CI configuration
-
-The [T-Head runner configuration](../../.github/configs/thead.yml) selects the
-FlagOS Runtime 2.3.0 CI image, the ZW810E runner, and the model mount at
-`/data/models`. Reserve four idle PPU cards before running the suite.
-
-The image supplies the vendor runtime and test dependencies in `/flagos`.
-The [setup script](../../.github/scripts/thead/setup.sh) installs the checkout
-into that environment. To run locally in a prepared container, set
-`CUDA_VISIBLE_DEVICES` to the allocated cards and use one Bash session:
-
-```bash
-source .github/scripts/thead/setup.sh
-python tests/run.py --platform thead --device zw810e --scope unit
-python tests/run.py --platform thead --device zw810e --scope functional
-python tests/run.py --platform thead --device zw810e --scope e2e --stage pr
-python tests/run.py --platform thead --device zw810e --scope benchmark --stage pr
-```
-
-### Build the CI image
-
-```bash
-bash docker/build.sh --platform thead --target ci \
-  --image-name harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl \
-  --image-tag v0.32.0-thead-dev
-```
-
-The Dockerfile extends the PPU 2.2.1 Runtime image with vLLM 0.32. CI uses the
-following published image and builds the plugin from the checkout during setup.
-
-```text
-harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b
-```
-
 ## Recorded acceptance
 
-The vLLM 0.32 adaptation was accepted on the CI stack above with the default V2
+The vLLM 0.32 adaptation was accepted on the earlier `0.32.0+empty` stack
+with the default V2
 model runner: the unit scope passed (2/2), and all four model Gate modes passed
 (`Qwen3.6-27B` and `Qwen3.6-35B-A3B`, eager and graph, TP4), 5/5 Gate cases per
 mode. The runner needs two adaptations that the platform now applies itself: the
@@ -508,7 +533,9 @@ device-agnostic context instead of the CUDA/Xpu communicator assertion.
 results below belong to the previous vLLM 0.28 runtime and are kept for
 provenance only. The earlier CI run passed all 93 unit tests (43 shared
 reference, 5 CPU cache, and 45 PPU cache/attention cases) and all four model Gate
-modes. These historical results do not validate the updated wheel.
+modes.
+
+For the FlagOS Runtime 2.3.0 CI image, see the [#844 check results](https://github.com/flagos-ai/vllm-plugin-FL/pull/844/checks).
 
 That earlier runtime passed the serial TP4 matrix on 2026-10-09 with the
 original shared Gate checks:
@@ -525,7 +552,8 @@ models, and TP4 configuration, not a blanket result for every PPU/model setup.
 
 ## Troubleshooting
 
-- **Images produce wrong answers or repeated punctuation:** verify that the
+- **Images produce wrong answers or repeated punctuation:** on the earlier
+  application image, verify that the
   installed FlagGems wheel includes upstream commit `317b7632`. The diagnosed
   bug in split-KV combine treated scratch
   rows flattened as `[batch, head, query]` as if they had the output tensor's
