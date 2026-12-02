@@ -2,8 +2,9 @@
 """CPU contracts for Sunrise's v0.32 padded softmax router."""
 
 import ast
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -24,6 +25,9 @@ def router(monkeypatch):
         ],
         type_ignores=[],
     )
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(vendor_name="sunrise")
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
     state = SimpleNamespace(mask=None, sunrise=True, native_kernel=True)
     upstream = Mock(return_value="upstream")
 
