@@ -39,18 +39,10 @@ RUN PYTHONPATH=/opt/triton \
         --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-# Install vLLM. The FlagOS wheel pins its application dependencies
-# (compressed-tensors, opencv-python-headless, xgrammar) to +flagos builds in
-# the same index; it does not depend on torch/torch_musa, so the runtime stack
-# stays untouched.
-#
-# Known gap: flagos-pypi-mthreads publishes xgrammar-0.2.8+flagos for cp310
-# only, while this runtime is Python 3.12. The identical cp312 wheel
-# (sha256 0bcc10d7c140918eee483099164b430cefc5b7f16a577cd24dbf3fbc77ae6ad8)
-# is published by the other FlagOS vendor indexes but is not mirrored here, so
-# this step cannot resolve vLLM's xgrammar pin yet. Do not add those indexes
-# wholesale: they also carry a different vllm-0.32.0+flagos wheel that pip may
-# prefer. Mirror only the cp312 xgrammar wheel into this index.
+# Install vLLM. The FlagOS wheel pins compressed-tensors and xgrammar to
+# +flagos builds in the same index; it does not depend on torch/torch_musa, so
+# the runtime stack stays untouched. The index carries xgrammar for both cp310
+# and cp312, so the Python 3.12 runtime resolves the cp312 wheel.
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
