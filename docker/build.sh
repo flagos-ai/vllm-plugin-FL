@@ -43,11 +43,11 @@ AMD_PYTHON_VERSION="${AMD_PYTHON_VERSION:-3.12}"
 AMD_FLAGTREE_VERSION="${AMD_FLAGTREE_VERSION:-0.7.0+amd3.6}"
 AMD_FLAGGEMS_COMMIT="${AMD_FLAGGEMS_COMMIT:-292cec32414fbfea3745df5e5d640dd0fad210d7}"
 AMD_FLAGCX_COMMIT="${AMD_FLAGCX_COMMIT:-591cfbf}"
-MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa4.3.6:2.2.0}"
-MUSA_VERSION="${MUSA_VERSION:-4.3.6}"
+MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0}"
+MUSA_VERSION="${MUSA_VERSION:-5.3.0}"
 MUSA_VLLM_VERSION="${MUSA_VLLM_VERSION:-0.32.0}"
-MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.10}"
-MUSA_TORCH_VERSION="${MUSA_TORCH_VERSION:-2.9.0}"
+MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.12}"
+MUSA_TORCH_VERSION="${MUSA_TORCH_VERSION:-2.13.0.post1+musa20261110}"
 MUSA_FLAGGEMS_VERSION="${MUSA_FLAGGEMS_VERSION:-5.4.0}"
 ASCEND_VLLM_VERSION="${ASCEND_VLLM_VERSION:-0.32.0}"
 ASCEND_BASE_IMAGE="${ASCEND_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0-910c:2.2.0-0.3.0@sha256:fc83d07a4fbecd090dc471e9caa5d978dc34715fcfcca537b7bbf720a298dd51}"
@@ -139,7 +139,7 @@ VERSIONS (override via environment variables):
   MUSA:
     MUSA_BASE_IMAGE      Moore Threads base image (default: ${MUSA_BASE_IMAGE})
     MUSA_VERSION         MUSA version used in image tag (default: ${MUSA_VERSION})
-    MUSA_VLLM_VERSION    vLLM empty-mode version (default: ${MUSA_VLLM_VERSION})
+    MUSA_VLLM_VERSION    vLLM wheel version, without the +flagos suffix (default: ${MUSA_VLLM_VERSION})
     MUSA_PYTHON_VERSION  Python version in base image (default: ${MUSA_PYTHON_VERSION})
     MUSA_TORCH_VERSION   PyTorch version in base image (default: ${MUSA_TORCH_VERSION})
     MUSA_FLAGGEMS_VERSION FlagGems version in base image (default: ${MUSA_FLAGGEMS_VERSION})
@@ -384,9 +384,8 @@ elif [[ "${PLATFORM}" == "musa" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "MUSA_BASE_IMAGE=${MUSA_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}"
-        --build-arg "FLAGGEMS_VERSION=${MUSA_FLAGGEMS_VERSION}"
+        --build-arg "BUILD_BASE_IMAGE=${MUSA_BASE_IMAGE}"
+        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}+flagos"
     )
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-musa-${TARGET}"
