@@ -82,9 +82,9 @@ PyPI torch, Triton or NVIDIA vLLM wheel into this image.
 ## FlagGems and FlagTree requirements
 
 The published release image includes the pinned FlagGems-vllm commit for routed top-k
-with correction bias, padding and sigmoid scaling. The build verifies its
-source archive hash from package metadata and preserves the other native
-packages. The Runtime-based candidate instead installs the pinned FlagGems-vLLM wheel in its Dockerfile.
+with correction bias, padding and sigmoid scaling. The Runtime-based candidate
+installs the published FlagGems-vLLM wheel and uses pip constraints to preserve
+the Runtime's native compiler and Python stack.
 
 The FlagGems-vllm 0.3 cache writer handles block gaps but assumes compact token
 and head strides. The plugin uses a stride-aware, C550-safe Triton writer for

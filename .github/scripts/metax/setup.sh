@@ -6,4 +6,4 @@ set -euo pipefail
 git config --global --add safe.directory "$PWD"
 
 python -m pip install --no-build-isolation \
-    --constraint /opt/metax-stack/native-overrides.txt -e ".[test]"
+    --constraint /opt/metax-pip-constraints.txt -e ".[test]"

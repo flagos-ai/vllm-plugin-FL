@@ -19,7 +19,8 @@ ARG FLAGOS_METAX_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-me
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONPATH=/opt/flagtree
 SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
@@ -29,24 +30,29 @@ ARG FLAGOS_METAX_INDEX_URL
 ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
 
-# Preserve the Runtime's MACA-native Python packages during dependency resolution.
-COPY .github/scripts/metax/runtime_constraints.py /opt/metax-stack/runtime_constraints.py
-RUN python /opt/metax-stack/runtime_constraints.py capture /opt/metax-stack
+# Keep the compiler and native packages supplied by the pinned MetaX Runtime.
+RUN printf '%s\n' \
+        'torch==2.13.0+metax3.10.1.3' \
+        'triton==3.6.0+metax3.10.1.3torch2.13' \
+        'flagtree==0.7.0+metax3.6' \
+        'flag-gems==5.4.0' \
+        'numpy==1.26.4' \
+        "vllm==${VLLM_VERSION}" \
+        > /opt/metax-pip-constraints.txt
 
 # Install FlagGems-vLLM
 RUN PIP_EXTRA_INDEX_URL="${FLAGOS_DAILY_INDEX_URL}${EXTRA_INDEX_URL:+ ${EXTRA_INDEX_URL}}" \
     python -m pip install --no-cache-dir \
         --index-url "${INDEX_URL}" \
-        --constraint /opt/metax-stack/native-overrides.txt \
+        --constraint /opt/metax-pip-constraints.txt \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM
 RUN PIP_EXTRA_INDEX_URL="${FLAGOS_METAX_INDEX_URL}${EXTRA_INDEX_URL:+ ${EXTRA_INDEX_URL}}" \
     python -m pip install --no-cache-dir \
         --index-url "${INDEX_URL}" \
-        --constraint /opt/metax-stack/native-overrides.txt \
-        "vllm==${VLLM_VERSION}" \
-    && python /opt/metax-stack/runtime_constraints.py verify /opt/metax-stack --vllm-version "${VLLM_VERSION}"
+        --constraint /opt/metax-pip-constraints.txt \
+        "vllm==${VLLM_VERSION}"
 
 WORKDIR /workspace
 
@@ -66,7 +72,7 @@ RUN apt-get update \
 RUN PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
     python -m pip install --no-cache-dir \
         --index-url "${INDEX_URL}" \
-        --constraint /opt/metax-stack/native-overrides.txt \
+        --constraint /opt/metax-pip-constraints.txt \
         pytest \
         "pytest-xdist>=3.0.0" \
         pytest-cov \
@@ -87,8 +93,7 @@ RUN PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
         "setuptools-scm>=8.0" \
         wheel \
         scikit-build-core==0.11 \
-        pybind11 \
-    && python /opt/metax-stack/runtime_constraints.py verify /opt/metax-stack
+        pybind11
 
 
 # ---------- test stage ----------
