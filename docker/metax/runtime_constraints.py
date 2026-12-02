@@ -26,17 +26,26 @@ _NATIVE_PREFIXES = (
 )
 
 
+# Application packages installed from the vLLM and FlagGems-vLLM wheels.
+_APPLICATION_PACKAGES = {
+    "compressed-tensors",
+    "flaggems-vllm",
+    "opencv-python-headless",
+    "vllm",
+    "vllm-plugin-fl",
+    "xgrammar",
+}
+
+
 def native_versions() -> dict[str, str]:
     versions = {}
     for distribution in importlib.metadata.distributions():
         name = re.sub(r"[-_.]+", "-", distribution.metadata["Name"]).lower()
-        # Vendor forks such as xgrammar+flagos also carry accelerator kernels.
-        # vLLM and the FL plugin are the two packages this build replaces.
         vendor_build = any(
             marker in distribution.version.lower()
             for marker in ("metax", "maca", "flagos")
         )
-        if name not in ("vllm", "vllm-plugin-fl") and (
+        if name not in _APPLICATION_PACKAGES and (
             name.startswith(_NATIVE_PREFIXES) or vendor_build
         ):
             versions[name] = distribution.version
@@ -80,7 +89,10 @@ def verify(directory: Path, vllm_version: str | None) -> None:
         raise RuntimeError(f"Dependency installation changed MACA packages: {changed}")
     if vllm_version is not None:
         distribution = importlib.metadata.distribution("vllm")
-        if distribution.version != vllm_version + "+empty":
+        expected_version = (
+            vllm_version if "+" in vllm_version else vllm_version + "+empty"
+        )
+        if distribution.version != expected_version:
             raise RuntimeError(
                 f"Expected the vLLM empty wheel, got {distribution.version}"
             )

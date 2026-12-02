@@ -31,10 +31,9 @@ UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 VLLM_VERSION="${VLLM_VERSION:-0.19.0}"
 CANN_VERSION="${CANN_VERSION:-8.5.1}"
 CANN_CHIP="${CANN_CHIP:-910b}"
-METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-harbor.baai.ac.cn/flagrelease-public/minicpm-ocr-1.0-metax-c550-gems5.5.0-pluginfl-0601420-vllm0.24.0-maca3.8.1.3:20261021@sha256:7c810404a21cb60d0a6d1f532baca82d1dea8ee428231f7fb066d609aacbadcf}"
+METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-}"
 METAX_PYTHON_VERSION="${METAX_PYTHON_VERSION:-3.12}"
-METAX_PYTHON_TAG="${METAX_PYTHON_TAG:-py312}"
-METAX_MACA_VERSION="${METAX_MACA_VERSION:-3.8.1.3}"
+METAX_MACA_VERSION="${METAX_MACA_VERSION:-3.10.1.11}"
 METAX_VLLM_VERSION="${METAX_VLLM_VERSION:-0.32.0}"
 AMD_BASE_IMAGE="${AMD_BASE_IMAGE:-docker.io/vllm/vllm-openai-rocm:latest}"
 AMD_FLAGOS_RUNTIME_IMAGE="${AMD_FLAGOS_RUNTIME_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-amd-rocm7.2.4:2.3.0}"
@@ -105,7 +104,7 @@ Build the vllm-plugin-FL Docker image.
 
 OPTIONS:
     --platform PLATFORM    Platform to build: cuda, ascend, hygon, thead, metax, musa, enflame, kunlunxin, amd (default: ${PLATFORM})
-    --target TARGET        Build target: dev, ci, release (default: ${TARGET})
+    --target TARGET        Build target: dev, ci, release (or test for MetaX) (default: ${TARGET})
     --image-name NAME      Image repository (default: ${IMAGE_NAME}; Ascend: harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend)
     --image-tag TAG        Image tag (default: auto-generated)
     --index-url URL        PyPI index URL (for custom mirrors)
@@ -128,10 +127,9 @@ VERSIONS (override via environment variables):
     ASCEND_BASE_IMAGE    Ascend CANN / torch_npu base image (default: ${ASCEND_BASE_IMAGE})
     FlagGems / FlagTree  Retained from ASCEND_BASE_IMAGE; not installed from separate refs
   MetaX:
-    METAX_BASE_IMAGE     Base image (default: ${METAX_BASE_IMAGE})
+    METAX_BASE_IMAGE     Optional override for the Dockerfile Runtime image
     METAX_MACA_VERSION   MACA version used in generated image tag (default: ${METAX_MACA_VERSION})
-    METAX_PYTHON_VERSION Python version used in generated image tag (default: ${METAX_PYTHON_VERSION})
-    METAX_PYTHON_TAG     Python tag fragment used in generated image tag (default: ${METAX_PYTHON_TAG})
+    METAX_PYTHON_VERSION Python version reported in build output (default: ${METAX_PYTHON_VERSION})
     METAX_VLLM_VERSION   vLLM version installed in empty mode (default: ${METAX_VLLM_VERSION})
   AMD:
     AMD_BASE_IMAGE       AMD ROCm base image, Torch must target gfx1100 (default: ${AMD_BASE_IMAGE})
@@ -247,8 +245,9 @@ done
 # Validate
 # ==============================================================================
 
-if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "release" ]]; then
-    err "Invalid target '${TARGET}'. Must be 'dev', 'ci', or 'release'."
+if [[ "${TARGET}" != "dev" && "${TARGET}" != "ci" && "${TARGET}" != "release" ]] \
+    && [[ "${PLATFORM}" != "metax" || "${TARGET}" != "test" ]]; then
+    err "Invalid target '${TARGET}'. Use 'dev', 'ci', or 'release', or 'test' for MetaX."
 fi
 
 if ! command -v docker &>/dev/null; then
@@ -272,6 +271,7 @@ fi
 
 # Platform-specific build args and auto-tag
 BUILD_ARGS=()
+BUILD_TARGET="${TARGET}"
 
 if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
     # The CI recipe preserves the official 0.32 CUDA stack. Other CUDA targets
@@ -381,17 +381,21 @@ elif [[ "${PLATFORM}" == "thead" ]]; then
         IMAGE_TAG="v${THEAD_VLLM_VERSION}-thead-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "metax" ]]; then
+    case "${TARGET}" in
+        ci) BUILD_TARGET=dev ;;
+        release) BUILD_TARGET=test ;;
+    esac
     PYTHON_VERSION="${METAX_PYTHON_VERSION}"
     VLLM_VERSION="${METAX_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
-    BUILD_ARGS+=(
-        --build-arg "METAX_BASE_IMAGE=${METAX_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${METAX_VLLM_VERSION}"
-    )
+    BUILD_ARGS+=(--build-arg "VLLM_VERSION=${METAX_VLLM_VERSION}+flagos")
+    [[ -z "${METAX_BASE_IMAGE}" ]] || BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${METAX_BASE_IMAGE}")
+    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
+    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="vllm-metax-${METAX_VLLM_VERSION}-maca.ai${METAX_MACA_VERSION}-torch2.10-${METAX_PYTHON_TAG}-ubuntu24.04-amd64-ci-git"
+        IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${BUILD_TARGET}"
     fi
 elif [[ "${PLATFORM}" == "musa" ]]; then
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
@@ -459,7 +463,7 @@ FULL_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
 
 msg "Building image: ${FULL_IMAGE}"
 msg "  Platform:       ${PLATFORM}"
-msg "  Target:         ${TARGET}"
+msg "  Target:         ${BUILD_TARGET}"
 if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
     msg "  Stack:          official vLLM 0.32.0 CUDA 12.9 / native extensions / FlagTree 317a0249 / FlagGems 6fe7709e7717"
 elif [[ "${PLATFORM}" == "cuda" ]]; then
@@ -476,7 +480,7 @@ elif [[ "${PLATFORM}" == "hygon" ]]; then
 elif [[ "${PLATFORM}" == "metax" ]]; then
     msg "  MACA:           ${METAX_MACA_VERSION}"
     msg "  MetaX Python:   ${METAX_PYTHON_VERSION}"
-    msg "  Base image:     ${METAX_BASE_IMAGE}"
+    msg "  Base image:     ${METAX_BASE_IMAGE:-Dockerfile default}"
 elif [[ "${PLATFORM}" == "musa" ]]; then
     msg "  MUSA:           ${MUSA_VERSION}"
     msg "  MUSA base:      ${MUSA_BASE_IMAGE}"
@@ -501,7 +505,7 @@ msg ""
 docker_build() {
     docker build \
         -f "${DOCKERFILE}" \
-        --target "${TARGET}" \
+        --target "${BUILD_TARGET}" \
         "${BUILD_ARGS[@]}" \
         "${BUILD_SECRET_ARGS[@]+"${BUILD_SECRET_ARGS[@]}"}" \
         ${NO_CACHE} \

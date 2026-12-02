@@ -45,7 +45,7 @@ def test_capture_normalizes_vendor_names_and_keeps_local_versions(
     assert "flag-gems==5.5.0.dev0\n" in overrides
     assert "flash-attn==2.8.3+metax\n" in overrides
     assert "numpy==1.26.4\n" in overrides
-    assert "xgrammar==0.2.3+flagos\n" in overrides
+    assert "xgrammar==" not in overrides
     assert "vllm==" not in overrides
     # mcoplib is optional: the FlagOS base can supply only FlagGems kernels.
     assert "mcoplib" not in overrides
@@ -78,16 +78,18 @@ def test_flagtree_excludes_stock_triton_and_detects_namespace_replacement(
 
 
 @pytest.mark.parametrize(
-    "version,editable,extension,error",
+    "expected_version,version,editable,extension,error",
     [
-        ("0.32.0+empty", False, None, None),
-        ("0.32.0+empty", True, None, "ordinary wheel"),
-        ("0.32.0+empty", False, "vllm/_C.abi3.so", "CUDA extensions"),
-        ("0.32.0", False, None, "Expected the vLLM empty wheel"),
+        ("0.32.0", "0.32.0+empty", False, None, None),
+        ("0.32.0+flagos", "0.32.0+flagos", False, None, None),
+        ("0.32.0+flagos", "0.32.0+empty", False, None, "Expected the vLLM empty wheel"),
+        ("0.32.0", "0.32.0+empty", True, None, "ordinary wheel"),
+        ("0.32.0", "0.32.0+empty", False, "vllm/_C.abi3.so", "CUDA extensions"),
+        ("0.32.0", "0.32.0", False, None, "Expected the vLLM empty wheel"),
     ],
 )
 def test_verify_checks_empty_wheel_installation(
-    monkeypatch, tmp_path, version, editable, extension, error
+    monkeypatch, tmp_path, expected_version, version, editable, extension, error
 ):
     helper = _load_helper()
     (tmp_path / "native-stack.json").write_text("{}")
@@ -101,7 +103,7 @@ def test_verify_checks_empty_wheel_installation(
         helper.importlib.metadata, "distribution", lambda name: distribution
     )
     if error is None:
-        helper.verify(tmp_path, "0.32.0")
+        helper.verify(tmp_path, expected_version)
     else:
         with pytest.raises(RuntimeError, match=error):
-            helper.verify(tmp_path, "0.32.0")
+            helper.verify(tmp_path, expected_version)

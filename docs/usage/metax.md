@@ -61,12 +61,18 @@ export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-release@sha25
 docker pull "$IMAGE"
 ```
 
-To build the release target locally:
+The published images above use the previously validated MACA 3.8.1.3 stack.
+The current Dockerfile builds a candidate on the [FlagOS MetaX Runtime 2.3.0][metax-runtime]
+with MACA 3.10.1.11, which requires host driver 3.100.1.
+
+[metax-runtime]: https://flagos-ai.github.io/release-info/zh-cn/runtime/metax-maca3.10.1.11/
+
+To build the candidate SVT image locally:
 
 ```bash
-bash docker/build.sh --platform metax --target release \
-  --image-name vllm-plugin-fl --image-tag v0.32.0-metax-release
-export IMAGE=vllm-plugin-fl:v0.32.0-metax-release
+bash docker/build.sh --platform metax --target test \
+  --image-name vllm-plugin-fl --image-tag v0.32.0-metax-test
+export IMAGE=vllm-plugin-fl:v0.32.0-metax-test
 ```
 
 The build installs vLLM non-editably in empty mode, retains the base's native
@@ -75,10 +81,10 @@ PyPI torch, Triton or NVIDIA vLLM wheel into this image.
 
 ## FlagGems and FlagTree requirements
 
-The release target includes the pinned FlagGems-vllm commit for routed top-k
+The published release image includes the pinned FlagGems-vllm commit for routed top-k
 with correction bias, padding and sigmoid scaling. The build verifies its
 source archive hash from package metadata and preserves the other native
-packages. The same installer verifies or upgrades the pin in the CI image.
+packages. The Runtime-based candidate instead installs the pinned FlagGems-vLLM wheel in its Dockerfile.
 
 The FlagGems-vllm 0.3 cache writer handles block gaps but assumes compact token
 and head strides. The plugin uses a stride-aware, C550-safe Triton writer for
