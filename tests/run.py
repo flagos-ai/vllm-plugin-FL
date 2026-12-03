@@ -675,66 +675,32 @@ class TestRunner:
         for i in range(workers):
             print(f"[run]   worker gw{i} → {visible_env_var}={i}")
 
-        extra_args = [
+        base = [
             "-v",
             "--tb=short",
             "-s",
-            "-n",
-            str(workers),
-            # The standalone-compile tests spawn fresh interpreter
-            # subprocesses that re-import vllm and bind the device. With
-            # several xdist workers compiling at once they can exceed their
-            # 180 s budget, so serial-marked tests run in a second pass below.
-            "-m",
-            "not serial",
-            "--cov=vllm_fl",
-            "--cov-append",
-            "--cov-report=term-missing",
-            f"--cov-report=json:coverage-{self.config.platform}.json",
-        ]
-
-        # Apply exclude patterns
-        for pattern in func_filter.exclude:
-            extra_args.extend(["--ignore", f"tests/functional_tests/{pattern}"])
-
-        # Apply include filter (if not wildcard, use -k)
-        if func_filter.include != "*" and isinstance(func_filter.include, list):
-            include_expr = " or ".join(func_filter.include)
-            extra_args.extend(["-k", include_expr])
-
-        serial_args = [
-            "-v",
-            "--tb=short",
-            "-s",
-            "-m",
-            "serial",
             "--cov=vllm_fl",
             "--cov-append",
             "--cov-report=term-missing",
             f"--cov-report=json:coverage-{self.config.platform}.json",
         ]
         for pattern in func_filter.exclude:
-            serial_args.extend(["--ignore", f"tests/functional_tests/{pattern}"])
+            base.extend(["--ignore", f"tests/functional_tests/{pattern}"])
         if func_filter.include != "*" and isinstance(func_filter.include, list):
-            serial_args.extend(["-k", " or ".join(func_filter.include)])
-
-        print(
-            "[run] Functional tests serial: serial-marked tests run without "
-            "xdist after the parallel pass"
-        )
+            base.extend(["-k", " or ".join(func_filter.include)])
 
         return [
             TestCase(
                 name=f"functional ({self.config.platform})",
                 pytest_path=test_path,
                 task="functional",
-                extra_args=extra_args,
+                extra_args=base + ["-n", str(workers), "-m", "not serial"],
             ),
             TestCase(
                 name=f"functional-serial ({self.config.platform})",
                 pytest_path=test_path,
                 task="functional",
-                extra_args=serial_args,
+                extra_args=base + ["-m", "serial"],
             ),
         ]
 

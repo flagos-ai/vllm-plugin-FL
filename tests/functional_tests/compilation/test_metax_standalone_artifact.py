@@ -14,9 +14,6 @@ from tests.utils.device_utils import get_backend
 
 pytestmark = [
     pytest.mark.skipif(get_backend() != "metax", reason="MetaX patch"),
-    # Each test spawns a fresh interpreter that re-imports vllm and binds the
-    # device. Concurrent xdist workers can push that subprocess past its 180 s
-    # budget, so this module runs in the functional serial pass.
     pytest.mark.serial,
 ]
 
