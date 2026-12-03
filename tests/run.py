@@ -461,6 +461,8 @@ class TestRunner:
             "-q",
             "-n",
             str(cpu_workers),
+            "-p",
+            "tests.utils.xdist_worker_device",
             # multi_gpu tests spawn their own worker processes that pin
             # concrete device ordinals (e.g. torch.cuda.set_device(rank));
             # running them concurrently with 16 xdist workers corrupts the
@@ -504,7 +506,7 @@ class TestRunner:
             serial_args.extend(["-k", " or ".join(unit_filter.include)])
 
         print(
-            f"[run] Unit tests parallel: {cpu_workers} workers (CPU-only, no device pinning); "
+            f"[run] Unit tests parallel: {cpu_workers} workers (one device per worker); "
             f"{'gpu, ' if serialize_gpu_tests else ''}multi_gpu and serial-marked tests run serially afterwards"
         )
 
@@ -514,6 +516,7 @@ class TestRunner:
                 pytest_path=test_path,
                 task="unit",
                 extra_args=extra_args,
+                extra_env={"FL_TEST_XDIST_DEVICE_PIN": "1"},
             ),
             TestCase(
                 name=f"unit-serial ({self.config.platform})",
@@ -681,6 +684,8 @@ class TestRunner:
             "-s",
             "-n",
             str(workers),
+            "-p",
+            "tests.utils.xdist_worker_device",
             "--cov=vllm_fl",
             "--cov-append",
             "--cov-report=term-missing",
@@ -702,6 +707,7 @@ class TestRunner:
                 pytest_path=test_path,
                 task="functional",
                 extra_args=extra_args,
+                extra_env={"FL_TEST_XDIST_DEVICE_PIN": "1"},
             )
         ]
 
