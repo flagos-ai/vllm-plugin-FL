@@ -811,8 +811,10 @@ class PlatformFL(Platform):
         Upstream only registers CUDA-oriented MLA prefill backends
         (FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA), so MUSA
         fails dense MLA layer construction with ``No valid MLA prefill backend
-        found``. MUSA supplies a portable PyTorch SDPA implementation instead;
-        MLA decode still uses the upstream TRITON_MLA backend.
+        found``. MUSA supplies vLLM's device-agnostic dense PyTorch
+        implementation instead (``F.scaled_dot_product_attention`` rejects the
+        MLA qk/v dimension pair on torch_musa 2.9.1); MLA decode still uses the
+        upstream TRITON_MLA backend.
         """
         if cls.device_type == "musa":
             from vllm_fl.dispatch.backends.vendor.musa.mla_prefill import (
