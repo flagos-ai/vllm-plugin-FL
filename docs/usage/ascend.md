@@ -1,28 +1,58 @@
 # Ascend 910C Deployment Guide
 
-## vLLM 0.32.0 on `0.5.0-dev`
+## FlagOS Runtime 2.3.0 on `0.5.0-dev`
 
-Pull the [published 910C release](../../docker/ascend/README.md#deploy-the-published-image)
-and install the matching FL wheel. With the runner
-variable unset, vLLM 0.32 selects V2 for supported configurations and can
-select V1 for features such as suffix speculative decoding. The pinned CI
-image and its setup explicitly use `VLLM_USE_V2_MODEL_RUNNER=1`.
-The [serving examples](../../docker/ascend/README.md#inference-smoke-tests)
-cover eager execution and `FULL_DECODE_ONLY` with native HCCL.
+The current [Ascend Dockerfile](../../docker/ascend/Dockerfile) builds for
+Ascend 910C on Linux/AArch64 with CANN 9.0.0. Shared CI uses the `dev` image
+pinned in the [Ascend CI configuration](../../.github/configs/ascend.yml).
 
-| Component | vLLM 0.32 test environment |
+| Component | Current 910C image |
 | --- | --- |
-| Hardware and driver | Ascend 910C 64 GiB, AArch64, with host driver `25.5.0` on the validation host. The [base image release](https://flagos-ai.github.io/release-info/application/vllm0.24.0-ascend-cann9.0.0-910c/) lists `26.0.rc1` as its host prerequisite. |
-| SDK and native collectives | CANN `9.0.0`, including HCCL |
-| Base image | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0-910c:2.2.0-0.3.0@sha256:fc83d07a4fbecd090dc471e9caa5d978dc34715fcfcca537b7bbf720a298dd51` |
-| Deployment image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend:vllm0.32.0-a3-release-20261116-gems622f5bf-89bccfcc5fbe@sha256:399c559414e6c38a42f0876794b2366077377440de54722e901af5a79fc03e27` |
-| CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend:vllm0.32.0-a3-release-20261116-gems622f5bf-89bccfcc5fbe@sha256:399c559414e6c38a42f0876794b2366077377440de54722e901af5a79fc03e27` |
-| Python and vLLM | Python `3.11.15`, vLLM `0.32.0+empty` from [`5df63a7`](https://github.com/vllm-project/vllm/commit/5df63a7203cdb9328d824a27b682e77c7b9928be) |
+| Base image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0` |
+| CI image | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev@sha256:a8075c8286da14886256811fa50802ad9b003492209d4b8d194fec7e777f9dca` |
+| Python and vLLM | Python `3.11`, vLLM `0.32.0+flagos` from the FlagOS Ascend index |
 | PyTorch and torch-npu | PyTorch `2.10.0+cpu`, torch-npu `2.10.0` |
-| FlagTree and Triton | FlagTree `0.7.0+ascend3.5`, active Triton `3.5.1` |
-| FlagGems | `5.4.0` at [`6ed2f39`](https://github.com/flagos-ai/FlagGems/commit/6ed2f39071ef85db26b7e64f0652a162f434959c) |
-| FlagGems-vllm | Ascend V2 sampling backport on source tag `v0.2.0` at [`622f5bf`](https://github.com/flagos-ai/FlagGems-vllm/commit/622f5bf0e476dcdb861e50ea49cc94b0852c2619) |
-| Optional FlagCX | `0.14.1+cann9.0.0.910c` for the C API path below |
+| FlagTree and Triton | FlagTree `0.7.0+ascend3.5` supplies the active Triton module |
+| FlagGems | `5.4.0` from the base image |
+| FlagGems-vLLM | `0.3.0.dev20261129` from the FlagOS daily index |
+| Native collectives | HCCL from CANN `9.0.0` and FlagCX `0.14.0+cann9.0.0.910c` from the base image |
+
+The Dockerfile installs vLLM and FlagGems-vLLM in the `base` stage.
+It sets `PYTHONPATH=/opt/triton` for the pip installs to retain the
+FlagTree-provided Triton. The `dev` stage adds development and test tools.
+The `test` stage inherits the runtime from `base`.
+
+```bash
+# Pull the image used by CI.
+docker pull harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev@sha256:a8075c8286da14886256811fa50802ad9b003492209d4b8d194fec7e777f9dca
+
+# Or build the dev image on a Linux/AArch64 Docker host.
+./docker/build.sh --platform ascend --target dev
+```
+
+For CI, the setup script installs the checked-out plugin in editable mode
+with `pip install --no-build-isolation --no-deps -e .`. For deployment,
+mount a matching plugin wheel and install it in the container with
+`python -m pip install --no-deps /plugin-wheels/vllm_plugin_fl-*.whl`.
+
+Before using Runner V2, verify that the installed FlagGems-vLLM package
+exports `v2_apply_penalties`, `v2_apply_temperature`, and `v2_gumbel_rng`.
+The pinned `0.3.0.dev20261129` wheel lacks these exports, so V2 requires a
+compatible FlagGems-vLLM build in the container.
+
+Shared CI sets `VLLM_USE_V2_MODEL_RUNNER=1` in its Ascend container
+options. Set the same variable when running the
+[serving examples](../../docker/ascend/README.md#inference-smoke-tests)
+with the current image. The examples cover eager execution and
+`FULL_DECODE_ONLY` with native HCCL. With the variable unset, vLLM 0.32
+selects V2 for supported configurations and can select V1 for features such
+as suffix speculative decoding.
+
+## Historical FlagCX validation on vLLM 0.32.0+empty
+
+These results were recorded with the
+[published 910C release based on FlagOS 2.2.0](../../docker/ascend/README.md#deploy-the-published-image)
+and its matching plugin wheel.
 
 ### Optional FlagCX device collectives on vLLM 0.32.0
 
