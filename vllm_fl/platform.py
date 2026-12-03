@@ -811,8 +811,10 @@ class PlatformFL(Platform):
         Upstream only registers CUDA-oriented MLA prefill backends
         (FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA), so MUSA and
         Hygon fail dense MLA layer construction with ``No valid MLA prefill
-        backend found``. Both vendors supply a portable PyTorch SDPA
-        implementation instead; MLA decode still uses the upstream backend.
+        backend found``. MUSA supplies vLLM's device-agnostic dense PyTorch
+        implementation (``F.scaled_dot_product_attention`` rejects the MLA
+        qk/v dimension pair on torch_musa 2.9.1) and Hygon supplies its own
+        PyTorch SDPA path; MLA decode still uses the upstream backend.
         """
         if cls.vendor_name == "hygon":
             from vllm_fl.dispatch.backends.vendor.hygon.impl.attention.mla_prefill import (
