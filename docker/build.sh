@@ -43,12 +43,10 @@ AMD_PYTHON_VERSION="${AMD_PYTHON_VERSION:-3.12}"
 AMD_FLAGTREE_VERSION="${AMD_FLAGTREE_VERSION:-0.7.0+amd3.6}"
 AMD_FLAGGEMS_COMMIT="${AMD_FLAGGEMS_COMMIT:-292cec32414fbfea3745df5e5d640dd0fad210d7}"
 AMD_FLAGCX_COMMIT="${AMD_FLAGCX_COMMIT:-591cfbf}"
-MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0}"
-MUSA_VERSION="${MUSA_VERSION:-5.3.0}"
+MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0}"
+MUSA_VERSION="${MUSA_VERSION:-5.2.0}"
 MUSA_VLLM_VERSION="${MUSA_VLLM_VERSION:-0.32.0}"
-MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.12}"
-MUSA_TORCH_VERSION="${MUSA_TORCH_VERSION:-2.13.0.post1+musa20261110}"
-MUSA_FLAGGEMS_VERSION="${MUSA_FLAGGEMS_VERSION:-5.4.0}"
+MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.10}"
 ASCEND_VLLM_VERSION="${ASCEND_VLLM_VERSION:-0.32.0}"
 ASCEND_BASE_IMAGE="${ASCEND_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0-910c:2.2.0-0.3.0@sha256:fc83d07a4fbecd090dc471e9caa5d978dc34715fcfcca537b7bbf720a298dd51}"
 ENFLAME_BASE_IMAGE="${ENFLAME_BASE_IMAGE:-harbor.baai.ac.cn/flagos-inner-models-release/flagrelease-qwen3.6-enflame-gems_5.4.0.dev0-sglang_0.5.11-sglang_plugin_0.1.0-cx_0.13.0-python_3.12.8-torch_gcu_2.11.0_3.8.20260713-pcp_tops3.8.20260714-gpu_s60-arc_amd64-driver_1.9.10:202608141853}"
@@ -141,8 +139,6 @@ VERSIONS (override via environment variables):
     MUSA_VERSION         MUSA version used in image tag (default: ${MUSA_VERSION})
     MUSA_VLLM_VERSION    vLLM wheel version, without the +flagos suffix (default: ${MUSA_VLLM_VERSION})
     MUSA_PYTHON_VERSION  Python version in base image (default: ${MUSA_PYTHON_VERSION})
-    MUSA_TORCH_VERSION   PyTorch version in base image (default: ${MUSA_TORCH_VERSION})
-    MUSA_FLAGGEMS_VERSION FlagGems version in base image (default: ${MUSA_FLAGGEMS_VERSION})
   Enflame:
     ENFLAME_BASE_IMAGE     Base image (default: ${ENFLAME_BASE_IMAGE})
     ENFLAME_DRIVER_VERSION Driver version recorded in image metadata (default: ${ENFLAME_DRIVER_VERSION})
@@ -378,6 +374,10 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
         IMAGE_TAG="vllm-metax-${METAX_VLLM_VERSION}-maca.ai${METAX_MACA_VERSION}-torch2.10-${METAX_PYTHON_TAG}-ubuntu24.04-amd64-ci-git"
     fi
 elif [[ "${PLATFORM}" == "musa" ]]; then
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) TARGET="test" ;;
+    esac
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
     VLLM_VERSION="${MUSA_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
@@ -467,8 +467,6 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
 elif [[ "${PLATFORM}" == "musa" ]]; then
     msg "  MUSA:           ${MUSA_VERSION}"
     msg "  MUSA base:      ${MUSA_BASE_IMAGE}"
-    msg "  MUSA PyTorch:   ${MUSA_TORCH_VERSION}"
-    msg "  FlagGems:       ${MUSA_FLAGGEMS_VERSION}"
 elif [[ "${PLATFORM}" == "enflame" ]]; then
     msg "  Driver:         ${ENFLAME_DRIVER_VERSION}"
     msg "  Enflame Python: ${ENFLAME_PYTHON_VERSION}"

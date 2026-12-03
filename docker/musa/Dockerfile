@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+
 # Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,10 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# FlagOS Runtime 2.3.0 for Moore Threads: MUSA SDK 5.3.0, Python 3.12,
-# torch 2.13.0 + torch_musa 2.13.0, FlagTree 0.7.0 and FlagGems 5.4.0.
-# https://flagos-ai.github.io/release-info/zh-cn/runtime/mthreads-musa5.3.0/
-ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
 ARG FLAGOS_MUSA_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-mthreads/simple
 
 # ---------- base stage ----------
@@ -34,13 +33,49 @@ RUN PYTHONPATH=/opt/triton \
         --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-# Install vLLM
+# Install vLLM with the MUSA OpenCV wheel to preserve the Runtime NumPy ABI.
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
+        "opencv-python-headless==5.1.0.95+flagos" \
         "vllm==${VLLM_VERSION}"
 
+# Provide the Python 3.11 names used by vLLM and its dependencies on Python 3.10.
+RUN python - <<'PYTHON'
+from pathlib import Path
+from sysconfig import get_path
+
+site_packages = Path(get_path("purelib"))
+(site_packages / "vllm_fl_py310_compat.py").write_text('''import datetime
+import enum
+import typing
+
+import typing_extensions
+
+for name in ("Never", "Self", "assert_never", "NotRequired", "Required", "LiteralString"):
+    if not hasattr(typing, name):
+        setattr(typing, name, getattr(typing_extensions, name))
+
+if not hasattr(datetime, "UTC"):
+    datetime.UTC = datetime.timezone.utc
+
+if not hasattr(enum, "StrEnum"):
+    class StrEnum(str, enum.Enum):
+        __str__ = str.__str__
+
+        @staticmethod
+        def _generate_next_value_(name, start, count, last_values):
+            return name.lower()
+
+    enum.StrEnum = StrEnum
+''', encoding="utf-8")
+(site_packages / "zz_vllm_fl_py310_compat.pth").write_text(
+    "import vllm_fl_py310_compat\n", encoding="utf-8"
+)
+PYTHON
+
 WORKDIR /workspace
+
 
 # ---------- dev stage ----------
 FROM base AS dev
@@ -55,7 +90,11 @@ RUN PYTHONPATH=/opt/triton \
         pytest-metadata \
         pytest-json-report \
         decorator \
-        "modelscope==1.35.3"
+        "modelscope==1.35.3" \
+        "setuptools>=77.0.3,<81.0.0" \
+        "setuptools-scm>=8.0" \
+        wheel
+
 
 # ---------- test stage ----------
 FROM base AS test
