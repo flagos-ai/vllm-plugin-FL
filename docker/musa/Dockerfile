@@ -13,6 +13,7 @@
 # limitations under the License.
 
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
+ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
 ARG FLAGOS_MUSA_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-mthreads/simple
 
 # ---------- base stage ----------
@@ -22,13 +23,14 @@ ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
-ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261126
+ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261202
+ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_MUSA_INDEX_URL
 
 # Install FlagGems-vLLM
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
-        --extra-index-url "${FLAGOS_MUSA_INDEX_URL}" \
+        --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM
