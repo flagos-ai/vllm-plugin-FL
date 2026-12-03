@@ -681,6 +681,12 @@ class TestRunner:
             "-s",
             "-n",
             str(workers),
+            # The standalone-compile tests spawn fresh interpreter
+            # subprocesses that re-import vllm and bind the device. With
+            # several xdist workers compiling at once they can exceed their
+            # 180 s budget, so serial-marked tests run in a second pass below.
+            "-m",
+            "not serial",
             "--cov=vllm_fl",
             "--cov-append",
             "--cov-report=term-missing",
@@ -696,13 +702,40 @@ class TestRunner:
             include_expr = " or ".join(func_filter.include)
             extra_args.extend(["-k", include_expr])
 
+        serial_args = [
+            "-v",
+            "--tb=short",
+            "-s",
+            "-m",
+            "serial",
+            "--cov=vllm_fl",
+            "--cov-append",
+            "--cov-report=term-missing",
+            f"--cov-report=json:coverage-{self.config.platform}.json",
+        ]
+        for pattern in func_filter.exclude:
+            serial_args.extend(["--ignore", f"tests/functional_tests/{pattern}"])
+        if func_filter.include != "*" and isinstance(func_filter.include, list):
+            serial_args.extend(["-k", " or ".join(func_filter.include)])
+
+        print(
+            "[run] Functional tests serial: serial-marked tests run without "
+            "xdist after the parallel pass"
+        )
+
         return [
             TestCase(
                 name=f"functional ({self.config.platform})",
                 pytest_path=test_path,
                 task="functional",
                 extra_args=extra_args,
-            )
+            ),
+            TestCase(
+                name=f"functional-serial ({self.config.platform})",
+                pytest_path=test_path,
+                task="functional",
+                extra_args=serial_args,
+            ),
         ]
 
     def _discover_e2e_tests(self) -> list[TestCase]:
@@ -905,7 +938,8 @@ class TestRunner:
         # pytest exits 5. Vacuous collection is not a failure; real test
         # failures still exit 1.
         passed = proc.returncode == 0 or (
-            proc.returncode == 5 and tc.name.startswith("unit-serial")
+            proc.returncode == 5
+            and tc.name.startswith(("unit-serial", "functional-serial"))
         )
         message = "" if passed else f"pytest exited with code {proc.returncode}"
 
