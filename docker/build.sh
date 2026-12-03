@@ -365,7 +365,7 @@ elif [[ "${PLATFORM}" == "thead" ]]; then
 elif [[ "${PLATFORM}" == "metax" ]]; then
     case "${TARGET}" in
         ci) TARGET=dev ;;
-        release) TARGET=test ;;
+        release) TARGET="test" ;;
     esac
     PYTHON_VERSION="${METAX_PYTHON_VERSION}"
     VLLM_VERSION="${METAX_VLLM_VERSION}"
