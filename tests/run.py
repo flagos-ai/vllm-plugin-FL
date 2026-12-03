@@ -453,8 +453,12 @@ class TestRunner:
         # per-process import overhead (torch, vllm_fl) outweighs the parallelism
         # benefit and can cause memory pressure on large CI machines.
         cpu_workers = min(os.cpu_count() or 1, 16)
-        # Single-GPU tests share inherited device visibility on MetaX.
-        serialize_gpu_tests = self.config.platform == "metax"
+        # GPU-marked tests must not enter the xdist parallel pool: all
+        # workers inherit the same CUDA_VISIBLE_DEVICES so every worker
+        # initialises a context on GPU 0 while the remaining cards sit idle.
+        # Push them to the serial pass instead (matches the existing MetaX
+        # behaviour, now applied to every platform).
+        serialize_gpu_tests = True
 
         extra_args = [
             "--tb=short",
