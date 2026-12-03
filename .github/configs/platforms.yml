@@ -113,7 +113,7 @@ platforms:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
   musa:
-    enabled: false
+    enabled: true
     trigger_paths:
       - vllm_fl/dispatch/config/musa.yaml
       - vllm_fl/dispatch/backends/vendor/musa/
@@ -149,10 +149,16 @@ platforms:
   thead:
     enabled: false
     trigger_paths:
+      - .github/configs/thead.yml
+      - .github/scripts/thead/
+      - docker/thead/
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
       - tests/platforms/thead.yaml
     exempt_from_global:
+      - .github/configs/thead.yml
+      - .github/scripts/thead/
+      - docker/thead/
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
   iluvatar:
