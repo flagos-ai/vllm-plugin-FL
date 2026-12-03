@@ -19,6 +19,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
+
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_fl/worker"
 MIB = 1 << 20
 CAPTURE_SIZES = list(reversed([1, 2, 4, *range(8, 257, 8), *range(272, 513, 16)]))

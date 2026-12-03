@@ -22,6 +22,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import fx
+
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 
 SOURCE = Path(__file__).resolve().parents[2]

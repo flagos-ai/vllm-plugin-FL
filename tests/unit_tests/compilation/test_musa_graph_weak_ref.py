@@ -16,6 +16,10 @@ from typing import Any
 import pytest
 import torch
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
+
 
 class _Tensor:
     def __init__(self, payload, *, device="musa", flags=None):

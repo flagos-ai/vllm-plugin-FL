@@ -5,6 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
+
 
 def test_musa_uses_the_portable_mla_prefill_backend(monkeypatch):
     from vllm_fl.platform import PlatformFL

@@ -19,6 +19,10 @@ import pytest
 import torch
 from torch._dynamo import config as dynamo_config
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
+
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_fl/worker/model_runner.py"
 OP_LOGGER = logging.getLogger("musa_logging_contract.rms_norm")
 

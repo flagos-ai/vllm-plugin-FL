@@ -8,6 +8,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
+
 
 @pytest.fixture
 def musa_patch():

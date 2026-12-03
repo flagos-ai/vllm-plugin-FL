@@ -21,6 +21,10 @@ import torch
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, elementwise_dtypes
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from tests.utils.device_utils import get_backend
+
+pytestmark = pytest.mark.skipif(get_backend() != "musa", reason="MUSA only")
+
 ROOT = Path(__file__).resolve().parents[2]
 IMPL = ROOT / "vllm_fl/dispatch/backends/flaggems/impl"
 
