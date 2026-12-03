@@ -30,7 +30,6 @@ container_volumes:
   - /data:/data
   - /dev:/dev
   - /lib/modules:/lib/modules
-  - /mnt/share/user_homes/models:/data/models/Qwen:ro
 
 container_options: >-
   --hostname vllm-plugin-fl
