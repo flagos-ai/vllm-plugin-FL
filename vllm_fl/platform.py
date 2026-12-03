@@ -573,6 +573,19 @@ class PlatformFL(Platform):
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
 
+        if (
+            cls.vendor_name == "thead"
+            and model_config is not None
+            and model_config.use_mla
+        ):
+            # The fused MLA rope+KV-cache pass calls
+            # _C_cache_ops::concat_and_cache_mla_rope_fused, which only the
+            # native vllm._C build provides. Keep the unfused path so the
+            # plugin's own concat_and_cache_mla kernel is used instead.
+            pass_config = getattr(compilation_config, "pass_config", None)
+            if pass_config is not None:
+                pass_config.fuse_rope_kvcache_cat_mla = False
+
         if cls.device_type == "musa":
             # vLLM enables horizontal fusion on accelerator backends with Torch 2.9.
             # MUSA combo-kernel autotuning can exhaust device memory before the
