@@ -31,10 +31,14 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
+    from .mla_cache_ops import register_mla_cache_ops
     from .musa import MusaBackend
     from .patch import apply_musa_patches
 
     apply_musa_patches()
+    # MLA KV-cache ops live in the native vllm._C extension, which MUSA does
+    # not build; register PyTorch implementations for the PrivateUse1 key.
+    register_mla_cache_ops()
 
     backend = MusaBackend()
     is_avail = backend.is_available

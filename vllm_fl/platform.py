@@ -33,7 +33,6 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
-    from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import (
         MLAPrefillSelectorConfig,
     )
@@ -431,15 +430,6 @@ class PlatformFL(Platform):
             # method during construction; backend selection happens later.
             patch_mm_encoder_attention()
 
-        # MUSA still requires ModelRunnerFL. Ascend adapted V2 upstream and
-        # TXDA installs its own adaptations (vendor/txda/patches/
-        # v2_runner_compat.py), so neither is rejected here.
-        if cls.device_type == "musa" and vllm_config.use_v2_model_runner:
-            platform_name = "MUSA"
-            raise ValueError(
-                f"{platform_name} requires ModelRunnerFL; the upstream V2 runner uses "
-                "unsupported CUDA/UVA APIs. Set VLLM_USE_V2_MODEL_RUNNER=0."
-            )
         model_config = vllm_config.model_config
         if (
             cls.vendor_name == "kunlunxin"
@@ -626,6 +616,23 @@ class PlatformFL(Platform):
             compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
         if (
+            cls.device_type == "musa"
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            from vllm_fl.dispatch.backends.vendor.musa.graph_config import (
+                limit_cudagraph_capture_sizes,
+            )
+
+            thinned = limit_cudagraph_capture_sizes(compilation_config)
+            if thinned is not None:
+                logger.info(
+                    "MUSA: limiting cudagraph capture to %d batch sizes %s "
+                    "(torch_musa does not share the graph pool across captures)",
+                    len(thinned),
+                    thinned,
+                )
+
+        if (
             parallel_config.all2all_backend == "deepep_high_throughput"
             and parallel_config.data_parallel_size > 1
             and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
@@ -746,26 +753,21 @@ class PlatformFL(Platform):
                 and "vllm::all_reduce" not in compilation_config.splitting_ops
             ):
                 compilation_config.splitting_ops.append("vllm::all_reduce")
+            # vLLM 0.32 lowers TP collectives to `_c10d_functional` ops, not the
+            # `vllm::all_reduce` wrapper. torch_musa's MCCL cannot submit or poll
+            # those while a graph is recording, so split them out too; they then
+            # run eagerly between the captured regions.
+            if compilation_config.cudagraph_mode.has_piecewise_cudagraphs():
+                from vllm_fl.dispatch.backends.vendor.musa.graph_config import (
+                    append_collective_splitting_ops,
+                )
 
-    @classmethod
-    def get_mla_prefill_backend_cls(
-        cls,
-        mla_selector_config: "MLAPrefillSelectorConfig",
-    ) -> "type[MLAPrefillBackend]":
-        """Return the MLA prefill backend for this platform.
-
-        Hygon has no flash-attention style MLA prefill kernel, so MLA models
-        use the dense PyTorch implementation instead of the upstream
-        capability-priority list, which raises "No valid MLA prefill backend"
-        on this platform. Other vendors keep the upstream behaviour.
-        """
-        if cls.vendor_name == "hygon":
-            from vllm_fl.dispatch.backends.vendor.hygon.impl.attention.mla_prefill import (
-                HygonSDPAMLAPrefillBackend,
-            )
-
-            return HygonSDPAMLAPrefillBackend
-        return super().get_mla_prefill_backend_cls(mla_selector_config)
+                if append_collective_splitting_ops(compilation_config.splitting_ops):
+                    logger.info(
+                        "MUSA: excluding c10d collectives from cudagraphs "
+                        "(MCCL is not capture-safe); splitting_ops=%s",
+                        compilation_config.splitting_ops,
+                    )
 
     @classmethod
     def get_attn_backend_cls(
@@ -799,6 +801,32 @@ class PlatformFL(Platform):
             backend_path,
         )
         return backend_path
+
+    @classmethod
+    def get_mla_prefill_backend_cls(
+        cls, mla_selector_config: "MLAPrefillSelectorConfig"
+    ):
+        """Select the MLA prefill backend for this platform.
+
+        Upstream only registers CUDA-oriented MLA prefill backends
+        (FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA), so MUSA and
+        Hygon fail dense MLA layer construction with ``No valid MLA prefill
+        backend found``. Both vendors supply a portable PyTorch SDPA
+        implementation instead; MLA decode still uses the upstream backend.
+        """
+        if cls.vendor_name == "hygon":
+            from vllm_fl.dispatch.backends.vendor.hygon.impl.attention.mla_prefill import (
+                HygonSDPAMLAPrefillBackend,
+            )
+
+            return HygonSDPAMLAPrefillBackend
+        if cls.device_type == "musa":
+            from vllm_fl.dispatch.backends.vendor.musa.mla_prefill import (
+                MusaSDPAMLAPrefillBackend,
+            )
+
+            return MusaSDPAMLAPrefillBackend
+        return super().get_mla_prefill_backend_cls(mla_selector_config)
 
     @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
