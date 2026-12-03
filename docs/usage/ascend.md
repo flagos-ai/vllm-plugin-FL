@@ -14,7 +14,7 @@ pinned in the [Ascend CI configuration](../../.github/configs/ascend.yml).
 | PyTorch and torch-npu | PyTorch `2.10.0+cpu`, torch-npu `2.10.0` |
 | FlagTree and Triton | FlagTree `0.7.0+ascend3.5` supplies the active Triton module |
 | FlagGems | `5.4.0` from the base image |
-| FlagGems-vLLM | `0.3.0.dev20261129` from the FlagOS daily index |
+| FlagGems-vLLM | `0.3.0.dev20261203` from the FlagOS daily index |
 | Native collectives | HCCL from CANN `9.0.0` and FlagCX `0.14.0+cann9.0.0.910c` from the base image |
 
 The Dockerfile installs vLLM and FlagGems-vLLM in the `base` stage.
@@ -37,8 +37,8 @@ mount a matching plugin wheel and install it in the container with
 
 Before using Runner V2, verify that the installed FlagGems-vLLM package
 exports `v2_apply_penalties`, `v2_apply_temperature`, and `v2_gumbel_rng`.
-The pinned `0.3.0.dev20261129` wheel lacks these exports, so V2 requires a
-compatible FlagGems-vLLM build in the container.
+The pinned `0.3.0.dev20261203` wheel provides these exports, so Runner V2
+works with the image as built.
 
 Shared CI sets `VLLM_USE_V2_MODEL_RUNNER=1` in its Ascend container
 options. Set the same variable when running the
