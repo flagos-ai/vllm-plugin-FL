@@ -23,7 +23,7 @@ ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-dev@sha256:8
 # Runner labels for this hardware.
 # Keep this aligned with the MetaX C550 runner label.
 runner_labels:
-  - metax-c550-124
+  - flagcicd-metax-dood-vllm032
 
 # Container volumes (hardware-specific paths).
 container_volumes:
