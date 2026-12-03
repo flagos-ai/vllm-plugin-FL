@@ -24,7 +24,7 @@ ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-hygon-dev@sha256:7
 
 # Runner labels for this hardware.
 runner_labels:
-  - hg-cicd-vllm-plugin-0240
+  - flagcicd-hygon-dood-vllm032
 
 # Container volumes (hardware-specific paths).
 container_volumes:
