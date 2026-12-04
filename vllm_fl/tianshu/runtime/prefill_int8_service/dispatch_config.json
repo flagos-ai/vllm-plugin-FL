@@ -1,0 +1,83 @@
+{
+  "component_gate": "@source_root@/vllm_fl/tianshu/runtime/int8_gateup_prefill_grouped_config/kernel_contract.json",
+  "kernel_sha256": "2045cc130a63f624161263c3a2718ad4ac0015b0c84f8a0a396e889e9f93d868",
+  "configurations": [
+    {
+      "M": 128,
+      "configuration": {
+        "bm": 128,
+        "bn": 512,
+        "bk": 64,
+        "warps": 8,
+        "stages": 1,
+        "group_m": 1
+      }
+    },
+    {
+      "M": 256,
+      "configuration": {
+        "bm": 128,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "group_m": 8
+      }
+    },
+    {
+      "M": 512,
+      "configuration": {
+        "bm": 128,
+        "bn": 512,
+        "bk": 64,
+        "warps": 8,
+        "stages": 1,
+        "group_m": 8
+      }
+    },
+    {
+      "M": 1024,
+      "configuration": {
+        "bm": 128,
+        "bn": 512,
+        "bk": 64,
+        "warps": 8,
+        "stages": 1,
+        "group_m": 8
+      }
+    },
+    {
+      "M": 1152,
+      "configuration": {
+        "bm": 128,
+        "bn": 512,
+        "bk": 64,
+        "warps": 8,
+        "stages": 1,
+        "group_m": 8
+      }
+    },
+    {
+      "M": 2048,
+      "configuration": {
+        "bm": 128,
+        "bn": 512,
+        "bk": 64,
+        "warps": 8,
+        "stages": 1,
+        "group_m": 8
+      }
+    },
+    {
+      "M": 4096,
+      "configuration": {
+        "bm": 128,
+        "bn": 512,
+        "bk": 64,
+        "warps": 8,
+        "stages": 1,
+        "group_m": 8
+      }
+    }
+  ]
+}

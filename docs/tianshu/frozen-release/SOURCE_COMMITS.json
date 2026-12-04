@@ -1,0 +1,10 @@
+{
+  "vllm-plugin-FL": {
+    "branch": "cdx2-tianshu-clean-release-20261102",
+    "commit": "5e1a507e8d961f5bfa717a23b7832c62c8dfb01e"
+  },
+  "FlagGems": {
+    "branch": "cdx2-tianshu-clean-release-20261102",
+    "commit": "e49d786153831835926517030b79beeec83357b2"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "selected_batches": [
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56
+  ],
+  "maximum_segments": 16,
+  "short_context_threshold": 8192,
+  "source_sha256": "4b69e804a9a8bf4fcda295793e752e8f8f1a6e6a541cd46c549aeaaed95842f1"
+}

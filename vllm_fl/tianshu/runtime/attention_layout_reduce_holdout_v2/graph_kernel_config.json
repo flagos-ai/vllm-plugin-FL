@@ -1,0 +1,902 @@
+{
+  "kernel_pairs": {
+    "adc6d05a7bad75529421c1cc2fe3aec46a80b0dc056acf5c53f9ec83860b261b_4ea0e05b9d7c114125f314be04bce9b582370e5bf6f2af73a43db88cf2d4e60a": {
+      "producer_canonical": {
+        "header": {
+          "ident": "7f454c46020101420100000000000000",
+          "type": 2,
+          "machine": 248,
+          "version": 1,
+          "entry": 72896,
+          "program_offset": 64,
+          "flags": 2,
+          "header_size": 64,
+          "program_entry_size": 56,
+          "program_count": 5,
+          "section_entry_size": 64,
+          "section_count": 13,
+          "section_name_index": 11
+        },
+        "sections": {
+          "": {
+            "type": 0,
+            "flags": 0,
+            "address": 0,
+            "size": 0,
+            "link": 0,
+            "info": 0,
+            "alignment": 0,
+            "entry_size": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          ".note": {
+            "type": 7,
+            "flags": 2,
+            "address": 65880,
+            "size": 2828,
+            "link": 0,
+            "info": 0,
+            "alignment": 4,
+            "entry_size": 0,
+            "sha256": "019e3c4366d39f1e8ca4162b4fb3fc818c0b5cec00007b72076740ea55c49244"
+          },
+          ".rodata": {
+            "type": 1,
+            "flags": 2,
+            "address": 68736,
+            "size": 64,
+            "link": 0,
+            "info": 0,
+            "alignment": 64,
+            "entry_size": 0,
+            "sha256": "a0491de86ed1ffdad98590e637bdc9e4269d65fd624119111a0865b5125271ee"
+          },
+          ".text": {
+            "type": 1,
+            "flags": 6,
+            "address": 72896,
+            "size": 10472,
+            "link": 0,
+            "info": 0,
+            "alignment": 8,
+            "entry_size": 0,
+            "sha256": "23431903dba2d0ce1b5a6473fd997433b226beda50f761c52790e442b82f00b8"
+          },
+          ".comment": {
+            "type": 1,
+            "flags": 48,
+            "address": 0,
+            "size": 113,
+            "link": 0,
+            "info": 0,
+            "alignment": 1,
+            "entry_size": 1,
+            "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+          },
+          ".symtab": {
+            "type": 2,
+            "flags": 0,
+            "address": 0,
+            "size": 72,
+            "link": 12,
+            "info": 2,
+            "alignment": 8,
+            "entry_size": 24,
+            "sha256": "b5b830fb67f53902713b08745a9dc1e70f763060931706e091249f0360160518"
+          },
+          ".shstrtab": {
+            "type": 3,
+            "flags": 0,
+            "address": 0,
+            "size": 121,
+            "link": 0,
+            "info": 0,
+            "alignment": 1,
+            "entry_size": 0,
+            "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+          },
+          ".strtab": {
+            "type": 3,
+            "flags": 0,
+            "address": 0,
+            "size": 54,
+            "link": 0,
+            "info": 0,
+            "alignment": 1,
+            "entry_size": 0,
+            "sha256": "393cb9e2e3635e648c26f93231f9e3fefe59f052e90b45373d2d171d31d60eb0"
+          }
+        }
+      },
+      "producer_nondebug_signature": "caf6b79f78194d58191433cb796cec53e653bbb7f7e11f82433cd4d7b96d0714",
+      "regs": 131,
+      "spills": 0,
+      "shared": 6144,
+      "reducer_native_binary_sha256": "8349405f81b42038892999c79d76a7649b2a625ee39352ca2110c08d6850d4a5",
+      "reducer_hash": "162fedca03a7cd711ad23f401c2cbae5275c4cc56d61a9f3363a10dfb2dc5a0d",
+      "reducer_binary_sha256": "12ddf85b652fe332351b1d34af6043f10fbc44a1a8da8feb2e2523ce3b7fa0ef",
+      "native_signature": {
+        "non_debug_signature_sha256": "25169f54ba0b4ba5db93ee92f5e4cfa07a88fba4ccb48440d85a5907b8689676",
+        "canonical": {
+          "header": {
+            "ident": "7f454c46020101420100000000000000",
+            "type": 2,
+            "machine": 248,
+            "version": 1,
+            "entry": 72896,
+            "program_offset": 64,
+            "flags": 2,
+            "header_size": 64,
+            "program_entry_size": 56,
+            "program_count": 5,
+            "section_entry_size": 64,
+            "section_count": 13,
+            "section_name_index": 11
+          },
+          "sections": {
+            "": {
+              "type": 0,
+              "flags": 0,
+              "address": 0,
+              "size": 0,
+              "link": 0,
+              "info": 0,
+              "alignment": 0,
+              "entry_size": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            ".note": {
+              "type": 7,
+              "flags": 2,
+              "address": 65880,
+              "size": 2828,
+              "link": 0,
+              "info": 0,
+              "alignment": 4,
+              "entry_size": 0,
+              "sha256": "b0854326347dfc5b2321ec5fd233f86363443915a2f73dc31a171709b0ba1580"
+            },
+            ".rodata": {
+              "type": 1,
+              "flags": 2,
+              "address": 68736,
+              "size": 64,
+              "link": 0,
+              "info": 0,
+              "alignment": 64,
+              "entry_size": 0,
+              "sha256": "f184a5b5df084d9c18c3160c2a11c65d8518336078086921e0786c4fbdf679b6"
+            },
+            ".text": {
+              "type": 1,
+              "flags": 6,
+              "address": 72896,
+              "size": 11008,
+              "link": 0,
+              "info": 0,
+              "alignment": 8,
+              "entry_size": 0,
+              "sha256": "51b3f7fd9d1c60c095f1d4b914c869e448653a792b931fe028d0accea3546f5d"
+            },
+            ".comment": {
+              "type": 1,
+              "flags": 48,
+              "address": 0,
+              "size": 113,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 1,
+              "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+            },
+            ".symtab": {
+              "type": 2,
+              "flags": 0,
+              "address": 0,
+              "size": 72,
+              "link": 12,
+              "info": 2,
+              "alignment": 8,
+              "entry_size": 24,
+              "sha256": "c6d87fc0f6376567301fc0483be155beaea4439caab3be37f6ec376fc9480609"
+            },
+            ".shstrtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 121,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+            },
+            ".strtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 54,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "393cb9e2e3635e648c26f93231f9e3fefe59f052e90b45373d2d171d31d60eb0"
+            }
+          }
+        },
+        "full_binary_sha256": "6ee0dc32c09e050e9ec4c46c43a7a80dd4af07ff187022f72f6438a329fb2454"
+      },
+      "reducer_native_signature": {
+        "non_debug_signature_sha256": "fe7ecd224ca247e7474305d5b9de79333ba336949edf499f261e6866308479ce",
+        "canonical": {
+          "header": {
+            "ident": "7f454c46020101420100000000000000",
+            "type": 2,
+            "machine": 248,
+            "version": 1,
+            "entry": 71360,
+            "program_offset": 64,
+            "flags": 2,
+            "header_size": 64,
+            "program_entry_size": 56,
+            "program_count": 5,
+            "section_entry_size": 64,
+            "section_count": 13,
+            "section_name_index": 11
+          },
+          "sections": {
+            "": {
+              "type": 0,
+              "flags": 0,
+              "address": 0,
+              "size": 0,
+              "link": 0,
+              "info": 0,
+              "alignment": 0,
+              "entry_size": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            ".note": {
+              "type": 7,
+              "flags": 2,
+              "address": 65880,
+              "size": 1264,
+              "link": 0,
+              "info": 0,
+              "alignment": 4,
+              "entry_size": 0,
+              "sha256": "35abf7c8a41bfa31d8b7d2f8e8193334d6e50b05c72ad4cd73fed6ae4daba21b"
+            },
+            ".rodata": {
+              "type": 1,
+              "flags": 2,
+              "address": 67200,
+              "size": 64,
+              "link": 0,
+              "info": 0,
+              "alignment": 64,
+              "entry_size": 0,
+              "sha256": "f56b77890c4abcbca3c616b1d29e1ec5092a40384d43e7a6caaa75d38f6ebd8a"
+            },
+            ".text": {
+              "type": 1,
+              "flags": 6,
+              "address": 71360,
+              "size": 2272,
+              "link": 0,
+              "info": 0,
+              "alignment": 8,
+              "entry_size": 0,
+              "sha256": "6216bd14637dc2be839617f0ce65f5ec322ec6147884ce4fa92a8d2a93a21eef"
+            },
+            ".comment": {
+              "type": 1,
+              "flags": 48,
+              "address": 0,
+              "size": 113,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 1,
+              "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+            },
+            ".symtab": {
+              "type": 2,
+              "flags": 0,
+              "address": 0,
+              "size": 72,
+              "link": 12,
+              "info": 2,
+              "alignment": 8,
+              "entry_size": 24,
+              "sha256": "e8d0ef81f34f50cd491ddfbed374103dff1b060cfe0ae44c6f5f906bfec10ea0"
+            },
+            ".shstrtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 121,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+            },
+            ".strtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 36,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "776ea45d928754f06b66bf4252db90dc281fe6114b59997048a928a32254bdbf"
+            }
+          }
+        },
+        "full_binary_sha256": "8349405f81b42038892999c79d76a7649b2a625ee39352ca2110c08d6850d4a5"
+      },
+      "reducer_signature": {
+        "non_debug_signature_sha256": "285326c1d425e8aafaa7a1bb93839c5cf52d7084fe84fa845a593578e20f274f",
+        "canonical": {
+          "header": {
+            "ident": "7f454c46020101420100000000000000",
+            "type": 2,
+            "machine": 248,
+            "version": 1,
+            "entry": 71360,
+            "program_offset": 64,
+            "flags": 2,
+            "header_size": 64,
+            "program_entry_size": 56,
+            "program_count": 5,
+            "section_entry_size": 64,
+            "section_count": 13,
+            "section_name_index": 11
+          },
+          "sections": {
+            "": {
+              "type": 0,
+              "flags": 0,
+              "address": 0,
+              "size": 0,
+              "link": 0,
+              "info": 0,
+              "alignment": 0,
+              "entry_size": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            ".note": {
+              "type": 7,
+              "flags": 2,
+              "address": 65880,
+              "size": 1264,
+              "link": 0,
+              "info": 0,
+              "alignment": 4,
+              "entry_size": 0,
+              "sha256": "267dab59acf5e029b33d8d774b4bfcb197e5bb7012ddfdb1a24647455bdf9277"
+            },
+            ".rodata": {
+              "type": 1,
+              "flags": 2,
+              "address": 67200,
+              "size": 64,
+              "link": 0,
+              "info": 0,
+              "alignment": 64,
+              "entry_size": 0,
+              "sha256": "6fa59598677ed11a721b687353a46d3c5d862a72e530dc4a2f453fe05a80fa9f"
+            },
+            ".text": {
+              "type": 1,
+              "flags": 6,
+              "address": 71360,
+              "size": 5096,
+              "link": 0,
+              "info": 0,
+              "alignment": 8,
+              "entry_size": 0,
+              "sha256": "53820ae42c1382dd08be8d91e4e477584db996480e0cf46054926a4b6cd77418"
+            },
+            ".comment": {
+              "type": 1,
+              "flags": 48,
+              "address": 0,
+              "size": 113,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 1,
+              "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+            },
+            ".symtab": {
+              "type": 2,
+              "flags": 0,
+              "address": 0,
+              "size": 72,
+              "link": 12,
+              "info": 2,
+              "alignment": 8,
+              "entry_size": 24,
+              "sha256": "3d5c26bd5cc4f2b5a2a1c4eacae528ba08e671efcbecfe3b5f9f202eacf50e36"
+            },
+            ".shstrtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 121,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+            },
+            ".strtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 36,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "776ea45d928754f06b66bf4252db90dc281fe6114b59997048a928a32254bdbf"
+            }
+          }
+        },
+        "full_binary_sha256": "12ddf85b652fe332351b1d34af6043f10fbc44a1a8da8feb2e2523ce3b7fa0ef"
+      }
+    },
+    "18a1d2675e864b3831a7837ab787ea3d73af1a00188bcde23657c8144d5866ff_923b4ec978524b01ea4aef9c4be686f75bdf0c34182324270cbf459eb372928c": {
+      "producer_canonical": {
+        "header": {
+          "ident": "7f454c46020101420100000000000000",
+          "type": 2,
+          "machine": 248,
+          "version": 1,
+          "entry": 72896,
+          "program_offset": 64,
+          "flags": 2,
+          "header_size": 64,
+          "program_entry_size": 56,
+          "program_count": 5,
+          "section_entry_size": 64,
+          "section_count": 13,
+          "section_name_index": 11
+        },
+        "sections": {
+          "": {
+            "type": 0,
+            "flags": 0,
+            "address": 0,
+            "size": 0,
+            "link": 0,
+            "info": 0,
+            "alignment": 0,
+            "entry_size": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          ".note": {
+            "type": 7,
+            "flags": 2,
+            "address": 65880,
+            "size": 2828,
+            "link": 0,
+            "info": 0,
+            "alignment": 4,
+            "entry_size": 0,
+            "sha256": "019e3c4366d39f1e8ca4162b4fb3fc818c0b5cec00007b72076740ea55c49244"
+          },
+          ".rodata": {
+            "type": 1,
+            "flags": 2,
+            "address": 68736,
+            "size": 64,
+            "link": 0,
+            "info": 0,
+            "alignment": 64,
+            "entry_size": 0,
+            "sha256": "a0491de86ed1ffdad98590e637bdc9e4269d65fd624119111a0865b5125271ee"
+          },
+          ".text": {
+            "type": 1,
+            "flags": 6,
+            "address": 72896,
+            "size": 10472,
+            "link": 0,
+            "info": 0,
+            "alignment": 8,
+            "entry_size": 0,
+            "sha256": "23431903dba2d0ce1b5a6473fd997433b226beda50f761c52790e442b82f00b8"
+          },
+          ".comment": {
+            "type": 1,
+            "flags": 48,
+            "address": 0,
+            "size": 113,
+            "link": 0,
+            "info": 0,
+            "alignment": 1,
+            "entry_size": 1,
+            "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+          },
+          ".symtab": {
+            "type": 2,
+            "flags": 0,
+            "address": 0,
+            "size": 72,
+            "link": 12,
+            "info": 2,
+            "alignment": 8,
+            "entry_size": 24,
+            "sha256": "b5b830fb67f53902713b08745a9dc1e70f763060931706e091249f0360160518"
+          },
+          ".shstrtab": {
+            "type": 3,
+            "flags": 0,
+            "address": 0,
+            "size": 121,
+            "link": 0,
+            "info": 0,
+            "alignment": 1,
+            "entry_size": 0,
+            "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+          },
+          ".strtab": {
+            "type": 3,
+            "flags": 0,
+            "address": 0,
+            "size": 54,
+            "link": 0,
+            "info": 0,
+            "alignment": 1,
+            "entry_size": 0,
+            "sha256": "393cb9e2e3635e648c26f93231f9e3fefe59f052e90b45373d2d171d31d60eb0"
+          }
+        }
+      },
+      "producer_nondebug_signature": "caf6b79f78194d58191433cb796cec53e653bbb7f7e11f82433cd4d7b96d0714",
+      "regs": 131,
+      "spills": 0,
+      "shared": 6144,
+      "reducer_native_binary_sha256": "8349405f81b42038892999c79d76a7649b2a625ee39352ca2110c08d6850d4a5",
+      "reducer_hash": "7b543d8fa7eaa2d429cdbd21ef95fcede63af6142fb7ee09e92a4b44ff8e6250",
+      "reducer_binary_sha256": "12ddf85b652fe332351b1d34af6043f10fbc44a1a8da8feb2e2523ce3b7fa0ef",
+      "native_signature": {
+        "non_debug_signature_sha256": "25169f54ba0b4ba5db93ee92f5e4cfa07a88fba4ccb48440d85a5907b8689676",
+        "canonical": {
+          "header": {
+            "ident": "7f454c46020101420100000000000000",
+            "type": 2,
+            "machine": 248,
+            "version": 1,
+            "entry": 72896,
+            "program_offset": 64,
+            "flags": 2,
+            "header_size": 64,
+            "program_entry_size": 56,
+            "program_count": 5,
+            "section_entry_size": 64,
+            "section_count": 13,
+            "section_name_index": 11
+          },
+          "sections": {
+            "": {
+              "type": 0,
+              "flags": 0,
+              "address": 0,
+              "size": 0,
+              "link": 0,
+              "info": 0,
+              "alignment": 0,
+              "entry_size": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            ".note": {
+              "type": 7,
+              "flags": 2,
+              "address": 65880,
+              "size": 2828,
+              "link": 0,
+              "info": 0,
+              "alignment": 4,
+              "entry_size": 0,
+              "sha256": "b0854326347dfc5b2321ec5fd233f86363443915a2f73dc31a171709b0ba1580"
+            },
+            ".rodata": {
+              "type": 1,
+              "flags": 2,
+              "address": 68736,
+              "size": 64,
+              "link": 0,
+              "info": 0,
+              "alignment": 64,
+              "entry_size": 0,
+              "sha256": "f184a5b5df084d9c18c3160c2a11c65d8518336078086921e0786c4fbdf679b6"
+            },
+            ".text": {
+              "type": 1,
+              "flags": 6,
+              "address": 72896,
+              "size": 11008,
+              "link": 0,
+              "info": 0,
+              "alignment": 8,
+              "entry_size": 0,
+              "sha256": "51b3f7fd9d1c60c095f1d4b914c869e448653a792b931fe028d0accea3546f5d"
+            },
+            ".comment": {
+              "type": 1,
+              "flags": 48,
+              "address": 0,
+              "size": 113,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 1,
+              "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+            },
+            ".symtab": {
+              "type": 2,
+              "flags": 0,
+              "address": 0,
+              "size": 72,
+              "link": 12,
+              "info": 2,
+              "alignment": 8,
+              "entry_size": 24,
+              "sha256": "c6d87fc0f6376567301fc0483be155beaea4439caab3be37f6ec376fc9480609"
+            },
+            ".shstrtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 121,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+            },
+            ".strtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 54,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "393cb9e2e3635e648c26f93231f9e3fefe59f052e90b45373d2d171d31d60eb0"
+            }
+          }
+        },
+        "full_binary_sha256": "6ee0dc32c09e050e9ec4c46c43a7a80dd4af07ff187022f72f6438a329fb2454"
+      },
+      "reducer_native_signature": {
+        "non_debug_signature_sha256": "fe7ecd224ca247e7474305d5b9de79333ba336949edf499f261e6866308479ce",
+        "canonical": {
+          "header": {
+            "ident": "7f454c46020101420100000000000000",
+            "type": 2,
+            "machine": 248,
+            "version": 1,
+            "entry": 71360,
+            "program_offset": 64,
+            "flags": 2,
+            "header_size": 64,
+            "program_entry_size": 56,
+            "program_count": 5,
+            "section_entry_size": 64,
+            "section_count": 13,
+            "section_name_index": 11
+          },
+          "sections": {
+            "": {
+              "type": 0,
+              "flags": 0,
+              "address": 0,
+              "size": 0,
+              "link": 0,
+              "info": 0,
+              "alignment": 0,
+              "entry_size": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            ".note": {
+              "type": 7,
+              "flags": 2,
+              "address": 65880,
+              "size": 1264,
+              "link": 0,
+              "info": 0,
+              "alignment": 4,
+              "entry_size": 0,
+              "sha256": "35abf7c8a41bfa31d8b7d2f8e8193334d6e50b05c72ad4cd73fed6ae4daba21b"
+            },
+            ".rodata": {
+              "type": 1,
+              "flags": 2,
+              "address": 67200,
+              "size": 64,
+              "link": 0,
+              "info": 0,
+              "alignment": 64,
+              "entry_size": 0,
+              "sha256": "f56b77890c4abcbca3c616b1d29e1ec5092a40384d43e7a6caaa75d38f6ebd8a"
+            },
+            ".text": {
+              "type": 1,
+              "flags": 6,
+              "address": 71360,
+              "size": 2272,
+              "link": 0,
+              "info": 0,
+              "alignment": 8,
+              "entry_size": 0,
+              "sha256": "6216bd14637dc2be839617f0ce65f5ec322ec6147884ce4fa92a8d2a93a21eef"
+            },
+            ".comment": {
+              "type": 1,
+              "flags": 48,
+              "address": 0,
+              "size": 113,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 1,
+              "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+            },
+            ".symtab": {
+              "type": 2,
+              "flags": 0,
+              "address": 0,
+              "size": 72,
+              "link": 12,
+              "info": 2,
+              "alignment": 8,
+              "entry_size": 24,
+              "sha256": "e8d0ef81f34f50cd491ddfbed374103dff1b060cfe0ae44c6f5f906bfec10ea0"
+            },
+            ".shstrtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 121,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+            },
+            ".strtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 36,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "776ea45d928754f06b66bf4252db90dc281fe6114b59997048a928a32254bdbf"
+            }
+          }
+        },
+        "full_binary_sha256": "8349405f81b42038892999c79d76a7649b2a625ee39352ca2110c08d6850d4a5"
+      },
+      "reducer_signature": {
+        "non_debug_signature_sha256": "285326c1d425e8aafaa7a1bb93839c5cf52d7084fe84fa845a593578e20f274f",
+        "canonical": {
+          "header": {
+            "ident": "7f454c46020101420100000000000000",
+            "type": 2,
+            "machine": 248,
+            "version": 1,
+            "entry": 71360,
+            "program_offset": 64,
+            "flags": 2,
+            "header_size": 64,
+            "program_entry_size": 56,
+            "program_count": 5,
+            "section_entry_size": 64,
+            "section_count": 13,
+            "section_name_index": 11
+          },
+          "sections": {
+            "": {
+              "type": 0,
+              "flags": 0,
+              "address": 0,
+              "size": 0,
+              "link": 0,
+              "info": 0,
+              "alignment": 0,
+              "entry_size": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            ".note": {
+              "type": 7,
+              "flags": 2,
+              "address": 65880,
+              "size": 1264,
+              "link": 0,
+              "info": 0,
+              "alignment": 4,
+              "entry_size": 0,
+              "sha256": "267dab59acf5e029b33d8d774b4bfcb197e5bb7012ddfdb1a24647455bdf9277"
+            },
+            ".rodata": {
+              "type": 1,
+              "flags": 2,
+              "address": 67200,
+              "size": 64,
+              "link": 0,
+              "info": 0,
+              "alignment": 64,
+              "entry_size": 0,
+              "sha256": "6fa59598677ed11a721b687353a46d3c5d862a72e530dc4a2f453fe05a80fa9f"
+            },
+            ".text": {
+              "type": 1,
+              "flags": 6,
+              "address": 71360,
+              "size": 5096,
+              "link": 0,
+              "info": 0,
+              "alignment": 8,
+              "entry_size": 0,
+              "sha256": "53820ae42c1382dd08be8d91e4e477584db996480e0cf46054926a4b6cd77418"
+            },
+            ".comment": {
+              "type": 1,
+              "flags": 48,
+              "address": 0,
+              "size": 113,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 1,
+              "sha256": "28838d79017dce9a72093fdb6e7678b21e80fe35ad020b43199d21ec4003cfa6"
+            },
+            ".symtab": {
+              "type": 2,
+              "flags": 0,
+              "address": 0,
+              "size": 72,
+              "link": 12,
+              "info": 2,
+              "alignment": 8,
+              "entry_size": 24,
+              "sha256": "3d5c26bd5cc4f2b5a2a1c4eacae528ba08e671efcbecfe3b5f9f202eacf50e36"
+            },
+            ".shstrtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 121,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "910c8cfa27bb48b57311f0ab8611edb9f6b7b0a7d2d5b914d5f2b0e64f35facf"
+            },
+            ".strtab": {
+              "type": 3,
+              "flags": 0,
+              "address": 0,
+              "size": 36,
+              "link": 0,
+              "info": 0,
+              "alignment": 1,
+              "entry_size": 0,
+              "sha256": "776ea45d928754f06b66bf4252db90dc281fe6114b59997048a928a32254bdbf"
+            }
+          }
+        },
+        "full_binary_sha256": "12ddf85b652fe332351b1d34af6043f10fbc44a1a8da8feb2e2523ce3b7fa0ef"
+      }
+    }
+  }
+}

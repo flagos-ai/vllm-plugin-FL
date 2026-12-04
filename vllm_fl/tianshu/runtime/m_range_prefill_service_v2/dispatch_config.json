@@ -1,0 +1,212 @@
+{
+  "component_gate": "@source_root@/vllm_fl/tianshu/runtime/m_range_mlp42_tiles_v2_config/kernel_contract.json",
+  "configuration_by_M": {
+    "128": {
+      "bm": 64,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 1
+    },
+    "384": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "512": {
+      "bm": 128,
+      "bn": 256,
+      "bk": 64,
+      "warps": 16,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "640": {
+      "bm": 128,
+      "bn": 256,
+      "bk": 64,
+      "warps": 16,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "768": {
+      "bm": 128,
+      "bn": 256,
+      "bk": 64,
+      "warps": 16,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "896": {
+      "bm": 128,
+      "bn": 256,
+      "bk": 64,
+      "warps": 16,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1024": {
+      "bm": 128,
+      "bn": 256,
+      "bk": 64,
+      "warps": 16,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1152": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1280": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1408": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1536": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1664": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1792": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "1920": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "2048": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "2304": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "2560": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "2816": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "3072": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "3328": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "3584": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "3840": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    },
+    "4096": {
+      "bm": 128,
+      "bn": 128,
+      "bk": 64,
+      "warps": 8,
+      "stages": 1,
+      "mode": "two_dot",
+      "group_m": 8
+    }
+  }
+}

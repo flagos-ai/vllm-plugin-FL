@@ -1,0 +1,80 @@
+{
+  "selected_configurations": [
+    {
+      "case": "gateup",
+      "M": 8,
+      "N": 12288,
+      "K": 2048,
+      "index": 4,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1
+      },
+      "metadata": {
+        "n_regs": 115,
+        "n_spills": 0,
+        "shared": 20480
+      }
+    },
+    {
+      "case": "gateup",
+      "M": 64,
+      "N": 12288,
+      "K": 2048,
+      "index": 6,
+      "configuration": {
+        "bm": 64,
+        "bn": 256,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1
+      },
+      "metadata": {
+        "n_regs": 132,
+        "n_spills": 0,
+        "shared": 40960
+      }
+    },
+    {
+      "case": "lm_head",
+      "M": 8,
+      "N": 130560,
+      "K": 2048,
+      "index": 4,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1
+      },
+      "metadata": {
+        "n_regs": 115,
+        "n_spills": 0,
+        "shared": 20480
+      }
+    },
+    {
+      "case": "lm_head",
+      "M": 64,
+      "N": 130560,
+      "K": 2048,
+      "index": 3,
+      "configuration": {
+        "bm": 64,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1
+      },
+      "metadata": {
+        "n_regs": 93,
+        "n_spills": 0,
+        "shared": 24576
+      }
+    }
+  ]
+}

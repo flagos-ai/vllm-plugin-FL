@@ -5,6 +5,11 @@ import os
 import logging
 import sys
 
+# Install backend serving defaults before importing FlagGems or target modules.
+# Non-serving processes and other vendors retain their existing initialization.
+from .tianshu.bootstrap import install_defaults as _install_tianshu_defaults
+_install_tianshu_defaults()
+
 # torch.float4_e2m1fn_x2 exists only in CUDA builds of PyTorch 2.7+.
 # vllm.ir.tolerances references it at module level, so we inject a sentinel
 # before any vllm.ir import can happen.

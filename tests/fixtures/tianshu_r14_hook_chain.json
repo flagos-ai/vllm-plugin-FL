@@ -1,0 +1,174 @@
+{
+  "reference_commit": "3a799801d2b876de65ad35fae35e03380f1835b9",
+  "ordered_finders": [
+    {
+      "source": "vllm_fl/tianshu/runtime/prefill_Qbase2_reciprocal_model/hooks/sitecustomize.py",
+      "sha256": "b56eb17e898df6c59dc1059706786c3593cb3ee45428abb75dcd169b1b3a2cee"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/longK_anchor_combo_model_v2/hooks/sitecustomize.py",
+      "sha256": "bad8b8b11ca2cf6ec8724f92d36b0c2dbb6285d2d3e8996bef8eb805aa295720"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/first_anchor_model_v2/hooks/sitecustomize.py",
+      "sha256": "e18f48326b25e82e94b3081b715f903f3944edb9896bbdfb298307678b03f815"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/K_dual_decode_model/hooks/sitecustomize.py",
+      "sha256": "c849238d9a9ab251d1e626261f53bb7c148061d831a2a2f3c205fd82d399b74c"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/prefill_stage2_model_v2/hooks/sitecustomize.py",
+      "sha256": "c2345105f12ebfc7a734efcf7080fdc58a91cdebe506e3ec10bfee27b7232dc2"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/attention_combo_model_v2/integration.py",
+      "sha256": "17aa47ce192736006b744c1d08a9cc340570184f90d4783da8001ca2960a48f1"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/decode_padding_full/reference_provenance.py",
+      "sha256": "3f114d063a3161316f6a75093016aa92b50df4abbb82bc10b26a49ec08037e34"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/decode_padding_full/integration.py",
+      "sha256": "a8881472bc24732a73d0d90182152e63d8759e76ab09383ee415775a3bd86c55"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/graph_admission_v2/hooks/sitecustomize.py",
+      "sha256": "ed062885db543fe1cd444f5871df872c48808ab099f18b7058f4271ccc1f6e02"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/r5_BM8_KV/hooks_candidate/sitecustomize.py",
+      "sha256": "4a6f56d016918de288166e3e8dea89917760d6e8da249b8ae901753d8e0d2c6a"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/W4_QKVO64_fitted_service/hooks_candidate/sitecustomize.py",
+      "sha256": "f368910bdc29076275afd4e62e51618d013df2474e3f0ca76c553d4133e9d924"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/W4_LMpad_service_v2/hooks_candidate/sitecustomize.py",
+      "sha256": "a41ac866e3ec318ef7f205a759d24a0ce78910671f43331a6c1097a048c24116"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/dotsaddz_Down64_service_v2/hooks_candidate/sitecustomize.py",
+      "sha256": "92dccdb9825345004569d9479f2df4d909cc298141e98f53f82bc814c3b44ded"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/native_int8_attention_service/hooks_candidate/sitecustomize.py",
+      "sha256": "88ecd815a7321f952d2975a169ac16be5de7179c5ca4b9a493ffcf4148fde84a"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/native_int8_down_service_v2/hooks_prefill_candidate/sitecustomize.py",
+      "sha256": "368274db7231ac46a4305b3757e271468ea1aa5100881636133f2071f2883351"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/native_int8_prefill_service_v2/hooks_candidate/sitecustomize.py",
+      "sha256": "ead5d35c40d186fba83525dd6a3795c5a7d4cf0d2c15073ab1d1698283067996"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/m_range_prefill_service_v2/hooks_candidate/sitecustomize.py",
+      "sha256": "5a473f58fbdd06f63d829edc21bcf3b6bc48bff903226edb07a2e844b4a7612a"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/nn_silu_fx_screen/hooks_candidate/sitecustomize.py",
+      "sha256": "4c262ee599ce1a43ea92b7d40a3054dcbd01cbacd0bc97f7ae7b19fd2af50eb8"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/nn_silu_fx_service/hooks_candidate/sitecustomize.py",
+      "sha256": "9161777a883baae2626931fdaa93f7ee8f09586ffb5fa464e83a1766fa295cd2"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/nn_silu_fx_service/hooks_prefill/sitecustomize.py",
+      "sha256": "af077b9b83f4fa3709d7928e020a1a9bdad61621233f2d6615c757a38a5320e3"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/nn_silu_fx_service/hooks_nn/sitecustomize.py",
+      "sha256": "729eb115a12934b616f87eb47b5eedb4084ee29ddc6db9ce8d8361451eafee85"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/lm_precision_service/hooks/sitecustomize.py",
+      "sha256": "bf02f56e2e892d1f4a0c0e79ee755a5a30488b7262f58b3aea63b4cbfe8bdce9"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/k8v16_pair_service/hooks/sitecustomize.py",
+      "sha256": "058a1185b5567967384c871ebd73d19383aad7decfdfcbb490c71cfd0b74402c"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/future_kv_service/hooks/sitecustomize.py",
+      "sha256": "ffd65429910a5d1bee8577740b5b3b0329d995cfef8c370b0fba8f882c4eeb69"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/memory_combo_service/hooks/sitecustomize.py",
+      "sha256": "bb069e8060a8befbfff2aedb55f53266c525f592b7af459ca59bc82b8c463797"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/small_arena_service/hooks/sitecustomize.py",
+      "sha256": "c0931b09c77b4fa4cf823b7d94093b69ebf94d9b57da7886460971a91eee7d8f"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/long_segments_service/hooks/sitecustomize.py",
+      "sha256": "b04bca2ee8c03ec8525e24ca65132ac1ce92f01fbc72bddd40622db16f37c707"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/k8v16_budget_default/hooks/sitecustomize.py",
+      "sha256": "27be9e34a5c9e0e082af168a9b1f3d2cf40525e460b5fb7d88151a69f1314d5d"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/k8v16_pipeline/hooks/sitecustomize.py",
+      "sha256": "1d768db3a0a59107aeb1b8f8a285840212826c6460de6dc8cbbbb5fbf7e6b096"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/prefill_gemm_tiles/hooks/sitecustomize.py",
+      "sha256": "1563855b9608ca157efca6ec7e45a8972cbb992f6ab40bb66f34bf4c5b013337"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/max_seqs/hooks/sitecustomize.py",
+      "sha256": "c400c61485096cecf5465867efdb47a057049a77b446c567ef4bcb0fabb19d17"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/budget8192_buckets/hooks/sitecustomize.py",
+      "sha256": "6bf493fb51aff805210fad089e0b58befcdbdc95a64da0912967edc78cdcff97"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/sql_workflow/hooks/sitecustomize.py",
+      "sha256": "3086c38ea9adf5f8c292e2365e9b5060cb9bf9aeb60b53c146d9bbfc41ddd5da"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/kv16_segments/hooks/sitecustomize.py",
+      "sha256": "71b8368cca267314481f11e4efe5556b083ca5e86d6e80380ba4ab8632b54a19"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/gemm_topp_geo/hooks/top_p_sitecustomize.py",
+      "sha256": "1fdbd0af7cc5f17ad25c4eae898e069e9ae85160cd343d0b407234f540d3c835"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/decode_cache_service/hooks/decode_sitecustomize.py",
+      "sha256": "44154a20461cc59dd1927ef0111b905b992fbe13f144567743bd9ba685c8ea4d"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/buckets75_recheck/joint_hooks/sitecustomize.py",
+      "sha256": "1acb9e96af0f318541f14e3787f82b73c056ccb86711b2c6d802a600bb591d92"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/buckets75_recheck/hooks/sitecustomize.py",
+      "sha256": "d878c43a7265c55f654abc8911cc39fbcdafcec457e5ef81874995aecb0a6d91"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/decode_launch/hooks/sitecustomize.py",
+      "sha256": "5780d4db29aa08fcb6370699af45d45ec5586770dd080e4930788df2b903a821"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/native_prefill/hooks/sitecustomize.py",
+      "sha256": "dab80f058499abb14156da6bfe64e7e3b20b2cabaa149d3f7370a10cd2b8dbd0"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/fa2_tiles/hooks/sitecustomize.py",
+      "sha256": "82a829ee6de143b8879f9957d307465aeccf5ebf81b817cf3fd000b0ee0119f7"
+    },
+    {
+      "source": "vllm_fl/tianshu/runtime/r5_BM8_KV_capacity/hooks_candidate/sitecustomize.py",
+      "sha256": "6553e1e4f0cf6a753a666b8a67d5e0ad397f82951a0d10b44c89a3bdecbbcbb7"
+    }
+  ],
+  "based_on_commit": "570572673ebf0228d54f911d6208f4c666162370"
+}

@@ -1,0 +1,9 @@
+{
+  "sources": {
+    "@source_root@/vllm_fl/tianshu/runtime/future_kv_reservation/policy.py": "8b76c5aa18b2ce75cde337699c853eba5f15015c77b2da6522b758ecaa150f5a",
+    "/usr/local/lib/python3.12/site-packages/vllm/v1/core/kv_cache_manager.py": "2e91e77f84dfd9d4bed79f50392be72559207f54e845a3d3402baf88dc529320",
+    "/usr/local/lib/python3.12/site-packages/vllm/v1/core/kv_cache_coordinator.py": "9dd0a647f671b859e3743fbf5ec84cd892fd5754022eef58c5b8c989a4cda97b",
+    "/usr/local/lib/python3.12/site-packages/vllm/v1/core/single_type_kv_cache_manager.py": "22e3677acf0e769461bdbf278df031d6e362c97aa1ba7b862c071b76d47d8914",
+    "/usr/local/lib/python3.12/site-packages/vllm/v1/core/sched/scheduler.py": "df78076164fe02a63876d7690cefac810f1ba4d8fb58afc15e786c1608064090"
+  }
+}

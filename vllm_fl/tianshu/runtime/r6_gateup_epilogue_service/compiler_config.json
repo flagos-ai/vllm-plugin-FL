@@ -1,0 +1,3 @@
+{
+  "qualified_model_cache_directory": "/dev/shm/vllm-fl-tianshu-kernel-cache"
+}

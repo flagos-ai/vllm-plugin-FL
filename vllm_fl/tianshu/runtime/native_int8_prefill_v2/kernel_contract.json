@@ -1,0 +1,56 @@
+{
+  "phase": "complete",
+  "cases": [
+    {
+      "M": 128,
+      "K": 2048,
+      "N": 12288,
+      "variants": {
+        "NN_R1": {
+          "rows": 1,
+          "compiled": {
+            "hash": "e4aee877642331684cdf404b28cc936d81a50703a46f0e23d28abc10b163423a",
+            "binary_sha256": "3afd887866fd74e974fb500703c9096b451e5a53b302fd6727267870d8217b86",
+            "n_regs": 12,
+            "n_spills": 0,
+            "shared": 4096
+          }
+        }
+      }
+    },
+    {
+      "M": 512,
+      "K": 2048,
+      "N": 12288,
+      "variants": {
+        "NN_R1": {
+          "rows": 1,
+          "compiled": {
+            "hash": "d5fd4adc9b0030de42c837642ec01c685f86074d947b6b11479f9b79d91e5682",
+            "binary_sha256": "0261eb97fb09bf4982ce1a97b00aed1652d7e479e6231db9b11886076cfc96d8",
+            "n_regs": 12,
+            "n_spills": 0,
+            "shared": 4096
+          }
+        }
+      }
+    },
+    {
+      "M": 4096,
+      "K": 2048,
+      "N": 12288,
+      "variants": {
+        "NN_R1": {
+          "rows": 1,
+          "compiled": {
+            "hash": "fc544c1bd8db663466fe95c9f639a620d84e1cbde2582490b61e8a8728eadc5e",
+            "binary_sha256": "6104621e80fcfe1343ff324856e21a00c7c56107bae0a4e5b62d2947bcae4c21",
+            "n_regs": 12,
+            "n_spills": 0,
+            "shared": 4096
+          }
+        }
+      }
+    }
+  ]
+}

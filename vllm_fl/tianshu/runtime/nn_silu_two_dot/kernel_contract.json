@@ -1,0 +1,386 @@
+{
+  "rows": [
+    {
+      "M": 8,
+      "strided": false,
+      "configuration": {
+        "bm": 32,
+        "bn": 64,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "8b0702a101b022dfd4d434364c4f9aab46a12a2ae1e3ecb0eb2cea9d1086746a",
+        "binary_sha256": "7d9071c18c3122dd1e8a1ed55413d3be8f3dee839ee84835f0e06bad562395d3",
+        "n_regs": 122,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 8,
+      "strided": false,
+      "configuration": {
+        "bm": 32,
+        "bn": 64,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "54a80362fb080aaa8b7c38e231af146e913e514a5307693e9edbb2d8ff0eab23",
+        "binary_sha256": "e02c7fac06210af4abc542aa1095a748181eaf0ae5b555424fbc3d0f19024a15",
+        "n_regs": 97,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 8,
+      "strided": false,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "eb1b908c3d53ed6b45bd2fa2c19213a5c3b6678b07e88256f6178db5757a36e5",
+        "binary_sha256": "c4b59444478f52a077309c1b35bc3bd15ba458e17ed1f2bcc2cd9190a69cae51",
+        "n_regs": 172,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 8,
+      "strided": false,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "2c9c204c1ac87cce5374b8dae3ae4576d8bcab5b6d71457997de03541d572f27",
+        "binary_sha256": "f5a766dfb8f1ac0970a94ef3e8cdfedf050ef2e648b2f2ecff66ba6c2607549d",
+        "n_regs": 121,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 8,
+      "strided": true,
+      "configuration": {
+        "bm": 32,
+        "bn": 64,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "8b0702a101b022dfd4d434364c4f9aab46a12a2ae1e3ecb0eb2cea9d1086746a",
+        "binary_sha256": "7d9071c18c3122dd1e8a1ed55413d3be8f3dee839ee84835f0e06bad562395d3",
+        "n_regs": 122,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 8,
+      "strided": true,
+      "configuration": {
+        "bm": 32,
+        "bn": 64,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "54a80362fb080aaa8b7c38e231af146e913e514a5307693e9edbb2d8ff0eab23",
+        "binary_sha256": "e02c7fac06210af4abc542aa1095a748181eaf0ae5b555424fbc3d0f19024a15",
+        "n_regs": 97,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 8,
+      "strided": true,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "eb1b908c3d53ed6b45bd2fa2c19213a5c3b6678b07e88256f6178db5757a36e5",
+        "binary_sha256": "c4b59444478f52a077309c1b35bc3bd15ba458e17ed1f2bcc2cd9190a69cae51",
+        "n_regs": 172,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 8,
+      "strided": true,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "2c9c204c1ac87cce5374b8dae3ae4576d8bcab5b6d71457997de03541d572f27",
+        "binary_sha256": "f5a766dfb8f1ac0970a94ef3e8cdfedf050ef2e648b2f2ecff66ba6c2607549d",
+        "n_regs": 121,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 64,
+      "strided": false,
+      "configuration": {
+        "bm": 64,
+        "bn": 64,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "a0cbbcef9e2f792bd052b0e3a6cbd2811304ab081e3e76f7166176388ae86bb6",
+        "binary_sha256": "8dcfa4cb08428245f62532edb699c5559477a65caa85529a1e7b56c51c51fdd4",
+        "n_regs": 140,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 64,
+      "strided": false,
+      "configuration": {
+        "bm": 64,
+        "bn": 64,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "0c2126b0e74bc423be0720e80407fd6936aa608a1eb0a51c89612ad51a165aca",
+        "binary_sha256": "c42a5346cb95e93d1d811e9f1fcb5443fab63fd53c9513a86eeed3ebf7942f97",
+        "n_regs": 83,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 64,
+      "strided": false,
+      "configuration": {
+        "bm": 64,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "4897b7b4410d219e6602c5b750520db277885b3d575c386f0b9015a61d297a7b",
+        "binary_sha256": "39ae69066ccb25d4399291ca7d77c22bca0c56e982477b01429fffc5a1ebc937",
+        "n_regs": 225,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 64,
+      "strided": false,
+      "configuration": {
+        "bm": 64,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "a04c747f50d6648e3fa0c66e9c716fde5e4efb2f32490cd9bd5e578dffb55ad5",
+        "binary_sha256": "6ff81cc950beeebad66d5077068a3dab5c670d37aee84de876cdd57b2988d86a",
+        "n_regs": 139,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 64,
+      "strided": true,
+      "configuration": {
+        "bm": 64,
+        "bn": 64,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "a0cbbcef9e2f792bd052b0e3a6cbd2811304ab081e3e76f7166176388ae86bb6",
+        "binary_sha256": "8dcfa4cb08428245f62532edb699c5559477a65caa85529a1e7b56c51c51fdd4",
+        "n_regs": 140,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 64,
+      "strided": true,
+      "configuration": {
+        "bm": 64,
+        "bn": 64,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "0c2126b0e74bc423be0720e80407fd6936aa608a1eb0a51c89612ad51a165aca",
+        "binary_sha256": "c42a5346cb95e93d1d811e9f1fcb5443fab63fd53c9513a86eeed3ebf7942f97",
+        "n_regs": 83,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 64,
+      "strided": true,
+      "configuration": {
+        "bm": 64,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "4897b7b4410d219e6602c5b750520db277885b3d575c386f0b9015a61d297a7b",
+        "binary_sha256": "39ae69066ccb25d4399291ca7d77c22bca0c56e982477b01429fffc5a1ebc937",
+        "n_regs": 225,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 64,
+      "strided": true,
+      "configuration": {
+        "bm": 64,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "a04c747f50d6648e3fa0c66e9c716fde5e4efb2f32490cd9bd5e578dffb55ad5",
+        "binary_sha256": "6ff81cc950beeebad66d5077068a3dab5c670d37aee84de876cdd57b2988d86a",
+        "n_regs": 139,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    }
+  ],
+  "best_by_shape": [
+    {
+      "M": 8,
+      "strided": false,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 2,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "eb1b908c3d53ed6b45bd2fa2c19213a5c3b6678b07e88256f6178db5757a36e5",
+        "binary_sha256": "c4b59444478f52a077309c1b35bc3bd15ba458e17ed1f2bcc2cd9190a69cae51",
+        "n_regs": 172,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 8,
+      "strided": true,
+      "configuration": {
+        "bm": 32,
+        "bn": 128,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "2c9c204c1ac87cce5374b8dae3ae4576d8bcab5b6d71457997de03541d572f27",
+        "binary_sha256": "f5a766dfb8f1ac0970a94ef3e8cdfedf050ef2e648b2f2ecff66ba6c2607549d",
+        "n_regs": 121,
+        "n_spills": 0,
+        "shared": 32768
+      }
+    },
+    {
+      "M": 64,
+      "strided": false,
+      "configuration": {
+        "bm": 64,
+        "bn": 64,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "0c2126b0e74bc423be0720e80407fd6936aa608a1eb0a51c89612ad51a165aca",
+        "binary_sha256": "c42a5346cb95e93d1d811e9f1fcb5443fab63fd53c9513a86eeed3ebf7942f97",
+        "n_regs": 83,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    },
+    {
+      "M": 64,
+      "strided": true,
+      "configuration": {
+        "bm": 64,
+        "bn": 64,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1,
+        "mode": "two_dot"
+      },
+      "actual_timed_compiled": {
+        "hash": "0c2126b0e74bc423be0720e80407fd6936aa608a1eb0a51c89612ad51a165aca",
+        "binary_sha256": "c42a5346cb95e93d1d811e9f1fcb5443fab63fd53c9513a86eeed3ebf7942f97",
+        "n_regs": 83,
+        "n_spills": 0,
+        "shared": 16384
+      }
+    }
+  ]
+}

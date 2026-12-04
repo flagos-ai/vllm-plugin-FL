@@ -1,0 +1,58 @@
+{
+  "cases": 34,
+  "source_sha256": "0369a0e2fc6964ff7d83d006aee68607c6900ceb84b983ee7305e933eace5a73",
+  "best_by_M": [
+    {
+      "M": 8,
+      "NN_configuration": {
+        "bm": 32,
+        "bn": 256,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1
+      },
+      "compiled": {
+        "NT": {
+          "hash": "546305806687a30c5af6915fca3a834e36a906b46d275e11d2eec337c77d9a74",
+          "binary_sha256": "a8e37496516ee22c635246c880ccc060971912abc2f5bd15a8e185dfa1c3c599",
+          "n_regs": 115,
+          "n_spills": 0,
+          "shared": 20480
+        },
+        "NN": {
+          "hash": "7a01d6e970b5540e0bec763b4eff7032df720f41d5887194915e8da6179755ef",
+          "binary_sha256": "c6b1f1212f01f5c3c8fd27b07486610d46c17843830ad13860158e5ed3793d89",
+          "n_regs": 142,
+          "n_spills": 0,
+          "shared": 36864
+        }
+      }
+    },
+    {
+      "M": 64,
+      "NN_configuration": {
+        "bm": 64,
+        "bn": 256,
+        "bk": 128,
+        "warps": 4,
+        "stages": 1
+      },
+      "compiled": {
+        "NT": {
+          "hash": "49f1103a122270b87db384c26e8ab127066633f7848f0b047bcdcb975bcb592d",
+          "binary_sha256": "9fdbb68cdb5ead3278b6c58690020220afa57ceb4cf91a7831197c05aea49603",
+          "n_regs": 132,
+          "n_spills": 0,
+          "shared": 40960
+        },
+        "NN": {
+          "hash": "153263b80e86b012fa6096a18881a40e40d08de68f8e8d3707bcb0e89e970657",
+          "binary_sha256": "dfa85f9d33fb404384ad871cf48d66b57153ca3fad1c2771a371cee8fd434ef7",
+          "n_regs": 158,
+          "n_spills": 0,
+          "shared": 40960
+        }
+      }
+    }
+  ]
+}

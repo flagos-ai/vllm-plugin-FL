@@ -1,0 +1,49 @@
+{
+  "W8_signature": {
+    "role": "lm_head",
+    "prefix": "lm_head",
+    "shape": [
+      130560,
+      2048
+    ],
+    "original_BF16_sha256": "9f5cf86ab727309a3130cad08fc6153925b3a2b29084afc24e641a4733e65189",
+    "packed_sha256": "96579cafeb243e06d18bffea8fd42ad23e3449f6b90b7e19dd814a730f03c6a2",
+    "scales_sha256": "6478f1f605c453537e276eea4d8621a91b334762ceec8899acf52c8c870ff1b3",
+    "packed_bytes": 267909120
+  },
+  "buffers": {
+    "w": {
+      "file": "/dev/shm/vllm-fl-tianshu-assets/weights/lm/WD.npy",
+      "file_sha256": "b0daa1fa0b3a5005e6b6eb28337c5106b09c74262dcab6f89b3028c5136c8520",
+      "array_sha256": "986e7bc6a272f07e35206f3e738abdb56fdb31a58775b8fc1ccb758a69fee012",
+      "shape": [
+        2048,
+        16320
+      ],
+      "dtype": "int32",
+      "bytes": 133693440
+    },
+    "s": {
+      "file": "/dev/shm/vllm-fl-tianshu-assets/weights/lm/S4.npy",
+      "file_sha256": "c3d7b0ff9a934d48752e14004510e073e779695bc84275b3b2edce4d87735eb0",
+      "array_sha256": "bb4e3beee51e7d7f1d05fe8380d1b85c62f1a031200e24740e0e3c46428e2998",
+      "shape": [
+        16,
+        130560
+      ],
+      "dtype": "uint16",
+      "bytes": 4177920
+    },
+    "z": {
+      "file": "/dev/shm/vllm-fl-tianshu-assets/weights/lm/ZD.npy",
+      "file_sha256": "d1121f9b0a3f24a4246e7ae4e470bc9dcc3997a66f1a4892fcfe5684d99bfa04",
+      "array_sha256": "0620ca354a7cccab61051d2e3c5d8246273300ab846435d25b881e649812efe0",
+      "shape": [
+        16,
+        130560
+      ],
+      "dtype": "uint16",
+      "bytes": 4177920
+    }
+  }
+}

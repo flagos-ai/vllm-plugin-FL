@@ -1,0 +1,71 @@
+{
+  "component_gate": "@source_root@/vllm_fl/tianshu/runtime/k8v16_bm8_abi_recovery/kernel_contract.json",
+  "binary_code_gate": "@source_root@/vllm_fl/tianshu/runtime/k8v16_bm8_abi_recovery/kernel_abi.json",
+  "binary_code_gate_sha256": "63426878cdfa3d6bdcbdbc836b0c0f745f4ea4f2a082fdbda79d7713674706c0",
+  "binary_signature_source": "@source_root@/vllm_fl/tianshu/runtime/k8v16_bm8_abi_recovery/binary_signature.py",
+  "binary_signature_sha256": "f666459c7c6bfe2e59a482df2d272df071d7c38bbacfc4491f4e2e136208d888",
+  "BLOCK_M": 8,
+  "BLOCK_Q": 1,
+  "TILE_SIZE": 16,
+  "num_warps": 1,
+  "num_stages": 1,
+  "kernel_source": "@source_root@/vllm_fl/tianshu/kernels/generated/generated_bm8_direct_5cc0553c.py",
+  "kernel_sha256": "5cc0553c18a6aa3696b6bfb7e2f9433c45469cf4b4a1bb5eef806c5c1b5510a9",
+  "kernel_contract": {
+    "binary_sha256": "6ee0dc32c09e050e9ec4c46c43a7a80dd4af07ff187022f72f6438a329fb2454",
+    "non_debug_signature_sha256": "a299652586d66261ee1805449ea8ba2c9024db8cacb6099184a4d5fbcaff741f",
+    "non_debug_canonical": {
+      "header": {
+        "type": 2,
+        "flags": 2
+      },
+      "sections": {
+        "": {
+          "type": 0,
+          "flags": 0,
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        ".rodata": {
+          "type": 1,
+          "flags": 2,
+          "size": 64,
+          "sha256": "f184a5b5df084d9c18c3160c2a11c65d8518336078086921e0786c4fbdf679b6"
+        },
+        ".text": {
+          "type": 1,
+          "flags": 6,
+          "size": 11008,
+          "sha256": "51b3f7fd9d1c60c095f1d4b914c869e448653a792b931fe028d0accea3546f5d"
+        },
+        ".debug_abbrev": {
+          "type": 1,
+          "flags": 0,
+          "size": 136,
+          "sha256": "ccff76135588b0ec02aebe8fabe718179b6dde739700ef8a6956bd76fe047272"
+        },
+        ".debug_ranges": {
+          "type": 1,
+          "flags": 0,
+          "size": 1296,
+          "sha256": "caed804f974ec3925aeaea50750d1038d32eedfdb82ccfafd7177bacbabde15e"
+        },
+        ".debug_line": {
+          "type": 1,
+          "flags": 0,
+          "size": 2380,
+          "sha256": "b00846899156c52e62c34182bbcc2d3a23c6623d54505c395f2cfa56251997c6"
+        },
+        ".symtab": {
+          "type": 2,
+          "flags": 0,
+          "size": 72,
+          "sha256": "c6d87fc0f6376567301fc0483be155beaea4439caab3be37f6ec376fc9480609"
+        }
+      }
+    },
+    "n_regs": 167,
+    "n_spills": 0,
+    "shared": 6144
+  }
+}

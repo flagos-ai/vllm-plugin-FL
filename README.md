@@ -2,6 +2,13 @@
 
 vllm-plugin-FL is a plugin for the [vLLM](https://github.com/vllm-project/vllm) inference/serving framework, built on FlagOS's unified multi-chip backend — including the unified operator library [FlagGems](https://github.com/flagos-ai/FlagGems) and the unified communication library [FlagCX](https://github.com/flagos-ai/FlagCX). It extends vLLM's capabilities and performance across diverse hardware environments. Without changing vLLM's original interfaces or usage patterns, the same command can run model inference/serving on different chips.
 
+## BI-V150 competition contribution (Draft)
+
+The complete MiniCPM5-2B / BI-V150 competition profile, dependency patch, and
+historical evaluation evidence are documented in [docs/tianshu/README.md](docs/tianshu/README.md).
+This draft targets the archived CoreX image and checkpoint. It activates by
+default for CoreX `vllm serve`; set `VLLM_FL_TIANSHU_DEFAULTS=0` to opt out.
+
 ## Version Compatibility
 
 | vllm-plugin-FL Branch | Community vLLM Version |

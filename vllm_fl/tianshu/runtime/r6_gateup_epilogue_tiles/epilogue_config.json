@@ -1,0 +1,33 @@
+{
+  "selected_config": {
+    "rows": 1,
+    "cols": 512,
+    "warps": 8
+  },
+  "source_sha256": {
+    "@source_root@/vllm_fl/tianshu/runtime/r6_gateup_epilogue_tiles/kernel.py": "dc55a4d15e5c22598bcebc7e18638ac0aa620d490a66f63a4c5394e973e29c47",
+    "@source_root@/vllm_fl/tianshu/runtime/native_int8_prefill_v2/kernel.py": "d2de82e30d3a975f6c52a6ad61d634554a351956d96e15ac61ffffdd7a9ac98c",
+    "@source_root@/vllm_fl/tianshu/runtime/int8_gateup_prefill_grouped/kernel.py": "2045cc130a63f624161263c3a2718ad4ac0015b0c84f8a0a396e889e9f93d868"
+  },
+  "RNG_unchanged": true,
+  "variants_by_M": {
+    "512": {
+      "spills": 0,
+      "shared": 0,
+      "binary_sha256": "e2cb1b7de41485f8e4d3f42465960fdca3525d8cf04c13d8a92f8abbb40001dd"
+    },
+    "4096": {
+      "spills": 0,
+      "shared": 0,
+      "binary_sha256": "4d8c6fd735dc1934e39d58a43c0487bd1886f234f292ed689b45182d9f41deee"
+    }
+  },
+  "cases": [
+    {
+      "M": 512
+    },
+    {
+      "M": 4096
+    }
+  ]
+}

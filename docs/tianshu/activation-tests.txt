@@ -1,0 +1,9 @@
+============================= test session starts ==============================
+platform linux -- Python 3.10.20, pytest-9.1.1, pluggy-1.6.0
+rootdir: /home/czw_ubuntu_wsl/flagOS/tianshu-upstream-pr-20261204/vllm-plugin-FL
+configfile: pyproject.toml
+collected 8 items
+
+tests/test_tianshu_defaults.py .......s                                  [100%]
+
+========================= 7 passed, 1 skipped in 0.03s =========================
