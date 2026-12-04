@@ -45,6 +45,8 @@ PY
 log_dir=$(mktemp -d "${MINICPM_LOG_ROOT:-${TMPDIR:-/tmp}}/minicpm-dual.XXXXXXXX")
 echo "Logs: $log_dir"
 pids=()
+# Invoked by the EXIT trap below.
+# shellcheck disable=SC2329
 cleanup() {
     for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
     wait || true
