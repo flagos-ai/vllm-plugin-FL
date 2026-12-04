@@ -110,7 +110,7 @@ platforms:
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
   metax:
-    enabled: false
+    enabled: true
     trigger_paths:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
