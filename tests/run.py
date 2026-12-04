@@ -675,33 +675,34 @@ class TestRunner:
         for i in range(workers):
             print(f"[run]   worker gw{i} → {visible_env_var}={i}")
 
-        base = [
+        extra_args = [
             "-v",
             "--tb=short",
             "-s",
+            "-n",
+            str(workers),
             "--cov=vllm_fl",
             "--cov-append",
             "--cov-report=term-missing",
             f"--cov-report=json:coverage-{self.config.platform}.json",
         ]
+
+        # Apply exclude patterns
         for pattern in func_filter.exclude:
-            base.extend(["--ignore", f"tests/functional_tests/{pattern}"])
+            extra_args.extend(["--ignore", f"tests/functional_tests/{pattern}"])
+
+        # Apply include filter (if not wildcard, use -k)
         if func_filter.include != "*" and isinstance(func_filter.include, list):
-            base.extend(["-k", " or ".join(func_filter.include)])
+            include_expr = " or ".join(func_filter.include)
+            extra_args.extend(["-k", include_expr])
 
         return [
             TestCase(
                 name=f"functional ({self.config.platform})",
                 pytest_path=test_path,
                 task="functional",
-                extra_args=base + ["-n", str(workers), "-m", "not serial"],
-            ),
-            TestCase(
-                name=f"functional-serial ({self.config.platform})",
-                pytest_path=test_path,
-                task="functional",
-                extra_args=base + ["-m", "serial"],
-            ),
+                extra_args=extra_args,
+            )
         ]
 
     def _discover_e2e_tests(self) -> list[TestCase]:
@@ -904,8 +905,7 @@ class TestRunner:
         # pytest exits 5. Vacuous collection is not a failure; real test
         # failures still exit 1.
         passed = proc.returncode == 0 or (
-            proc.returncode == 5
-            and tc.name.startswith(("unit-serial", "functional-serial"))
+            proc.returncode == 5 and tc.name.startswith("unit-serial")
         )
         message = "" if passed else f"pytest exited with code {proc.returncode}"
 

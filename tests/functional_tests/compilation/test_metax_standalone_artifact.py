@@ -12,10 +12,7 @@ import torch
 
 from tests.utils.device_utils import get_backend
 
-pytestmark = [
-    pytest.mark.skipif(get_backend() != "metax", reason="MetaX patch"),
-    pytest.mark.serial,
-]
+pytestmark = pytest.mark.skipif(get_backend() != "metax", reason="MetaX patch")
 
 
 def _patch():

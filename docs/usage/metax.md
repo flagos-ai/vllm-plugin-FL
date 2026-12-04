@@ -1,89 +1,62 @@
 # MetaX deployment on vLLM 0.32
 
-The `0.5.0-dev` branch targets vLLM **0.32.0**. The published CI image below
-provides the validated runtime dependencies. Its build replaces the selected
-MetaX FlagOS base's older vLLM package with an ordinary 0.32 empty wheel.
-Keep the image's torch, FlagTree/Triton, FlagGems and MACA attention libraries
-together; mcoplib is optional. Install the checked-out FL plugin with the setup
-step below.
+The `0.5.0-dev` branch targets vLLM **0.32.0**. The published CI image
+uses [FlagOS MetaX Runtime 2.3.0][metax-runtime] and adds the vLLM and
+FlagGems-vLLM wheels. Install the checked-out FL plugin with the setup step
+below. The published MACA 3.8.1.3 release images are listed for reproducing
+the original adaptation and FlagCX validation.
 
-The base below is listed in the [FlagOS resource download catalog](https://flagos.io/resourcedownload)
-and the [official MetaX model card](https://modelscope.cn/models/FlagRelease/MiniCPM-OCR-1.0-BF16-metax-FlagOS).
-Its preinstalled vLLM is **0.24.0**; pulling the base alone does not install the
-0.32 adaptation.
+[metax-runtime]: https://flagos-ai.github.io/release-info/zh-cn/runtime/metax-maca3.10.1.11/
 
 ## Runtime and build
 
 | Component | Configuration |
 |---|---|
-| Published release image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-release@sha256:fc28a0284a7fc703cad89dd9041ec19d35b7db59850cf699141f4a3f4b4da6c7` |
-| Published CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-ci@sha256:734c6f7d620e2ca3be4fa382a9e2cd6e1d345a310e2e502f11317b5521b886ae` |
-| Base image | `harbor.baai.ac.cn/flagrelease-public/minicpm-ocr-1.0-metax-c550-gems5.5.0-pluginfl-0601420-vllm0.24.0-maca3.8.1.3:20261021` |
-| Base digest | `sha256:7c810404a21cb60d0a6d1f532baca82d1dea8ee428231f7fb066d609aacbadcf` |
-| Native runtime | Ubuntu `24.04.4`, Python `3.12.13`, MACA SDK `3.8.1.3`; validation host driver `3.8.1` |
-| PyTorch | `2.10.0+metax3.8.1.0`; `torch.version.git_version=f0eb8bf5e72d15327617097aa264c899b3581986` |
-| FlagGems | `5.5.0.dev0`; vendor distribution does not embed a Git SHA; package fingerprint `9bebc2d5c987466aefc61a4280b7e1cf9935626aa4c4e1f5c07319f582e8ad53` |
-| FlagTree / imported Triton | `0.7.0+metax3.6` / `3.6.0`; vendor distribution does not embed a Git SHA; package fingerprint `4028e7bc5821c15002a78ea1e02f242994bb8c260c51afe85c55978f8ecf3928` |
-| FlagGems-vllm | `0.3.0.dev1` from [`e00557103e284db5b57168386db60faa051989ef`](https://github.com/flagos-ai/FlagGems-vllm/commit/e00557103e284db5b57168386db60faa051989ef) |
-| vLLM | `0.32.0+empty`, built from [`5df63a7203cdb9328d824a27b682e77c7b9928be`](https://github.com/vllm-project/vllm/commit/5df63a7203cdb9328d824a27b682e77c7b9928be); no NVIDIA `vllm._C` |
-| MACA FlashAttention | `2.6.3+metax3.8.1.0torch2.10`; no embedded Git SHA; package fingerprint `8ed84bd3a348d70d534093b2612c35c0b44763e86ba91375fa48f3e3b781942d` |
-| Native FLA / FlashMLA / FlashInfer | `0.5.0+metax3.8.1.0torch2.10` / `1.0.1+metax3.8.1.0torch2.10` / `0.2.6+metax3.8.1.0torch2.10` |
-| Python interoperability pins | Transformers `5.19.0`, tokenizers `0.23.3`, depyf `0.20.0`; vendor XGrammar `0.2.3+flagos` and compressed-tensors `0.17.0+flagos` retained |
-| Build dependency resolver | uv `0.13.4`, native-package overrides and explicit transitive Triton exclusion when FlagTree owns the import namespace |
+| Published CI image | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-dev@sha256:86bd361c4d9f27423f73abff6e7bf2c4cd7c73bbbce45d56d6126a7fe4e3e47f` |
+| Base image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.10.1.11:2.3.0` |
+| Base digest | `sha256:4b4dae74dacdabf275fd3ea01b48770de30377d3f05dcb875bcfa9f0e867475a` |
+| Native runtime | Python `3.12`, MACA SDK `3.10.1.11`. The Runtime lists host driver `3.100.1` for MetaX C550. |
+| PyTorch | `2.13.0+metax3.10.1.3` |
+| FlagGems | `5.4.0` |
+| FlagTree / vendor Triton | `0.7.0+metax3.6` (default compiler) / `3.6.0+metax3.10.1.3torch2.13` |
+| FlagGems-vLLM | `0.3.0.dev20261129` from the FlagOS daily index |
+| vLLM | `0.32.0+flagos` empty wheel from the FlagOS MetaX index |
+| MACA FlashAttention | `2.6.3+metax3.10.1.3torch2.13` |
+| Native FLA / FlashMLA / FlashInfer | `0.5.0+metax3.10.1.3torch2.13` / `1.0.1+metax3.10.1.3torch2.13` / `0.2.6+metax3.10.1.3torch2.13` |
+| Build dependency resolver | pip with `PYTHONPATH=/opt/triton` so pip can see the vendor Triton distribution |
+| Published MACA 3.8.1.3 release image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-release@sha256:fc28a0284a7fc703cad89dd9041ec19d35b7db59850cf699141f4a3f4b4da6c7` |
 | Optional FlagCX release image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-flagcx0130-release-914dd1d@sha256:b8579e0baa84898822e7592580c360e2d1405ba7b67d231f3d99740f6e03df4f` |
 | Optional FlagCX | `v0.13.0`, [`0beba7aa7e76cc0885a9929f1975857bcd310d5e`](https://github.com/flagos-ai/FlagCX/commit/0beba7aa7e76cc0885a9929f1975857bcd310d5e); core and Python wrapper preinstalled in the optional release image |
-| Model runner | vLLM 0.32 selects native V2 for supported configurations and `ModelRunnerFL` when it selects V1 |
+| Model runner | CI sets `VLLM_USE_V2_MODEL_RUNNER=1`. The serving examples follow upstream selection. |
 | Attention | MACA FlashAttention; separate MACA FlashAttention MLA prefill |
 | Communication | MCCL; pass `--disable-custom-all-reduce` |
 | Default graph mode | `PIECEWISE`; explicit eager / `NONE` is preserved |
 | Execution RPC watchdog | Set `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800` before starting the service; the upstream 300-second default can expire during C550 cold GEMM tuning |
 
-The image pins `e005571` for the public MoE routing interface from
-[FlagGems-vllm #1233](https://github.com/flagos-ai/FlagGems-vllm/pull/1233),
-merged as `8f79ec9f`. Keep this tested pin; no additional provider installation
-or upstream merge wait is required.
-[FlagCX #730](https://github.com/flagos-ai/FlagCX/issues/730) tracks graph and
-communicator lifetime ordering; the scoped MetaX cleanup is included here.
-[vLLM #64714](https://github.com/vllm-project/vllm/issues/64714) tracks remote
-queue shutdown. These follow-ups do not require an untested upstream revision.
-
-Package fingerprints are SHA256 hashes of sorted `relative_path<TAB>file_sha256<LF>`
-entries, covering module files and distribution native libraries while excluding
-Python bytecode caches. They identify the tested vendor packages when their
-source commit was not recorded. They are not inferred Git commits.
-The vendor API reference is the MetaX v0.32 development tree at
-[`440ec38e95083b8f143e03d7cc1f3c7ca1b8981e`](https://github.com/MetaX-MACA/vLLM-metax/commit/440ec38e95083b8f143e03d7cc1f3c7ca1b8981e).
-
-Pull the published 0.32 release runtime:
+Pull the published CI image:
 
 ```bash
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-release@sha256:fc28a0284a7fc703cad89dd9041ec19d35b7db59850cf699141f4a3f4b4da6c7
+export IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-dev@sha256:86bd361c4d9f27423f73abff6e7bf2c4cd7c73bbbce45d56d6126a7fe4e3e47f
 docker pull "$IMAGE"
 ```
 
-The published images above use the previously validated MACA 3.8.1.3 stack.
-The current Dockerfile builds a candidate on the [FlagOS MetaX Runtime 2.3.0][metax-runtime]
-with MACA 3.10.1.11, which requires host driver 3.100.1.
-
-[metax-runtime]: https://flagos-ai.github.io/release-info/zh-cn/runtime/metax-maca3.10.1.11/
-
-Build the candidate CI image on a C550 host:
+To build the CI image locally on a C550 host:
 
 ```bash
 bash docker/build.sh --platform metax --target ci \
-  --image-name vllm-plugin-fl --image-tag v0.32.0-metax-maca3.10.1.11-dev
-export IMAGE=vllm-plugin-fl:v0.32.0-metax-maca3.10.1.11-dev
+  --image-name vllm-plugin-fl --image-tag v0.32.0-metax-dev
+export IMAGE=vllm-plugin-fl:v0.32.0-metax-dev
 ```
 
-The build installs vLLM non-editably in empty mode, retains the base's native
-stack, and installs Python dependencies for 0.32. Do not install the default
-PyPI torch, Triton or NVIDIA vLLM wheel into this image.
+The `ci` target builds the Dockerfile's `dev` stage, which adds test
+dependencies to the vLLM and FlagGems-vLLM stack from the `base` stage.
 
 ## FlagGems and FlagTree requirements
 
-The published release image includes the pinned FlagGems-vllm commit for routed top-k
-with correction bias, padding and sigmoid scaling. The Runtime-based candidate
-installs the published FlagGems-vLLM wheel over the Runtime's Python stack.
+The CI image installs the published FlagGems-vLLM wheel for routed top-k with
+correction bias, padding and sigmoid scaling. FlagGems and FlagTree come from
+the Runtime. The original MACA 3.8.1.3 release used the `e005571` FlagGems-vLLM
+pin for the same public routing interface.
 
 The FlagGems-vllm 0.3 cache writer handles block gaps but assumes compact token
 and head strides. The plugin uses a stride-aware, C550-safe Triton writer for
@@ -141,11 +114,9 @@ docker exec "$CONTAINER" python -m pip install --no-index \
   --no-build-isolation --no-deps /src
 ```
 
-The release image only needs the plugin installation above. A fresh C550
-container with networking disabled served Qwen3.6-35B-A3B on four cards after
-this installation. For the CI image, run `bash .github/scripts/metax/setup.sh`
-from `/src` to install the plugin and test dependencies and to verify or
-upgrade the FlagGems-vllm pin.
+The CI image includes test dependencies. To install the checkout in editable
+mode, run `bash .github/scripts/metax/setup.sh` from `/src` in the container.
+The setup uses `--no-deps` to preserve the image's Python stack.
 
 ## Run inference or serving
 
@@ -210,7 +181,20 @@ operator ownership, version-gated shims and delayed MoE patch installation.
 The GPU test independently compares the chunk-state kernel against a Torch
 reference for variable sequence lengths and both natural/base-2 exponentials.
 
-Validated on `bm-zksg-wx-zone1-d-mc550-64g-2-126` with the runtime above:
+[PR #849](https://github.com/flagos-ai/vllm-plugin-FL/pull/849) records
+validation of the published MACA 3.10.1.11 CI image on C550 hosts at
+checkout `1e954a08`. Those runs used upstream model-runner selection.
+
+| Check | Result |
+|---|---|
+| Unit tests | 2,739 passed, 362 skipped |
+| Functional tests | 32 passed, 72 skipped |
+| E2E inference | 4/4 passed for Qwen3.6-27B and Qwen3.6-35B-A3B in TP4 eager and graph modes |
+| E2E adaptation Gate | 4/4 passed across the same models and modes |
+| Benchmark | Qwen3-0.6B serving smoke passed |
+
+The original adaptation results below used the MACA 3.8.1.3 stack on
+`bm-zksg-wx-zone1-d-mc550-64g-2-126`:
 
 | Check | Result |
 |---|---|
@@ -269,7 +253,8 @@ belong to vLLM 0.28. They do not establish a 0.32 inference or graph pass.
 ## Original adaptation Gate
 
 Run the original [adaptation Gate](../../tools/adaptation-gate-cases/README.md)
-for both requested checkpoints and both execution modes. Each row below runs
+for both checkpoints and both execution modes. The recorded results in this
+section used the MACA 3.8.1.3 stack. Each row below runs
 `text_single` (one request), `text_concurrent_8` (eight), `image_single` (one),
 `image_concurrent_8` (eight), and `mixed_concurrent_8` (four text plus four
 image). The full matrix has 20 scenarios and 104 requests. A row passes only
@@ -349,9 +334,8 @@ when one scenario fails; `run_test.sh` runs all three pytest files.
 ## Optional FlagCX validation
 
 Select the complete FlagCX release image before running the container setup.
-It extends the default release with the pinned v0.13.0 native core and Python
-interservice wrapper. FlagGems-vLLM, FlagTree, torch and the MACA libraries
-retain the versions in the runtime table.
+It extends the MACA 3.8.1.3 release with the pinned v0.13.0 native core and
+Python interservice wrapper.
 
 ```bash
 export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-flagcx0130-release-914dd1d@sha256:b8579e0baa84898822e7592580c360e2d1405ba7b67d231f3d99740f6e03df4f
@@ -593,8 +577,8 @@ response assertion failures separately from the capture and replay evidence.
   cache views use the fully stride-aware Triton writer instead, including
   allocator offsets and the 528-token manager / 16-token kernel subdivision.
 - Legacy torch 2.8 compilation shims and Triton 3.0 AST workarounds are enabled
-  only on their matching runtimes. The modern torch 2.10 / Triton 3.6 compiler
-  keeps its native implementation.
+  only on their matching runtimes. The CI image's PyTorch 2.13 and Triton 3.6
+  use their native compiler paths.
 - The MetaX sampler fallback and the third-party `triton_kernels` restriction
   remain enabled, matching the vendor's 0.32 implementation.
 - The FLA chunk-state kernel retains single-stage autotuning for C550's shared
@@ -612,8 +596,8 @@ response assertion failures separately from the capture and replay evidence.
 ### Native V2 runner
 
 Leave `VLLM_USE_V2_MODEL_RUNNER` unset to let vLLM 0.32 select the runner for
-the model configuration. The MetaX eager and graph E2E cases use this default.
-For configurations where upstream selects V2, MetaX uses
+the model configuration in standalone serving. GitHub Actions sets this
+variable to `1` in the MetaX CI container. For configurations using V2, MetaX uses
 `vllm.v1.worker.gpu.model_runner.GPUModelRunner`. An explicit
 `VLLM_USE_V2_MODEL_RUNNER=0` selects `ModelRunnerFL` where vLLM allows V1.
 When the empty wheel lacks a native CPU-dispatch mapped-memory kernel,
