@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from functools import wraps
 import logging
-import sys
 from typing import Any
 
 import torch
@@ -26,29 +25,23 @@ from flag_gems.runtime.backend._iluvatar.ops.quant_gemm import prewarm_quant_lay
 from vllm_fl.compilation import register_post_grad_passes
 from vllm_fl.compilation.quant_fusion_pass import QuantFusionConfig, QuantFusionPass
 from vllm_fl.compilation.rope_kv_fusion_pass import RopeKvFusionPass
-from vllm_fl.quantization.minicpm5 import supports_minicpm5
+from vllm_fl.quantization.minicpm5 import mark_minicpm5_enabled, minicpm5_enabled
 from vllm_fl.quantization.quant_transform import (
     QuantTransformConfig,
     apply_online_quant_transform,
     has_qk_norm,
     resolve_attn_geometry,
 )
-from vllm_fl.worker import (
-    StepPrepConfig,
-    install_locality_free_block_queue,
-    install_sort_free_sampler_hooks,
-    install_step_prep,
-    install_step_prep_on_runner_module,
-)
+from vllm_fl.worker.locality_block_queue import install_locality_free_block_queue
+from vllm_fl.worker.sampler import install_sort_free_sampler_hooks
+from vllm_fl.worker.step_prep import StepPrepConfig, install_step_prep
 
 from .kv_cache_k8v4 import (
     enable_auto_iluvatar_kv_cache_config,
     install_kv_cache_k8v4_hooks,
-    install_reshape_kv_hook_on_module,
 )
 
 logger = logging.getLogger(__name__)
-_HOOKS_INSTALLED: bool = False
 # Post-grad FX fusion policy for Iluvatar BI-V150 (`ivcore11`): enable Hadamard
 # rotation on RMSNorm and SwiGLU paths, interleaved SwiGLU fusion, and fused attention output quant.
 _ILUVATAR_FUSION_CFG = QuantFusionConfig(
@@ -83,49 +76,34 @@ def _install_sampler() -> None:
     install_sort_free_sampler_hooks(fl_fast_topp_gumbel_sample, apply_temp_fn=fl_apply_temperature, prewarm_fn=prewarm_topp_sampler)
 
 
-def _install_platform_and_loader_hooks() -> None:
-    """Idempotently wrap `PlatformFL.check_and_update_config` and `BaseModelLoader.load_model`.
+def configure_iluvatar_minicpm5(vllm_config: Any) -> None:
+    cache = vllm_config.cache_config
+    if cache.cache_dtype == "auto":
+        if not enable_auto_iluvatar_kv_cache_config(vllm_config):
+            return
+    elif cache.cache_dtype != "int8_per_token_head" or cache.block_size != 16:
+        return
+    install_kv_cache_k8v4_hooks()
+    install_locality_free_block_queue()
+    register_post_grad_passes(
+        vllm_config,
+        QuantFusionPass(_ILUVATAR_FUSION_CFG),
+        RopeKvFusionPass(
+            rope_kv_op="vllm::fused_rope_and_cache_k8v4.default",
+            qk_norm_rope_kv_op="vllm::fused_qk_norm_rope_and_cache_k8v4.default",
+        ),
+    )
+    mark_minicpm5_enabled(vllm_config, "iluvatar")
 
-    Lifecycle across processes:
-    - `PlatformFL.check_and_update_config` runs before `EngineCore` spawning (and
-      again inside workers), upgrading `'auto'` KV cache to `'int8_per_token_head'`
-      (`DG-R2-K8V4`), registering `QuantFusionPass` + `RopeKvFusionPass` (with a
-      cloudpickle-safe string op spec), and tagging `additional_config["_fl_compile_tag"]`
-      so TorchInductor cache keys stay isolated.
-    - `BaseModelLoader.load_model` runs in each GPU worker immediately after raw
-      checkpoint weights finish loading, transforming weights into `QuantWeightTensor`s
-      and freeing BF16 storage before KV-cache memory profiling runs.
-    """
-    import vllm.model_executor.model_loader.base_loader as base_loader
-    from vllm_fl.platform import PlatformFL
 
-    orig_desc = PlatformFL.__dict__.get("check_and_update_config")
-    orig_check = orig_desc.__func__ if isinstance(orig_desc, classmethod) else orig_desc
-    if orig_check is not None and not getattr(orig_check, "_fl_iluvatar_patched", False):
+def install_iluvatar_runtime_hooks() -> None:
+    """Install MiniCPM5 hooks in a BI-V150 worker."""
+    from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 
-        @wraps(orig_check)
-        def _checked_config(cls: Any, vllm_config: Any) -> None:
-            orig_check(cls, vllm_config)
-            if getattr(cls, "vendor_name", "") != "iluvatar" or not supports_minicpm5(vllm_config):
-                return
-            enable_auto_iluvatar_kv_cache_config(vllm_config)
-            register_post_grad_passes(
-                vllm_config,
-                QuantFusionPass(_ILUVATAR_FUSION_CFG),
-                RopeKvFusionPass(
-                    rope_kv_op="vllm::fused_rope_and_cache_k8v4.default",
-                    qk_norm_rope_kv_op="vllm::fused_qk_norm_rope_and_cache_k8v4.default",
-                ),
-            )
-            if (add_cfg := getattr(vllm_config, "additional_config", None)) is None:
-                vllm_config.additional_config = {"_fl_compile_tag": "iluvatar_quant_k8v4_v7"}
-            elif isinstance(add_cfg, dict):
-                add_cfg["_fl_compile_tag"] = "iluvatar_quant_k8v4_v7"
-
-        setattr(_checked_config, "_fl_iluvatar_patched", True)
-        PlatformFL.check_and_update_config = classmethod(_checked_config)
-
-    loader_cls = base_loader.BaseModelLoader
+    install_kv_cache_k8v4_hooks()
+    _install_sampler()
+    install_step_prep(_ILUVATAR_STEP_PREP_CFG)
+    loader_cls = BaseModelLoader
     if not getattr(loader_cls.load_model, "_fl_iluvatar_patched", False):
         orig_load = loader_cls.load_model
 
@@ -138,7 +116,7 @@ def _install_platform_and_loader_hooks() -> None:
             )
             model = orig_load(self, vllm_config, model_config, prefix=prefix)
             eff_mc = model_config or getattr(vllm_config, "model_config", None)
-            if not load_dummy and supports_minicpm5(vllm_config, eff_mc):
+            if not load_dummy and minicpm5_enabled(vllm_config, "iluvatar"):
                 apply_online_quant_transform(model, eff_mc, _ILUVATAR_QUANT_CFG)
                 # Prewarm the 5-in-1 QK-Norm+RoPE+K8V4 kernel variant when the model uses per-head QK-Norm.
                 layers = getattr(getattr(model, "model", model), "layers", None)
@@ -152,31 +130,3 @@ def _install_platform_and_loader_hooks() -> None:
         setattr(_load_and_quantize, "_fl_iluvatar_patched", True)
         loader_cls.load_model = _load_and_quantize
 
-
-def install_worker_runtime_hooks() -> None:
-    """Bind step-prep, locality KV queue, KV-view, and sampler hooks on worker modules."""
-    install_kv_cache_k8v4_hooks()
-    install_locality_free_block_queue()
-    _install_sampler()
-    install_step_prep(_ILUVATAR_STEP_PREP_CFG, import_runners=True)
-    for mod_name in ("vllm.v1.worker.gpu_model_runner", "vllm_fl.worker.model_runner"):
-        install_reshape_kv_hook_on_module(sys.modules.get(mod_name))
-
-
-def install_iluvatar_runtime_hooks() -> None:
-    """Install all explicit Iluvatar runtime hooks idempotently."""
-    global _HOOKS_INSTALLED
-    if not _HOOKS_INSTALLED:
-        _HOOKS_INSTALLED = True
-        _install_platform_and_loader_hooks()
-        install_kv_cache_k8v4_hooks()
-        install_locality_free_block_queue()
-        install_step_prep(_ILUVATAR_STEP_PREP_CFG, import_runners=False)
-        try:
-            _install_sampler()
-        except Exception:
-            logger.debug("Deferred sampler hook installation until worker init.")
-    for mod_name in ("vllm.v1.worker.gpu_model_runner", "vllm_fl.worker.model_runner"):
-        if (mod := sys.modules.get(mod_name)) is not None:
-            install_reshape_kv_hook_on_module(mod)
-            install_step_prep_on_runner_module(mod)

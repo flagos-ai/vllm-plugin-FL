@@ -1,4 +1,62 @@
+from functools import lru_cache
+from importlib.util import find_spec
+
 import torch
+
+_KERNEL_MODULES = {
+    "iluvatar": (
+        "flag_gems.utils.fast_launcher",
+        "flag_gems.utils.quant_config",
+        "flag_gems.utils.quant_precondition",
+        "flag_gems.utils.tile_solver",
+        "flag_gems.runtime.backend._iluvatar.deprecated.paged_gqa_attention",
+        "flag_gems.runtime.backend._iluvatar.deprecated.topp_sampling",
+        "flag_gems.runtime.backend._iluvatar.ops.quant_gemm",
+    ),
+    "metax": (
+        "flag_gems.utils.fast_launcher",
+        "flag_gems.utils.quant_config",
+        "flag_gems.utils.quant_precondition",
+        "flag_gems.utils.tile_solver",
+        "flag_gems.runtime.backend._metax.ops.quant_gemm",
+        "flag_gems.runtime.backend._metax.deprecated.topk_topp_sampling",
+        "flag_gems.runtime.backend._metax.deprecated.qk_rope_cache_kv",
+    ),
+}
+
+
+@lru_cache(maxsize=None)
+def has_minicpm5_kernels(vendor: str) -> bool:
+    """Check the optional FlagGems modules before installing vendor hooks."""
+    modules = _KERNEL_MODULES.get(vendor)
+    if modules is None:
+        return False
+    try:
+        return all(find_spec(name) is not None for name in modules)
+    except ModuleNotFoundError:
+        return False
+
+
+_COMPILE_TAGS = {
+    "iluvatar": "iluvatar_quant_k8v4_v7",
+    "metax": "metax_quant_rope_v4",
+}
+
+
+def minicpm5_enabled(config, vendor: str) -> bool:
+    additional = getattr(config, "additional_config", None)
+    return (
+        vendor in _COMPILE_TAGS
+        and isinstance(additional, dict)
+        and additional.get("_fl_compile_tag") == _COMPILE_TAGS[vendor]
+        and supports_minicpm5(config)
+    )
+
+
+def mark_minicpm5_enabled(config, vendor: str) -> None:
+    if config.additional_config is None:
+        config.additional_config = {}
+    config.additional_config["_fl_compile_tag"] = _COMPILE_TAGS[vendor]
 
 
 def supports_minicpm5(vllm_config, model_config=None):

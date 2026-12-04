@@ -1,14 +1,26 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-"""Iluvatar SiLU-and-Mul activation delegating to FlagGems."""
+
+"""
+Reference activation operator implementations using PyTorch.
+"""
 
 from __future__ import annotations
 
 import torch
-from flag_gems.modules.activation import gems_silu_and_mul
+import torch.nn.functional as F
 
 
 def silu_and_mul_iluvatar(obj, x: torch.Tensor) -> torch.Tensor:
-    """Split `[..., 2 * d]` gate/up tensor in half and delegate SwiGLU to FlagGems `gems_silu_and_mul`."""
+    """
+    SiLU activation followed by element-wise multiplication using PyTorch.
+
+    Args:
+        obj: The calling obj (for interface consistency)
+        x: Input tensor of shape [..., 2*d]
+
+    Returns:
+        Output tensor of shape [..., d]
+    """
     d = x.shape[-1] // 2
-    return gems_silu_and_mul(x[..., :d], x[..., d:])
+    x1, x2 = x[..., :d], x[..., d:]
+    return F.silu(x1) * x2

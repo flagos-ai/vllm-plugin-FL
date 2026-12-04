@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from functools import wraps
 import logging
-import sys
 from typing import Any
 
 import torch
@@ -14,18 +13,13 @@ from flag_gems.utils.tile_solver import get_device_topology
 from vllm_fl.compilation import register_post_grad_passes
 from vllm_fl.compilation.quant_fusion_pass import QuantFusionConfig, QuantFusionPass
 from vllm_fl.compilation.rope_kv_fusion_pass import RopeKvFusionPass
-from vllm_fl.quantization.minicpm5 import supports_minicpm5
+from vllm_fl.quantization.minicpm5 import mark_minicpm5_enabled, minicpm5_enabled
 from vllm_fl.quantization.quant_transform import QuantTransformConfig, apply_online_quant_transform
-from vllm_fl.worker import (
-    StepPrepConfig,
-    install_locality_free_block_queue,
-    install_sort_free_sampler_hooks,
-    install_step_prep,
-    install_step_prep_on_runner_module,
-)
+from vllm_fl.worker.locality_block_queue import install_locality_free_block_queue
+from vllm_fl.worker.sampler import install_sort_free_sampler_hooks
+from vllm_fl.worker.step_prep import StepPrepConfig, install_step_prep
 
 logger = logging.getLogger(__name__)
-_HOOKS_INSTALLED: bool = False
 _SAMPLER_INSTALLED: bool = False
 
 # Post-grad FX fusion policy tuned for MetaX C500 (`xcore1000` homogeneous W8A8):
@@ -78,7 +72,7 @@ def _metax_extra_prewarm(unique_cfgs: Any, attn_sig: Any, sampler_sig: Any) -> N
                 warmed_norms.add(norm_key)
             prewarm_quant_layer(qcfg, dev, dtype=dt, max_decode_m=max_dec_m, warm_norm=do_norm)
         if attn_sig is not None:
-            from ..impl.attention.flash_attn import prewarm_metax_rope_kv_workspaces
+            from ..impl.attention.minicpm5_flash_attn import prewarm_metax_rope_kv_workspaces
 
             prewarm_metax_rope_kv_workspaces(attn_sig[0], infer_dt, attn_sig[1], attn_sig[2], attn_sig[3])
         if sampler_sig is not None:
@@ -148,10 +142,9 @@ def _install_sampler() -> None:
     _SAMPLER_INSTALLED = True
 
 
-def _configure_metax_compilation(vllm_config: Any) -> None:
+def configure_metax_minicpm5(vllm_config: Any) -> None:
     """Configure CUDAGraph regime, unsplit FX graph, and post-grad fusion passes for C500."""
-    if not supports_minicpm5(vllm_config):
-        return
+    install_locality_free_block_queue()
     from vllm.config import CUDAGraphMode
 
     if (cc := getattr(vllm_config, "compilation_config", None)) is not None:
@@ -172,48 +165,24 @@ def _configure_metax_compilation(vllm_config: Any) -> None:
         cc.splitting_ops = []
     register_post_grad_passes(vllm_config, QuantFusionPass(_METAX_FUSION_CFG), RopeKvFusionPass())
     # Version the Inductor cache key so fused MetaX graphs never collide with vanilla cached artifacts.
-    if (add_cfg := getattr(vllm_config, "additional_config", None)) is None:
-        vllm_config.additional_config = {"_fl_compile_tag": "metax_quant_rope_v4"}
-    elif isinstance(add_cfg, dict):
-        add_cfg["_fl_compile_tag"] = "metax_quant_rope_v4"
+    mark_minicpm5_enabled(vllm_config, "metax")
 
 
-def _install_platform_and_loader_hooks() -> None:
-    """Wire compilation config and online W8A8 weight transform into vLLM startup lifecycle.
+def install_metax_runtime_hooks() -> None:
+    """Install MiniCPM5 hooks in a C500 worker."""
+    from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 
-    Hooking both `PlatformFL.check_and_update_config` (scheduler/engine process) and
-    `BaseModelLoader.load_model` (GPU worker process) ensures compilation flags, post-grad
-    fusion passes, and online W8A8 weight conversion activate automatically under standard
-    `VLLM_PLUGINS=fl` discovery without requiring custom environment variables.
-    """
-    import vllm.model_executor.model_loader.base_loader as base_loader
-    from vllm_fl.platform import PlatformFL
+    from ..impl.attention.minicpm5_flash_attn import _install_adaptive_cudagraph_regime_hook
 
-    orig_desc = PlatformFL.__dict__.get("check_and_update_config")
-    orig_check = orig_desc.__func__ if isinstance(orig_desc, classmethod) else orig_desc
-    if orig_check is not None and not getattr(orig_check, "_fl_metax_patched", False):
-
-        @wraps(orig_check)
-        def _checked_config(cls: Any, vllm_config: Any) -> None:
-            orig_check(cls, vllm_config)
-            if vllm_config is not None and getattr(cls, "vendor_name", "") == "metax":
-                _configure_metax_compilation(vllm_config)
-
-        setattr(_checked_config, "_fl_metax_patched", True)
-        PlatformFL.check_and_update_config = classmethod(_checked_config)
-
-    loader_cls = base_loader.BaseModelLoader
+    install_step_prep(_METAX_STEP_PREP_CFG)
+    _install_sampler()
+    _install_adaptive_cudagraph_regime_hook()
+    loader_cls = BaseModelLoader
     if not getattr(loader_cls.load_model, "_fl_metax_patched", False):
         orig_load = loader_cls.load_model
 
         @wraps(orig_load)
         def _load_and_quantize(self: Any, vllm_config: Any, model_config: Any, prefix: str = "") -> torch.nn.Module:
-            # Re-assert compilation passes in worker processes spawned before config serialization.
-            _configure_metax_compilation(vllm_config)
-            try:
-                _install_sampler()
-            except Exception:
-                logger.debug("Deferred MetaX sampler hook installation.")
             load_dummy = (
                 type(self).__name__ == "DummyModelLoader"
                 or str(getattr(getattr(self, "load_config", None), "load_format", "")).lower() == "dummy"
@@ -224,36 +193,10 @@ def _install_platform_and_loader_hooks() -> None:
             # Apply online SmoothQuant + QuaRot-R2 + W8A8 conversion only to unquantized real
             # weights (skipping profiling dummy loads and pre-quantized checkpoints);
             # `apply_online_quant_transform` reclaims replaced BF16 storage immediately.
-            if not load_dummy and supports_minicpm5(vllm_config, eff_mc):
+            if not load_dummy and minicpm5_enabled(vllm_config, "metax"):
                 apply_online_quant_transform(model, eff_mc, _METAX_QUANT_CFG)
             return model
 
         setattr(_load_and_quantize, "_fl_metax_patched", True)
         loader_cls.load_model = _load_and_quantize
 
-
-def install_metax_runtime_hooks() -> None:
-    """Install all explicit MetaX runtime hooks idempotently across main and worker processes."""
-    global _HOOKS_INSTALLED
-    if not _HOOKS_INSTALLED:
-        _HOOKS_INSTALLED = True
-        _install_platform_and_loader_hooks()
-        # Replace FIFO free-block ordering when APC is off so fresh allocations keep contiguous page IDs.
-        install_locality_free_block_queue()
-        install_step_prep(_METAX_STEP_PREP_CFG, import_runners=True)
-        try:
-            _install_sampler()
-        except Exception:
-            logger.debug("Deferred MetaX sampler hook installation until worker init.")
-        from ..impl.attention.flash_attn import _install_adaptive_cudagraph_regime_hook
-
-        _install_adaptive_cudagraph_regime_hook()
-    else:
-        # Patch BOTH upstream `GPUModelRunner` and `vllm_fl`'s `ModelRunnerFL` (`WorkerFL` instantiates
-        # `ModelRunnerFL`, which overrides `_prepare_inputs` and `_get_slot_mappings` in `vllm serve`).
-        for mod_name in ("vllm.v1.worker.gpu_model_runner", "vllm_fl.worker.model_runner"):
-            if (mod := sys.modules.get(mod_name)) is not None:
-                install_step_prep_on_runner_module(mod)
-
-
-__all__ = ["install_metax_runtime_hooks"]

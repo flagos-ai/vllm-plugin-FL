@@ -68,6 +68,21 @@ class IluvatarAttentionImpl(TritonAttentionImpl):
         self._fl_sparse_k8v4 = _SPARSE_K8V4_ENABLED and supports_minicpm5(
             get_current_vllm_config_or_none()
         )
+        self._select_decode_pages = None
+        if self._fl_sparse_k8v4:
+            try:
+                from flag_gems.runtime.backend._iluvatar.deprecated.sparse_k8v4_decode import (
+                    select_decode_pages,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name != (
+                    "flag_gems.runtime.backend._iluvatar.deprecated.sparse_k8v4_decode"
+                ):
+                    raise
+                raise RuntimeError(
+                    "FL_ILUVATAR_SPARSE_K8V4=64 requires FlagGems with sparse_k8v4_decode."
+                ) from exc
+            self._select_decode_pages = select_decode_pages
 
     def _get_kv_bundle(self, kv_cache: torch.Tensor) -> tuple[Any, ...]:
         """Return memoized `(kc, vc, ..., attn_ks, attn_vs, strides, flags)` tuple for `kv_cache`."""
@@ -88,7 +103,7 @@ class IluvatarAttentionImpl(TritonAttentionImpl):
         """Share page choices between anchor layers during single-token decode."""
         lengths, table = metadata.seq_lens, metadata.block_table
         if (
-            not self._fl_sparse_k8v4
+            self._select_decode_pages is None
             or int(metadata.max_query_len) != 1
             or getattr(metadata, "num_prefills", 0)
             or not 1 <= query.shape[0] == lengths.numel() == table.shape[0] <= 64
@@ -109,9 +124,7 @@ class IluvatarAttentionImpl(TritonAttentionImpl):
         context = get_forward_context().additional_kwargs
         cache_key = ("fl_sparse_k8v4_decode", id(metadata))
         if layer_index in _SPARSE_ANCHORS:
-            from flag_gems.runtime.backend._iluvatar.deprecated.sparse_k8v4_decode import select_decode_pages
-
-            context[cache_key] = select_decode_pages(
+            context[cache_key] = self._select_decode_pages(
                 query, key_cache, key_scale, lengths, table, _SPARSE_KEEP_HISTORY
             )
             return lengths, table

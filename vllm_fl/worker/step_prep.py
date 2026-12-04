@@ -33,7 +33,19 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, EncoderOnlyAttentionSpec, UniformTypeKVCacheSpecs
 
-from flag_gems.utils.fast_launcher import int_spec, launch_compiled_kernel
+try:
+    from flag_gems.utils.fast_launcher import int_spec, launch_compiled_kernel
+except ModuleNotFoundError as exc:
+    if exc.name != "flag_gems.utils.fast_launcher":
+        raise
+    launch_compiled_kernel = None
+
+try:
+    from flag_gems.fused.gather_scatter import gather_scatter
+except ModuleNotFoundError as exc:
+    if exc.name not in {"flag_gems.fused", "flag_gems.fused.gather_scatter"}:
+        raise
+    gather_scatter = None
 
 
 @dataclass(frozen=True)
@@ -351,13 +363,14 @@ def _pad_decode_reqs(n: int, cap: int, buckets: tuple[int, ...] | None) -> int:
     )
 
 
-def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
-    """Build fused `_prepare_inputs`, `_get_slot_mappings`, `_build_attention_metadata`, and `_preprocess` hooks."""
+def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta):
+    """Build the fused input preparation and attention metadata hooks."""
 
     def _prepare_inputs(self, scheduler_output, num_scheduled_tokens: np.ndarray):
         """Fused step-prep replacing multi-kernel CPU/GPU metadata setup and block-table H2D copies."""
         if (
-            self.use_async_spec_decode or self.uses_mrope or self.uses_xdrope_dim > 0
+            getattr(self, "common_attention_metadata_graph", None) is not None
+            or self.use_async_spec_decode or self.uses_mrope or self.uses_xdrope_dim > 0
             or len(scheduler_output.scheduled_spec_decode_tokens) > 0
             or self.mamba_prev_last_scheduled_idx is not None or self.num_accepted_tokens_event is not None
             or self.enable_prompt_embeds or bool(self.input_batch.req_prompt_embeds)
@@ -511,43 +524,46 @@ def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
         if gx > 0:
             bt_gpu = bt0.block_table.gpu
             bt_s, bs_v = int(bt_gpu.stride(0)), int(bt0.block_size)
-            dev_idx = qsl_gpu.device.index or 0
-            # Bitwise-OR all tensor data pointers so `(pm_bits & 0xF) == 0` verifies
-            # 16-byte alignment required by `launch_compiled_kernel`'s fast dispatch cache.
-            pm_bits = (
-                qsl_gpu.data_ptr()
-                | self.num_computed_tokens.data_ptr()
-                | step_inp_gpu.data_ptr()
-                | self.positions.data_ptr()
-                | self.seq_lens.data_ptr()
-                | logits_indices.data_ptr()
-                | self.input_ids.gpu.data_ptr()
-                | prev_ptr.data_ptr()
-                | bt_gpu.data_ptr()
-                | bt0.slot_mapping.gpu.data_ptr()
-            )
-            l_key = (
-                "fl_step_prep", dev_idx, prev_ptr.dtype,
-                int_spec(num_reqs), int_spec(max_seq_pad), int_spec(tot_sched), int_spec(max_toks_pad),
-                int_spec(n_comm_k), int_spec(pad_reqs), int_spec(c_hwm), int_spec(prev_s),
-                int_spec(bt_s), int_spec(bs_v), cp_ws, cp_rk, bt0.cp_kv_cache_interleave_size,
-                PAD_SLOT_ID, bs_k, need_pad, has_bt_delta, nw_k,
-            )
             rt_args = (
                 int(num_reqs), int(max_seq_pad), int(tot_sched), int(max_toks_pad), int(n_comm_k),
                 int(pad_reqs), int(c_hwm), qsl_gpu, self.num_computed_tokens, step_inp_gpu,
                 self.positions, self.seq_lens, logits_indices, self.input_ids.gpu,
                 prev_ptr, int(prev_s), bt_gpu, bt_s, bs_v, bt0.slot_mapping.gpu,
             )
-            full_args = (
-                *rt_args, cp_ws, cp_rk, bt0.cp_kv_cache_interleave_size,
-                PAD_SLOT_ID, bs_k, need_pad, has_bt_delta,
-            )
-            if not launch_compiled_kernel(
-                l_key, gx, dev_idx, (pm_bits & 0xF) == 0,
-                _fused_step_prep_and_slot_mapping_kernel, rt_args, full_args,
-                _STEP_META[nw_k], disallow_when_profiling=True,
-            ):
+            launched = False
+            if launch_compiled_kernel is not None:
+                dev_idx = qsl_gpu.device.index or 0
+                # Bitwise-OR all tensor data pointers so `(pm_bits & 0xF) == 0` verifies
+                # 16-byte alignment required by `launch_compiled_kernel`'s fast dispatch cache.
+                pm_bits = (
+                    qsl_gpu.data_ptr()
+                    | self.num_computed_tokens.data_ptr()
+                    | step_inp_gpu.data_ptr()
+                    | self.positions.data_ptr()
+                    | self.seq_lens.data_ptr()
+                    | logits_indices.data_ptr()
+                    | self.input_ids.gpu.data_ptr()
+                    | prev_ptr.data_ptr()
+                    | bt_gpu.data_ptr()
+                    | bt0.slot_mapping.gpu.data_ptr()
+                )
+                l_key = (
+                    "fl_step_prep", dev_idx, prev_ptr.dtype,
+                    int_spec(num_reqs), int_spec(max_seq_pad), int_spec(tot_sched), int_spec(max_toks_pad),
+                    int_spec(n_comm_k), int_spec(pad_reqs), int_spec(c_hwm), int_spec(prev_s),
+                    int_spec(bt_s), int_spec(bs_v), cp_ws, cp_rk, bt0.cp_kv_cache_interleave_size,
+                    PAD_SLOT_ID, bs_k, need_pad, has_bt_delta, nw_k,
+                )
+                full_args = (
+                    *rt_args, cp_ws, cp_rk, bt0.cp_kv_cache_interleave_size,
+                    PAD_SLOT_ID, bs_k, need_pad, has_bt_delta,
+                )
+                launched = launch_compiled_kernel(
+                    l_key, gx, dev_idx, (pm_bits & 0xF) == 0,
+                    _fused_step_prep_and_slot_mapping_kernel, rt_args, full_args,
+                    _STEP_META[nw_k], disallow_when_profiling=True,
+                )
+            if not launched:
                 _fused_step_prep_and_slot_mapping_kernel[(gx,)](
                     *rt_args,
                     TOTAL_CP_WORLD_SIZE=cp_ws, TOTAL_CP_RANK=cp_rk,
@@ -565,13 +581,12 @@ def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
             src_i = torch.tensor(prev_idx, dtype=torch.int64, pin_memory=PIN_MEMORY).to(self.device, non_blocking=True)
             input_ids = self.input_ids.gpu
             if (
-                _ACTIVE_CFG.enable_pod_horizon
+                gather_scatter is not None
+                and _ACTIVE_CFG.enable_pod_horizon
                 and prev_sampled.dtype == input_ids.dtype == torch.int32
                 and prev_sampled.device == input_ids.device
                 and prev_sampled.untyped_storage().data_ptr() != input_ids.untyped_storage().data_ptr()
             ):
-                from flag_gems.fused.gather_scatter import gather_scatter
-
                 gather_scatter(prev_sampled, src_i, dst_i, input_ids)
             else:
                 input_ids.scatter_(dim=0, index=dst_i, src=prev_sampled[src_i, 0].to(input_ids.dtype))
@@ -581,12 +596,20 @@ def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
             return slice(0, num_reqs), None
         return logits_indices, None
 
-    def _get_slot_mappings(self, num_tokens_padded: int, num_reqs_padded: int, num_tokens_unpadded: int, ubatch_slices=None):
+    def _get_slot_mappings(
+        self, num_tokens_padded: int, num_reqs_padded: int,
+        num_tokens_unpadded: int, ubatch_slices=None, **kwargs: Any,
+    ):
         """Return pre-computed primary `slot_mapping` slice, topping up pad sentinel `-1` only if needed."""
         if (kv_cfg := getattr(self, "kv_cache_config", None)) is None or len(kv_cfg.kv_cache_groups) == 0:
             return None, None
         kv_groups = kv_cfg.kv_cache_groups
-        if len(kv_groups) == 1 and ubatch_slices is None and not isinstance(kv_groups[0].kv_cache_spec, EncoderOnlyAttentionSpec):
+        if (
+            len(kv_groups) == 1
+            and ubatch_slices is None
+            and not kwargs.get("slot_mapping_is_current", False)
+            and not isinstance(kv_groups[0].kv_cache_spec, EncoderOnlyAttentionSpec)
+        ):
             sm = self.input_batch.block_table[0].slot_mapping.gpu[:num_tokens_padded]
             if num_tokens_unpadded < num_tokens_padded:
                 padded_upto = getattr(self, "_fl_step_prep_padded_tokens", 0)
@@ -602,6 +625,7 @@ def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
             num_reqs_padded=num_reqs_padded,
             num_tokens_unpadded=num_tokens_unpadded,
             ubatch_slices=ubatch_slices,
+            **kwargs,
         )
 
     def _patched_build_attn_meta(
@@ -624,11 +648,14 @@ def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
         padded_upto, self._fl_blk_table_padded_upto = getattr(self, "_fl_blk_table_padded_upto", 0), 0
         kv_groups = self.kv_cache_config.kv_cache_groups
         if (
-            not extra_kwargs
+            not extra_kwargs.get("block_table_rows_are_current", False)
+            and extra_kwargs.get("ascend_attn_state") is None
+            and getattr(self, "common_attention_metadata_graph", None) is None
             and len(kv_groups) == 1
             and not for_cudagraph_capture
             and ubatch_slices is None
             and not use_spec_decode
+            and slot_mappings is not None
             and not self.routed_experts_initialized
             and not self.use_async_spec_decode
             and not self.is_mm_prefix_lm
@@ -737,27 +764,7 @@ def _make_runner_patches(orig_prep, orig_slots, orig_attn_meta, orig_pre):
                 _bt_state(bt).record_gpu_zero_pad(bt, num_reqs, eff_pad)
         return res
 
-    def _preprocess(self, scheduler_output, num_input_tokens: int, intermediate_tensors=None):
-        """Return pre-padded `(input_ids, positions)` slices directly when `_prepare_inputs` handled padding."""
-        was_padded = getattr(self, "_fl_step_prep_padded", False)
-        padded_toks = getattr(self, "_fl_step_prep_padded_tokens", 0)
-        self._fl_step_prep_padded, self._fl_step_prep_padded_tokens = False, 0
-        if (
-            was_padded
-            and not self.supports_mm_inputs
-            and not self.enable_prompt_embeds
-            and not self.model_config.is_encoder_decoder
-            and not self.uses_mrope
-            and self.uses_xdrope_dim == 0
-            and intermediate_tensors is None
-        ):
-            unpadded = scheduler_output.total_num_scheduled_tokens
-            if unpadded < num_input_tokens and padded_toks < num_input_tokens:
-                self.positions[max(unpadded, padded_toks) : num_input_tokens].zero_()
-            return self.input_ids.gpu[:num_input_tokens], None, self.positions[:num_input_tokens], None, {}, None
-        return orig_pre(self, scheduler_output, num_input_tokens, intermediate_tensors)
-
-    return _prepare_inputs, _get_slot_mappings, _patched_build_attn_meta, _preprocess
+    return _prepare_inputs, _get_slot_mappings, _patched_build_attn_meta
 
 
 def _make_async_output_init(orig_init):
@@ -844,8 +851,12 @@ def install_step_prep_on_runner_module(mod: Any) -> None:
     _patch_block_table_cls()
     for cls_name in ("GPUModelRunner", "ModelRunnerFL"):
         if (r_cls := getattr(mod, cls_name, None)) is not None and not getattr(r_cls, "_fl_step_prep_patched", False):
-            r_cls._prepare_inputs, r_cls._get_slot_mappings, r_cls._build_attention_metadata, r_cls._preprocess = _make_runner_patches(
-                r_cls._prepare_inputs, r_cls._get_slot_mappings, r_cls._build_attention_metadata, r_cls._preprocess
+            (
+                r_cls._prepare_inputs,
+                r_cls._get_slot_mappings,
+                r_cls._build_attention_metadata,
+            ) = _make_runner_patches(
+                r_cls._prepare_inputs, r_cls._get_slot_mappings, r_cls._build_attention_metadata
             )
             r_cls._fl_step_prep_patched = True
     if (async_cls := getattr(mod, "AsyncGPUModelRunnerOutput", None)) is not None and not getattr(async_cls, "_fl_async_out_patched", False):
