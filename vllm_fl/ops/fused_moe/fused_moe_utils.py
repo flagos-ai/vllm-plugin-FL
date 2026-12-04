@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -452,7 +453,38 @@ def _prepare_expert_assignment(
     )
 
 
+@lru_cache(maxsize=8)
+def _metax_moe_device_name(device_index):
+    return torch.cuda.get_device_name(device_index)
+
+
 class TritonExpertsFL(TritonExperts):
+    def __init__(self, moe_config, quant_config):
+        super().__init__(moe_config, quant_config)
+        self._qwen38_clear_invalid = None
+        self._qwen38_silu_out = None
+        platform = current_platform
+        if getattr(platform, "vendor_name", None) == "metax":
+            from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.mctlass_moe import (
+                direct_outputs_supported,
+                silu_activation_out,
+            )
+
+            device = torch.device(moe_config.device)
+            if (
+                device.type == "cuda"
+                and self.activation_config.clamp_limit is None
+                and direct_outputs_supported(
+                    moe_config, quant_config, _metax_moe_device_name(device.index)
+                )
+            ):
+                import flaggems_vllm
+
+                self._qwen38_silu_out = silu_activation_out
+                self._qwen38_clear_invalid = getattr(
+                    flaggems_vllm, "zero_invalid_expert_outputs", None
+                )
+
     def workspace_shapes(
         self,
         M,
@@ -573,7 +605,11 @@ class TritonExpertsFL(TritonExperts):
             return
 
         # Fast path (no LoRA, NVIDIA only): single fused FlagGems call.
-        if self._lora_context is None and current_platform.is_cuda():
+        if (
+            self._lora_context is None
+            and current_platform.is_cuda()
+            and self._qwen38_silu_out is None
+        ):
             from flaggems_vllm import fused_experts_impl
 
             output.copy_(
@@ -737,6 +773,64 @@ class TritonExpertsFL(TritonExperts):
             block_shape=self.block_shape,
         )
 
+        config_gemm1, config_gemm2 = config, config
+        closed_moe_eligible = False
+        runtime_platform = current_platform
+        if self._qwen38_silu_out is not None:
+            from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.moe_launch import (
+                select_stage_configs,
+            )
+
+            config_gemm1, config_gemm2, _ = select_stage_configs(
+                config,
+                num_tokens=num_tokens,
+                w1_shape=w1.shape,
+                w2_shape=w2.shape,
+                topk=top_k_num,
+                dtype=(
+                    hidden_states.dtype
+                    if w1.dtype == w2.dtype == hidden_states.dtype
+                    else None
+                ),
+                vendor=runtime_platform.vendor_name,
+                device_name=_metax_moe_device_name(hidden_states.device.index),
+                activation=activation.value,
+                quantized=(
+                    self.quant_dtype is not None
+                    or self.quant_config.use_fp8_w8a8
+                    or self.quant_config.use_int8_w8a8
+                    or self.quant_config.use_int8_w8a16
+                    or self.quant_config.use_int4_w4a16
+                    or self.activation_config.clamp_limit is not None
+                ),
+                has_lora=self._lora_context is not None,
+                has_bias=self.w1_bias is not None or self.w2_bias is not None,
+            )
+
+            from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.mctlass_moe import (
+                moe_eligible,
+            )
+
+            closed_moe_eligible = moe_eligible(
+                hidden_states,
+                w1,
+                w2,
+                top_k_num,
+                _metax_moe_device_name(hidden_states.device.index),
+                activation.value,
+                self.quant_dtype is not None
+                or self.quant_config.use_fp8_w8a8
+                or self.quant_config.use_int8_w8a8
+                or self.quant_config.use_int8_w8a16
+                or self.quant_config.use_int4_w4a16
+                or self.activation_config.clamp_limit is not None,
+                self._lora_context is not None,
+                self.w1_bias is not None or self.w2_bias is not None,
+                expert_map,
+                global_num_experts,
+                apply_router_weight_on_input,
+            )
+
         if hidden_states.dtype == torch.bfloat16:
             compute_type = tl.bfloat16
         elif hidden_states.dtype == torch.float16:
@@ -760,10 +854,30 @@ class TritonExpertsFL(TritonExperts):
         )
         intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
 
+        closed_gemm1 = closed_gemm2 = None
+        if closed_moe_eligible:
+            from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.mctlass_moe import (
+                prepare_moe_stages,
+            )
+
+            closed_gemm1, closed_gemm2 = prepare_moe_stages(
+                hidden_states,
+                w1,
+                w2,
+                intermediate_cache1,
+                intermediate_cache2,
+                intermediate_cache3,
+                eligible=True,
+            )
+            if closed_gemm1 is not None:
+                config_gemm1 = dict(config_gemm1, BLOCK_SIZE_M=closed_gemm1.block_m)
+            if closed_gemm2 is not None:
+                config_gemm2 = dict(config_gemm2, BLOCK_SIZE_M=closed_gemm2.block_m)
+
         sorted_token_ids, expert_ids, num_tokens_post_padded = (
             _prepare_expert_assignment(
                 topk_ids,
-                config,
+                config_gemm1,
                 num_tokens,
                 top_k_num,
                 global_num_experts,
@@ -774,28 +888,36 @@ class TritonExpertsFL(TritonExperts):
             )
         )
 
-        _invoke_fused_moe_triton_kernel(
-            hidden_states,
-            w1,
-            intermediate_cache1,
-            a1q_scale,
-            self.w1_scale,
-            None,  # topk_weights
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            False,  # mul_routed_weights
-            top_k_num,
-            config,
-            compute_type=compute_type,
-            use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
-            use_int8_w8a8=self.quant_config.use_int8_w8a8,
-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
-            per_channel_quant=self.per_act_token_quant,
-            block_shape=self.block_shape,
-            B_bias=self.w1_bias,
-        )
+        if closed_gemm1 is not None:
+            closed_gemm1.run(
+                hidden_states,
+                w1,
+                intermediate_cache1,
+                (sorted_token_ids, expert_ids, num_tokens_post_padded),
+            )
+        else:
+            _invoke_fused_moe_triton_kernel(
+                hidden_states,
+                w1,
+                intermediate_cache1,
+                a1q_scale,
+                self.w1_scale,
+                None,  # topk_weights
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                False,  # mul_routed_weights
+                top_k_num,
+                config_gemm1,
+                compute_type=compute_type,
+                use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+                use_int8_w8a8=self.quant_config.use_int8_w8a8,
+                use_int8_w8a16=self.quant_config.use_int8_w8a16,
+                use_int4_w4a16=self.quant_config.use_int4_w4a16,
+                per_channel_quant=self.per_act_token_quant,
+                block_shape=self.block_shape,
+                B_bias=self.w1_bias,
+            )
 
         # LoRA w13: applied to intermediate_cache1 before activation, using
         # hidden_states as the lora_a input.  moe_lora_align_block_size is
@@ -824,14 +946,22 @@ class TritonExpertsFL(TritonExperts):
                 top_k_num=top_k_num,
             )
 
-        apply_moe_activation(
-            activation,
-            intermediate_cache2,
-            intermediate_cache1.view(-1, N),
-            activation_config=self.activation_config,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
+        if (
+            self._qwen38_silu_out is not None
+            and self._lora_context is None
+            and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+        ):
+            self._qwen38_silu_out(intermediate_cache1.view(-1, N), intermediate_cache2)
+        else:
+            apply_moe_activation(
+                activation,
+                intermediate_cache2,
+                intermediate_cache1.view(-1, N),
+                activation_config=self.activation_config,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+            )
 
         a2q_scale: torch.Tensor | None = None
 
@@ -844,28 +974,51 @@ class TritonExpertsFL(TritonExperts):
             quantization_emulation=self.quantization_emulation,
         )
 
-        _invoke_fused_moe_triton_kernel(
-            qintermediate_cache2,
-            w2,
-            intermediate_cache3,
-            a2q_scale,
-            self.w2_scale,
-            topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            not apply_router_weight_on_input,
-            1,
-            config,
-            compute_type=compute_type,
-            use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
-            use_int8_w8a8=self.quant_config.use_int8_w8a8,
-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
-            per_channel_quant=self.per_act_token_quant,
-            block_shape=self.block_shape,
-            B_bias=self.w2_bias,
-        )
+        if config_gemm2["BLOCK_SIZE_M"] != config_gemm1["BLOCK_SIZE_M"]:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                _prepare_expert_assignment(
+                    topk_ids,
+                    config_gemm2,
+                    num_tokens,
+                    top_k_num,
+                    global_num_experts,
+                    expert_map,
+                    use_int8_w8a16=self.quant_config.use_int8_w8a16,
+                    use_int4_w4a16=self.quant_config.use_int4_w4a16,
+                    block_shape=self.block_shape,
+                )
+            )
+        if closed_gemm2 is not None:
+            closed_gemm2.run(
+                qintermediate_cache2,
+                w2,
+                intermediate_cache3,
+                (sorted_token_ids, expert_ids, num_tokens_post_padded),
+                topk_weights,
+            )
+        else:
+            _invoke_fused_moe_triton_kernel(
+                qintermediate_cache2,
+                w2,
+                intermediate_cache3,
+                a2q_scale,
+                self.w2_scale,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                not apply_router_weight_on_input,
+                1,
+                config_gemm2,
+                compute_type=compute_type,
+                use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+                use_int8_w8a8=self.quant_config.use_int8_w8a8,
+                use_int8_w8a16=self.quant_config.use_int8_w8a16,
+                use_int4_w4a16=self.quant_config.use_int4_w4a16,
+                per_channel_quant=self.per_act_token_quant,
+                block_shape=self.block_shape,
+                B_bias=self.w2_bias,
+            )
 
         # LoRA w2: applied to intermediate_cache3 before moe_sum, using the
         # unquantized intermediate_cache2 as the lora_a input.  Reuses the
@@ -892,9 +1045,8 @@ class TritonExpertsFL(TritonExperts):
                 zero_invalid_expert_outputs,
             )
 
-            zero_invalid_expert_outputs(
-                intermediate_cache3, topk_ids, global_num_experts, expert_map
-            )
+            clear_invalid = self._qwen38_clear_invalid or zero_invalid_expert_outputs
+            clear_invalid(intermediate_cache3, topk_ids, global_num_experts, expert_map)
         self.moe_sum(intermediate_cache3, output)
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:

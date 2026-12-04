@@ -1,0 +1,2 @@
+flag_gems @ https://github.com/cshujie131-bot/FlagGems/archive/4818d1b178644d80c0cff0c176a339b20a3da161.tar.gz
+flaggems_vllm @ https://github.com/cshujie131-bot/FlagGems-vllm/archive/960fcbe2333044bb94ad35c10212213ca4488ffa.tar.gz
