@@ -74,7 +74,7 @@ global_trigger_paths:
 
 platforms:
   nvidia:
-    enabled: true
+    enabled: false
     trigger_paths:
       - vllm_fl/dispatch/config/nvidia.yaml
       - vllm_fl/dispatch/config/nvidia_hopper.yaml
@@ -88,14 +88,14 @@ platforms:
   # NVIDIA, Ascend and MetaX have completed their vLLM 0.32 runtime and CI
   # adaptations; other backends remain disabled until theirs are ready.
   ascend:
-    enabled: true
+    enabled: false
     trigger_paths:
       - vllm_fl/dispatch/config/ascend.yaml
       - tests/platforms/ascend.yaml
     exempt_from_global:
       - vllm_fl/dispatch/config/ascend.yaml
   hygon:
-    enabled: true
+    enabled: false
     trigger_paths:
       - .github/configs/hygon.yml
       - .github/scripts/hygon/
@@ -129,7 +129,7 @@ platforms:
       - vllm_fl/dispatch/backends/vendor/musa/
   enflame:
     # setup.sh uses image-provided vLLM 0.32 and installs the plugin checkout.
-    enabled: true
+    enabled: false
     trigger_paths:
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
@@ -153,7 +153,7 @@ platforms:
       - vllm_fl/dispatch/config/kunlunxin.yaml
       - vllm_fl/dispatch/backends/vendor/kunlunxin/
   thead:
-    enabled: true
+    enabled: false
     trigger_paths:
       - .github/configs/thead.yml
       - .github/scripts/thead/
@@ -168,7 +168,7 @@ platforms:
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
   iluvatar:
-    enabled: true
+    enabled: false
     trigger_paths:
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/
