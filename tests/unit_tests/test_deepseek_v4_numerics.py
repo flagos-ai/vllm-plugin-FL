@@ -21,6 +21,11 @@ IMPL = ROOT / "vllm_fl/dispatch/backends/vendor/metax/impl/dsv4"
 
 @pytest.fixture(scope="module")
 def kernels():
+    from vllm_fl.utils import DeviceInfo
+
+    if DeviceInfo().vendor_name != "metax":
+        pytest.skip("These kernels target the MetaX DSV4 backend")
+
     # Load the actual numerical modules without installing model startup hooks.
     name = "_dsv4_numeric_test"
     package = types.ModuleType(name)

@@ -2,41 +2,18 @@
 # Copyright 2026 FlagOS Contributors
 """DSV4 TP8 decode: padding-aware blockdiag and split-topk orchestration."""
 
-import importlib
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 import torch
 import triton
 import triton.language as tl
 
 from . import tuning as _tuning
-from .launch import local_autotune, local_launch
 from .softmax import sink_factor
 
-_native = importlib.import_module("flaggems_vllm.ops.flash_mla_with_kvcache")
-FlashMLASchedMeta = _native.FlashMLASchedMeta
-_can_use_tle_dense_decode = _native._can_use_tle_dense_decode
-_tle_dense_decode_launch = getattr(_native, "_tle_dense_decode_launch", None)
+if TYPE_CHECKING:
+    from .native import FlashMLASchedMeta
+
 _SPLIT_TOPK_BUF_CACHE = {}
-_sparse_decode_kernel = local_autotune(
-    _native._sparse_decode_kernel,
-    configs=[
-        triton.Config({"BK": 32, "BH": 16}, num_warps=4, num_stages=1),
-        triton.Config({"BK": 16, "BH": 16}, num_warps=4, num_stages=1),
-    ],
-    key=["HQ", "DQK", "TOPK", "HAVE_ATTN_SINK", "HAVE_TOPK_LENGTH", "IS_FP8"],
-)
-_sparse_decode_model1_kernel = local_launch(
-    _native._sparse_decode_model1_kernel,
-    {"BK": 16, "BH": 16, "num_warps": 2, "num_stages": 1},
-)
-_dense_decode_kernel = local_autotune(
-    _native._dense_decode_kernel,
-    configs=[
-        triton.Config({"BLOCK_H": 16, "BLOCK_N": 32}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_H": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1),
-    ],
-    key=["HQ", "DQK", "HAVE_CAUSAL"],
-)
 
 
 @triton.jit
@@ -393,7 +370,7 @@ def flash_mla_with_kvcache(
     block_table: Optional[torch.Tensor],
     cache_seqlens: Optional[torch.Tensor],
     head_dim_v: int,
-    tile_scheduler_metadata: FlashMLASchedMeta,
+    tile_scheduler_metadata: "FlashMLASchedMeta",
     num_splits: None = None,
     softmax_scale: Optional[float] = None,
     causal: bool = False,
@@ -416,6 +393,8 @@ def flash_mla_with_kvcache(
         softmax_lse: (batch_size, num_heads_q, seq_len_q), torch.float32
     """
     sched_meta = tile_scheduler_metadata
+    from .native import FlashMLASchedMeta
+
     assert isinstance(sched_meta, FlashMLASchedMeta)
     assert num_splits is None
     assert q.ndim == 4
@@ -840,6 +819,8 @@ def _sparse_decode_dispatch(
             real_num_heads=real_num_heads,
         ):
             return
+        from .native import _sparse_decode_model1_kernel
+
         _sparse_decode_model1_kernel[grid](
             q,
             kv,
@@ -932,6 +913,8 @@ def _sparse_decode_dispatch(
     #     )
     #     return
 
+    from .native import _sparse_decode_kernel
+
     _sparse_decode_kernel[grid](
         q,
         kv_nope,
@@ -999,6 +982,8 @@ def _dense_decode_dispatch(
     block_table = block_table.contiguous()
 
     # TLE warp specialization path
+    from .native import _can_use_tle_dense_decode, _dense_decode_kernel, _tle_dense_decode_launch
+
     if _can_use_tle_dense_decode(q, kv_cache, block_table, head_dim_v, page_block_size):
         _tle_dense_decode_launch(
             q,

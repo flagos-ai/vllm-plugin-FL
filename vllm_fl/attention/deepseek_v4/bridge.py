@@ -7,9 +7,9 @@ The local device kernels and launch policy live in vendor/metax/impl/dsv4.
 """
 from vllm_fl import dsv4_config as _dsv4
 from vllm_fl.dispatch.backends.vendor.metax.impl.dsv4.attention.decode import (
-    FlashMLASchedMeta,
     flash_mla_with_kvcache,
 )
+from vllm_fl.dispatch.backends.vendor.metax.impl.dsv4.attention.native import FlashMLASchedMeta
 from .headpack import sparse_prefill as _framework_sparse_prefill
 
 

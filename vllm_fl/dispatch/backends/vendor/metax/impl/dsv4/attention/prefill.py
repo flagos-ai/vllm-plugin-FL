@@ -2,21 +2,13 @@
 # Copyright 2026 FlagOS Contributors
 """DSV4 TP8 prefill: head-packed local computation and HQ16 fallback."""
 
-import importlib
 from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
 
 from . import staged as _staged
-from .launch import local_launch
 from .softmax import sink_factor
-
-_native = importlib.import_module("flaggems_vllm.ops.flashmla_sparse")
-triton_flash_mla_sparse_fwd = local_launch(
-    _native.triton_flash_mla_sparse_fwd,
-    {"BK": 16, "BH": 16, "num_warps": 2, "num_stages": 2},
-)
 
 
 @triton.jit
@@ -270,6 +262,8 @@ def flash_mla_sparse_fwd(
             num_stages=1,
         )
         return (output, max_logits, lse)
+    from .native import triton_flash_mla_sparse_fwd
+
     triton_flash_mla_sparse_fwd[triton_grid](
         q,
         kv,
