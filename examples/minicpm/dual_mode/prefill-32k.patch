@@ -1,0 +1,11 @@
+--- a/vllm_fl/worker/e388_prefill_policy.py
++++ b/vllm_fl/worker/e388_prefill_policy.py
+@@ -2,7 +2,7 @@
+ BASE_CHUNK = 2048
+ SHORT_BUDGET = 2 * BASE_CHUNK
+ LONG_BUDGET = 16 * BASE_CHUNK
+-LONG_CHUNK = LONG_BUDGET // 2
++LONG_CHUNK = LONG_BUDGET
+ SHORT_BATCH_BUDGET = LONG_BUDGET // 2
+
+ def select_mode(running, waiting, skipped):
