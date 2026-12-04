@@ -115,6 +115,7 @@ def test_communicator_loads_matched_api_and_library(monkeypatch, api, explicit_l
 
 
 def test_wheel_fallback_is_not_enabled_on_other_platforms(monkeypatch):
+    monkeypatch.delenv("FLAGCX_PATH", raising=False)
     monkeypatch.setenv("GEMS_VENDOR", "nvidia")
     install_module(monkeypatch, "vllm.distributed.utils", StatelessProcessGroup=object)
     install_module(monkeypatch, "vllm.logger", init_logger=logging.getLogger)
