@@ -15,6 +15,36 @@ matrix, scenarios, and usage.
 |-----------------------|------------------------|
 | `release/0.2` | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
 | `main` | [v0.24.0](https://github.com/vllm-project/vllm/tree/v0.24.0) |
+| `0.4.0-dev` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
+| `0.5.0-dev` | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+
+### vLLM 0.32.0 platform support
+
+vLLM **0.32.0** support is available on
+[`0.5.0-dev`](https://github.com/flagos-ai/vllm-plugin-FL/tree/0.5.0-dev).
+It has not replaced `main`, which continues to target vLLM **0.24.0**.
+The following platform adaptations are merged into `0.5.0-dev`; use the linked
+branch-specific deployment guides for compatible images, dependencies, models,
+and execution settings.
+
+| Platform | Documented hardware | Deployment guide on `0.5.0-dev` |
+|----------|---------------------|-------------------------------|
+| NVIDIA | CUDA GPUs, including A100 and H20 | [NVIDIA](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/nvidia.md) |
+| Ascend | 910C | [Ascend](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/ascend.md) |
+| MetaX | C550 | [MetaX](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/metax.md) |
+| T-Head | PPU ZW810E | [T-Head](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/thead.md) |
+| Iluvatar | CoreX BI-V150 | [Iluvatar](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/iluvatar.md) |
+| Enflame | S60 | [Enflame](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/enflame.md) |
+| Moore Threads | MUSA S5000 | [MUSA](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/musa.md) |
+| Hygon | BW1000 | [Hygon](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/hygon.md) |
+| Kunlunxin | P800 | [Kunlunxin](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/kunlunxin.md) |
+| AMD | Radeon PRO W7900D (gfx1100) | [AMD](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/amd.md) |
+| Sunrise | PTPU | [Sunrise](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/sunrise.md) |
+| Tsingmicro | TX8110 / TXDA 81 | [Tsingmicro](https://github.com/flagos-ai/vllm-plugin-FL/blob/0.5.0-dev/docs/usage/tsingmicro.md) |
+
+For vLLM 0.32.0, check out `0.5.0-dev` and follow the guide for your platform.
+The supported models, chips, and quick-start instructions below describe `main`
+and its vLLM 0.24.0 stack.
 
 ## Supported Models and Chips
 
