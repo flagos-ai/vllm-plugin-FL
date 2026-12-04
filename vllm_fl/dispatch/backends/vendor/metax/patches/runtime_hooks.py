@@ -10,7 +10,7 @@ from typing import Any
 import torch
 
 from flag_gems.utils.tile_solver import get_device_topology
-from vllm_fl.compilation import register_post_grad_passes
+from vllm_fl.compilation.post_grad import register_post_grad_passes
 from vllm_fl.compilation.quant_fusion_pass import QuantFusionConfig, QuantFusionPass
 from vllm_fl.compilation.rope_kv_fusion_pass import RopeKvFusionPass
 from vllm_fl.quantization.minicpm5 import mark_minicpm5_enabled, minicpm5_enabled

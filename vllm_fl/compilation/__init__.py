@@ -1,10 +1,4 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Public compilation utilities and FX post-grad Inductor passes for vllm-plugin-FL.
-
-Exports platform-aware CUDA Graph wrappers alongside composable post-grad FX
-graph passes (`QuantFusionPass`, `RopeKvFusionPass`, `CompositePostGradPass`)
-and the `register_post_grad_passes` helper used by vendor runtime hooks.
-"""
 
 from vllm_fl.compilation.break_graph import (
     BreakableCUDAGraphCapture,
@@ -12,13 +6,10 @@ from vllm_fl.compilation.break_graph import (
     eager_break_during_capture,
     is_breakable_cudagraph_enabled,
 )
-from vllm_fl.compilation.graph import CompositePostGradPass, register_post_grad_passes
 
 __all__ = [
+    "is_breakable_cudagraph_enabled",
+    "eager_break_during_capture",
     "BreakableCUDAGraphCapture",
     "BreakableCUDAGraphWrapper",
-    "CompositePostGradPass",
-    "eager_break_during_capture",
-    "is_breakable_cudagraph_enabled",
-    "register_post_grad_passes",
 ]

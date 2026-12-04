@@ -22,7 +22,7 @@ from flag_gems.runtime.backend._iluvatar.deprecated.topp_sampling import (
     prewarm_topp_sampler,
 )
 from flag_gems.runtime.backend._iluvatar.ops.quant_gemm import prewarm_quant_layer
-from vllm_fl.compilation import register_post_grad_passes
+from vllm_fl.compilation.post_grad import register_post_grad_passes
 from vllm_fl.compilation.quant_fusion_pass import QuantFusionConfig, QuantFusionPass
 from vllm_fl.compilation.rope_kv_fusion_pass import RopeKvFusionPass
 from vllm_fl.quantization.minicpm5 import mark_minicpm5_enabled, minicpm5_enabled
