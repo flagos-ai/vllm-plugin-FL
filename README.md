@@ -14,7 +14,8 @@ matrix, scenarios, and usage.
 | vllm-plugin-FL Branch | Community vLLM Version |
 |-----------------------|------------------------|
 | `release/0.2` | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
-| `main` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
+| `main` | [v0.24.0](https://github.com/vllm-project/vllm/tree/v0.24.0) |
+| `0.4.0-dev` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
 | `0.5.0-dev` | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
 
 The `0.5.0-dev` branch includes vLLM **0.32.0** adaptations for NVIDIA,
@@ -60,7 +61,7 @@ or graph configuration works on every platform.
 | Moore Threads | MUSA S5000 | Supported | [MUSA](./docs/usage/musa.md) |
 | Hygon | BW1000 | Supported | [Hygon](./docs/usage/hygon.md) |
 | Kunlunxin | P800 | Supported | [Kunlunxin](./docs/usage/kunlunxin.md) |
-| AMD | Radeon PRO W7900D (gfx1100) | Supported; eager and graph | [AMD](./docs/usage/amd.md) |
+| AMD | Radeon PRO W7900D (gfx1100) | Supported | [AMD](./docs/usage/amd.md) |
 | Sunrise | PTPU | Supported | [Sunrise](./docs/usage/sunrise.md) |
 | Tsingmicro | TX8110 / TXDA 81 | Supported; eager only | [Tsingmicro](./docs/usage/tsingmicro.md) |
 
@@ -81,12 +82,12 @@ vLLM package, along with the supported serving and graph settings.
 
 NVIDIA uses the full official vLLM 0.32 CUDA distribution, including its native
 extensions. Other platforms use the vendor package or `empty` build specified
-in their guide. For Sunrise's Python 3.10 build constraints, see also the
-[Sunrise build and validation guide](./docker/sunrise/README.md).
+in their guide.
 
 The source installation example below targets `0.5.0-dev` and vLLM 0.32.0;
 backend-specific instructions take precedence over this general outline.
-For the `main` branch's vLLM 0.28.0 setup, use the documentation on `main`.
+For vLLM 0.24.0 or 0.28.0, use the documentation on `main` or `0.4.0-dev`,
+respectively.
 
 1. Install vLLM
 
