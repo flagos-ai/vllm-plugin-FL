@@ -28,8 +28,10 @@ device_overrides:
     llm:
       max_model_len: 4096
       compilation_config:
+        mode: 0
+        cudagraph_mode: FULL_DECODE_ONLY
         cudagraph_capture_sizes: [1, 2, 4, 8, 16, 32]
-      gpu_memory_utilization: 0.90
+      gpu_memory_utilization: 0.70
       trust_remote_code: true
     serve:
       startup_retries: 300
