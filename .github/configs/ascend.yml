@@ -18,8 +18,10 @@
 platform: ascend
 
 # Docker image for this hardware
+# Built from the FlagOS Runtime 2.3.0 (CANN 9.0.0, Python 3.11) base with
+# vLLM 0.32.0+flagos and FlagGems-vllm installed in the dev stage.
 # Published image selected by the shared PR and manual CI workflows.
-ci_image: harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend:vllm0.32.0-a3-release-20261116-gems622f5bf-89bccfcc5fbe@sha256:399c559414e6c38a42f0876794b2366077377440de54722e901af5a79fc03e27
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev@sha256:a8075c8286da14886256811fa50802ad9b003492209d4b8d194fec7e777f9dca
 
 # Include cold image pulls and the complete unit/functional phases in this job.
 functional_job_timeout: 60
@@ -41,12 +43,18 @@ container_volumes:
   - /public-flash/models:/data/models/Qwen:ro
 
 # Container options (hardware-specific settings)
+# flagcicd-910c runner does not inject ASCEND_RT_VISIBLE_DEVICES and check.sh requires it.
 container_options: >-
   --hostname vllm-plugin-fl
   --ipc=host
   --privileged
   --env ASCEND_RT_VISIBLE_DEVICES=14,15
   --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
+  --env VLLM_PLUGINS=fl
+  --env VLLM_FL_PLATFORM=ascend
+  --env USE_FLAGGEMS=1
+  --env GEMS_VENDOR=ascend
+  --env VLLM_USE_V2_MODEL_RUNNER=1
   --device /dev/davinci0
   --device /dev/davinci1
   --device /dev/davinci2
