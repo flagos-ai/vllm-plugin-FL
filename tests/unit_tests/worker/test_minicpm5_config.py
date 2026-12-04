@@ -26,7 +26,9 @@ def model_config():
 def test_selects_minicpm5_with_renamed_checkpoint():
     config = SimpleNamespace(
         model_config=model_config(),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1
+        ),
     )
     assert supports_minicpm5(config)
 
@@ -45,5 +47,7 @@ def test_unsupported_config_preserves_the_existing_path(model_change, parallel_c
     model = model_config()
     vars(model.hf_text_config).update(model_change)
     sizes = {"tensor_parallel_size": 1, "pipeline_parallel_size": 1, **parallel_change}
-    config = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(**sizes))
+    config = SimpleNamespace(
+        model_config=model, parallel_config=SimpleNamespace(**sizes)
+    )
     assert not supports_minicpm5(config)

@@ -1126,6 +1126,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         prefill_cont_tokens = 0
         prefill_init_tokens = 0
         prefill_num_splits = 0
+        prefill_cu_seqlens_k = None
         prefill_cont_block_table = None
         prefill_cont_seq_lens = None
         prefill_cont_max_seq_len = 0
@@ -1197,7 +1198,6 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     prefill_cu_seqlens_k = cu_tbl[prefill_max_seq_len]
                 else:
                     prefill_query_start_loc = None
-                    prefill_cu_seqlens_k = None
             else:
                 # Split-transition 2-prefill batch: when chunked scheduler packs the tail chunk
                 # of an ongoing long prefill (`q0 < k0`, `k0 >= 2048`) together with the first
@@ -1283,7 +1283,6 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_query_start_loc = None
             prefill_seq_lens = None
             prefill_block_table_tensor = None
-            prefill_cu_seqlens_k = None
             prefill_is_initial = False
         # \------------------------- Metax Modification -------------------------/
 
