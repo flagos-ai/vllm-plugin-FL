@@ -347,3 +347,48 @@ it did not establish the plugin-only installation contract.
 - **A model-specific operator fails:** retain the checked-in Iluvatar policy,
   reproduce the failure against native PyTorch/vLLM, and only then update
   [`iluvatar.yaml`](../../vllm_fl/dispatch/config/iluvatar.yaml).
+
+
+## Ordinary MLA (experimental)
+
+The Iluvatar backend provides an ordinary MLA route for vLLM 0.32.0. It uses
+upstream Triton MLA decode, FlagGems variable-length prefill, FP32 Triton
+partial attention for chunked-context merging, and Iluvatar cache write/gather
+implementations for the empty vLLM build. Non-MLA models continue
+to use the existing Triton attention route.
+
+A real `DeepSeek-V2-Lite-Chat` BF16 model completed eager-mode prefill and decode
+with tensor parallelism 2 on BI-V150. Accelerator unit tests compare BF16/FP16
+prefill and decode outputs and log-sum-exp against FP32 PyTorch references,
+including noncontiguous cache blocks and context chunks. These checks are not
+an NVIDIA upstream token-precision comparison; that alignment gate remains open.
+
+Use the same runtime and plugin installation described above, then start with:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 vllm serve /data/models/DeepSeek-V2-Lite-Chat \
+  --tensor-parallel-size 2 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --enforce-eager \
+  --max-model-len 512 \
+  --max-num-seqs 2 \
+  --max-num-batched-tokens 512 \
+  --gpu-memory-utilization 0.8 \
+  --no-enable-prefix-caching \
+  --trust-remote-code
+```
+
+This is an eager-mode smoke configuration, not a throughput recommendation.
+Prefix caching can also be enabled with `--enable-prefix-caching`. An eager BF16
+TP2 regression with a 64-token prefill budget verified identical greedy token IDs
+for cold, cached, and cache-reset requests on three English/Chinese prompts;
+the cached requests reused 112, 48, and 64 tokens respectively. Partial attention
+outputs stay FP32 until the LSE-weighted merge to avoid premature BF16 rounding,
+and output layouts are compact so both merge inputs have matching head strides.
+This validates cache consistency, not general response quality or NVIDIA precision
+alignment. The FP32 partial path prioritizes correctness; its throughput and
+long-context memory/performance have not been benchmarked.
+Sparse MLA/DSA and quantized KV caches are unsupported and rejected explicitly.
+CUDA Graph, compiled execution, other MLA architectures, and long-context
+performance have not been validated by this adaptation.

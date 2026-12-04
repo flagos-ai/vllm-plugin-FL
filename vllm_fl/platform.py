@@ -895,6 +895,12 @@ class PlatformFL(Platform):
             )
 
             return MusaSDPAMLAPrefillBackend
+        if cls.vendor_name == "iluvatar":
+            from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla import (
+                IluvatarMLAPrefillBackend,
+            )
+
+            return IluvatarMLAPrefillBackend
         return super().get_mla_prefill_backend_cls(mla_selector_config)
 
     @classmethod
