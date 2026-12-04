@@ -22,9 +22,13 @@ set -euo pipefail
 echo "[device-check] management-tool: start"
 if command -v ixsmi >/dev/null 2>&1; then
   ixsmi || true
+  echo "[device-check] hardware-identifiers:"
+  timeout --kill-after=1s 5s ixsmi -L || echo "::warning::Iluvatar UUID query is unavailable."
 elif command -v nvidia-smi >/dev/null 2>&1; then
   echo "::warning::ixsmi not found; falling back to nvidia-smi (CoreX compat)."
   nvidia-smi || true
+  echo "[device-check] hardware-identifiers:"
+  timeout --kill-after=1s 5s nvidia-smi -L || echo "::warning::Iluvatar UUID query is unavailable."
 else
   echo "::warning::Neither ixsmi nor nvidia-smi found; probing via torch."
 fi
