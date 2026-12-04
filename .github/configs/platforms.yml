@@ -96,10 +96,16 @@ platforms:
   hygon:
     enabled: false
     trigger_paths:
+      - .github/configs/hygon.yml
+      - .github/scripts/hygon/
+      - docker/hygon/
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
       - tests/platforms/hygon.yaml
     exempt_from_global:
+      - .github/configs/hygon.yml
+      - .github/scripts/hygon/
+      - docker/hygon/
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
   metax:
@@ -112,7 +118,7 @@ platforms:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
   musa:
-    enabled: true
+    enabled: false
     trigger_paths:
       - .github/configs/musa.yml
       - .github/scripts/musa/
