@@ -54,3 +54,7 @@ serve:
     enable_thinking: false
   sampling:
     temperature: 0.0
+
+concurrent:
+  text_sampling:
+    max_tokens: 1024
