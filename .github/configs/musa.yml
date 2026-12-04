@@ -32,8 +32,7 @@ container_volumes:
 # install_flaggems_vllm.py then verifies the pinned provider and asserts the
 # pinned dependency tuple.
 # GEMS_VENDOR selects the Mthreads kernels; VLLM_PLUGINS enables the FL plugin.
-# This runner allocates host cards 4..7; the SDK sees their logical IDs 0..3.
-# Keep both masks to preserve that allocation; see docs/usage/musa.md.
+# Inherit the runner's physical GPU allocation and optional logical SDK mask.
 # Retain 64 GiB of shared memory with private IPC.
 container_options: >-
   --hostname vllm-plugin-fl
@@ -42,5 +41,6 @@ container_options: >-
   --shm-size=64g
   --env GEMS_VENDOR=mthreads
   --env VLLM_PLUGINS=fl
-  --env MTHREADS_VISIBLE_DEVICES=4,5,6,7
-  --env MUSA_VISIBLE_DEVICES=0,1,2,3
+  --env VLLM_USE_V2_MODEL_RUNNER=1
+  --env MTHREADS_VISIBLE_DEVICES
+  --env MUSA_VISIBLE_DEVICES
