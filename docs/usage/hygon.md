@@ -1,78 +1,39 @@
 # Hygon Deployment Guide
 
-Run an OpenAI-compatible service with the pinned image below. The image contains
-ordinary installed vLLM, FlagGems, and plugin packages; no source checkout or
-editable installation is required. The recipe uses two Hygon BW1000 64 GiB DCUs.
-
-> This guide targets the `v0.32.0-hygon-ci` image on the FlagOS 2.2 base. The
-> 0.28 image and recipe were superseded; see
-> [vLLM 0.32 implementation notes](#vllm-0.32-implementation-notes) for what
-> changed with the move.
+Run an OpenAI-compatible service on two Hygon BW1000 64 GiB DCUs using the
+pinned FlagOS Runtime 2.3.0-based CI image. The image provides the vendor runtime
+and vLLM. Install the FL plugin from the revision you want to run.
 
 ## Deployment stack
 
 | Component | Version or configuration |
 |---|---|
-| Image (Linux AMD64) | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-hygon-ci@sha256:558066eb6677cd33d60bc97010d0b91c991941eb05631c9a9265372c8e319f84` |
-| Vendor base | DTK 26.04 (`/opt/dtk-26.04`) / Ubuntu 24.04 / Python 3.10.20 |
-| Host kernel driver | `hycu` kernel module `6.4.0-V1.7.0c` (vermagic `6.8.0-87-generic`) |
-| HyHAL | `6.3.3-V1.7.0c` (20260630-175451), installed at `/opt/hyhal` |
-| RCCL | `2.22.3` (`/opt/dtk/lib/librccl.so.1`, reported by `ncclGetVersion`) |
-| HIP runtime | `6.3.26045` (`torch.version.hip`); `hipcc` from DTK `dcc 25.10.0`, clang 17.0.0 |
-| vLLM | Distribution `0.32.0+empty`; runtime `0.32.0` |
-| PyTorch | Distribution `2.9.0+das.opt1.dtk2604`; runtime `2.9.0` |
-| FlagGems distribution | `5.4.0` |
-| FlagTree distribution | `0.7.0+hcu3.6` |
-| Triton distribution | `3.6.0`, coexists with FlagTree |
-| Model runner | Upstream `GPUModelRunner` (v2) by default; `ModelRunnerFL` (v1) with `VLLM_USE_V2_MODEL_RUNNER=0` |
-| Communication | Vendor HIP/RCCL `2.22.3`, TP2; `FLAGCX_PATH` unset |
+| Base image (Linux AMD64) | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0` |
+| Vendor runtime | Ubuntu 24.04 / DTK 26.10 (`/opt/dtk-26.10`) |
+| Host driver | `6.4.2-V2.1.0`, as specified by the Runtime 2.3.0 release |
+| Python | `3.12`, virtual environment at `/flagos` |
+| PyTorch | `2.13.0+dtk2610.2610261432.gefb4e1` |
+| vLLM | `0.32.0+flagos` |
+| FlagGems / FlagGems-vLLM | `5.4.0` / `0.3.0.dev20261129` |
+| FlagTree | `0.7.1a1+hcu3.6`, supplies the default `triton` import from `/opt/flagtree` |
+| Alternate vendor Triton | `3.7.0+dtk2610.torch2120.2611032029.g56f888` under `/opt/triton` |
+| NumPy | `1.26.4` |
+| FlagCX | `0.14.1+dtk2610` is installed. Hygon CI uses native RCCL for TP. |
+| FL plugin | Installed from the checkout by CI at job start |
+| Model runner | CI selects the upstream V2 `GPUModelRunner` with `VLLM_USE_V2_MODEL_RUNNER=1` |
 
-The rows above were read from the pinned image's exact digest
-(`558066eb...`) on the validation host: DTK from `/opt/dtk-26.04/.info/version-dev`,
-HyHAL from `/opt/hyhal/.info/version`, RCCL from the version string in
-`librccl.so.1`, and the kernel module from `modinfo hycu`. The same package set
-ships in every `v0.32.0-hygon-ci` rebuild, because they all derive from the
-FlagOS 2.2 base image.
-
-Scope of this recipe and of the validation behind it:
-
-| Item | BW1000 64 GiB (this recipe) | BW1101 144 GiB (gate validation) |
-|---|---|---|
-| Cards per run | 2 (TP2) | 2 of 8 (TP2, host cards 6 and 7) |
-| Card memory | 65520 MiB usable, reported by `hy-smi --showmeminfo vram` | BW1101 144 GiB, 800 W power cap; eight cards on `renderD128`-`renderD135` |
-| Host | CI runner `hg-cicd-vllm-plugin-0240` | `bm-srwl-sh-zone9-d-bw1100-144g-1-80`, kernel `6.8.0-87-generic` |
-| Verified by | CI unit, functional, inference and the four-group adaptation gate | four-group adaptation gate, eager and graph |
-| Driver / RCCL | same image and driver series | `hycu 6.4.0-V1.7.0c`, HyHAL `6.3.3-V1.7.0c`, RCCL `2.22.3` |
-
-The 64 GiB memory figure comes from `--showmeminfo vram`, which reports usable
-device memory rather than the marketing capacity. The bandwidth, capacity and
-power numbers of the two hosts differ, so a passing run on one does not by
-itself certify the other; the graph-memory headroom is therefore configurable
-(see [vLLM 0.32 implementation notes](#vllm-0.32-implementation-notes)) instead
-of being hard-coded for one card size.
-
-Keep the image's vendor Torch, FlagTree/Triton, and
-[Hygon dispatch policy](../../vllm_fl/dispatch/config/hygon.yaml) together.
-The empty vLLM wheel omits `vllm._C` and `vllm._C_stable_libtorch`; do not copy
-extensions from an older installation. The image enables `USE_FLAGGEMS=1`,
-`GEMS_VENDOR=hygon`, and `VLLM_PLUGINS=fl`, and does not pin
-`VLLM_USE_V2_MODEL_RUNNER`: 0.32 defaults to the V2 runner and the plugin keeps
-that default. The empty build has no `_C::get_cuda_view_from_cpu_tensor`, so the
-plugin reports UVA as unavailable and V2 takes upstream's own `NonUvaBuffer`
-fallback instead of selecting `ModelRunnerFL`.
+See the [FlagOS Runtime 2.3.0 release notes](https://github.com/flagos-ai/build-infra/blob/409097d1cad53d3329e6ff3a606e7f8e79eda8e2/runtime/hygon-dtk26.10.md)
+for the inherited runtime packages and the host driver prerequisite.
+Keep the vendor stack and the [Hygon dispatch policy](../../vllm_fl/dispatch/config/hygon.yaml)
+together.
 
 ## 1. Check the host and select two idle DCUs
 
-The validated host combination is the `hycu` kernel module `6.4.0-V1.7.0c` with
-HyHAL `6.3.3-V1.7.0c` (20260630-175451) and RCCL `2.22.3`; both numbers are the
-values the image itself reports, so mismatched host and container HyHAL is the
-first thing to rule out when a device is not visible. The host also needs
-`/opt/hyhal`, `/dev/kfd`, `/dev/mkfd`, and the render nodes for two available
-DCUs. Check current utilization, memory, and KFD processes with the host's
-`hy-smi` or DTK `rocm-smi`, and confirm its reported devices against the
-render-node mapping. A small driver memory reservation can remain on an idle
-card; verify that no workload owns either selected device before starting a
-container.
+Use the Runtime 2.3.0 host driver listed above and check the host's HyHAL
+installation. The container mounts `/opt/hyhal` from the host and needs
+`/dev/kfd`, `/dev/mkfd`, and the render nodes for the selected DCUs. Check
+utilization, memory, and KFD processes with `hy-smi` or DTK `rocm-smi`,
+and confirm the render-node mapping before starting the container.
 
 ```bash
 modinfo hycu | grep -E '^version|^vermagic'
@@ -81,10 +42,9 @@ uname -r
 ```
 
 The example below uses host physical DCUs **2 and 3**, whose render nodes were
-`renderD130` and `renderD131` on the validated host. Resolve the device mapping
-on your own host before reusing these paths. The container exposes only that
-pair; its runtime device indices are **0 and 1**. Do not pass host indices
-`2,3` as the logical indices inside this isolated container.
+`renderD130` and `renderD131` on the earlier validation host. Resolve the
+device mapping on your host before reusing these paths. With the pair isolated
+in the container, its logical device indices are **0 and 1**.
 
 ```bash
 ls -l /dev/kfd /dev/mkfd /dev/dri/renderD130 /dev/dri/renderD131
@@ -92,15 +52,17 @@ readlink -f /sys/class/drm/renderD130/device
 readlink -f /sys/class/drm/renderD131/device
 ```
 
-## 2. Prepare the image and local model directory
+## 2. Prepare the image, model, and plugin checkout
 
-The tested models are `Qwen3.6-27B` and `Qwen3.6-35B-A3B`. Their directories
+The BW1000 CI matrix covers `Qwen3.6-27B` and `Qwen3.6-35B-A3B`. Their directories
 must contain the original model configuration, tokenizer, and all checkpoint
-shards. Set `MODEL_ROOT` to the parent directory containing these models.
+shards. Set `MODEL_ROOT` to their parent directory and `PLUGIN_SRC` to an
+absolute path to a regular Git checkout at the FL plugin revision to deploy.
 
 ```bash
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-hygon-ci@sha256:558066eb6677cd33d60bc97010d0b91c991941eb05631c9a9265372c8e319f84
+export IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-hygon-dev@sha256:748eb4bc174e77f7ed3bb6a3fe71a07fd0bf97c93c41dfdf3408e5f7de9436d7
 export MODEL_ROOT=/public-flash/models
+export PLUGIN_SRC=/path/to/vllm-plugin-FL
 export MODEL_NAME=Qwen3.6-27B
 export SERVED_MODEL=hygon-qwen36
 export CONTAINER=hygon-qwen36-tp2
@@ -108,10 +70,10 @@ export PORT=18035
 
 docker pull "$IMAGE"
 test -f "$MODEL_ROOT/$MODEL_NAME/config.json"
+test -f "$PLUGIN_SRC/pyproject.toml"
 ```
 
 For the MoE model, set `MODEL_NAME=Qwen3.6-35B-A3B` before creating the container.
-The 0.24 vendor base image alone does not contain the 0.32 deployment stack.
 
 ## 3. Create a container for the selected pair
 
@@ -124,77 +86,84 @@ docker run --detach --name "$CONTAINER" \
   --security-opt seccomp=unconfined \
   --volume /opt/hyhal:/opt/hyhal:ro \
   --volume "$MODEL_ROOT:/models:ro" \
+  --volume "$PLUGIN_SRC:/plugin-src" \
   --env GEMS_VENDOR=hygon --env USE_FLAGGEMS=1 --env VLLM_PLUGINS=fl \
-  --env HIP_VISIBLE_DEVICES=0,1 --env CUDA_VISIBLE_DEVICES=0,1 \
+  --env CUDA_VISIBLE_DEVICES=0,1 --env VLLM_USE_V2_MODEL_RUNNER=1 \
+  --env TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
   --env MODEL_PATH="/models/$MODEL_NAME" \
   --env SERVED_MODEL="$SERVED_MODEL" --env PORT="$PORT" \
-  --entrypoint /bin/bash "$IMAGE" -lc 'exec sleep infinity'
+  --entrypoint /bin/bash "$IMAGE" -c 'exec sleep infinity'
 ```
 
-The image keeps the vendor virtualenv at `/flagos` (`VIRTUAL_ENV=/flagos`) and
-puts `/flagos/bin` first on `PATH`; the commands below use
-`/flagos/bin/python`. Do not mount a plugin
-checkout over its installed packages or run `pip install -e .` in this container.
+Install the plugin into the image's `/flagos` environment. The install uses
+the container's build tools and keeps its preinstalled runtime dependencies.
+CI uses an editable install of the test checkout through
+[`setup.sh`](../../.github/scripts/hygon/setup.sh).
+
+```bash
+docker exec "$CONTAINER" /bin/bash -c '
+  git config --global --add safe.directory /plugin-src &&
+  exec /flagos/bin/python -m pip install --no-build-isolation --no-deps /plugin-src
+'
+```
+
+Keep `TORCH_DEVICE_BACKEND_AUTOLOAD=0` and leave `FLAGCX_PATH` unset to use
+native RCCL. The autoload setting prevents the installed FlagCX package from
+patching `torch.distributed`.
 
 ## 4. Verify the installed stack
 
+Run Python through Bash so the image's `BASH_ENV` selects the default FlagTree
+compiler. Use `-P` to keep the current directory off the import path while
+honoring the compiler's `PYTHONPATH`.
+
 ```bash
-docker exec -i "$CONTAINER" /flagos/bin/python -I -B - <<'PY'
-import json
+docker exec -i "$CONTAINER" /bin/bash -c 'exec /flagos/bin/python -P -B -' <<'PY'
 import os
+import sys
 from importlib import metadata
+from pathlib import Path
 
 import torch
+import triton
 import vllm
 import vllm_fl
-import flag_gems
 
 expected = {
-    "torch": "2.9.0+das.opt1.dtk2604",
-    "vllm": "0.32.0+empty",
+    "torch": "2.13.0+dtk2610.2610261432.gefb4e1",
+    "vllm": "0.32.0+flagos",
     "flag-gems": "5.4.0",
-    "flagtree": "0.7.0+hcu3.6",
+    "flaggems-vllm": "0.3.0.dev20261129",
+    "flagtree": "0.7.1a1+hcu3.6",
+    "flagcx": "0.14.1+dtk2610",
+    "numpy": "1.26.4",
 }
 for name, version in expected.items():
     actual = metadata.version(name)
     print(f"{name}: {actual}")
     assert actual == version, (name, actual, version)
-for name in ("vllm", "flag-gems", "vllm-plugin-fl"):
-    dist = metadata.distribution(name)
-    direct_url = json.loads(dist.read_text("direct_url.json") or "{}")
-    assert not direct_url.get("dir_info", {}).get("editable", False), name
-    print(f"{name}: {dist.version}, installed at {dist.locate_file('')}")
-assert torch.__version__ == "2.9.0"
-# The wheel is built as 0.32.0+empty, so vllm.__version__ keeps the local
-# suffix; compare the base version, as the CI image self-check does.
-assert vllm.__version__.split("+")[0] == "0.32.0"
-assert torch.cuda.is_available() and torch.cuda.device_count() == 2
+assert sys.version_info[:2] == (3, 12)
+assert vllm.__version__.split("+", 1)[0] == "0.32.0"
+assert Path(triton.__file__).resolve().is_relative_to("/opt/flagtree")
+assert os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
 assert "FLAGCX_PATH" not in os.environ
-print("Torch:", torch.__file__)
+assert torch.cuda.is_available() and torch.cuda.device_count() == 2
 print("vLLM:", vllm.__file__)
-print("Plugin:", vllm_fl.__file__)
-print("FlagGems:", flag_gems.__file__)
+print("FL plugin:", metadata.version("vllm-plugin-fl"), vllm_fl.__file__)
+print("Triton:", triton.__version__, triton.__file__)
 print("DCUs:", [torch.cuda.get_device_name(i) for i in range(2)])
 PY
 ```
 
-Distribution versions and imported module versions are both checked because the
-imported `vllm.__version__` carries the wheel's local suffix while the
-distribution check pins the exact `0.32.0+empty`, and the vendor PyTorch
-distribution imports as `2.9.0`. An older global vLLM installation must not
-shadow the image's wheel.
-FlagCX is optional for this deployment. Leave `FLAGCX_PATH` unset to use the
-validated vendor RCCL route; setting it to an empty string still selects FlagCX.
-
 ## 5. Start the TP2 service
 
-The following graph configuration is the one the Hygon CI matrix runs
+The following graph configuration follows the Hygon BW1000 CI matrix
 (`tests/platforms/hygon.yaml`, `device_overrides.bw1000.llm`), so a local run
 and a CI run start from the same engine settings.
 
 ```bash
-docker exec --detach "$CONTAINER" /bin/bash -lc '
-  exec /flagos/bin/python -I -B -m vllm.entrypoints.cli.main serve "$MODEL_PATH" \
+docker exec --detach "$CONTAINER" /bin/bash -c '
+  exec /flagos/bin/python -P -B -m vllm.entrypoints.cli.main serve "$MODEL_PATH" \
     --served-model-name "$SERVED_MODEL" --host 0.0.0.0 --port "$PORT" \
     --tensor-parallel-size 2 --max-model-len 4096 \
     --max-num-seqs 8 --max-num-batched-tokens 8192 \
@@ -223,7 +192,7 @@ you are not reproducing the gate.
 |---|---|---|---|
 | `--tensor-parallel-size 2` | both models | Two DCUs, TP2 over vendor RCCL. The 35B MoE weights in bf16 exceed a single 64 GiB card, and the 27B leaves no usable KV space on one card. | Requires re-running with a matching card count; collectives must stay on RCCL. |
 | `--gpu-memory-utilization 0.85` | both models | Keeps a 15% device margin for the host driver reservation and capture growth. This matters on this platform because `is_cuda_alike()` is `False`, so upstream's cudagraph memory estimator never runs and the KV cache would otherwise take the entire budget; the plugin subtracts its own fixed headroom of 4 GiB (never more than 30% of one card). 0.85 is the value the recorded runs used; the headroom, not the ratio, is the part the platform requires. | Raising it shrinks the margin below the recorded footprint and risks a HIP OOM during the first capture, which leaves DCU memory unreclaimable; lowering it cuts KV blocks and therefore the maximum context that fits. |
-| `--cudagraph-capture-sizes 1 2 4 8` and `--max-cudagraph-capture-size 8` | graph runs only | Required on this platform, not optional tuning. vLLM 0.32 generates the table from `max_num_seqs`/`max_num_batched_tokens` (up to 512 tokens) before the platform hook runs, and every captured size costs DCU memory on top of the KV cache. The upstream estimator that would account for that never runs here (`is_cuda_alike()` is `False`), so an unconstrained table runs out of memory during the first capture and leaves DCU memory unreclaimable. Eight entries cover the concurrency this recipe allows. | A larger table increases the capture footprint and can OOM during startup; a smaller one re-uses a bigger graph for small batches, which costs latency but not correctness. |
+| `--cudagraph-capture-sizes 1 2 4 8` and `--max-cudagraph-capture-size 8` | graph runs only | Required on this platform, not optional tuning. vLLM 0.32 generates the table from `max_num_seqs`/`max_num_batched_tokens` (up to 512 tokens) before the platform hook runs, and every captured size costs DCU memory on top of the KV cache. The upstream estimator that would account for that never runs here (`is_cuda_alike()` is `False`), so an unconstrained table runs out of memory during the first capture and leaves DCU memory unreclaimable. Four entries cover the concurrency this recipe allows. | A larger table increases the capture footprint and can OOM during startup; a smaller one re-uses a bigger graph for small batches, which costs latency but not correctness. |
 | `--max-model-len 4096` | both models | Gate workload constraint. The adaptation gate sends short text and image prompts, and 4096 was the limit used for the recorded results on two 64 GiB cards. | Longer limits consume more KV blocks per sequence and change the measured memory profile; re-measure before publishing numbers. |
 | `--max-num-seqs 8` | both models | Gate workload constraint. The gate's concurrency scenario sends eight simultaneous requests, so eight sequences bound both the scheduler batch and the KV peak for the reported run. | Larger values raise concurrency and KV pressure; the `1 2 4 8` capture table then no longer covers every batch size. |
 | `--max-num-batched-tokens 8192` | both models | Gate workload constraint. Caps one prefill step at 8192 tokens so a long prompt cannot spike activation memory beyond the budget the capture table assumes. | Raising it allows larger prefills at higher peak memory; lowering it splits prefills into more steps. |
@@ -260,104 +229,50 @@ URI, or explicitly configure a local media path mounted into the container.
 
 ## Build the CI image
 
-Build on a Linux host from a clean committed checkout. Docker BuildKit and the
-buildx plugin are required. The build wrapper records the selected Git revision;
-use the same committed source for the wheel and image. The wrapper archives the
-selected committed Git revision (default: `HEAD`) as the build context;
-uncommitted files are not included. Set `PLUGIN_SOURCE_SHA` to select another
-existing 40-character commit SHA.
+Build the dev image on a Linux host with Docker:
 
 ```bash
-docker buildx version
-git diff --exit-code HEAD -- vllm_fl pyproject.toml setup.py README.md LICENSE
-bash docker/build.sh --platform hygon --target ci \
-  --image-name harbor.baai.ac.cn/plugin/vllm-plugin-fl \
-  --image-tag v0.32.0-hygon-ci
+bash docker/build.sh --platform hygon --target dev \
+  --image-name harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl \
+  --image-tag v0.32.0-hygon-dev
 ```
 
-The Hygon Dockerfile starts from the FlagOS 2.2 release image
-(`HYGON_BASE_IMAGE`, DTK 26.04 / Python 3.10 / Torch 2.9), keeps its noneditable
-FlagGems/FlagTree installation, adapts the upstream vLLM source to Python 3.10
-(`.github/scripts/hygon/patch_vllm_py310.py`), then builds and installs ordinary
-wheels for the empty vLLM (`0.32.0+empty`) and this plugin.
-Current source builds and CI also install **FlagGems-vllm v0.2.0**, commit
-[`b5c2c2249319277ccda4d41aa0f65164bd9b2a19`](https://github.com/flagos-ai/FlagGems-vllm/commit/b5c2c2249319277ccda4d41aa0f65164bd9b2a19),
-through the shared installer, alongside the vendor FlagGems package. Its
-package metadata still reports `0.1.0`; the commit identifies the release.
-The pinned 0.28 image and the [historical validation in PR #576](https://github.com/flagos-ai/vllm-plugin-FL/pull/576)
-predate this integration.
-Builds use `--no-deps --no-build-isolation` to preserve the vendor runtime.
-Do not apply the upstream CUDA PyTorch requirements to this Hygon image.
-If Git needs a proxy, set `HYGON_GIT_CONFIG` to a local Git configuration file.
-The builder mounts it as a BuildKit secret for Git only; it does not store the
-proxy in image layers. Keep HTTP proxy variables unset for pip and curl.
-For an offline upstream install, set `HYGON_VLLM_WHEEL_DIR` to a directory
-containing exactly one previously built `vllm-0.32.0+empty-*.whl`, and set
-`HYGON_VLLM_WHEEL_SHA256` to its verified SHA256. The build checks that digest
-and installs the wheel normally; it does not copy old native vLLM extensions.
-Use a wheel built from upstream vLLM commit
-[`5df63a7203cdb9328d824a27b682e77c7b9928be`](https://github.com/vllm-project/vllm/commit/5df63a7203cdb9328d824a27b682e77c7b9928be).
-Leave these variables unset to build vLLM from the official Git source.
+The [Dockerfile](../../docker/hygon/Dockerfile) uses FlagOS Runtime 2.3.0 as
+the base for the `dev` and `test` targets. Its base stage removes `amdsmi`
+and installs `vllm==0.32.0+flagos` from `flagos-pypi-hygon` and
+`flaggems-vllm==0.3.0.dev20261129` from `flagos-pypi-daily`. The `dev` stage
+adds development and test tools. Each pip install layer sets
+`PYTHONPATH=/opt/triton` so pip can see the vendor Triton distribution.
+The shell still selects FlagTree at runtime by default.
 
-The existing Hygon CI runner label is `hg-cicd-vllm-plugin-0240`; its name is
-an infrastructure label and does not specify the vLLM version inside the image.
+CI uses the pinned image shown above and the `flagcicd-hygon-dood-vllm032`
+runner label from [`.github/configs/hygon.yml`](../../.github/configs/hygon.yml).
+It forwards the runner's `CUDA_VISIBLE_DEVICES` value, selects V2 explicitly,
+and disables Torch backend autoload for native RCCL.
 
 ## vLLM 0.32 implementation notes
 
-The 0.32 line moves upstream to Python `>=3.11` and a newer Torch, while the
-FlagOS 2.2 Hygon release image ships Python 3.10 / Torch 2.9 / DTK 26.04. The
-plugin is ported to 0.32 on top of that image; the validated stack is:
-
-| Component | Version |
-|---|---|
-| Base image (FlagOS 2.2) | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.2.0-0.3.0` |
-| Python | 3.10.20 |
-| Torch | 2.9.0+das (DTK 26.04) |
-| vLLM | `0.32.0+empty` (built from the upstream `v0.32.0` source) |
-| FlagGems / FlagTree | `5.4.0` / `0.7.0+hcu3.6` |
-| FlashAttention | `2.8.3+das.opt1.dtk2604.torch290` |
-| FlagGems-vllm | `0.2.0` (`v0.2.0` tag; metadata reports `0.1.0`) |
-
-Steps that differ from the legacy 0.28 recipe:
-
-1. **Make vLLM 0.32 importable on Python 3.10.** The image build runs
-   `.github/scripts/hygon/patch_vllm_py310.py`, which rewrites the 3.11-only
-   typing imports (`Self`, `Never`, `override`, `assert_never`,
-   `LiteralString`, `NotRequired`, `Required`, `TypeVarTuple`, `Unpack`,
-   `CapsuleType`, `TypeAliasType`, `TypeIs`, `deprecated`, `reveal_type`,
-   `ReadOnly`) to `typing_extensions` (37 files), backports `datetime.UTC`
-   (2 files), and relaxes `requires-python` to `>=3.10,<3.15`. The empty wheel
-   is then built with `VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.32.0+empty`,
-   `VLLM_USE_PRECOMPILED=0`, `VLLM_USE_PRECOMPILED_RUST=0`,
-   `CARGO_NET_OFFLINE=true`, and `pip wheel --no-deps --no-build-isolation`.
-   Monkeypatching `typing` globally does not work: `typing_extensions` detects
-   PEP 695 via `hasattr(typing, "TypeAliasType")` and then calls
-   `typing.ParamSpec(..., infer_variance=...)`, which Python 3.10 rejects.
-2. **Install FlagGems-vllm** (`v0.2.0`). Without `flaggems_vllm` the FlagGems
-   backend cannot register and dispatch falls back to `reference.torch`.
-3. **Model runner selection follows upstream.** 0.32 defaults to the V2 model
-   runner and Hygon keeps that default, matching the NVIDIA path. The plugin
-   ships no V2 runner of its own, so the default runs vLLM's own V2 runner.
-   `VLLM_USE_V2_MODEL_RUNNER=0` selects the plugin's `ModelRunnerFL` (a fork of
-   the v1 runner) and goes through upstream's v1 feature validation. Do not pin
-   the variable in images or launch scripts.
+1. **Use the Python 3.12 runtime.** This replaces the FlagOS 2.2 Python 3.10
+   backport. The Dockerfile removes `amdsmi` because the CI host's
+   `libamd_smi.so` lacks `amdsmi_get_gpu_enumeration_info`.
+2. **Keep FlagGems-vLLM installed.** The `flaggems_vllm` package registers the
+   FlagGems backend. Without it, dispatch falls back to `reference.torch`.
+3. **Use upstream V2 in CI.** The FL plugin reports UVA as unavailable on
+   Hygon so V2 uses upstream's explicit-copy `NonUvaBuffer` path.
+   `VLLM_USE_V2_MODEL_RUNNER=0` selects the plugin's V1 `ModelRunnerFL` for
+   manual compatibility testing.
 4. **Blacklist `zeros` / `zero_` in the Hygon dispatch policy.** FlagGems'
    Triton zero kernels pass the element count as int32, so zeroing the multi-GB
    KV-cache backing buffer (`> 2**31` int8 elements) fails with
    `Triton Error [HIP]: invalid argument`. The native ATen memset is used
    instead (`torch.zeros` lowers to `empty` + `zero_`).
-5. **Shim the Torch 2.9 accelerator attribute.** 0.32 queries
-   `torch.accelerator.get_memory_info` on the worker startup path
-   (`MemorySnapshot`) and for the KV-cache memory budget; the Hygon patch
-   module binds it to `torch.cuda.mem_get_info`. The other accelerator entry
-   points 0.32 uses (`current_device_index` / `set_device_index`) already ship
-   with DTK Torch 2.9, and 0.32 guards its only `empty_host_cache` call with
-   `try/except AttributeError`, so no other shim is installed.
+5. **Guard the accelerator fallback.** The Hygon patch fills in
+   `torch.accelerator.get_memory_info` with `torch.cuda.mem_get_info` only
+   when the installed torch lacks the method, as in the earlier DTK 26.04
+   Torch 2.9 image.
 6. **Filter IR-op providers per operator.** 0.32 asserts that every provider in
-   the priority list is registered for that op. The DCU wheel ships no
-   `vllm._C`, so `vllm_c` is only kept when the op actually registered it and
-   the rest fall back to `native`; CUDA behaviour is unchanged because it
-   registers both.
+   the priority list is registered for that op. The Hygon patch keeps `vllm_c`
+   only for operators that register it and falls back to `native` for the rest.
 7. **Bound graph-capture memory.** 0.32 generates the capture table from
    `max_num_seqs`/`max_num_batched_tokens` (up to 512 tokens) before the
    platform hook runs, and Hygon DCUs report `is_cuda_alike() == False`, so the
@@ -382,32 +297,6 @@ Runtime removals that the plugin had to drop (0.32 has no replacement):
 - `get_total_cp_world_size`, `InputBatch(kernel_block_sizes)`,
   `MultiModalRegistry.get_dummy_mm_inputs` / `supports_multimodal_inputs`,
   `_reshape_kv_cache_tensors`, `_seq_lens_cpu` on `CommonAttentionMetadata`.
-
-Validated on two BW1000 64 GiB DCUs with `Qwen3.6-27B` (hybrid GDN attention):
-TP1 eager, TP2 eager, TP1 graph (`PIECEWISE` 5 + `FULL` decode 4 graphs), and
-`vllm serve` with `/v1/models`, `/v1/completions`, and
-`/v1/chat/completions`. The unit suite reports 1912 passed / 194 skipped.
-
-The V2 runner runs vLLM's own `GPUModelRunner`; the plugin adds no V2 runner of
-its own. A 27B TP2 serve on two BW1100 DCUs captured `PIECEWISE` 11/11 and
-`FULL` 11/11 graphs (1.31 GiB of graph memory) and passed the text, image and
-mixed request checks.
-
-Not exercised on this stack: Ascend dense hybrid KV cache (Ascend-only),
-`enable_return_routed_experts`, XD-RoPE models, and GDN / mamba hybrid models on
-the V2 runner. Graph-mode performance has not been tuned on this stack.
-
-Not supported / not verified on this stack:
-
-- `USE_FLAGGEMS=0` (or `VLLM_FL_PREFER=vendor`) for MoE models. The DCU
-  wheel has no native unquantized MoE backend, so selection ends in
-  `NotImplementedError: No Unquantized MoE backend supports the deployment
-  configuration.` The dispatch fallback only makes the failure explicit; it does
-  not provide a working non-FlagGems path.
-- Collectives inside piecewise graphs. `enable_sp` is gone upstream and the
-  plugin runs with SP disabled; no experiment has checked whether any collective
-  gets captured into a piecewise graph on this stack.
-- Multi-node TP/EP and inter-node collectives.
 
 ## MLA (DeepSeek-V2/V3) support
 
@@ -449,18 +338,22 @@ Limits:
 Validated on one BW1101 DCU (TP1) with a 2-layer DeepSeek-V2 MoE smoke model
 (`kv_lora_rank=512`, `qk_rope_head_dim=64`): `vllm serve` reaches the ready state
 and serves `/v1/models` and `/v1/completions` in both eager mode and the default
-graph mode (piecewise capture).
+graph mode (piecewise capture). Those runs used the earlier FlagOS 2.2 r10
+image (DTK 26.04, Python 3.10, `0.32.0+empty`); MLA has not yet been
+re-validated on the Runtime 2.3.0 image.
 
 ## Validation scope
 
-The 0.32 line is validated by the `vllm-plugin-FL` CI on the Hygon runner and by
-the four-group adaptation gate described above; see
-[PR #711](https://github.com/flagos-ai/vllm-plugin-FL/pull/711) for the run
-identifiers, per-scenario reports and the exact source and image digests.
-[PR #576](https://github.com/flagos-ai/vllm-plugin-FL/pull/576) covers the
-superseded 0.28 line and is kept only as history. Results apply to the recorded
-source and image artifacts; they do not establish complete
-operator/collective ABI coverage or performance.
+- **Runtime 2.3.0 CI image** (`sha256:748eb4bc174e…`).
+  [PR #846](https://github.com/flagos-ai/vllm-plugin-FL/pull/846) records a
+  BW1000 device smoke test and the dispatch unit suite with 839 passed and
+  146 skipped. See the PR checks for CI status on the current runner.
+- **Earlier FlagOS 2.2 image** (`sha256:558066eb6677…`).
+  [PR #711](https://github.com/flagos-ai/vllm-plugin-FL/pull/711) records
+  the earlier BW1000 and BW1101 service and adaptation-gate acceptance.
+  Those runs used DTK 26.04, the `0.32.0+empty` wheel, and RCCL 2.22.3.
+  [PR #576](https://github.com/flagos-ai/vllm-plugin-FL/pull/576) covers the
+  superseded vLLM 0.28 line.
 
 ## Troubleshooting
 
@@ -470,10 +363,9 @@ operator/collective ABI coverage or performance.
 - **No DCUs or the wrong pair:** recheck host render-node mapping, permissions,
   and current ownership. Confirm that the isolated container sees exactly two
   logical devices before serving.
-- **HIP compiler or shared-library errors:** preserve the image's DTK paths and
-  the host `/opt/hyhal` mount. The image compiles with DTK `dcc 25.10.0`
-  (`clang version 17.0.0` under `/opt/dtk/bin`); installing CUDA wheels does not
-  fix this stack.
+- **HIP compiler or shared-library errors:** start Bash in the container,
+  run `compiler` to check the active compiler, and verify the DTK 26.10
+  paths and the host `/opt/hyhal` mount.
 - **Text works but visual answers are wrong:** use the plugin revision containing
   the Hygon vision SDPA fix. That fix makes Q/K/V contiguous after transpose and
   pads head dimension 72 to 128 while preserving the original attention scale.

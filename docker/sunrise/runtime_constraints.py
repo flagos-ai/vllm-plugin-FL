@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""Keep the base image's MACA binaries while updating vLLM's Python dependencies."""
+"""Preserve the Sunrise image's native packages while replacing vLLM."""
 
 import argparse
 import importlib.metadata
@@ -13,14 +13,15 @@ _NATIVE_PREFIXES = (
     "triton",
     "flagtree",
     "flag-tree",
-    "mcoplib",
-    "maca",
-    "flash-attn",
-    "flash-mla",
     "flag-gems",
     "flaggems",
     "flagcx",
     "flag-cx",
+    "flash-attn",
+    "flash-mla",
+    "tang",
+    "ptpu",
+    "pccl",
     "numpy",
     "nvidia-",
 )
@@ -30,43 +31,46 @@ def native_versions() -> dict[str, str]:
     versions = {}
     for distribution in importlib.metadata.distributions():
         name = re.sub(r"[-_.]+", "-", distribution.metadata["Name"]).lower()
-        # Vendor forks such as xgrammar+flagos also carry accelerator kernels.
-        # vLLM and the FL plugin are the two packages this build replaces.
         vendor_build = any(
             marker in distribution.version.lower()
-            for marker in ("metax", "maca", "flagos")
+            for marker in ("sunrise", "ptpu", "tangrt", "flagos")
         )
-        if name not in ("vllm", "vllm-plugin-fl") and (
+        # The pinned shared installer independently verifies the provider source.
+        # It is an intentional addition, rather than a native compiler/runtime.
+        if name not in ("vllm", "vllm-plugin-fl", "flaggems-vllm") and (
             name.startswith(_NATIVE_PREFIXES) or vendor_build
         ):
+            if name in versions and versions[name] != distribution.version:
+                raise RuntimeError(f"Multiple active versions of native package {name}")
             versions[name] = distribution.version
     return versions
 
 
 def capture(directory: Path) -> None:
     versions = native_versions()
-    if "torch" not in versions or not any(
-        name in versions for name in ("triton", "flagtree", "flag-tree")
-    ):
-        raise RuntimeError("The MetaX base must supply torch and Triton/FlagTree")
+    if "torch" not in versions or "torch-ptpu" not in versions:
+        raise RuntimeError("The Sunrise base must supply torch and torch_ptpu")
+    if not any(name in versions for name in ("triton", "flagtree", "flag-tree")):
+        raise RuntimeError("The Sunrise base must supply its native Triton/FlagTree")
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "native-stack.json").write_text(
-        json.dumps(versions, indent=2, sort_keys=True) + "\n"
+        json.dumps(versions, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     (directory / "native-overrides.txt").write_text(
-        "".join(f"{name}=={version}\n" for name, version in sorted(versions.items()))
+        "".join(f"{name}=={version}\n" for name, version in sorted(versions.items())),
+        encoding="utf-8",
     )
-    # FlagTree owns the triton import namespace without providing a triton
-    # distribution. Remove transitive PyPI Triton requirements explicitly;
-    # pinning FlagTree alone cannot prevent namespace replacement.
+    # FlagTree can own the triton import without a triton distribution. Stop
+    # transitive PyPI Triton from replacing that compiler namespace.
     (directory / "uv.toml").write_text(
-        'exclude-dependencies = ["triton"]\n' if "triton" not in versions else ""
+        'exclude-dependencies = ["triton"]\n' if "triton" not in versions else "",
+        encoding="utf-8",
     )
-    print(f"Preserving native MACA packages: {versions}")
+    print(f"Preserving native Sunrise packages: {versions}")
 
 
-def verify(directory: Path, vllm_version: str | None) -> None:
-    before = json.loads((directory / "native-stack.json").read_text())
+def verify(directory: Path, vllm_version: str | None = None) -> None:
+    before = json.loads((directory / "native-stack.json").read_text(encoding="utf-8"))
     after = native_versions()
     changed = {
         name: (version, after.get(name))
@@ -77,27 +81,29 @@ def verify(directory: Path, vllm_version: str | None) -> None:
         {name: (None, version) for name, version in after.items() if name not in before}
     )
     if changed:
-        raise RuntimeError(f"Dependency installation changed MACA packages: {changed}")
+        raise RuntimeError(
+            f"Dependency installation changed Sunrise packages: {changed}"
+        )
     if vllm_version is not None:
         distribution = importlib.metadata.distribution("vllm")
         if distribution.version != vllm_version + "+empty":
             raise RuntimeError(
-                f"Expected the vLLM empty wheel, got {distribution.version}"
+                f"Expected vLLM {vllm_version}+empty, got {distribution.version}"
             )
         direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
         if direct_url.get("dir_info", {}).get("editable"):
-            raise RuntimeError("The vLLM installation must use an ordinary wheel")
-        native_extensions = [
+            raise RuntimeError("vLLM must be installed from an ordinary empty wheel")
+        extensions = [
             str(path)
             for path in distribution.files or ()
             if path.name.startswith(("_C.", "_C_", "_moe_C"))
-            and path.name.endswith(".so")
+            and path.name.endswith((".so", ".pyd"))
         ]
-        if native_extensions:
+        if extensions:
             raise RuntimeError(
-                f"The empty wheel contains CUDA extensions: {native_extensions}"
+                f"The empty wheel contains native vLLM extensions: {extensions}"
             )
-    print("Native MACA package versions are unchanged")
+    print("Native Sunrise package versions are unchanged")
 
 
 def main() -> None:

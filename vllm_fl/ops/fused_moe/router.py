@@ -33,6 +33,10 @@ def _is_ascend_npu_tensor(value: torch.Tensor) -> bool:
     return value.device.type == "npu"
 
 
+def _is_sunrise_ptpu_tensor(value: torch.Tensor) -> bool:
+    return value.device.type == "ptpu"
+
+
 def _sqrtsoftplus_topk(
     gating_output: torch.Tensor,
     e_score_correction_bias: torch.Tensor | None,
@@ -86,6 +90,9 @@ def fused_topk(
     assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
 
     padding_mask = _get_padding_mask(hidden_states.shape[0])
+    sunrise_padding = padding_mask is not None and _is_sunrise_ptpu_tensor(
+        gating_output
+    )
     if _is_ascend_npu_tensor(gating_output):
         from vllm_fl.dispatch.backends.vendor.ascend.impl.fused_moe import (
             fused_topk as ascend_fused_topk,
@@ -114,7 +121,9 @@ def fused_topk(
             )
 
             metax_topk = get_topk_operator(scoring_func)
-        elif scoring_func != "softmax" or _has_native_moe_topk():
+        elif scoring_func != "softmax" or (
+            not sunrise_padding and _has_native_moe_topk()
+        ):
             return upstream_fused_topk(
                 hidden_states=hidden_states,
                 gating_output=gating_output,
@@ -158,9 +167,11 @@ def fused_topk(
         renormalize,
     )
 
-    # Padded rows must not contribute expert weights; upstream hands the same
-    # mask to the native kernel.
-    if padding_mask is not None:
+    if sunrise_padding:
+        # Preserve weights and source rows while marking padded experts invalid.
+        topk_ids.masked_fill_(padding_mask.unsqueeze(-1), -1)
+    elif padding_mask is not None:
+        # Empty builds without the native kernel suppress padded expert weights.
         topk_weights = topk_weights.masked_fill(padding_mask.unsqueeze(1), 0.0)
 
     return topk_weights, topk_ids, token_expert_indices
