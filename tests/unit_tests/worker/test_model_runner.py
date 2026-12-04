@@ -521,3 +521,102 @@ class TestJitWarmupRegistryCapture:
 
         assert seen["active"] is not None
         assert seen["attached"] is seen["active"]
+
+
+def _load_runner_method(name, extra_namespace):
+    import ast
+    import sys
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[3] / "vllm_fl/worker/model_runner.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ModelRunnerFL"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    namespace = dict(extra_namespace)
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),
+        namespace,
+    )
+    return namespace[name], sys
+
+
+def test_profile_run_forwards_randomize_inputs_to_dummy_run():
+    import gc
+
+    method, _ = _load_runner_method(
+        "profile_run",
+        {
+            "get_pp_group": lambda: SimpleNamespace(is_last_rank=True),
+            "gc": gc,
+        },
+    )
+    calls = {}
+
+    def dummy_run(*args, **kwargs):
+        calls.update(kwargs)
+        return torch.zeros(1), torch.zeros(1)
+
+    runner = SimpleNamespace(
+        supports_mm_inputs=False,
+        encoder_cache={},
+        max_num_tokens=8,
+        is_pooling_model=False,
+        _sync_device=lambda: None,
+        _dummy_run=dummy_run,
+        _dummy_sampler_run=lambda hidden: None,
+    )
+    method(runner, randomize_inputs=True)
+    assert calls["randomize_inputs"] is True
+    assert calls["is_profile"] is True
+
+
+def test_v032_kv_cache_non_gcu_uses_upstream_bind_path(monkeypatch):
+    import sys
+    from types import ModuleType
+    from unittest.mock import Mock
+
+    method, module = _load_runner_method(
+        "_initialize_kv_cache_tensors_v032",
+        {
+            "_is_gcu_platform": lambda: False,
+            "KVCacheConfig": type("KVCacheConfig", (), {}),
+            "torch": torch,
+        },
+    )
+
+    caches = {"layer": object()}
+    bind_kv = Mock()
+    map_cache = Mock(return_value={"layer": object()})
+    gpu_runner = ModuleType("vllm.v1.worker.gpu_model_runner")
+    gpu_runner.bind_kv_cache = bind_kv
+    gpu_runner.map_kv_caches_to_kernel_blocks = map_cache
+    worker_utils = ModuleType("vllm.v1.worker.utils")
+    worker_utils.allocate_kv_cache = Mock(return_value=caches)
+    monkeypatch.setitem(sys.modules, gpu_runner.__name__, gpu_runner)
+    monkeypatch.setitem(sys.modules, worker_utils.__name__, worker_utils)
+
+    runner = SimpleNamespace(
+        attn_groups=[[object()]],
+        speculative_config=None,
+        device="cpu",
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: "LBNHC",
+        ),
+        shared_kv_cache_layers={},
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="test")),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        kv_caches=[],
+    )
+    result = method(runner, SimpleNamespace(kv_cache_groups=[]), [128])
+    assert result is caches
+    map_cache.assert_called_once()
+    bind_kv.assert_called_once()
+    assert bind_kv.call_args.kwargs["layer_kv_caches"] == map_cache.return_value

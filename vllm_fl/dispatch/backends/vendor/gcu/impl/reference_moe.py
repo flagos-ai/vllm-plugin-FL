@@ -193,6 +193,9 @@ def apply_reference_moe_gcu_patch() -> None:
     # when the GCU backend initialises.
     from vllm_fl.dispatch.backends.reference import reference as _reference
     from vllm_fl.dispatch.backends.reference.impl import fused_moe as _ref_impl
+    # Import the last dependency before mutating anything so a failed import
+    # cannot leave a partially patched reference backend behind.
+    from vllm_fl.ops.fused_moe import router as _router
 
     _reference.ReferenceBackend.moe_align_block_size = moe_align_block_size_gcu
     _ref_impl.topk_softmax = topk_softmax_gcu
@@ -201,8 +204,6 @@ def apply_reference_moe_gcu_patch() -> None:
     # it is present; on GCU that kernel is 6-arg (no is_padding) and hangs for
     # the padded eager batches. Force the FL dispatch path, which already
     # applies the padding mask in torch.
-    from vllm_fl.ops.fused_moe import router as _router
-
     _router._has_native_moe_topk = lambda: False
     logger.info(
         "Patched reference MoE backend for GCU (int32 routing, chunked counts, "

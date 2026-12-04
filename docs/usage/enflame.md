@@ -1,4 +1,11 @@
-# Enflame S60 Deployment Guide
+# Enflame GCU Deployment Guide (S60 / L600)
+
+Two runtime stacks are supported by the same plugin:
+
+| Platform | SoC | Runtime | Worker | ViT attention |
+|---|---|---|---|---|
+| S60 | gcu300 | torch 2.13 + FlagGems + FlagGems-vllm + triton_gcu | WorkerGCU | vendor FA / SDPA per platform |
+| L600 | gcu400 | torch 2.13 + FlagGems + FlagGems-vllm + FlagTree (no triton/triton_gcu) | WorkerFL (V1) | FLASH_ATTN |
 
 The pinned image and deployment instructions below describe the published vLLM 0.32.0 Enflame image.
 For the image build requirements, see the
@@ -55,6 +62,53 @@ Keep the plugin and its
 revision. The policy selects the GCU attention backend and retains its tested
 FlagGems exclusions. Build instructions and the rationale for the temporary
 vendor adapters are in the [image recipe](../../docker/enflame/README.md).
+
+## L600 (gcu400) FlagTree deployment
+
+Use this stack for L600. Do not install `triton` or `triton_gcu`; the FlagTree
+wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
+
+| Component | Version |
+|---|---|
+| PyTorch / torch_gcu | `2.13.0+cpu` / `2.13.0` |
+| FlagTree | `0.7.0+enflame` |
+| FlashAttention | `2.7.2+torch.2.13.0.gcu.4.0.20261102` |
+| FlagGems | `5.5.0.dev1` (`FlagGems-enflame-1128-1749`) |
+| FlagGems-vllm | `0.3.0.dev1` (`FlagGems-vllm-enflame-1128-1755`) |
+| vLLM | `0.32.0` |
+| Validation image | `harbor.baai.ac.cn/plugin/flaggem-vllm-plugin-fl-torch2.13.0-l600-flagtree:v1.0` |
+
+Required environment:
+
+```bash
+export VLLM_PLUGINS=fl
+export VLLM_USE_V2_MODEL_RUNNER=0
+export TORCH_GCU_ENABLE_INT64_AND_UINT64=1
+export ENABLE_I64_CHECK=0
+export TORCHGCU_INDUCTOR_ENABLE=1
+export VLLM_ALLREDUCE_USE_FLASHINFER=0
+export TOPS_VISIBLE_DEVICES=0
+```
+
+Graph runs use `--gpu-memory-utilization 0.65 --max-num-seqs 512` on L600 to leave
+headroom for kernel-module loads after CUDA-graph capture and to satisfy Mamba
+cache blocks. Eager runs use `0.85`.
+
+Relevant switches:
+
+| Switch | Meaning |
+|---|---|
+| `VLLM_FL_GCU_KEEP_CUDAGRAPH_CAP=1` | keep the user capture cap; disable graph replay to avoid the known hybrid+MoE GDN-NaN compiled fallback |
+| `VLLM_FL_GCU_BREAK_NORM_FUSION` | disable the opaque gcu300 gated-RMSNorm op when debugging |
+
+Image startup:
+
+```bash
+docker run --rm --privileged --ipc=host \
+  -v /home/pretrained_models:/home/pretrained_models:ro \
+  harbor.baai.ac.cn/plugin/flaggem-vllm-plugin-fl-torch2.13.0-l600-flagtree:v1.0 \
+  /opt/flagtree/run_gate.sh --no-wait --stamp customer
+```
 
 ## 1. Check the host and choose devices
 

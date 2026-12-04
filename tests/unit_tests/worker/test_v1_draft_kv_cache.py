@@ -39,10 +39,13 @@ def test_draft_attention_groups_are_only_added_on_last_pp_rank(
     gpu_runner.map_kv_caches_to_kernel_blocks = map_cache
     worker_utils = ModuleType("vllm.v1.worker.utils")
     worker_utils.allocate_kv_cache = Mock(return_value=caches)
+    worker_utils.bind_kv_cache = bind_kv
     monkeypatch.setitem(sys.modules, gpu_runner.__name__, gpu_runner)
     monkeypatch.setitem(sys.modules, worker_utils.__name__, worker_utils)
     namespace = {
         "get_pp_group": lambda: SimpleNamespace(is_last_rank=is_last_rank),
+        # The isolated method uses the GCU gate for the 0.32 KV-cache path.
+        "_is_gcu_platform": lambda: True,
     }
     exec(
         compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),

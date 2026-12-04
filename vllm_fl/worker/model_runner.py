@@ -6826,9 +6826,8 @@ class ModelRunnerFL(
         return self._dummy_pooler_run_task(hidden_states, max_task)
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        # vLLM 0.32 passes randomize_inputs from GPUWorker; the flag only
-        # randomizes dummy values and does not change the profiled shapes.
-        del randomize_inputs
+        # vLLM 0.32 forwards this flag to _dummy_run; keep the public
+        # ModelRunnerFL contract identical to upstream.
         # Profile with multimodal encoder & encoder cache.
         if self.supports_mm_inputs:
             mm_config = self.model_config.multimodal_config
@@ -6889,7 +6888,9 @@ class ModelRunnerFL(
 
         # Add `is_profile` here to pre-allocate communication buffers
         hidden_states, last_hidden_states = self._dummy_run(
-            self.max_num_tokens, is_profile=True
+            self.max_num_tokens,
+            is_profile=True,
+            randomize_inputs=randomize_inputs,
         )
         if get_pp_group().is_last_rank:
             if self.is_pooling_model:

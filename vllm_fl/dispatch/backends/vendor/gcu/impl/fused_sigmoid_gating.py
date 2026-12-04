@@ -1,3 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Songlin Yang, Yu Zhang
+#
+# Adapted from vLLM's third_party/flash_linear_attention fused gating kernel.
+# The original source code is licensed under the MIT license and included the
+# following copyright notice:
+# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+#
 # Copyright (c) 2026 BAAI. All rights reserved.
 
 """GCU port of ``fused_sigmoid_gating_delta_rule_update``.

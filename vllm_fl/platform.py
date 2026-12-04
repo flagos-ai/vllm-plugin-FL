@@ -481,14 +481,26 @@ class PlatformFL(Platform):
             # the pre-merge V1 WorkerFL path (the vendored WorkerGCU relies on
             # vLLM's event-based async output pipeline, which hangs on L600).
             from vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch import (
-                is_gcu300,
+                get_gcu_arch,
             )
 
-            parallel_config.worker_cls = (
-                "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"
-                if is_gcu300()
-                else "vllm_fl.worker.worker.WorkerFL"
-            )
+            arch = get_gcu_arch()
+            if arch == "gcu300":
+                parallel_config.worker_cls = (
+                    "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"
+                )
+            elif arch == "gcu400":
+                parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
+            else:
+                # The probe can be unavailable before the GCU driver is fully
+                # initialised. Keep the safe L600/V1 default, but make the
+                # fallback explicit instead of silently treating S60 as L600.
+                logger.warning_once(
+                    "GCU architecture probe failed/unknown (%r); defaulting to "
+                    "WorkerFL. Set VLLM_FL_GCU_FORCE_ARCH=gcu300 if this is S60.",
+                    arch,
+                )
+                parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
         elif cls.vendor_name == "iluvatar":
             parallel_config.worker_cls = "vllm_fl.dispatch.backends.vendor.iluvatar.worker.worker.IluvatarWorkerFL"
         else:
