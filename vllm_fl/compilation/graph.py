@@ -276,6 +276,8 @@ class GraphWrapper:
                     )
                     capture_ctx = capture_guard_context()
                     capture_kwargs["capture_error_mode"] = "relaxed"
+                elif getattr(current_platform, "vendor_name", None) in ("iluvatar", "metax"):
+                    capture_kwargs["stream"] = current_platform.torch_device_fn.current_stream()
 
                 # FL-specific: use platform-agnostic graph capture
                 capture_scope = (
@@ -332,3 +334,4 @@ class GraphWrapper:
         else:
             entry.graph.replay()
         return entry.output
+

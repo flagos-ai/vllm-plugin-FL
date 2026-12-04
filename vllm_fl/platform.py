@@ -490,6 +490,39 @@ class PlatformFL(Platform):
 
         validate_glm5_config(vllm_config)
 
+        if cls.vendor_name in ("iluvatar", "metax"):
+            cls._configure_minicpm5(vllm_config)
+
+    @classmethod
+    def _configure_minicpm5(cls, vllm_config: "VllmConfig") -> None:
+        from vllm_fl.quantization.minicpm5 import (
+            has_minicpm5_kernels,
+            supports_minicpm5,
+        )
+
+        if not supports_minicpm5(vllm_config):
+            return
+        if not isinstance(vllm_config.additional_config, (dict, type(None))):
+            return
+        if not has_minicpm5_kernels(cls.vendor_name):
+            logger.warning(
+                "MiniCPM5 kernels are unavailable for %s in FlagGems; using the standard backend.",
+                cls.vendor_name,
+            )
+            return
+        if cls.vendor_name == "iluvatar":
+            from vllm_fl.dispatch.backends.vendor.iluvatar.patches.runtime_hooks import (
+                configure_iluvatar_minicpm5,
+            )
+
+            configure_iluvatar_minicpm5(vllm_config)
+        else:
+            from vllm_fl.dispatch.backends.vendor.metax.patches.runtime_hooks import (
+                configure_metax_minicpm5,
+            )
+
+            configure_metax_minicpm5(vllm_config)
+
     @classmethod
     def get_attn_backend_cls(
         cls,
@@ -514,6 +547,16 @@ class PlatformFL(Platform):
             override = plan.attention_backend(use_mla=use_mla, use_sparse=use_sparse)
             if override:
                 return override
+
+        if cls.vendor_name in ("iluvatar", "metax") and not use_mla and not use_sparse:
+            from vllm.config import get_current_vllm_config_or_none
+
+            from vllm_fl.quantization.minicpm5 import minicpm5_enabled
+
+            if minicpm5_enabled(get_current_vllm_config_or_none(), cls.vendor_name):
+                if cls.vendor_name == "iluvatar":
+                    return "vllm_fl.dispatch.backends.vendor.iluvatar.impl.attention.IluvatarAttentionBackend"
+                return "vllm_fl.dispatch.backends.vendor.metax.impl.attention.minicpm5_flash_attn.MacaFlashAttentionBackend"
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse

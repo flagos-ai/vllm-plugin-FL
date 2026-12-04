@@ -44,6 +44,8 @@ class RotaryEmbeddingFL(RotaryEmbedding):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if key is None:
+            return self.forward_native(positions, query, key)
         cos_sin_cache = self.cos_sin_cache.to(positions.device)
         # Follow upstream's compile-safe buffer handling, retaining FL's
         # device-only conversion and the existing cache dtype.
