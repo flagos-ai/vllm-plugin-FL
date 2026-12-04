@@ -80,6 +80,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm_fl.ops.deepseek_v4_attention import (
     DeepseekV4Indexer as DeepseekV4IndexerFP8,
+    _uses_block_fp8_wo_a,
 )
 
 _DEEPSEEK_V4_EXPERT_DTYPES = ("bf16", "fp4", "fp8")
@@ -167,29 +168,20 @@ class WOAColumnParallelLinear(ColumnParallelLinear):
             orig_fn(layer)
             if not getattr(layer, "is_bmm", False):
                 return
-            w = layer.weight
-            if w.dtype == torch.int8:
-                return
-            if w.ndim != 2:
-                # Already reshaped by the kernel (e.g. DeepGemm kernel)
+            w = getattr(layer, "weight", None)
+            if w is None or w.ndim != 2:
+                # Packed-only quantizers and already grouped weights need no reshape.
                 return
 
             g = layer.bmm_batch_size
-            ws = getattr(layer, "weight_scale_inv", None)
-            scale_attr = "weight_scale_inv"
-            if ws is None:
-                ws = getattr(layer, "weight_scale", None)
-                scale_attr = "weight_scale"
-            if ws is None:
-                # Unquantized BF16 wo_a still needs the grouped-BMM weight
-                # layout, but has no FP8 scale tensor to post-process.
-                replace_parameter(
-                    layer,
-                    "weight",
-                    w.view(g, w.size(0) // g, w.size(1)),
-                )
+            if isinstance(layer.quant_method, UnquantizedLinearMethod):
+                # The unquantized attention wrapper uses a grouped BF16 einsum.
+                replace_parameter(layer, "weight", w.view(g, w.size(0) // g, w.size(1)))
+                return
+            if not _uses_block_fp8_wo_a(layer):
                 return
 
+            ws = layer.weight_scale_inv
             block_size = getattr(layer, "weight_block_size", [128, 128])
             candidates = get_default_manager().resolve_candidates(
                 "deepseek_v4_fp8_einsum"
@@ -223,7 +215,7 @@ class WOAColumnParallelLinear(ColumnParallelLinear):
                 )
                 processed_weight, processed_scale = dg_weight, dg_scale
             replace_parameter(layer, "weight", processed_weight)
-            replace_parameter(layer, scale_attr, processed_scale)
+            replace_parameter(layer, "weight_scale_inv", processed_scale)
 
         self.quant_method.process_weights_after_loading = _process_weights_after_loading
 

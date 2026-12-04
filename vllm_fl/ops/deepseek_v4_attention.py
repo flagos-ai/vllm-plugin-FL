@@ -97,6 +97,15 @@ from vllm.model_executor.layers.deepseek_v4_attention import (
 logger = init_logger(__name__)
 
 
+def _uses_block_fp8_wo_a(layer) -> bool:
+    """Only block-scaled E4M3 weights can bypass the layer's Linear method."""
+    weight = getattr(layer, "weight", None)
+    if weight is None or weight.dtype != torch.float8_e4m3fn:
+        return False
+    scale = getattr(layer, "weight_scale_inv", None)
+    return scale is not None and scale.ndim in (2, 3)
+
+
 def _fl_metax_dsv4_int8_hq16_enabled(
     *,
     local_heads: int,
@@ -279,7 +288,7 @@ class DeepseekV4MultiHeadLatentAttentionFLWrapper(
         )
         o = o_padded[:, : self.n_local_heads, :]
 
-        if self.wo_a.weight.dtype == torch.int8:
+        if not _uses_block_fp8_wo_a(self.wo_a):
             cos_sin = self.rotary_emb.cos_sin_cache.index_select(0, positions)
             half_rope = self.rope_head_dim // 2
             cos = cos_sin[:, :half_rope].to(o.dtype).unsqueeze(1)
