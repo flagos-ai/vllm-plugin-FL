@@ -31,10 +31,9 @@ UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 VLLM_VERSION="${VLLM_VERSION:-0.19.0}"
 CANN_VERSION="${CANN_VERSION:-8.5.1}"
 CANN_CHIP="${CANN_CHIP:-910b}"
-METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-harbor.baai.ac.cn/flagrelease-public/minicpm-ocr-1.0-metax-c550-gems5.5.0-pluginfl-0601420-vllm0.24.0-maca3.8.1.3:20261021@sha256:7c810404a21cb60d0a6d1f532baca82d1dea8ee428231f7fb066d609aacbadcf}"
+METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-}"
 METAX_PYTHON_VERSION="${METAX_PYTHON_VERSION:-3.12}"
-METAX_PYTHON_TAG="${METAX_PYTHON_TAG:-py312}"
-METAX_MACA_VERSION="${METAX_MACA_VERSION:-3.8.1.3}"
+METAX_MACA_VERSION="${METAX_MACA_VERSION:-3.10.1.11}"
 METAX_VLLM_VERSION="${METAX_VLLM_VERSION:-0.32.0}"
 AMD_BASE_IMAGE="${AMD_BASE_IMAGE:-docker.io/vllm/vllm-openai-rocm:latest}"
 AMD_FLAGOS_RUNTIME_IMAGE="${AMD_FLAGOS_RUNTIME_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-amd-rocm7.2.4:2.3.0}"
@@ -127,10 +126,9 @@ VERSIONS (override via environment variables):
     ASCEND_BASE_IMAGE    Ascend CANN / torch_npu base image (default: ${ASCEND_BASE_IMAGE})
     FlagGems / FlagTree  Retained from ASCEND_BASE_IMAGE; not installed from separate refs
   MetaX:
-    METAX_BASE_IMAGE     Base image (default: ${METAX_BASE_IMAGE})
+    METAX_BASE_IMAGE     Optional override for the Dockerfile Runtime image
     METAX_MACA_VERSION   MACA version used in generated image tag (default: ${METAX_MACA_VERSION})
-    METAX_PYTHON_VERSION Python version used in generated image tag (default: ${METAX_PYTHON_VERSION})
-    METAX_PYTHON_TAG     Python tag fragment used in generated image tag (default: ${METAX_PYTHON_TAG})
+    METAX_PYTHON_VERSION Python version reported in build output (default: ${METAX_PYTHON_VERSION})
     METAX_VLLM_VERSION   vLLM version installed in empty mode (default: ${METAX_VLLM_VERSION})
   AMD:
     AMD_BASE_IMAGE       AMD ROCm base image, Torch must target gfx1100 (default: ${AMD_BASE_IMAGE})
@@ -364,17 +362,19 @@ elif [[ "${PLATFORM}" == "sunrise" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-sunrise-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "metax" ]]; then
+    case "${TARGET}" in
+        ci) TARGET=dev ;;
+        release) TARGET="test" ;;
+    esac
     PYTHON_VERSION="${METAX_PYTHON_VERSION}"
     VLLM_VERSION="${METAX_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
-    BUILD_ARGS+=(
-        --build-arg "METAX_BASE_IMAGE=${METAX_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${METAX_VLLM_VERSION}"
-    )
+    BUILD_ARGS+=(--build-arg "VLLM_VERSION=${METAX_VLLM_VERSION}+flagos")
+    [[ -z "${METAX_BASE_IMAGE}" ]] || BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${METAX_BASE_IMAGE}")
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="vllm-metax-${METAX_VLLM_VERSION}-maca.ai${METAX_MACA_VERSION}-torch2.10-${METAX_PYTHON_TAG}-ubuntu24.04-amd64-ci-git"
+        IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "musa" ]]; then
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
@@ -460,10 +460,7 @@ elif [[ "${PLATFORM}" == "hygon" ]]; then
 elif [[ "${PLATFORM}" == "metax" ]]; then
     msg "  MACA:           ${METAX_MACA_VERSION}"
     msg "  MetaX Python:   ${METAX_PYTHON_VERSION}"
-    msg "  Base image:     ${METAX_BASE_IMAGE}"
-elif [[ "${PLATFORM}" == "sunrise" ]]; then
-    msg "  Base image:     ${SUNRISE_BASE_IMAGE}"
-    msg "  Runtime:        TangRT 1.2.0 / vendor PTPU / Python 3.10 compatibility build"
+    msg "  Base image:     ${METAX_BASE_IMAGE:-Dockerfile default}"
 elif [[ "${PLATFORM}" == "musa" ]]; then
     msg "  MUSA:           ${MUSA_VERSION}"
     msg "  MUSA base:      ${MUSA_BASE_IMAGE}"
