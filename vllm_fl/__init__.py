@@ -244,9 +244,42 @@ def _patch_ascend_torch_accelerator() -> None:
         patch_torch_accelerator()
 
 
+def _patch_evas_process_compat() -> None:
+    """Install the evas fixups shared by the client, EngineCore and workers.
+
+    General plugins are loaded in every process that builds a vLLM config or
+    engine, and those processes run neither ``register_oot_ops()`` nor
+    ``apply_evas_patches()``.  The unpacked KV cache plan (``kv_config``) and
+    the V1 model runner (``v2_runner_pin``) are read in EngineCore
+    (``get_kv_cache_configs`` / Scheduler build); ``torch.accelerator``
+    fixups are also needed by the client, where vLLM's
+    ``cleanup_dist_env_and_memory`` calls ``empty_cache`` at teardown and
+    trips the torch >= 2.10 assert without the LPU route.  No-op off LPU;
+    each install is idempotent and its decision lives in the evas backend.
+    """
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "lpu":
+        return
+
+    from vllm_fl.dispatch.backends.vendor.evas.patches import (
+        kv_config,
+        platform_compat,
+        v2_runner_pin,
+    )
+
+    kv_config.apply_kv_config_unpacked()
+    v2_runner_pin.apply_v2_runner_pin()
+    # torch.accelerator fixups are needed by the client too: vLLM's
+    # cleanup_dist_env_and_memory calls empty_cache at teardown.
+    platform_compat._patch_accelerator_synchronize()
+    platform_compat._patch_accelerator_empty_cache()
+
+
 def register_model():
     """Register FL-specific models not yet upstream."""
     _patch_ascend_torch_accelerator()
+    _patch_evas_process_compat()
 
     # General plugins are loaded independently in spawned model-inspection and
     # worker processes, so all runtime compatibility hooks must be idempotent.

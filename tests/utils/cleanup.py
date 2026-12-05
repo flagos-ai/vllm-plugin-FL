@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import time
@@ -86,6 +87,7 @@ _VISIBLE_DEVICE_VARS = [
     "MACA_VISIBLE_DEVICES",  # metax
     "TOPS_VISIBLE_DEVICES",  # enflame
     "MTHREADS_VISIBLE_DEVICES",  # musa
+    "EV_SET_DEVICES",  # evas (LPU)
 ]
 
 
@@ -268,6 +270,59 @@ def _log_memory_hygon() -> None:
         pass
 
 
+def _log_memory_evas() -> None:
+    """Log LPU memory and utilization state via ev-smi."""
+    sdk = os.environ.get("EVAS_SDK_ROOT", "")
+    candidates = [
+        os.path.join(sdk, "tools/ev-smi/bin/ev-smi") if sdk else "",
+        "ev-smi",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            result = subprocess.run(
+                [candidate],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode != 0 or not result.stdout.strip():
+            continue
+        entries: list[str] = []
+        processes: list[str] = []
+        card = ""
+        for line in result.stdout.splitlines():
+            # Card header row: "|  0  E100  |  0000:01:00.0  |  N/A |"
+            match = re.match(r"^\|\s*(\d+)\s+\S+\s*\|\s*[0-9a-fA-F]{4}:", line)
+            if match:
+                card = match.group(1)
+                continue
+            # Memory row: "| 43C 143W / 400W | 1540MiB / 49152MiB | 0% |"
+            match = re.search(r"(\d+)MiB\s*/\s*(\d+)MiB", line)
+            if match and card:
+                used, total = int(match.group(1)), int(match.group(2))
+                util = re.search(r"(\d+)%", line)
+                suffix = f", {util.group(1)}% util" if util else ""
+                entries.append(
+                    f"LPU {card}: {used}/{total} MiB used, "
+                    f"{total - used} MiB free{suffix}"
+                )
+                card = ""
+                continue
+            if "No running processes" in line or re.match(r"^\|\s*\d+\s+\d+\s+", line):
+                processes.append(line.strip())
+        if entries:
+            print("[cleanup] LPU memory (MiB):")
+            for entry in entries:
+                print(f"  {entry}")
+        for process in processes:
+            print(f"  {process}")
+        return
+
+
 def _log_memory_thead() -> None:
     """Log T-Head PPU memory state via ppu-smi (symlinked as nvidia-smi)."""
     try:
@@ -303,6 +358,7 @@ _PLATFORM_MEMORY_LOG: dict[str, Callable[[], None]] = {
     "ascend": _log_memory_ascend,
     "hygon": _log_memory_hygon,
     "thead": _log_memory_thead,
+    "evas": _log_memory_evas,
 }
 
 
@@ -332,6 +388,22 @@ def _mem_info_ascend() -> list[tuple[int, int]]:
         result = []
         for i in range(torch.npu.device_count()):
             free, total = torch.npu.mem_get_info(i)
+            result.append((free, total))
+        return result
+    except (ImportError, AttributeError):
+        return []
+
+
+def _mem_info_evas() -> list[tuple[int, int]]:
+    """Return [(free_bytes, total_bytes), ...] for each LPU device."""
+    import torch
+
+    try:
+        import torch_lpu  # noqa: F401
+
+        result = []
+        for i in range(torch.lpu.device_count()):
+            free, total = torch.lpu.mem_get_info(f"lpu:{i}")
             result.append((free, total))
         return result
     except (ImportError, AttributeError):
@@ -381,6 +453,7 @@ _PLATFORM_MEMORY_INFO: dict[str, Callable[[], list[tuple[int, int]]]] = {
     "hygon": _mem_info_cuda,
     # T-Head PPU: use ppu-smi for device-wide visibility across all processes.
     "thead": _mem_info_thead,
+    "evas": _mem_info_evas,
 }
 
 
@@ -408,6 +481,17 @@ def _cache_clear_ascend() -> None:
         pass
 
 
+def _cache_clear_evas() -> None:
+    """Clear the LPU allocator cache."""
+    try:
+        import torch
+        import torch_lpu  # noqa: F401
+
+        torch.lpu.empty_cache()
+    except (ImportError, AttributeError):
+        pass
+
+
 def _cache_clear_noop() -> None:
     pass
 
@@ -418,6 +502,7 @@ _PLATFORM_CACHE_CLEAR: dict[str, Callable[[], None]] = {
     # Hygon DCUs and T-Head PPUs are exposed to PyTorch as CUDA devices.
     "hygon": _cache_clear_cuda,
     "thead": _cache_clear_cuda,
+    "evas": _cache_clear_evas,
 }
 
 

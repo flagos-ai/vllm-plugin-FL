@@ -29,6 +29,7 @@ _PLATFORM_VISIBLE_DEVICE_ENV: dict[str, str] = {
     "ascend": "ASCEND_RT_VISIBLE_DEVICES",
     "enflame": "TOPS_VISIBLE_DEVICES",
     "musa": "MTHREADS_VISIBLE_DEVICES",
+    "evas": "EV_SET_DEVICES",
 }
 
 
@@ -78,6 +79,8 @@ def get_device(index: int = 0) -> torch.device:
         return torch.device(f"npu:{index}")
     elif backend == "tianshu":
         return torch.device(f"cuda:{index}")
+    elif backend == "evas":
+        return torch.device(f"lpu:{index}")
     return torch.device("cpu")
 
 
@@ -106,6 +109,15 @@ def get_device_count() -> int:
 
             if getattr(torch, "musa", None) and torch.musa.is_available():
                 return torch.musa.device_count()
+        except ImportError:
+            pass
+        return 0
+    if platform == "evas":
+        try:
+            import torch_lpu  # noqa: F401
+
+            if getattr(torch, "lpu", None) and torch.lpu.is_available():
+                return torch.lpu.device_count()
         except ImportError:
             pass
         return 0
