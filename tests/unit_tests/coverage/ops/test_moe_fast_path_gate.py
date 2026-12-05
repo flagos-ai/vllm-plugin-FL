@@ -89,7 +89,10 @@ class TestTxdaFusedExpertsImplGate:
         ],
     )
     def test_unsupported_quant_schemes_return_none(self, txda_platform, quant_kw):
-        assert fmu._txda_fused_experts_impl(**_args(quant_config=_quant(**quant_kw))) is None
+        assert (
+            fmu._txda_fused_experts_impl(**_args(quant_config=_quant(**quant_kw)))
+            is None
+        )
 
     def test_block_shape_or_scales_return_none(self, txda_platform):
         assert fmu._txda_fused_experts_impl(**_args(block_shape=(8, 8))) is None
@@ -104,9 +107,7 @@ class TestTxdaFusedExpertsImplGate:
         assert fmu._txda_fused_experts_impl(**_args(per_channel_quant=True)) is None
 
     def test_int8_w8a16_requires_both_scales(self, txda_platform):
-        args = _args(
-            quant_config=_quant(use_int8_w8a16=True), w1_scale=object()
-        )
+        args = _args(quant_config=_quant(use_int8_w8a16=True), w1_scale=object())
         assert fmu._txda_fused_experts_impl(**args) is None
 
     def test_plain_scales_return_none(self, txda_platform):
