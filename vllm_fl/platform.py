@@ -117,7 +117,7 @@ def _configure_sunrise_compilation_defaults(vllm_config: "VllmConfig") -> None:
     if vllm_config.parallel_config.use_ubatching:
         raise NotImplementedError("Sunrise/PTPU graphs do not support ubatching")
     if getattr(compilation, "cudagraph_mm_encoder", False):
-        raise NotImplementedError("Sunrise/PTPU encoder graphs are unsupported")
+        raise NotImplementedError("Sunrise/PTPU encoder graphs are unsupported.")
     if compilation.use_inductor_graph_partition:
         raise NotImplementedError(
             "Sunrise/PTPU graphs do not support Inductor partitioning"
