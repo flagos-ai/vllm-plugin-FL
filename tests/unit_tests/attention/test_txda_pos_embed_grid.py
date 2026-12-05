@@ -41,9 +41,7 @@ def fake_qwen3_vl(monkeypatch):
     module.HAS_TRITON = True
     module.triton_pos_embed_interpolate = triton_pos_embed_interpolate
     module.pos_embed_interpolate_native = pos_embed_interpolate_native
-    monkeypatch.setattr(
-        "vllm.model_executor.models.qwen3_vl", module, raising=False
-    )
+    monkeypatch.setattr("vllm.model_executor.models.qwen3_vl", module, raising=False)
     monkeypatch.setitem(sys.modules, "vllm.model_executor.models.qwen3_vl", module)
     yield module
 
