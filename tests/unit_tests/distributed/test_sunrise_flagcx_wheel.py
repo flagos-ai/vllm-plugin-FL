@@ -116,6 +116,10 @@ def test_communicator_loads_matched_api_and_library(monkeypatch, api, explicit_l
 
 def test_wheel_fallback_is_not_enabled_on_other_platforms(monkeypatch):
     monkeypatch.setenv("GEMS_VENDOR", "nvidia")
+    # Host images with a real FlagCX wheel (e.g. thead) export FLAGCX_PATH,
+    # which enables the wheel-bindings branch and defeats the fallback the
+    # test asserts on. Pin the probe to the no-FLAGCX_PATH environment.
+    monkeypatch.delenv("FLAGCX_PATH", raising=False)
     install_module(monkeypatch, "vllm.distributed.utils", StatelessProcessGroup=object)
     install_module(monkeypatch, "vllm.logger", init_logger=logging.getLogger)
     install_module(monkeypatch, "vllm.utils.torch_utils", current_stream=Mock())

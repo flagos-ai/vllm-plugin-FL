@@ -30,16 +30,19 @@ def fake_mamba_hybrid(monkeypatch):
     mh._scatter_num_accepted_kernel = _FakeKernel()
     mh._fill_num_accepted_kernel = _FakeKernel()
 
-    # Seed parent packages so nested-import resolution never touches real code.
+    # Seed the whole package path unconditionally: on CUDA hosts the real
+    # mamba_hybrid chain is importable and may already be cached by an earlier
+    # test — the apply() under test must resolve to this fake, not the real
+    # module, for the kernel-shim replacement to be observable.
     for pkg in (
         "vllm",
         "vllm.v1",
         "vllm.v1.worker",
         "vllm.v1.worker.gpu",
         "vllm.v1.worker.gpu.model_states",
+        "vllm.v1.worker.gpu.model_states.mamba_hybrid",
     ):
-        if pkg not in sys.modules:
-            monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
+        monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
 
     monkeypatch.setitem(
         sys.modules,
