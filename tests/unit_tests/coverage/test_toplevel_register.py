@@ -199,17 +199,19 @@ class TestPatchCustomOps:
 
         calls = []
         monkeypatch.setattr(registry, "register_op_schemas", lambda: calls.append(1))
-        # Block every extension import so the fallback runs.
-        import builtins
+        # Block every extension import so the fallback runs. The production
+        # code resolves extensions through importlib.import_module (not the
+        # import statement), so patch that entry point directly.
+        import importlib as _il
 
-        real_import = builtins.__import__
+        real_import_module = _il.import_module
 
         def _blocked(name, *args, **kwargs):
             if name in ("vllm._C", "vllm._C_stable_libtorch", "vllm_fl._C"):
                 raise ImportError(name)
-            return real_import(name, *args, **kwargs)
+            return real_import_module(name, *args, **kwargs)
 
-        monkeypatch.setattr(builtins, "__import__", _blocked)
+        monkeypatch.setattr(fl.importlib, "import_module", _blocked)
         fl._patch_custom_ops()
         # The blocked imports simulate the empty wheel: the fallback must
         # register regardless of the host's real extension availability.
