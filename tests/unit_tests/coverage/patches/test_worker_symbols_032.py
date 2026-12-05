@@ -34,7 +34,6 @@ from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
 
 pytestmark = [pytest.mark.supplementary]
 
@@ -98,5 +97,3 @@ class TestXDRoPEIncrement:
         )
         assert buffer[0].tolist() == [2, 3, 4, 5]
         assert buffer.dtype == np.int32
-
-
