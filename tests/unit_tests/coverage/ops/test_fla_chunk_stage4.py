@@ -17,6 +17,7 @@ import torch
 
 from tests.unit_tests.coverage.ops.test_fla_stage3 import (  # noqa: F401
     _chunk_module,
+    _chunk_module_cleanup,
     _fl_sys_modules,
     _make_op,
     chunk_mod,

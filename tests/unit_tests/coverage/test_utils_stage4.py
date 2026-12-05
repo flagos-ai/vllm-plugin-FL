@@ -117,10 +117,16 @@ class TestWhitelistBlacklistMergeStage4:
 
 
 class TestGetOotListsStage4:
-    def test_oot_whitelist_none_by_default(self):
+    def test_oot_whitelist_none_by_default(self, monkeypatch):
+        # Some vendor images ship OOT lists in the environment; pin the
+        # unset default the test asserts on.
+        monkeypatch.delenv("VLLM_FL_OOT_WHITELIST", raising=False)
+        monkeypatch.delenv("VLLM_FL_OOT_BLACKLIST", raising=False)
         assert u.get_oot_whitelist() is None
 
-    def test_oot_blacklist_none_by_default(self):
+    def test_oot_blacklist_none_by_default(self, monkeypatch):
+        monkeypatch.delenv("VLLM_FL_OOT_WHITELIST", raising=False)
+        monkeypatch.delenv("VLLM_FL_OOT_BLACKLIST", raising=False)
         assert u.get_oot_blacklist() is None
 
 

@@ -293,6 +293,22 @@ class TestPatchCustomOps:
         assert calls == []
 
     def test_fallback_registers_schemas(self, monkeypatch):
+        import importlib.util as _ilu
+
+        # CUDA hosts import vllm._C successfully and return before the
+        # fallback; the fallback only registers when every extension is
+        # unavailable (the empty-wheel case). Probe the actual import (a spec
+        # can exist while the shared object fails to load).
+        def _importable(name):
+            try:
+                __import__(name)
+                return True
+            except (ImportError, OSError):
+                return False
+
+        has_vllm_c = any(
+            _importable(name) for name in ("vllm._C", "vllm._C_stable_libtorch")
+        )
         module = self._module()
         monkeypatch.setattr(module, "_is_metax_backend", lambda: False)
 
@@ -301,7 +317,11 @@ class TestPatchCustomOps:
         calls = []
         monkeypatch.setattr(registry, "register_op_schemas", lambda: calls.append(1))
         module._patch_custom_ops()
-        assert calls == [1]
+        if has_vllm_c:
+            # The import succeeded: the native extension owns the schemas.
+            assert calls == []
+        else:
+            assert calls == [1]
 
 
 class TestInitVendorDevice:

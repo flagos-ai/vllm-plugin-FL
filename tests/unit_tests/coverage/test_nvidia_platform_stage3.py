@@ -92,6 +92,10 @@ def platform_cls(monkeypatch):
     with a snapshot/restore so ``dist_backend`` mutations inside
     ``_refresh_dist_backend`` never leak between tests.
     """
+    # Host images with a real FlagCX wheel export FLAGCX_PATH, which flips
+    # dist_backend to flagcx; pin the no-FlagCX environment for the native
+    # assertions.
+    monkeypatch.delenv("FLAGCX_PATH", raising=False)
     stub = ModuleType("vllm.platforms.cuda")
     stub.CudaPlatform = _CudaPlatformDouble
     monkeypatch.setitem(sys.modules, "vllm.platforms.cuda", stub)

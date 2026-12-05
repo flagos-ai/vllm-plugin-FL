@@ -96,9 +96,11 @@ class TestWeakRefGcuTensorsStage4:
 
 class TestGraphClassSelectionStage4:
     def test_current_platform_resolves_a_graph_class(self):
-        # Under the kunlunxin session the platform device_type is cuda-shaped,
-        # so Graph.graph must be torch.cuda.CUDAGraph.
-        assert g.Graph.graph is torch.cuda.CUDAGraph
+        # Graph.graph is selected from the host platform's device_type at
+        # import time (cuda -> CUDAGraph, musa -> MUSAGraph, ...); assert it
+        # resolved to a concrete graph class rather than hard-coding CUDA.
+        assert isinstance(g.Graph.graph, type)
+        assert g.Graph.graph.__name__.endswith("Graph")
 
     def test_reexport_alias_present(self):
         # CUDAGraphStat compatibility re-export exists

@@ -32,6 +32,25 @@ SOURCE = Path(mr_mod.__file__).resolve()
 _TREE: dict[str, ast.Module] = {}
 
 
+def _resolve_type_name(name):
+    """Find a type annotation name from the module that defines it.
+
+    model_runner imports these under TYPE_CHECKING only (vllm.v1.core.sched
+    .output), so extracted method bodies need them seeded explicitly.
+    ExecuteModelState is defined in the module itself and is therefore always
+    present in the namespace copy.
+    """
+    try:
+        from vllm.v1.core.sched import output as _sched
+
+        resolved = getattr(_sched, name, None)
+        if resolved is not None:
+            return resolved
+    except Exception:
+        pass
+    return name
+
+
 def _method(class_name: str, method_name: str, patches: dict | None = None):
     """Extract, compile and execute one method into a callable.
 
@@ -58,12 +77,7 @@ def _method(class_name: str, method_name: str, patches: dict | None = None):
     # exec'd outside the module need those names seeded explicitly.
     for _missing in ("SchedulerOutput", "GrammarOutput", "ExecuteModelState"):
         if _missing not in namespace:
-            try:
-                import vllm.v1.engine.output_processor as _op
-
-                namespace[_missing] = getattr(_op, _missing, None)
-            except Exception:
-                namespace[_missing] = None
+            namespace[_missing] = _resolve_type_name(_missing)
     if patches:
         namespace.update(patches)
     exec(code, namespace)
@@ -134,6 +148,9 @@ class TestModuleHelpersStage4:
     """Module-level helpers executed directly."""
 
     def test_accelerator_synchronize_dispatches_to_torch(self, monkeypatch):
+        # musa hosts read device_type == "musa" and take the torch_musa arm;
+        # pin the generic arm explicitly so the assertion holds everywhere.
+        monkeypatch.setattr(mr_mod, "current_platform", NS(device_type="cuda"))
         calls = []
         monkeypatch.setattr(
             torch.accelerator, "synchronize", lambda: calls.append("sync")

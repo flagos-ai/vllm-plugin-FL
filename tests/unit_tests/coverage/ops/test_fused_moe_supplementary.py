@@ -25,6 +25,7 @@ documented semantics, so the FL production code still runs unchanged.
 
 from __future__ import annotations
 
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -234,6 +235,15 @@ def _cpu_compat_shims(monkeypatch):
         return sorted_token_ids, expert_ids, num_tokens_post_padded
 
     monkeypatch.setattr(ffm, "_moe_align_block_size", cpu_moe_align)
+    # On real metax hosts the vendor gate below fused_experts_impl is taken
+    # and the in-function import launches a genuine FlagTree triton kernel
+    # over CPU tensors; replace it at the vendor module boundary.
+    metax_vendor = import_module(
+        "vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size"
+    )
+    monkeypatch.setattr(
+        metax_vendor, "zero_invalid_expert_outputs", lambda *a, **k: None
+    )
     yield
 
 

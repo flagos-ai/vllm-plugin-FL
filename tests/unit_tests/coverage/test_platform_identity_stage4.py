@@ -66,6 +66,9 @@ class TestDeviceIdentityStage4:
             setattr(stub, attr, getattr(FakeNvml(), attr))
         monkeypatch.setitem(sys.modules, "pynvml", stub)
         monkeypatch.setattr(plat.PlatformFL, "device_type", "cuda", raising=False)
+        # Iluvatar reports a CUDA-shaped device but takes the synthetic UUID
+        # arm instead of pynvml; pin the vendor to nvidia for this test.
+        monkeypatch.setattr(plat.PlatformFL, "vendor_name", "nvidia", raising=False)
         monkeypatch.setattr(
             plat.PlatformFL,
             "visible_device_id_to_physical_device_id",

@@ -126,8 +126,33 @@ def _chunk_module():
     return module
 
 
+@pytest.fixture(scope="module")
+def _chunk_module_cleanup(_chunk_module):
+    """Drop the registry entries the re-imported chunk module added.
+
+    Runs AFTER this file's tests: the fl_sys_modules restore swaps the
+    re-imported module back out of sys.modules, and any op registry entries
+    it registered would then be orphaned — a later first import of the
+    upstream qwen GDN models re-registers the same names and aborts with
+    "Duplicate op name" (seen on thead/musa/hygon lanes).
+    """
+    yield _chunk_module
+    try:
+        import vllm.model_executor.custom_op as _me_co
+        import vllm.model_executor.hw_agnostic.custom_op as _ha_co
+
+        for _name in (
+            "chunk_gated_delta_rule",
+            "fused_recurrent_gated_delta_rule",
+        ):
+            _me_co.op_registry.pop(_name, None)
+            _ha_co.op_registry.pop(_name, None)
+    except Exception:
+        pass
+
+
 @pytest.fixture
-def chunk_mod(_chunk_module, monkeypatch):
+def chunk_mod(_chunk_module, _chunk_module_cleanup, monkeypatch):
     """The module with a plain-torch l2norm oracle bound for this test.
 
     Upstream ``l2norm_fwd`` needs an active Triton driver, and
