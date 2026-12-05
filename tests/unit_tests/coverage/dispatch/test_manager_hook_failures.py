@@ -16,6 +16,10 @@ def _manager_with_dump(tmp_path, monkeypatch):
     manager = OpManager()
     manager._state.initialized = True
     manager._state.init_pid = __import__("os").getpid()
+    # A swallowed dump_after failure leaves the pairing entry behind; clear
+    # the thread-local stacks so later files see a pristine dumper.
+    monkeypatch.setattr(io_dumper._dump_pairing, "stack", {}, raising=False)
+    monkeypatch.setattr(io_dumper._print_pairing, "stack", {}, raising=False)
     return manager, io_dumper
 
 

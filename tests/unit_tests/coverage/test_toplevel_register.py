@@ -211,6 +211,8 @@ class TestPatchCustomOps:
 
         monkeypatch.setattr(builtins, "__import__", _blocked)
         fl._patch_custom_ops()
+        # The blocked imports simulate the empty wheel: the fallback must
+        # register regardless of the host's real extension availability.
         assert calls == [1]
 
 
