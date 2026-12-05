@@ -379,8 +379,7 @@ class TestGdnKernelNumerics:
             import triton
 
             if "InterpreterError" in type(exc).__name__ or (
-                type(exc).__name__ == "AttributeError"
-                and "standard" in str(exc)
+                type(exc).__name__ == "AttributeError" and "standard" in str(exc)
             ):
                 pytest.skip(
                     f"host triton ({getattr(triton, '__version__', '?')}) "

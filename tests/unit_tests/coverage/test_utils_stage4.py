@@ -132,9 +132,7 @@ class TestGetOotListsStage4:
         # what the test asserts on, on every host.
         from vllm_fl.dispatch import config as dispatch_config
 
-        monkeypatch.setattr(
-            dispatch_config, "get_oot_blacklist", lambda: None
-        )
+        monkeypatch.setattr(dispatch_config, "get_oot_blacklist", lambda: None)
         assert u.get_oot_blacklist() is None
 
 
