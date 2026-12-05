@@ -520,7 +520,13 @@ class _RecordingRejectionSampler:
         if self.policy == "accept_all":
             draft_ids = getattr(metadata, "draft_token_ids", None)
             if torch.is_tensor(draft_ids):
-                out[:, 1 : num_draft + 1] = draft_ids[:num_reqs, :num_draft]
+                # vLLM 0.32 stages the drafts flat: one row per scheduled
+                # request with num_draft-1 accepted drafts; the greedy bonus
+                # column is separate. Reshape into the [req, draft] contract
+                # this fake assigns into `out`.
+                rows = draft_ids.reshape(num_reqs, -1)
+                accepted = rows[:, :num_draft]
+                out[:, 1 : num_draft + 1] = accepted
         return SamplerOutput(sampled_token_ids=out, logprobs_tensors=None)
 
 
