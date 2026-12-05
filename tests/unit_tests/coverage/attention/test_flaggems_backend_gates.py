@@ -7,8 +7,7 @@ get_supported_kernel_block_sizes boundary) and assert the capability
 table from the production code.
 """
 
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
