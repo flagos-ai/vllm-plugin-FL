@@ -19,7 +19,9 @@ import torch
 
 # chunk.py picks its implementation at import time: without flag_gems the
 # flaggems branch must be off, which USE_FLAGGEMS=0 guarantees.
-os.environ.setdefault("USE_FLAGGEMS", "0")
+# The CI vendor images export USE_FLAGGEMS=1 and some of them do not ship
+# the flag_gems.fused.FLA module this file must stay off; override, not setdefault.
+os.environ["USE_FLAGGEMS"] = "0"
 
 
 @pytest.fixture(autouse=True)

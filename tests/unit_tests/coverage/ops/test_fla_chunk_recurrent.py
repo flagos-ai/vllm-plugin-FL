@@ -20,8 +20,11 @@ import pytest
 import torch
 
 # chunk.py picks its implementation at import time: without flag_gems the
-# flaggems branch must be off, which USE_FLAGGEMS=0 guarantees.
-os.environ.setdefault("USE_FLAGGEMS", "0")
+# flaggems branch must be off, which USE_FLAGGEMS=0 guarantees. The CI
+# vendor images export USE_FLAGGEMS=1 for the functional stage, and some of
+# them (e.g. thead's FlagGems-vllm build) do not ship flag_gems.fused.FLA,
+# so this file must override rather than setdefault.
+os.environ["USE_FLAGGEMS"] = "0"
 
 
 @pytest.fixture(autouse=True)
