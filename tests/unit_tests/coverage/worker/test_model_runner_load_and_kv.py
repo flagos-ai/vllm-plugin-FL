@@ -171,6 +171,7 @@ def _make_model_config(**overrides):
         disable_cascade_attn=True,
         is_mm_prefix_lm=False,
         uses_mrope=False,
+        mrope_num_dims=3,
         supports_multimodal_inputs=False,
         is_encoder_decoder=False,
         is_hybrid=False,
@@ -305,6 +306,10 @@ def _build_runner(module, vllm_config):
     finally:
         if suffix_patched:
             module.SuffixDecodingProposer = original_cls
+    # The capture decorator would install the registry on the instance; the raw
+    # entry point skips it, and load_model reads it unconditionally.
+    if not hasattr(runner, "jit_warmup_registry"):
+        runner.jit_warmup_registry = module.JitWarmupRegistry(vllm_config)
     runner.transfer_event = _FakeEvent()
     if runner.num_accepted_tokens_event is not None:
         runner.num_accepted_tokens_event = _FakeEvent()

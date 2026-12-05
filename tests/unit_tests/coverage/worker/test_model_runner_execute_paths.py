@@ -248,6 +248,7 @@ def _make_model_config(**overrides):
         disable_cascade_attn=True,
         is_mm_prefix_lm=False,
         uses_mrope=False,
+        mrope_num_dims=3,
         supports_multimodal_inputs=False,
         is_encoder_decoder=False,
         is_hybrid=False,
@@ -356,6 +357,10 @@ def _build_runner(module, vllm_config):
     ModelRunnerFL = module.ModelRunnerFL
     runner = object.__new__(ModelRunnerFL)
     ModelRunnerFL.__init__.__wrapped__(runner, vllm_config, torch.device(CPU_DEVICE))
+    # The capture decorator would install the registry on the instance; the raw
+    # entry point skips it, and load_model/execute paths read it unconditionally.
+    if not hasattr(runner, "jit_warmup_registry"):
+        runner.jit_warmup_registry = module.JitWarmupRegistry(vllm_config)
     # torch.Event objects exist on CPU builds but cannot be recorded; the
     # runner's sync/async copy events sit exactly on that GPU boundary.
     runner.transfer_event = _FakeEvent()

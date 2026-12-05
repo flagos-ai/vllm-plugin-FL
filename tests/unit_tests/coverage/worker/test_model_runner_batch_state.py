@@ -1535,6 +1535,7 @@ def _prepare_inputs_runner(model_runner_module, batch, requests, **flags):
     runner = _base_runner(
         model_runner_module,
         batch,
+        speculative_config=flags.get("speculative_config"),
         enable_prompt_embeds=flags.get("enable_prompt_embeds", False),
         use_ascend_attention=False,
         use_async_spec_decode=False,
@@ -1766,7 +1767,9 @@ class TestPrepareInputs:
             model_runner_module,
             [("r1", (5, 6, 7), (9,), 3, (60,))],
         )
-        runner = _prepare_inputs_runner(model_runner_module, batch, requests)
+        runner = _prepare_inputs_runner(
+            model_runner_module, batch, requests, speculative_config=True
+        )
 
         sched = _scheduler_output(
             model_runner_module,
@@ -1796,7 +1799,9 @@ class TestPrepareInputs:
             model_runner_module,
             [("r1", (5, 6, 7), (9,), 1, ())],
         )
-        runner = _prepare_inputs_runner(model_runner_module, batch, requests)
+        runner = _prepare_inputs_runner(
+            model_runner_module, batch, requests, speculative_config=True
+        )
 
         # scheduled 3 != draft_len(2) + 1? 3 == 2+1 -> decode path; make the
         # scheduled count 4 so the prefill mask branch is taken.

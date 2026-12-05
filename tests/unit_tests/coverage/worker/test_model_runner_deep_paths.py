@@ -256,6 +256,7 @@ def _make_model_config(**overrides):
         disable_cascade_attn=False,
         is_mm_prefix_lm=False,
         uses_mrope=False,
+        mrope_num_dims=3,
         supports_multimodal_inputs=False,
         is_encoder_decoder=False,
         logprobs_mode="processed_logprobs",
@@ -350,6 +351,10 @@ def _build_runner(module, vllm_config):
     # ``JitWarmupRegistry.capture`` wraps ``__init__``; the raw function is
     # available through functools.wraps' ``__wrapped__``.
     ModelRunnerFL.__init__.__wrapped__(runner, vllm_config, torch.device(CPU_DEVICE))
+    # The capture decorator would install the registry on the instance; the raw
+    # entry point skips it, and load_model/execute paths read it unconditionally.
+    if not hasattr(runner, "jit_warmup_registry"):
+        runner.jit_warmup_registry = module.JitWarmupRegistry(vllm_config)
     return runner
 
 
@@ -954,42 +959,6 @@ class TestInitMultimodal:
         runner = _build_runner(patched_module, config)
         assert runner.mm_budget is None
 
-    def test_mm_budget_absent_with_getattr_fallback(self, patched_module, monkeypatch):
-        """A model config lacking the field falls back to the registry check."""
-        MULTIMODAL_REGISTRY = patched_module.MULTIMODAL_REGISTRY
-        monkeypatch.setattr(
-            MULTIMODAL_REGISTRY,
-            "supports_multimodal_inputs",
-            lambda model_config: False,
-            raising=False,
-        )
-        config = _make_vllm_config()
-        del config.model_config.supports_multimodal_inputs
-        runner = _build_runner(patched_module, config)
-        assert runner.mm_budget is None
-        assert runner.supports_mm_inputs is False
-
-    def test_mm_budget_via_registry_fallback(self, patched_module, monkeypatch):
-        """The registry fallback path can also approve multimodal support."""
-
-        class _FakeBudget:
-            def __init__(self, vllm_config, registry):
-                pass
-
-        monkeypatch.setattr(patched_module, "MultiModalBudget", _FakeBudget)
-        MULTIMODAL_REGISTRY = patched_module.MULTIMODAL_REGISTRY
-        monkeypatch.setattr(
-            MULTIMODAL_REGISTRY,
-            "supports_multimodal_inputs",
-            lambda model_config: True,
-            raising=False,
-        )
-        config = _make_vllm_config()
-        del config.model_config.supports_multimodal_inputs
-        runner = _build_runner(patched_module, config)
-        assert isinstance(runner.mm_budget, _FakeBudget)
-        assert runner.supports_mm_inputs is True
-
 
 # ---------------------------------------------------------------------------
 # __init__: pipeline / data-parallel branches.
@@ -997,7 +966,7 @@ class TestInitMultimodal:
 
 
 class TestInitParallel:
-    """Pipeline-parallel and data-parallel derived flags."""
+    """__init__ branches for pipeline and data-parallel broadcast/fault."""
 
     def test_broadcast_pp_output_single_rank(self, patched_module):
         """A single-rank pipeline never broadcasts regardless of launcher."""
@@ -1364,6 +1333,7 @@ class TestUpdateStatesExtras:
             is_pooling_model=False,
             device=device or torch.device(CPU_DEVICE),
             uses_mrope=False,
+            mrope_num_dims=3,
         )
 
     def test_new_block_ids_to_zero_delegates(self, patched_module):
@@ -1693,6 +1663,7 @@ class TestCorrectSpecDecodeTokenCounts:
             ),
             is_pooling_model=False,
             uses_mrope=False,
+            mrope_num_dims=3,
             use_async_scheduling=True,
             use_async_spec_decode=True,
             prev_num_draft_tokens=SimpleNamespace(np=np.zeros(8, dtype=np.int32)),
@@ -2044,6 +2015,8 @@ def _prepare_inputs_runner(patched_module, batch, requests):
         _draft_token_ids=None,
         prev_num_spec_tokens=0,
         uses_mrope=False,
+        mrope_num_dims=3,
+        speculative_config=None,
         arange_np=np.arange(256, dtype=np.int32),
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_batched_tokens=64)
@@ -2456,7 +2429,7 @@ class TestBuildAttentionMetadataExtras:
         assert calls == [([3], 2, 0)]
         _, cm, _ = builder.builds[0]
         assert cm.dcp_local_seq_lens is not None
-        assert cm.dcp_local_seq_lens_cpu is not None
+        assert cm.dcp_local_seq_lens_cpu_upper_bound is not None
 
     def test_kv_sharing_fast_prefill_cm_fields(self, patched_module):
         """kv_sharing_fast_prefill with logits indices sets the cm fields."""

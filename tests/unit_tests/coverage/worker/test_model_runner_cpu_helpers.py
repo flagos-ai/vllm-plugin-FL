@@ -676,38 +676,6 @@ class TestInitFp8KvScales:
         assert attn._k_scale.item() == 1.0
 
 
-class TestJitWarmupRegistryProperty:
-    """jit_warmup_registry lazily creates and caches the registry."""
-
-    def _runner(self):
-        runner = SimpleNamespace()
-        runner.__dict__["_jit_warmup_registry"] = None
-        runner.vllm_config = "cfg-sentinel"
-        return runner
-
-    def test_getter_builds_registry_once(self, model_runner_module):
-        """First access builds a JitWarmupRegistry, second returns it."""
-        module = model_runner_module
-        runner = self._runner()
-        prop = module.ModelRunnerFL.__dict__["jit_warmup_registry"]
-        reg1 = prop.fget(runner)
-        assert isinstance(reg1, module.JitWarmupRegistry)
-        assert reg1.vllm_config == "cfg-sentinel"
-        reg2 = prop.fget(runner)
-        assert reg2 is reg1
-        assert runner.__dict__["_jit_warmup_registry"] is reg1
-
-    def test_setter_round_trip(self, model_runner_module):
-        """The setter stores any registry object in __dict__."""
-        module = model_runner_module
-        runner = self._runner()
-        prop = module.ModelRunnerFL.__dict__["jit_warmup_registry"]
-        sentinel = object()
-        prop.fset(runner, sentinel)
-        assert runner.__dict__["_jit_warmup_registry"] is sentinel
-        assert prop.fget(runner) is sentinel
-
-
 class TestGetOrCreateAsyncOutputCopyStream:
     """_get_or_create_async_output_copy_stream lazily builds the stream."""
 

@@ -21,6 +21,7 @@ always runs its own logic.
 import importlib.util
 import sys
 import types
+from importlib import import_module
 from typing import Any
 
 import pytest
@@ -436,6 +437,17 @@ class TestFusedExpertsImplContracts:
 
         monkeypatch.setattr(fl_fused, "_moe_align_block_size", fake_align)
         monkeypatch.setattr(fl_fused, "_invoke_fused_moe_triton_kernel", fake_kernel)
+        # On real metax hosts the vendor gate below is True and the in-function
+        # import binds zero_invalid_expert_outputs, which launches a genuine
+        # FlagTree triton kernel over CPU tensors. Replace it at the vendor
+        # module boundary so the contract under test stays the GEMM/activation
+        # orchestration, not the vendor kernel.
+        metax_vendor = import_module(
+            "vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size"
+        )
+        monkeypatch.setattr(
+            metax_vendor, "zero_invalid_expert_outputs", lambda *a, **k: None
+        )
         _replace_cached_op(monkeypatch, fl_fused, "_moe_sum", fake_moe_sum)
         # _silu_and_mul is a CachedOp too: resolving it initializes the
         # dispatch system, which probes vllm.platforms and cannot run on a

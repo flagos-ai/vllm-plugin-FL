@@ -11,9 +11,10 @@ the restored helpers' behaviour directly on CPU tensors:
 * ``is_residual_scattered_for_sp`` SP predicate and its assertions;
 * ``supports_xdrope`` / ``SupportsXDRoPE`` capability probe;
 * ``XDRotaryEmbedding`` position writing;
-* ``_reshape_attention_kv_cache`` view construction (contiguous, packed,
-  padded-pages, page-aligned-blocks, permuted) and its layout assertions;
 * ``RoutedExpertsLists`` / ``RoutedExpertsTensors`` carriers.
+
+The ``_reshape_attention_kv_cache`` helper was removed with the vLLM 0.32
+``allocate_kv_cache`` migration and its tests with it.
 """
 
 import sys
@@ -115,10 +116,6 @@ class TestApplyWorkerSymbols:
         assert vllm_tree.rotary_embedding.XDRotaryEmbedding is ws._XDRotaryEmbedding
         assert vllm_tree.interfaces.SupportsXDRoPE is ws._SupportsXDRoPE
         assert vllm_tree.interfaces.supports_xdrope is ws._supports_xdrope
-        assert (
-            vllm_tree.attn_utils._reshape_attention_kv_cache
-            is ws._reshape_attention_kv_cache
-        )
         assert vllm_tree.outputs.RoutedExpertsLists is ws._RoutedExpertsLists
         assert vllm_tree.outputs.RoutedExpertsTensors is ws._RoutedExpertsTensors
 
@@ -223,116 +220,6 @@ class TestXDRoPE:
         assert buffer[1, 1:4].tolist() == [7, 8, 9]
         # Outside the written window stays untouched.
         assert buffer[0, 0] == 0 and buffer[0, 4] == 0
-
-
-class TestReshapeAttentionKvCache:
-    """KV-cache view construction for every supported layout."""
-
-    def test_contiguous_view_preserves_values(self):
-        """Default layout yields a plain contiguous typed view."""
-        raw = torch.arange(24, dtype=torch.int32)
-        view = ws._reshape_attention_kv_cache(
-            raw, _kv_spec(), (2, 2, 6), (0, 1, 2), num_blocks=2, packing=None
-        )
-        assert tuple(view.shape) == (2, 2, 6)
-        assert view.stride() == (12, 6, 1)
-        assert torch.equal(view.flatten(), raw)
-
-    def test_packing_branch_selects_offset_within_blocks(self):
-        """Packed views slice (offset, block_stride) out of the raw tensor.
-
-        The packing tuple is in *elements of the raw dtype*: the view takes
-        ``raw.view(-1, block_stride)[:, offset : offset + page_bytes]``, so
-        with a uint8 raw tensor and int32 storage, each packed block reads
-        ``block_stride`` bytes starting at byte ``offset``.  Asserting through
-        the resulting int32 words verifies both the offset and the
-        block-stride handling.
-        """
-        raw = torch.arange(128, dtype=torch.uint8)
-        view = ws._reshape_attention_kv_cache(
-            raw,
-            _kv_spec(),
-            (2, 3, 4),
-            (0, 1, 2),
-            num_blocks=3,
-            packing=(8, 64),
-        )
-        assert tuple(view.shape) == (2, 3, 4)
-        # page_bytes = prod(shape[1:]) * 4 = 48; each row r covers raw bytes
-        # [64r + 8, 64r + 56); each int32 groups four consecutive bytes.
-        assert view[0, 0, 0].item() == 0x0B0A0908
-        assert view[0, 0, 1].item() == 0x0F0E0D0C
-        assert view[0, 1, 0].item() == 0x1B1A1918
-        assert view[1, 0, 0].item() == 0x4B4A4948
-        assert view[1, 2, 0].item() == 0x6B6A6968
-
-    def test_padded_pages_skip_padding_between_pages(self):
-        """page_size_padded builds a strided view skipping pad bytes."""
-        spec = _kv_spec(page_size_padded=3, page_size_bytes=32)
-        raw = torch.arange(64, dtype=torch.int32)
-        view = ws._reshape_attention_kv_cache(
-            raw, spec, (2, 2, 4), (0, 1, 2), num_blocks=2, packing=None
-        )
-        assert tuple(view.shape) == (2, 2, 4)
-        # page_stride = 32 bytes / 4 = 8 int32 elements per physical page.
-        assert view.stride() == (8, 4, 1)
-        assert view[0, 0].tolist() == [0, 1, 2, 3]
-        assert view[0, 1].tolist() == [4, 5, 6, 7]
-        assert view[1, 1].tolist() == [12, 13, 14, 15]
-
-    def test_padded_pages_rejects_kv_first_layout(self):
-        """Padded pages with a kv-first layout fail the layout assertion."""
-        spec = _kv_spec(page_size_padded=3, page_size_bytes=32)
-        raw = torch.arange(64, dtype=torch.int32)
-        with pytest.raises(AssertionError, match="num-blocks-first"):
-            ws._reshape_attention_kv_cache(
-                raw, spec, (2, 2, 4), (0, 1, 2), num_blocks=3, packing=None
-            )
-
-    def test_page_aligned_blocks_swap_kv_and_block_dims(self):
-        """ROCm-style (kv, num_blocks, ...) layouts are made page-first."""
-        raw = torch.arange(24, dtype=torch.int32)
-        view = ws._reshape_attention_kv_cache(
-            raw,
-            _kv_spec(),
-            (2, 2, 6),
-            (0, 1, 2),
-            num_blocks=2,
-            packing=None,
-            page_aligned_blocks=True,
-        )
-        assert tuple(view.shape) == (2, 2, 6)
-        # Block b's K/V halves come from page b: K[0]=raw page 0, V[0]=raw
-        # page 1, K[1]=raw page 2, V[1]=raw page 3 (page = 6 elements).
-        assert view[0, 0].tolist() == [0, 1, 2, 3, 4, 5]
-        assert view[1, 0].tolist() == [6, 7, 8, 9, 10, 11]
-        assert view[0, 1].tolist() == [12, 13, 14, 15, 16, 17]
-        assert view[1, 1].tolist() == [18, 19, 20, 21, 22, 23]
-
-    def test_page_aligned_blocks_require_default_stride_order(self):
-        """A non-default stride order fails the page-aligned assertion."""
-        raw = torch.arange(24, dtype=torch.int32)
-        with pytest.raises(AssertionError, match="default-strided"):
-            ws._reshape_attention_kv_cache(
-                raw,
-                _kv_spec(),
-                (2, 2, 6),
-                (2, 0, 1),
-                num_blocks=2,
-                packing=None,
-                page_aligned_blocks=True,
-            )
-
-    def test_stride_order_permutation_round_trips(self):
-        """A permuted stride order yields the permuted logical shape."""
-        raw = torch.arange(24, dtype=torch.int32)
-        view = ws._reshape_attention_kv_cache(
-            raw, _kv_spec(), (2, 2, 6), (2, 0, 1), num_blocks=2, packing=None
-        )
-        # Permute back to logical order and compare with the raw values.
-        assert tuple(view.shape) == (2, 2, 6)
-        back = view.permute(2, 0, 1)
-        assert torch.equal(back.reshape(-1), raw.reshape(-1))
 
 
 class TestRoutedExpertsCarriers:
