@@ -127,6 +127,14 @@ class TestGetOotListsStage4:
     def test_oot_blacklist_none_by_default(self, monkeypatch):
         monkeypatch.delenv("VLLM_FL_OOT_WHITELIST", raising=False)
         monkeypatch.delenv("VLLM_FL_OOT_BLACKLIST", raising=False)
+        # Some vendor platform configs ship a default oot_blacklist (metax:
+        # masked_fill); stub the config layer so the "nothing set" default is
+        # what the test asserts on, on every host.
+        from vllm_fl.dispatch import config as dispatch_config
+
+        monkeypatch.setattr(
+            dispatch_config, "get_oot_blacklist", lambda: None
+        )
         assert u.get_oot_blacklist() is None
 
 
