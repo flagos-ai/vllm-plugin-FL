@@ -35,12 +35,11 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_installed = False
+_installed = []
 
 
 def install_pos_embed_native() -> None:
     """Route Qwen3-VL pos-embed interpolation through the eager implementation."""
-    global _installed
     if _installed:
         return
 
@@ -57,7 +56,7 @@ def install_pos_embed_native() -> None:
 
     qwen3_vl_mod.triton_pos_embed_interpolate = native_fn
     qwen3_vl_mod.HAS_TRITON = False
-    _installed = True
+    _installed.append(True)
     logger.info(
         "Installed TXDA Qwen3-VL pos-embed interpolation (eager; grids finer "
         "than the learned position table)"

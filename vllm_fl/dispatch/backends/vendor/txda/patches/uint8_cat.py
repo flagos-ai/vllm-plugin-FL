@@ -34,7 +34,7 @@ accepts i8/uint8 tiles in pointwise kernels.
 
 from __future__ import annotations
 
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 
@@ -42,25 +42,21 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_installed = False
-
-# Registering through a ``torch.library.Library`` only lasts while the handle
-# lives; keep it referenced at module scope for the process lifetime.
-_aten_lib = None
-
 # Where to resume when a call is not ours to rewrite: the next implementation
 # below the FlagGems PrivateUse1 kernel.
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
 )
 
-# Set once, at install time, because the redispatch below re-enters
-# PrivateUse1 while still on the stack and must not loop back into ``cat``.
-_original_cat = None
+# ``None`` until the first install. The dict keeps the ``torch.library.Library``
+# handle (registration only lasts while it lives) and the original
+# ``aten::cat`` op (the redispatch below re-enters PrivateUse1 while still on
+# the stack, so it must not loop back into the wrapper).
+_state: dict[str, object] = {}
 
 
 def _fallback(tensors, dim):
-    return _original_cat.redispatch(_FALLBACK_KEYSET, tensors, dim)
+    return _state["original"].redispatch(_FALLBACK_KEYSET, tensors, dim)
 
 
 def _cat_uint8_flat(tensors: Iterable[torch.Tensor], dim: int = 0) -> torch.Tensor:
@@ -83,19 +79,15 @@ def _cat_uint8_flat(tensors: Iterable[torch.Tensor], dim: int = 0) -> torch.Tens
 
 def install_uint8_cat() -> None:
     """Route uint8 ``aten::cat`` through the int16 flat-view rewrite."""
-    global _installed, _aten_lib
-    if _installed:
+    if _state:
         return
 
     # FlagGems registers kernels through a module-level ``torch.library.Library``
     # ("aten", "IMPL"). Re-register into the same dispatch key from a fresh
     # handle: ``flag_gems.aten_lib`` is not reliably the live registration
     # object after enable(), and impl() on a stale handle is silently ignored.
-    aten_lib = torch.library.Library("aten", "IMPL")
-    _aten_lib = aten_lib
-
-    global _original_cat
-    _original_cat = torch.ops.aten.cat.default
+    _state["lib"] = torch.library.Library("aten", "IMPL")
+    _state["original"] = torch.ops.aten.cat.default
 
     # ``aten::cat`` is the default-overload schema FlagGems overrides for
     # PrivateUse1. Calls that are not uint8 fall back to the
@@ -124,7 +116,7 @@ def install_uint8_cat() -> None:
     registered = 0
     for op, fn in (("aten::cat", cat),):
         try:
-            aten_lib.impl(op, fn, "PrivateUse1")
+            _state["lib"].impl(op, fn, "PrivateUse1")
             registered += 1
         except Exception:  # pragma: no cover - optional operator
             continue
@@ -133,4 +125,3 @@ def install_uint8_cat() -> None:
         logger.warning("Could not override aten cat on PrivateUse1 for TXDA")
         return
     logger.info("Installed TXDA uint8 cat rewrite (%d ops)", registered)
-    _installed = True

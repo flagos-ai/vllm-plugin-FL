@@ -55,7 +55,7 @@ def test_install_swaps_triton_entry_point(fake_qwen3_vl):
         )
         assert fake_qwen3_vl.HAS_TRITON is False
     finally:
-        patch._installed = False
+        patch._installed.clear()
 
 
 def test_install_is_idempotent(fake_qwen3_vl):
@@ -66,7 +66,7 @@ def test_install_is_idempotent(fake_qwen3_vl):
         patch.install_pos_embed_native()
         assert fake_qwen3_vl.triton_pos_embed_interpolate is first
     finally:
-        patch._installed = False
+        patch._installed.clear()
 
 
 def test_fast_pos_embed_interpolate_uses_native_after_install(fake_qwen3_vl):
@@ -85,4 +85,4 @@ def test_fast_pos_embed_interpolate_uses_native_after_install(fake_qwen3_vl):
 
         assert fast_pos_embed_interpolate(None, [(1, 64, 64)]) == ["native"]
     finally:
-        patch._installed = False
+        patch._installed.clear()
