@@ -86,8 +86,12 @@ def _install_txda_flag_gems_fixes() -> None:
     from vllm_fl.dispatch.backends.vendor.txda.patches.capture_safe_ops import (
         _install_new_zeros_device,
     )
+    from vllm_fl.dispatch.backends.vendor.txda.patches.uint8_cat import (
+        install_uint8_cat,
+    )
 
     _install_new_zeros_device()
+    install_uint8_cat()
 
 
 def _enable_except(flag_gems, blacklist: list[str], common: dict) -> None:
