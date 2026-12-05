@@ -293,7 +293,6 @@ class TestPatchCustomOps:
         assert calls == []
 
     def test_fallback_registers_schemas(self, monkeypatch):
-        import importlib.util as _ilu
 
         # CUDA hosts import vllm._C successfully and return before the
         # fallback; the fallback only registers when every extension is
