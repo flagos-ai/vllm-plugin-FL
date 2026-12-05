@@ -255,9 +255,7 @@ class TestRegisterWiring:
         # into vendor patches that import the real platform module against the
         # fake DeviceInfo. That behavior is owned by the vendor suite; stub the
         # hook here so the wiring assertions stay focused.
-        monkeypatch.setattr(
-            fl, "_init_vendor_device", lambda: None, raising=False
-        )
+        monkeypatch.setattr(fl, "_init_vendor_device", lambda: None, raising=False)
         return fl
 
     def test_nvidia_registers_native_platform(self, monkeypatch):
