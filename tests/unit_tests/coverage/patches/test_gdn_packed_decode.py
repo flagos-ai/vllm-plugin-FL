@@ -324,6 +324,25 @@ def _launch_gdn_kernel(
     )
 
 
+def _interpreter_supports_elementwise_max() -> bool:
+    """Some vendor images ship a triton standard library without the
+    elementwise-max internals the interpreter needs (ascend); probe once
+    so every kernel-numerics test can skip cleanly on those hosts."""
+    try:
+        import triton.language.standard as _std
+
+        return hasattr(_std, "_elementwise_max_default")
+    except Exception:
+        return False
+
+
+requires_interpreter_elementwise_max = pytest.mark.skipif(
+    not _interpreter_supports_elementwise_max(),
+    reason="host triton interpreter lacks elementwise-max internals",
+)
+
+
+@requires_interpreter_elementwise_max
 class TestGdnKernelNumerics:
     """The FP32-beta kernel body, executed via the Triton interpreter."""
 
