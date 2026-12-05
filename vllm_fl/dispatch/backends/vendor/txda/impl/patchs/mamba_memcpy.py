@@ -75,9 +75,17 @@ def patch_mamba_state_copy() -> None:
         entries = []
         try:
             for group_id in mamba_group_ids:
-                for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+                kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
+                for layer_name in kv_cache_group.layer_names:
+                    # vLLM 0.32 keys the copy funcs by MambaAttentionBackendEnum;
+                    # mirror upstream's per-layer lookup instead of iterating the
+                    # dict (which would plan one entry per layer, not per state).
+                    mamba_spec = mamba_utils._get_mamba_spec_for_layer(
+                        kv_cache_group, layer_name
+                    )
+                    state_copy_funcs = mamba_state_copy_funcs[mamba_spec.mamba_type]
                     for state, _ in zip(
-                        forward_context[layer_name].kv_cache, mamba_state_copy_funcs
+                        forward_context[layer_name].kv_cache, state_copy_funcs
                     ):
                         index = offset + len(entries)
                         size = int(copy_bufs.sizes.np[index])
