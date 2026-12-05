@@ -41,6 +41,10 @@ def _wrapper(
     wrapper._num_nans_cpu = nans
     wrapper._num_nans = None
     wrapper._has_fault = None
+    # The routed-experts copy lands on the wrapper in __init__; get_output
+    # reads the *_cpu side unconditionally, so seed both sides here.
+    wrapper._routed_experts = None
+    wrapper._routed_experts_cpu = None
     wrapper.vocab_size = 100
     wrapper._model_runner_output = NS(
         sampled_token_ids=None,

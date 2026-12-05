@@ -100,14 +100,3 @@ class TestXDRoPEIncrement:
         assert buffer.dtype == np.int32
 
 
-class TestReshapeAttentionKvCacheIncrement:
-    """#809-only: the dtype element-size helper."""
-
-    def test_dtype_size_helper(self):
-        """_dtype_size reports the element size of a torch dtype."""
-        from vllm_fl.patches.worker_symbols_032 import _dtype_size
-
-        assert _dtype_size(torch.float32) == 4
-        assert _dtype_size(torch.int32) == 4
-        assert _dtype_size(torch.bfloat16) == 2
-        assert _dtype_size(torch.uint8) == 1

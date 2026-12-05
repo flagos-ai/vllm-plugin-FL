@@ -202,11 +202,16 @@ class TestMemoryAndComputeProbes:
         from vllm.platforms.interface import DeviceCapability
 
         method = platform_fl.__dict__["get_device_capability"]
-        code = getattr(method, "__code__", None)
+        # A classmethod bound into the class dict: __func__ carries the raw
+        # function; cpu_env_shims wrappers (WSL-only) also expose the original.
+        raw = getattr(method, "__func__", None)
+        code = getattr(raw, "__code__", None)
         if code is not None and code.co_filename.endswith("cpu_env_shims.py"):
             import cpu_env_shims
 
             method = cpu_env_shims._orig_gdc.__func__
+        elif raw is not None:
+            method = raw
 
         class FakeFn:
             def get_device_capability(self, device_id):

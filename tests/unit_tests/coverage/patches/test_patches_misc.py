@@ -782,6 +782,9 @@ class _QsaPatchEnv:
 
     def __init__(self, monkeypatch, qsa):
         self.monkeypatch = monkeypatch
+        # ROCm/DCU builds (hygon CI) report torch.version.hip non-None and the
+        # patch gate rejects them; the stub must look like a plain CUDA host.
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
         self.kernels = {
             name: _FakeQsaKernel(_HINTED_SRC) for name in qsa_kernel_names()
         }

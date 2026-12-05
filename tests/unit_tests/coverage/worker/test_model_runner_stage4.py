@@ -54,6 +54,16 @@ def _method(class_name: str, method_name: str, patches: dict | None = None):
     module = ast.Module(body=[method], type_ignores=[])
     code = compile(module, str(SOURCE), "exec", dont_inherit=True)
     namespace = dict(mr_mod.__dict__)
+    # Upstream moved some type annotations to method-local imports; bodies
+    # exec'd outside the module need those names seeded explicitly.
+    for _missing in ("SchedulerOutput", "GrammarOutput", "ExecuteModelState"):
+        if _missing not in namespace:
+            try:
+                import vllm.v1.engine.output_processor as _op
+
+                namespace[_missing] = getattr(_op, _missing, None)
+            except Exception:
+                namespace[_missing] = None
     if patches:
         namespace.update(patches)
     exec(code, namespace)
@@ -161,7 +171,7 @@ class TestModuleHelpersStage4:
             stream=stream_ctx,
         )
         monkeypatch.setattr(mr_mod.current_platform, "torch_device_fn", streams)
-        with mr_mod.graph_capture(torch.device("cpu"), None):
+        with mr_mod._device_graph_capture(torch.device("cpu"), None):
             pass
         assert made[0] == "stream"
         assert made[1] == ("enter", new_stream)
@@ -184,7 +194,7 @@ class TestModuleHelpersStage4:
             stream=stream_ctx,
         )
         monkeypatch.setattr(mr_mod.current_platform, "torch_device_fn", streams)
-        with mr_mod.graph_capture(torch.device("cpu"), NS(stream=stream)):
+        with mr_mod._device_graph_capture(torch.device("cpu"), NS(stream=stream)):
             pass
         assert made == [("enter", stream)]
 

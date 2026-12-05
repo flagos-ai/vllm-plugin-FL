@@ -267,7 +267,9 @@ class TestPatchCustomOps:
         calls = []
         monkeypatch.setattr(registry, "register_op_schemas", lambda: calls.append(1))
         module._patch_custom_ops()
-        assert calls == []
+        # MetaX owns torch.ops._C: the metax branch registers its native ops
+        # first, then returns before any vllm._C import attempt.
+        assert calls == [1]
 
     def test_vllm_c_import_success_returns(self, monkeypatch):
         module = self._module()
