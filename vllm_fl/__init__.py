@@ -146,10 +146,12 @@ def _is_metax_backend() -> bool:
 
 def _patch_custom_ops():
     """Register fallback schemas when neither vLLM extension ABI is present."""
-    # On MetaX the maca mcoplib._C already registered every _C operator.
-    # Importing vLLM's own vllm._C .so on top of it raises a
-    # duplicate-registration c10::Error, so skip the probe entirely.
+    # Load MetaX's native ops before filling gaps in the 0.32 empty wheel.
+    # Probing vllm._C on top of mcoplib can duplicate native registrations.
     if _is_metax_backend():
+        from vllm_fl.ops._C_ops_registry import register_op_schemas
+
+        register_op_schemas()
         logger.debug(
             "[vllm_fl] MetaX backend owns torch.ops._C; skipping vllm._C import"
         )
@@ -173,12 +175,24 @@ def _patch_custom_ops():
 
 def _init_vendor_device():
     """Apply compatibility hooks that must run before vLLM model imports."""
+    if os.environ.get("GEMS_VENDOR", "").lower() == "sunrise":
+        from vllm_fl.patches.sunrise_compiler import (
+            install_sunrise_libdevice_compat,
+        )
+
+        install_sunrise_libdevice_compat()
     _install_metax_compat()
 
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
-    if vendor_name == "mthreads":
+    if vendor_name == "sunrise":
+        from vllm_fl.patches.sunrise_compiler import (
+            install_sunrise_libdevice_compat,
+        )
+
+        install_sunrise_libdevice_compat()
+    elif vendor_name == "mthreads":
         # The parent process also calls accelerator cleanup when engine startup
         # fails before workers initialize their model/kernel compatibility hooks.
         from vllm_fl.dispatch.backends.vendor.musa.patch import (
@@ -287,9 +301,12 @@ def register():
     if vendor_name == "kunlunxin":
         _install_kunlunxin_fla_alias()
 
-    if vendor_name in ("mthreads", "tsingmicro"):
-        # These backends require the legacy runner. Ascend, Enflame, and GCU
-        # preserve upstream runner selection and configure workers separately.
+    if vendor_name == "tsingmicro":
+        # Only TXDA still requires the legacy runner. MUSA, Ascend, Enflame and
+        # GCU preserve upstream runner selection: MUSA runs the upstream V2
+        # runner through the torch.cuda -> torch.musa shim (see
+        # docs/usage/musa.md), and Enflame/GCU were adapted to V2 in their own
+        # 0.32 changes.
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
     if vendor_name == "nvidia":
         return "vllm_fl.nvidia_platform.NvidiaPlatformFL"
@@ -303,7 +320,7 @@ def register_quant_linear():
     # vllm.model_executor.kernels.linear triggers cutlass_scaled_mm_supports_fp8
     # at module level, which requires torch.ops._C — not available on these
     # platforms.
-    if current_platform.device_type in {"musa", "gcu"}:
+    if current_platform.device_type in {"musa", "gcu", "ptpu"}:
         return
     from vllm_fl.quantization.quant_linear import add_oot_quant_kernel
 

@@ -4,7 +4,7 @@
 import ast
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -15,14 +15,15 @@ _ASCEND_MOE_MODULE = "vllm_fl.dispatch.backends.vendor.ascend.impl.fused_moe"
 
 def _load_fused_topk(source):
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    function = next(
+    names = {"fused_topk", "_is_ascend_npu_tensor", "_is_sunrise_ptpu_tensor"}
+    functions = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "fused_topk"
-    )
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
     namespace = {"torch": torch}
     exec(
-        compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"),
+        compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"),
         namespace,
     )
     return namespace
@@ -94,7 +95,10 @@ def test_npu_routing_preserves_scores_and_drops_padding(
     )
 
 
-def test_other_platform_keeps_upstream_padded_dispatch(router_functions):
+def test_other_platform_keeps_upstream_padded_dispatch(monkeypatch, router_functions):
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(vendor_name="nvidia")
+    monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
     mask = torch.tensor([True])
     router_functions["_get_padding_mask"] = lambda size: mask
     router_functions["_is_ascend_npu_tensor"] = lambda value: False
