@@ -118,11 +118,13 @@ class TestDeviceUuid:
     def test_uuid_is_a_nonempty_string(self, platform_fl):
         if not torch.cuda.is_available():
             pytest.skip("PPU required")
+        pytest.importorskip("pynvml", reason="pynvml not installed in the image")
         uuid = platform_fl.get_device_uuid(0)
         assert isinstance(uuid, str) and uuid
 
     @pytest.mark.gpu
     def test_uuids_across_devices_differ(self, platform_fl):
+        pytest.importorskip("pynvml", reason="pynvml not installed in the image")
         count = torch.cuda.device_count()
         if count < 2:
             pytest.skip("multiple PPUs required")
