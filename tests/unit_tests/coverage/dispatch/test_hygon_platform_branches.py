@@ -81,7 +81,9 @@ class TestSupportStaticGraphMode:
 
     @pytest.mark.platforms("hygon")
     def test_a_vendor_outside_the_list_does_not(self, monkeypatch):
-        monkeypatch.setattr(platform_module.PlatformFL, "vendor_name", "sunrise")
+        # The merged base added sunrise to the supported list; pick a vendor
+        # that is genuinely outside it.
+        monkeypatch.setattr(platform_module.PlatformFL, "vendor_name", "no-such-vendor")
         assert platform_module.PlatformFL.support_static_graph_mode() is False
 
 

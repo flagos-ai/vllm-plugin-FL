@@ -512,8 +512,9 @@ class TestInitVendorDeviceHygonParameters:
 
     def test_non_hygon_vendor_leaves_the_amd_branch_untouched(self):
         # The hygon elif is immediately followed by the amd if; a vendor that
-        # is neither (sunrise) must take no branch at all. The amd branch's
-        # import target is poisoned so an accidental entry fails loudly.
+        # is neither (and has no arm of its own) must take no branch at all.
+        # The amd branch's import target is poisoned so an accidental entry
+        # fails loudly.
         from vllm_fl.patches import flagtree_target_info as flagtree
 
         original = sys.modules.get("vllm_fl.patches.flagtree_target_info")
@@ -521,7 +522,9 @@ class TestInitVendorDeviceHygonParameters:
         try:
             # Neither branch taken: no error, nothing to assert on state —
             # the poison makes any wrong branch raise ImportError here.
-            self._run_with("sunrise", ModuleType(self.HYGON_PATCH_NAME))
+            # (sunrise now has its own arm that imports triton.backends.sunrise,
+            # absent on the hygon image; use a vendor with no arm at all.)
+            self._run_with("cambricon", ModuleType(self.HYGON_PATCH_NAME))
         finally:
             if original is None:
                 sys.modules.pop("vllm_fl.patches.flagtree_target_info", None)
