@@ -251,9 +251,9 @@ class TestGetPriorityBackends:
             _backend("BATCHED_TRITON"),
         ]
 
-    @pytest.mark.parametrize("vendor", ["metax", "ascend", "mthreads"])
+    @pytest.mark.parametrize("vendor", ["ascend", "mthreads"])
     def test_other_oot_vendors_raise_unbound(self, monkeypatch, vendor):
-        """Vendors outside the hygon fallback and every is_* arm
+        """Vendors outside the metax gate and every is_* arm
         leave the list unbound: the UnboundLocalError documents that gap
         (the kunlunxin platform reaches here with FlagGems disabled)."""
         monkeypatch.setattr(
@@ -264,6 +264,16 @@ class TestGetPriorityBackends:
             ),
         )
         with pytest.raises(UnboundLocalError):
+            fmu._get_priority_backends(_moe_config())
+
+    def test_metax_requires_flaggems_backend(self, monkeypatch):
+        """MetaX has no validated native fallback: the gate must refuse."""
+        monkeypatch.setattr(
+            fmu,
+            "current_platform",
+            _fake_platform(vendor_name="metax"),
+        )
+        with pytest.raises(NotImplementedError, match="MetaX requires"):
             fmu._get_priority_backends(_moe_config())
 
     def test_unmatched_vendor_raises(self, monkeypatch):

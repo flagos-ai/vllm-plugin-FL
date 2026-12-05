@@ -86,7 +86,13 @@ class TestVisibleDeviceMappingStage4:
         result = plat.PlatformFL.visible_device_id_to_physical_device_id(3)
         assert isinstance(result, int)
 
-    def test_cuda_visible_devices_parsed(self, monkeypatch):
+    def test_visible_devices_parsed(self, monkeypatch):
+        # The device-control env var is vendor-specific (ALIXPU_VISIBLE_DEVICES
+        # on thead hosts, not CUDA_VISIBLE_DEVICES); pin both the var name the
+        # class reads and its content so the mapping is deterministic.
+        monkeypatch.setattr(
+            plat.PlatformFL, "device_control_env_var", "CUDA_VISIBLE_DEVICES"
+        )
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7,8,9")
         result = plat.PlatformFL.visible_device_id_to_physical_device_id(1)
         assert result == 8

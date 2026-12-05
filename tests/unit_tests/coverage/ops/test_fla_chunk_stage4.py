@@ -110,9 +110,11 @@ class TestForwardNativeValidationStage4:
         op = _op(chunk_mod, monkeypatch)
         q, k, v, g, beta = _inputs(k=16)
         # scale None routes through the default 1/sqrt(K) computation into
-        # the triton kernel boundary (TypeError on a CPU-only venv)
+        # the triton kernel boundary. CPU-only venvs raise TypeError or
+        # ValueError (FlagTree's driver rejects cpu tensors); real devices
+        # raise the kernel's own RuntimeError/AssertionError.
         with (
             contextlib.suppress(TypeError),
-            pytest.raises((RuntimeError, AssertionError)),
+            pytest.raises((RuntimeError, AssertionError, ValueError)),
         ):
             op.forward_native(q, k, v, g, beta, scale=None)

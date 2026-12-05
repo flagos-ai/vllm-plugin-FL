@@ -409,23 +409,11 @@ def test_kl_apply_noop_when_kept_equals_sizes():
 # ---------------------------------------------------------------------------
 
 
-def test_jit_warmup_registry_property_lazily_caches():
-    instance = object.__new__(MR.ModelRunnerFL)
-    instance.vllm_config = object()
-    assert "jit_warmup_registry" not in instance.__dict__
-
-    registry = MR.ModelRunnerFL.jit_warmup_registry.__get__(instance)
-    assert instance.__dict__["_jit_warmup_registry"] is registry
-
-    # Second access returns the cached object without rebuilding.
-    again = MR.ModelRunnerFL.jit_warmup_registry.__get__(instance)
-    assert again is registry
-
-    # Setter overwrites the slot.
-    replacement = object()
-    MR.ModelRunnerFL.jit_warmup_registry.__set__(instance, replacement)
-    assert instance.__dict__["_jit_warmup_registry"] is replacement
-    assert MR.ModelRunnerFL.jit_warmup_registry.__get__(instance) is replacement
+def test_jit_warmup_registry_installed_by_capture():
+    """The @JitWarmupRegistry.capture decorator on __init__ installs the
+    registry attribute; the removed property shim is gone for good."""
+    assert "jit_warmup_registry" not in MR.ModelRunnerFL.__dict__
+    assert hasattr(MR.ModelRunnerFL.__init__, "__wrapped__")
 
 
 def test_update_max_model_len_updates_drafter_len_only_when_unset():
@@ -457,9 +445,9 @@ def test_update_max_model_len_preserves_drafter_len_when_configured():
 def test_get_or_create_async_output_copy_stream_caches(monkeypatch):
     instance = object.__new__(MR.ModelRunnerFL)
     made = Mock(side_effect=lambda *a, **k: object())
-    monkeypatch.setattr(
-        MR.current_platform.torch_device_fn, "Stream", made, raising=False
-    )
+    # Some CI platform objects carry torch_device_fn=None; patch the module's
+    # platform binding instead of the (possibly None) device-fn object.
+    monkeypatch.setattr(MR, "current_platform", NS(torch_device_fn=NS(Stream=made)))
     instance.async_output_copy_stream = None
     first = MR.ModelRunnerFL._get_or_create_async_output_copy_stream(instance)
     assert made.call_count == 1
