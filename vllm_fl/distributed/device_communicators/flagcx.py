@@ -144,14 +144,30 @@ try:
     else:
         if _flagcx_path and os.path.isdir(_flagcx_path):
             sys.path.append(_flagcx_path)
-        from plugin.interservice.flagcx_wrapper import (
-            FLAGCXLibrary,
-            buffer_type,
-            flagcxComm_t,
-            flagcxDataTypeEnum,
-            flagcxRedOpTypeEnum,
-            flagcxUniqueId,
-        )
+        try:
+            from plugin.interservice.flagcx_wrapper import (
+                FLAGCXLibrary,
+                buffer_type,
+                flagcxComm_t,
+                flagcxDataTypeEnum,
+                flagcxRedOpTypeEnum,
+                flagcxUniqueId,
+            )
+        except ImportError:
+            from vllm.platforms import current_platform
+
+            if current_platform.device_type != "ptpu":
+                raise
+            from flagcx.api import (
+                FLAGCXLibrary,
+                buffer_type,
+                flagcxComm_t,
+                flagcxDataTypeEnum,
+                flagcxRedOpTypeEnum,
+                flagcxUniqueId,
+            )
+
+            _flagcx_packaged_library = True
     _flagcx_available = True
 except (ImportError, OSError, AttributeError) as exc:
     if (
@@ -691,13 +707,21 @@ class PyFlagcxCommunicator:
         self.flagcx.adaptor_stream_free(flagcx_stream)
 
     def group_start(self):
-        if self.device.type == "npu" or _flagcx_amd_source:
+        if (
+            self.device.type == "npu"
+            or _flagcx_amd_source
+            or not getattr(self, "_legacy_unique_id_api", True)
+        ):
             self.flagcx.flagcxGroupStart(self.comm)
         else:
             self.flagcx.flagcxGroupStart()
 
     def group_end(self):
-        if self.device.type == "npu" or _flagcx_amd_source:
+        if (
+            self.device.type == "npu"
+            or _flagcx_amd_source
+            or not getattr(self, "_legacy_unique_id_api", True)
+        ):
             self.flagcx.flagcxGroupEnd(self.comm)
         else:
             self.flagcx.flagcxGroupEnd()

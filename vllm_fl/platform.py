@@ -33,6 +33,9 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        MLAPrefillSelectorConfig,
+    )
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
@@ -48,12 +51,77 @@ from vllm_fl.utils import (
 logger = init_logger(__name__)
 
 
+def _metax_uses_v2_runner() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    return config is not None and config.use_v2_model_runner
+
+
 def _vllm_c_available() -> bool:
     """True when this build ships upstream's CUDA IR kernels (``vllm._C``)."""
     try:
         return importlib.util.find_spec("vllm._C") is not None
     except (ImportError, ValueError):
         return False
+
+
+def _configure_sunrise_compilation_defaults(vllm_config: "VllmConfig") -> None:
+    """Choose native PTPU decode graphs before vLLM finalizes capture sizes."""
+    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.envs import VLLM_USE_BREAKABLE_CUDAGRAPH
+
+    model = vllm_config.model_config
+    compilation = vllm_config.compilation_config
+    if model is None:
+        return
+    if model.enforce_eager:
+        compilation.mode = CompilationMode.NONE
+        compilation.cudagraph_mode = CUDAGraphMode.NONE
+        return
+
+    if compilation.mode not in (None, CompilationMode.NONE):
+        raise NotImplementedError(
+            "Sunrise/PTPU supports compilation mode NONE with native Runner V2 "
+            "graphs; Dynamo/VLLM_COMPILE/Inductor model compilation is unsupported. "
+            "Set compilation_config.mode=0."
+        )
+    if compilation.mode is None and compilation.backend not in ("", "eager"):
+        raise NotImplementedError(
+            "Sunrise/PTPU model compilation backend is unsupported. Use "
+            "compilation_config.mode=0 for native PTPU execution."
+        )
+    compilation.mode = CompilationMode.NONE
+    if not compilation.backend:
+        compilation.backend = "eager"
+    if compilation.cudagraph_mode is None:
+        compilation.cudagraph_mode = (
+            CUDAGraphMode.NONE
+            if vllm_config.optimization_level == 0
+            else CUDAGraphMode.FULL_DECODE_ONLY
+        )
+    if compilation.cudagraph_mode not in (
+        CUDAGraphMode.NONE,
+        CUDAGraphMode.FULL_DECODE_ONLY,
+    ):
+        raise NotImplementedError(
+            "Sunrise/PTPU graphs support NONE or FULL_DECODE_ONLY; mixed FULL, "
+            "PIECEWISE and FULL_AND_PIECEWISE are unsupported."
+        )
+    if compilation.cudagraph_mode == CUDAGraphMode.NONE:
+        return
+    if VLLM_USE_BREAKABLE_CUDAGRAPH:
+        raise NotImplementedError(
+            "Sunrise/PTPU FULL_DECODE_ONLY requires VLLM_USE_BREAKABLE_CUDAGRAPH=0."
+        )
+    if vllm_config.parallel_config.use_ubatching:
+        raise NotImplementedError("Sunrise/PTPU graphs do not support ubatching")
+    if getattr(compilation, "cudagraph_mm_encoder", False):
+        raise NotImplementedError("Sunrise/PTPU encoder graphs are unsupported")
+    if compilation.use_inductor_graph_partition:
+        raise NotImplementedError(
+            "Sunrise/PTPU graphs do not support Inductor partitioning"
+        )
 
 
 _P = ParamSpec("_P")
@@ -130,10 +198,10 @@ class PlatformFL(Platform):
     # ``ValueError: Expected a cuda device, but got: cpu`` from Inductor's
     # ``preserve_rng_state``. Dynamo tracing itself is fine, so use the eager
     # backend there: the traced graph is kept and only Inductor codegen is
-    # dropped.
+    # dropped. The torch-ptpu stack also lacks a PTPU Inductor code generator.
     simple_compile_backend: str = (
         "eager"
-        if device_type == "npu" or vendor_name == "amd" or device_type == "txda"
+        if device_type in ("npu", "ptpu", "txda") or vendor_name == "amd"
         else "inductor"
     )
     device_control_env_var: str = (
@@ -322,7 +390,13 @@ class PlatformFL(Platform):
 
     @classmethod
     def import_ir_kernels(cls) -> None:
-        """Import IR kernel modules. OOT platforms override to import their own."""
+        """Import executable IR providers for the active device."""
+        if cls.device_type == "ptpu":
+            # The empty wheel has no CUDA vllm_c providers. Native IR ops use
+            # real PyTorch operations and retain enabled FlagGems dispatch.
+            import vllm.ir.ops  # noqa: F401
+
+            return
         import vllm.kernels  # noqa: F401
 
     @classmethod
@@ -330,8 +404,11 @@ class PlatformFL(Platform):
         """Install vendor defaults before vLLM resolves compilation and graphs.
 
         MetaX keeps explicit eager, optimization-level and graph settings.
-        Kunlunxin uses native decode graphs without torch.compile.
+        Sunrise and Kunlunxin use native decode graphs without torch.compile.
         """
+        if cls.device_type == "ptpu":
+            _configure_sunrise_compilation_defaults(vllm_config)
+            return
         if cls.device_type == "cuda" and cls.vendor_name == "kunlunxin":
             from vllm.config.compilation import CompilationMode
 
@@ -388,6 +465,10 @@ class PlatformFL(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        if cls.device_type == "ptpu" and vllm_config.is_mm_encoder_only:
+            raise NotImplementedError(
+                "Sunrise does not support encoder-only execution on PTPU."
+            )
         if cls.device_type == "gcu":
             model_config = getattr(vllm_config, "model_config", None)
             speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -420,15 +501,6 @@ class PlatformFL(Platform):
             # method during construction; backend selection happens later.
             patch_mm_encoder_attention()
 
-        # MUSA still requires ModelRunnerFL. Ascend adapted V2 upstream and
-        # TXDA installs its own adaptations (vendor/txda/patches/
-        # v2_runner_compat.py), so neither is rejected here.
-        if cls.device_type == "musa" and vllm_config.use_v2_model_runner:
-            platform_name = "MUSA"
-            raise ValueError(
-                f"{platform_name} requires ModelRunnerFL; the upstream V2 runner uses "
-                "unsupported CUDA/UVA APIs. Set VLLM_USE_V2_MODEL_RUNNER=0."
-            )
         model_config = vllm_config.model_config
         if (
             cls.vendor_name == "kunlunxin"
@@ -494,7 +566,9 @@ class PlatformFL(Platform):
                 # Revalidate after changing MLA/KV-head semantics so DCP and TP
                 # constraints are checked against the dense architecture.
                 model_config.verify_with_parallel_config(parallel_config)
-        if cls.device_type == "gcu":
+        if cls.device_type == "ptpu":
+            parallel_config.worker_cls = "vllm_fl.worker.sunrise_worker.SunriseWorker"
+        elif cls.device_type == "gcu":
             parallel_config.worker_cls = (
                 "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"
             )
@@ -615,6 +689,23 @@ class PlatformFL(Platform):
             compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
         if (
+            cls.device_type == "musa"
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            from vllm_fl.dispatch.backends.vendor.musa.graph_config import (
+                limit_cudagraph_capture_sizes,
+            )
+
+            thinned = limit_cudagraph_capture_sizes(compilation_config)
+            if thinned is not None:
+                logger.info(
+                    "MUSA: limiting cudagraph capture to %d batch sizes %s "
+                    "(torch_musa does not share the graph pool across captures)",
+                    len(thinned),
+                    thinned,
+                )
+
+        if (
             parallel_config.all2all_backend == "deepep_high_throughput"
             and parallel_config.data_parallel_size > 1
             and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
@@ -691,10 +782,15 @@ class PlatformFL(Platform):
             if model_config is not None:
                 model_config.disable_cascade_attn = True
             if attention_config := vllm_config.attention_config:
-                attention_config.use_cudnn_prefill = False
-                attention_config.use_trtllm_ragged_deepseek_prefill = False
                 attention_config.use_trtllm_attention = False
-                attention_config.disable_flashinfer_prefill = True
+                if attention_config.mla_prefill_backend is None:
+                    from vllm.v1.attention.backends.mla.prefill.registry import (
+                        MLAPrefillBackendEnum,
+                    )
+
+                    attention_config.mla_prefill_backend = (
+                        MLAPrefillBackendEnum.FLASH_ATTN
+                    )
 
             # Graph defaults (PIECEWISE, capture sizes, no mm-encoder graph)
             # are installed in apply_config_platform_defaults so that explicit
@@ -730,6 +826,21 @@ class PlatformFL(Platform):
                 and "vllm::all_reduce" not in compilation_config.splitting_ops
             ):
                 compilation_config.splitting_ops.append("vllm::all_reduce")
+            # vLLM 0.32 lowers TP collectives to `_c10d_functional` ops, not the
+            # `vllm::all_reduce` wrapper. torch_musa's MCCL cannot submit or poll
+            # those while a graph is recording, so split them out too; they then
+            # run eagerly between the captured regions.
+            if compilation_config.cudagraph_mode.has_piecewise_cudagraphs():
+                from vllm_fl.dispatch.backends.vendor.musa.graph_config import (
+                    append_collective_splitting_ops,
+                )
+
+                if append_collective_splitting_ops(compilation_config.splitting_ops):
+                    logger.info(
+                        "MUSA: excluding c10d collectives from cudagraphs "
+                        "(MCCL is not capture-safe); splitting_ops=%s",
+                        compilation_config.splitting_ops,
+                    )
 
     @classmethod
     def get_attn_backend_cls(
@@ -763,6 +874,28 @@ class PlatformFL(Platform):
             backend_path,
         )
         return backend_path
+
+    @classmethod
+    def get_mla_prefill_backend_cls(
+        cls, mla_selector_config: "MLAPrefillSelectorConfig"
+    ):
+        """Select the MLA prefill backend for this platform.
+
+        Upstream only registers CUDA-oriented MLA prefill backends
+        (FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA), so MUSA
+        fails dense MLA layer construction with ``No valid MLA prefill backend
+        found``. MUSA supplies vLLM's device-agnostic dense PyTorch
+        implementation instead (``F.scaled_dot_product_attention`` rejects the
+        MLA qk/v dimension pair on torch_musa 2.9.1); MLA decode still uses the
+        upstream TRITON_MLA backend.
+        """
+        if cls.device_type == "musa":
+            from vllm_fl.dispatch.backends.vendor.musa.mla_prefill import (
+                MusaSDPAMLAPrefillBackend,
+            )
+
+            return MusaSDPAMLAPrefillBackend
+        return super().get_mla_prefill_backend_cls(mla_selector_config)
 
     @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
@@ -873,6 +1006,8 @@ class PlatformFL(Platform):
     @classmethod
     def get_device_communicator_cls(cls) -> str:
         if cls.dist_backend == "flagcx":
+            if cls.vendor_name == "metax" and _metax_uses_v2_runner():
+                return "vllm_fl.distributed.metax_communicator.MetaxCommunicatorFL"
             if cls.device_type == "cuda" and cls.vendor_name == "iluvatar":
                 return (
                     "vllm_fl.dispatch.backends.vendor.iluvatar.communicator."
@@ -890,6 +1025,8 @@ class PlatformFL(Platform):
     def get_static_graph_wrapper_cls(cls) -> str:
         if cls.device_type == "musa":
             return "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper"
+        if getattr(cls, "vendor_name", None) == "metax":
+            return "vllm_fl.compilation.graph.make_metax_graph_wrapper"
         if getattr(cls, "vendor_name", None) == "amd":
             from vllm.config import get_current_vllm_config_or_none
 
@@ -922,6 +1059,7 @@ class PlatformFL(Platform):
             "enflame",
             "kunlunxin",
             "amd",
+            "sunrise",
             "tsingmicro",
         ]
 
@@ -1073,12 +1211,13 @@ class PlatformFL(Platform):
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         # Retain the registered collective routes for TXDA and native MCCL.
+        # FlagCX's ctypes calls must stay behind vLLM's opaque collective op
+        # when Dynamo traces a MetaX model. Keep the normal MCCL route intact.
         return (
             cls.device_type == "txda"
             or cls.vendor_name in ("nvidia", "thead", "iluvatar", "enflame")
             or (cls.device_type == "musa" and cls.dist_backend == "mccl")
-            # Keep FlagCX ctypes calls out of Dynamo's tracing.
-            or (cls.vendor_name == "amd" and cls.dist_backend == "flagcx")
+            or (cls.vendor_name in ("amd", "metax") and cls.dist_backend == "flagcx")
         )
 
     @classmethod
@@ -1145,12 +1284,32 @@ class PlatformFL(Platform):
         from vllm.config.compilation import CompilationMode
         from vllm.config.kernel import IrOpPriorityConfig
 
-        if cls.vendor_name == "kunlunxin":
-            # The P800 empty wheel has no vllm_c IR providers.
+        if cls.device_type == "ptpu" or cls.vendor_name == "kunlunxin":
+            # The PTPU and P800 empty wheels have no vllm_c IR providers.
             return IrOpPriorityConfig.with_default(["native"])
 
         cc = vllm_config.compilation_config
         using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
+        if cls.vendor_name == "metax":
+            from dataclasses import fields
+
+            from vllm.ir import ops as ir_ops  # noqa: F401 - populate IR registry
+            from vllm.ir.op import IrOp
+
+            preferred = ["native"] if using_inductor else ["vllm_c", "native"]
+            # An empty wheel's _C schemas do not register IR implementations.
+            # Filter each op separately, including defaults such as sparse GELU.
+            return IrOpPriorityConfig(
+                **{
+                    field.name: [
+                        provider
+                        for provider in preferred
+                        if provider in IrOp.registry[field.name].impls
+                    ]
+                    for field in fields(IrOpPriorityConfig)
+                }
+            )
+
         default = ["native"]
         # GCU and NPU wheels register native IR implementations without vllm_c.
         if not using_inductor and cls.device_type not in {"gcu", "npu"}:
