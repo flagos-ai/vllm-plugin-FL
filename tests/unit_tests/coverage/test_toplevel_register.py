@@ -53,7 +53,7 @@ class TestGetattrProtocol:
 
     def test_unknown_attribute_raises(self):
         with pytest.raises(AttributeError, match="no attribute"):
-            getattr(fl, "not_a_real_name")
+            fl.__getattr__("not_a_real_name")
 
 
 # ---------------------------------------------------------------------------
