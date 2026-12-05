@@ -149,8 +149,8 @@ def test_module_graph_capture_binding_matches_platform():
     """The FL module binds ``graph_capture`` per the vendor conditional.
 
     flagcx/musa/npu/kunlunxin vendors get the local accelerator-safe
-    ``_device_graph_capture``; every other platform (e.g. iluvatar with
-    its nccl backend) keeps upstream's ``graph_capture`` import. Both
+    ``_device_graph_capture``; every other platform (e.g. a vendor with
+    an nccl backend) keeps upstream's ``graph_capture`` import. Both
     are valid module states — assert the binding matches the platform
     the module actually resolved under.
     """

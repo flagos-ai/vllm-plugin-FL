@@ -250,7 +250,7 @@ class TestDeviceUuidCudaArm:
     """get_device_uuid's pynvml arm — the one the BW1000 takes (1031-1045)."""
 
     def test_uuid_flows_through_the_pynvml_calls(self, platform_fl, monkeypatch):
-        # platform.py:1037-1045 — hygon is cuda-shaped and not iluvatar, so
+        # platform.py:1037-1045 — hygon is cuda-shaped, so
         # NVML is consulted: init, visible->physical translation, handle by
         # index, UUID, shutdown. Recorded on a fake pynvml module.
         order = []

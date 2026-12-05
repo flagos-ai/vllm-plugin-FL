@@ -1,6 +1,6 @@
 # Copyright 2025 BAAI. All rights reserved.
 
-"""Vendor backend import contracts for the four supplementary platforms.
+"""Vendor backend import contracts for the supplementary platforms.
 
 These tests pin the import-time surface of each vendor backend package:
 the backend class, its name/vendor properties, and (where applicable)
@@ -20,7 +20,6 @@ pytestmark = pytest.mark.supplementary
 VENDOR_MODULES = {
     "kunlunxin": "vllm_fl.dispatch.backends.vendor.kunlunxin",
     "hygon": "vllm_fl.dispatch.backends.vendor.hygon",
-    "iluvatar": "vllm_fl.dispatch.backends.vendor.iluvatar",
     "thead": "vllm_fl.dispatch.backends.vendor.thead",
 }
 
@@ -78,11 +77,6 @@ class TestVendorBackendClass:
         # the cache not caching exceptions).
         assert hasattr(apply_hygon_patches, "cache_clear")
 
-    @pytest.mark.platforms("iluvatar")
-    def test_iluvatar_backend_export(self):
-        mod = _import_vendor_module("iluvatar")
-        assert hasattr(mod, "IluvatarBackend")
-
     @pytest.mark.platforms("thead")
     def test_thead_backend_export(self):
         mod = _import_vendor_module("thead")
@@ -112,17 +106,6 @@ class TestRegisterOpsContract:
         impls = [i for impls in snapshot.impls_by_op.values() for i in impls]
         assert impls, "kunlunxin register_builtins registered no impls"
         assert all(i.impl_id.startswith("vendor.kunlunxin") for i in impls)
-
-    @pytest.mark.platforms("iluvatar")
-    def test_iluvatar_registers_vendor_ops(self):
-        from vllm_fl.dispatch.backends.vendor.iluvatar import register_ops
-
-        registry = self._fresh_registry()
-        register_ops.register_builtins(registry)
-        snapshot = registry.snapshot()
-        impls = [i for impls in snapshot.impls_by_op.values() for i in impls]
-        assert impls, "iluvatar register_builtins registered no impls"
-        assert all(i.impl_id.startswith("vendor.iluvatar") for i in impls)
 
     @pytest.mark.platforms("thead")
     def test_thead_registers_vendor_ops(self):

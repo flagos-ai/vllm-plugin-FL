@@ -58,10 +58,6 @@ class TestIsCudaAlike:
         assert self._is_cuda_alike("hygon", "cuda") is False
 
     @pytest.mark.platforms("hygon")
-    def test_iluvatar_is_not_cuda_alike(self):
-        assert self._is_cuda_alike("iluvatar", "cuda") is False
-
-    @pytest.mark.platforms("hygon")
     def test_nvidia_cuda_is_cuda_alike(self):
         assert self._is_cuda_alike("nvidia", "cuda") is True
 

@@ -171,57 +171,6 @@ class TestIsHybridKvModel:
         assert worker_mod._is_hybrid_kv_model(NS(cache_config=None)) is False
 
 
-def test_apply_worker_vendor_patches_noop_outside_iluvatar(monkeypatch):
-    monkeypatch.setattr(worker_mod.current_platform, "vendor_name", "kunlunxin")
-    # Must not import the iluvatar vendor module.
-    import sys
-
-    monkeypatch.setitem(
-        sys.modules, "vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar", None
-    )
-    worker_mod._apply_worker_vendor_patches()
-
-
-def test_apply_worker_vendor_patches_applies_on_iluvatar(monkeypatch):
-    import sys
-
-    monkeypatch.setattr(worker_mod.current_platform, "vendor_name", "iluvatar")
-    calls = []
-    fake = ModuleType("fake_iluvatar")
-    fake.patch_torch_inductor_for_iluvatar = lambda: calls.append("inductor")
-    fake.patch_sampler_compile_for_iluvatar = lambda: calls.append("sampler")
-    monkeypatch.setitem(
-        sys.modules, "vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar", fake
-    )
-    worker_mod._apply_worker_vendor_patches()
-    assert calls == ["inductor", "sampler"]
-
-
-def test_apply_worker_vendor_patches_swallows_import_errors(monkeypatch):
-    import sys
-
-    monkeypatch.setattr(worker_mod.current_platform, "vendor_name", "iluvatar")
-
-    def broken_import():
-        raise ImportError("vendor stack missing")
-
-    monkeypatch.setitem(
-        sys.modules, "vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar", None
-    )
-    # A failed import inside the try block logs a warning and continues.
-    import builtins
-
-    original = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if "iluvatar.iluvatar" in name:
-            raise ImportError("vendor stack missing")
-        return original(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    worker_mod._apply_worker_vendor_patches()  # must not raise
-
-
 # ---------------------------------------------------------------------------
 # AsyncIntermediateTensors
 # ---------------------------------------------------------------------------

@@ -1,9 +1,8 @@
 # Copyright 2026 BAAI. All rights reserved.
 
-"""Stage-4 supplementary coverage: WorkerFL vendor patches and async tensors.
+"""Stage-4 supplementary coverage: WorkerFL async tensors and profile arms.
 
-``_apply_worker_vendor_patches`` (148 missing across the vendor patch
-surface), ``AsyncIntermediateTensors``' lazy comm synchronization, and
+``AsyncIntermediateTensors``' lazy comm synchronization, and
 the profile annotation arms.
 """
 
@@ -22,40 +21,9 @@ import vllm_fl.worker.worker as w
 
 
 class TestApplyWorkerVendorPatchesStage4:
-    def test_non_iluvatar_returns_early(self, monkeypatch):
+    def test_non_vendor_platform_returns_early(self, monkeypatch):
         monkeypatch.setattr(w, "current_platform", NS(vendor_name="kunlunxin"))
         w._apply_worker_vendor_patches()  # no import attempted: no-op
-
-    def test_iluvatar_patches_applied_in_order(self, monkeypatch):
-        applied = []
-
-        import vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar as ilu
-
-        monkeypatch.setattr(w, "current_platform", NS(vendor_name="iluvatar"))
-        monkeypatch.setattr(
-            ilu,
-            "patch_torch_inductor_for_iluvatar",
-            lambda: applied.append("inductor"),
-        )
-        monkeypatch.setattr(
-            ilu,
-            "patch_sampler_compile_for_iluvatar",
-            lambda: applied.append("sampler"),
-        )
-        w._apply_worker_vendor_patches()
-        assert applied == ["inductor", "sampler"]
-
-    def test_iluvatar_patch_failure_warns_not_raises(self, monkeypatch):
-        import vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar as ilu
-
-        monkeypatch.setattr(w, "current_platform", NS(vendor_name="iluvatar"))
-
-        def boom():
-            raise RuntimeError("patch exploded")
-
-        monkeypatch.setattr(ilu, "patch_torch_inductor_for_iluvatar", boom)
-        # the except arm logs a warning and returns cleanly
-        w._apply_worker_vendor_patches()
 
 
 class TestAsyncIntermediateTensorsStage4:

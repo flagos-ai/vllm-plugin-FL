@@ -12,7 +12,7 @@ run flagged missing are collected here:
 * ``is_cuda_alike`` — thead is a CUDA-shaped PPU (``device_type == "cuda"``,
   vendor not in the exclusion set), so the method must answer True — the
   contract that keeps thead on upstream's cuda-alike execution paths while
-  hygon/iluvatar are excluded;
+  hygon is excluded;
 * ``use_custom_op_collectives`` — thead is on the keep-list (registered
   collective routes), pinned with contrast rows;
 * ``get_static_graph_wrapper_cls`` — thead is neither musa nor amd, so the
@@ -105,7 +105,7 @@ class TestTheadPlatformRows:
 
     def test_thead_is_cuda_alike(self, platform_class):
         # The PPU is CUDA-compatible and NOT in the exclusion set
-        # (iluvatar/hygon/amd), so upstream's cuda-alike execution paths
+        # (hygon/amd), so upstream's cuda-alike execution paths
         # apply — the contract thezw810e's CUDA-shaped API depends on.
         fake_self = SimpleNamespace(vendor_name="thead", device_type="cuda")
         assert platform_class.is_cuda_alike(fake_self) is True

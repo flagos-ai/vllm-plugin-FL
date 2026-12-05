@@ -52,7 +52,6 @@ class TestPredicates:
         [
             ("nvidia", "cuda", True),
             ("metax", "cuda", True),
-            ("iluvatar", "cuda", False),
             ("hygon", "cuda", False),
             ("ascend", "npu", False),
             ("kunlunxin", "cuda", True),
@@ -348,12 +347,6 @@ class TestCheckAndUpdateConfig:
         cfg = _vllm_config()
         PlatformFL.check_and_update_config(cfg)
         assert cfg.parallel_config.worker_cls == ("vllm_fl.worker.worker.WorkerFL")
-
-    def test_iluvatar_selects_vendor_worker(self, monkeypatch):
-        _vendor(monkeypatch, "iluvatar")
-        cfg = _vllm_config()
-        PlatformFL.check_and_update_config(cfg)
-        assert "iluvatar" in cfg.parallel_config.worker_cls
 
     def test_kunlunxin_block_size_128(self, monkeypatch):
         _vendor(monkeypatch, "kunlunxin", device="cuda")
@@ -664,7 +657,6 @@ class TestWrapperSelection:
             "metax",
             "hygon",
             "mthreads",
-            "iluvatar",
             "thead",
             "gcu",
             "enflame",
@@ -784,10 +776,6 @@ class TestPreRegister:
         monkeypatch.setenv("VLLM_ROCM_USE_SKINNY_GEMM", "1")
         PlatformFL.pre_register_and_update()
         assert os.environ["VLLM_ROCM_USE_SKINNY_GEMM"] == "1"
-
-    def test_get_device_uuid_iluvatar(self, monkeypatch):
-        _vendor(monkeypatch, "iluvatar")
-        assert PlatformFL.get_device_uuid(3) == "ILUVATAR-3"
 
     def test_get_device_uuid_npu_env(self, monkeypatch):
         _vendor(monkeypatch, "ascend", device="npu")

@@ -8,7 +8,7 @@ CPU platforms. This file covers:
 * ``_should_use_fl_triton_experts`` (all boolean combinations);
 * ``_get_priority_backends`` for every platform arm: ROCm, CUDA (with the
   Hopper FlashInfer demotions, DP>1 CUTLASS demotion and the SWIGLUOAI
-  activation demotion), XPU, CPU, and the iluvatar/hygon vendor fallback
+  activation demotion), XPU, CPU, and the hygon vendor fallback
   plus the metax/ascend/musa OOT shapes;
 * ``select_unquantized_moe_backend_oot``: the TPU and NPU fast paths, the
   NPU rejection arms, the FL Triton experts gate, the LoRA arms, the
@@ -236,9 +236,9 @@ class TestGetPriorityBackends:
         )
         assert fmu._get_priority_backends(_moe_config()) == [_backend("CPU")]
 
-    @pytest.mark.parametrize("vendor", ["iluvatar", "hygon"])
-    def test_iluvatar_hygon_fallback(self, monkeypatch, vendor):
-        """The CoreX/Hygon vendor fallback keeps the Triton pair alive."""
+    @pytest.mark.parametrize("vendor", ["hygon"])
+    def test_hygon_vendor_fallback(self, monkeypatch, vendor):
+        """The Hygon vendor fallback keeps the Triton pair alive."""
         monkeypatch.setattr(
             fmu,
             "current_platform",
@@ -253,7 +253,7 @@ class TestGetPriorityBackends:
 
     @pytest.mark.parametrize("vendor", ["metax", "ascend", "mthreads"])
     def test_other_oot_vendors_raise_unbound(self, monkeypatch, vendor):
-        """Vendors outside the iluvatar/hygon fallback and every is_* arm
+        """Vendors outside the hygon fallback and every is_* arm
         leave the list unbound: the UnboundLocalError documents that gap
         (the kunlunxin platform reaches here with FlagGems disabled)."""
         monkeypatch.setattr(

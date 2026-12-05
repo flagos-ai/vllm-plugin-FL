@@ -12,8 +12,8 @@ real introspection chain, not a stubbed vendor string:
 * ``use_custom_op_collectives()`` — thead keeps the registered collective
   routes,
 * ``get_device_communicator_cls()`` — with ``FLAGCX_PATH`` set the container
-  resolves ``dist_backend`` to ``flagcx`` and the thead (non-iluvatar,
-  non-amd) arm picks ``CommunicatorFL``,
+  resolves ``dist_backend`` to ``flagcx`` and the thead (non-amd)
+  arm picks ``CommunicatorFL``,
 * ``get_device_uuid()`` — the pynvml arm on a CUDA-compatible device,
 * capability / memory / compute-unit probes against the live device.
 

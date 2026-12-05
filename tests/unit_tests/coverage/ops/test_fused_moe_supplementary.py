@@ -211,7 +211,7 @@ def _cpu_compat_shims(monkeypatch):
     monkeypatch.setattr(ffm, "fused_experts_impl", recording_impl)
 
     # moe_align_block_size dispatches to the vendor impl on some platforms
-    # (e.g. vendor.iluvatar needs flaggems_vllm; the triton driver is absent
+    # (some vendor impls need flaggems_vllm; the triton driver is absent
     # on CPU). Emulate the documented alignment contract instead: a stable
     # expert-major ordering with padded blocks, num_tokens_post_padded
     # covering all blocks.

@@ -3,11 +3,10 @@
 
 This package holds tests that raise coverage of ``vllm_fl`` beyond what the
 core ``tests/unit_tests`` / ``tests/functional_tests`` suites already cover,
-focused on the four vendor platforms enabled on the 0.5.0-dev line:
+focused on the vendor platforms enabled on the 0.5.0-dev line:
 
 * kunlunxin (P800)
 * hygon (bw1000 / DCU)
-* iluvatar (bi_v150 / CoreX)
 * thead (zw810e / PPU)
 
 Directory layout (organized by module-under-test domain, mirroring the

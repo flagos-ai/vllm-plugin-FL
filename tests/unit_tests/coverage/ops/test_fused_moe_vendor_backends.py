@@ -13,13 +13,13 @@ them and pins the vendor routing matrix across the OOT platforms:
   copies its result into the caller's output with the full quant-config
   surface and ``inplace=False``;
 * the generic Triton two-GEMM pipeline — the fallback every non-CUDA
-  vendor takes (iluvatar/hygon report ``device_type=cuda`` but
+  vendor takes (hygon reports ``device_type=cuda`` but
   ``is_cuda()=False``) and every LoRA context takes even on CUDA: the
   shape guards, the optimal-config lookup, the expert assignment, the
   two kernel invocations (GEMM1 always unweighted, GEMM2 weighted by
   ``not apply_router_weight_on_input``), the activation/quantize steps
   in order and the final ``moe_sum``;
-* the routing matrix: which arm each of kunlunxin / iluvatar / hygon
+* the routing matrix: which arm each of kunlunxin / hygon
   reaches on a real deployment of that vendor.
 
 The kernel boundary (``flaggems_vllm``, the triton
@@ -374,14 +374,14 @@ class TestGenericPipeline:
         """The generic pipeline runs GEMM1 -> activation -> quantize ->
         GEMM2 -> moe_sum; GEMM1 is always unweighted, GEMM2 owns the
         routed weight unless it was applied on the input."""
-        # iluvatar/hygon report device_type=cuda but is_cuda()=False, so
+        # hygon reports device_type=cuda but is_cuda()=False, so
         # both the kunlunxin arm, the NPU arm and the FlagGems arm are
         # skipped and the generic pipeline runs.
         monkeypatch.setattr(
             fmu,
             "current_platform",
             _fake_platform(
-                vendor_name="iluvatar",
+                vendor_name="hygon",
                 device_type="cuda",
             ),
         )
@@ -468,8 +468,8 @@ class TestGenericPipeline:
         assert first["mul_routed_weight"] is False
         assert second["mul_routed_weight"] is False
 
-    @pytest.mark.parametrize("vendor", ["iluvatar", "hygon"])
-    def test_iluvatar_hygon_reach_generic_pipeline(self, monkeypatch, vendor):
+    @pytest.mark.parametrize("vendor", ["hygon"])
+    def test_hygon_reaches_generic_pipeline(self, monkeypatch, vendor):
         """Neither OOT vendor reaches the CUDA FlagGems fast path."""
         flaggems_seen = []
         fake = ModuleType("flaggems_vllm")
@@ -489,7 +489,7 @@ class TestGenericPipeline:
         arguments = _arguments()
         fmu.TritonExpertsFL.apply(experts, **arguments)
         # The fast path is gated on current_platform.is_cuda(), which
-        # CoreX and Hygon DCUs report as False.
+        # the Hygon DCU reports as False.
         assert flaggems_seen == []
         # And the generic pipeline ran instead.
         assert len(invocations) == 2
@@ -500,7 +500,7 @@ class TestGenericPipeline:
             fmu,
             "current_platform",
             _fake_platform(
-                vendor_name="iluvatar",
+                vendor_name="hygon",
                 device_type="cuda",
             ),
         )
@@ -523,7 +523,7 @@ class TestGenericPipeline:
             fmu,
             "current_platform",
             _fake_platform(
-                vendor_name="iluvatar",
+                vendor_name="hygon",
                 device_type="cuda",
             ),
         )
@@ -540,7 +540,7 @@ class TestGenericPipeline:
             fmu,
             "current_platform",
             _fake_platform(
-                vendor_name="iluvatar",
+                vendor_name="hygon",
                 device_type="cuda",
             ),
         )
@@ -559,7 +559,7 @@ class TestGenericPipeline:
             fmu,
             "current_platform",
             _fake_platform(
-                vendor_name="iluvatar",
+                vendor_name="hygon",
                 device_type="cuda",
             ),
         )
@@ -573,9 +573,9 @@ class TestGenericPipeline:
 class TestVendorRoutingMatrix:
     """Which apply() arm each OOT vendor reaches end to end."""
 
-    @pytest.mark.parametrize("vendor", ["iluvatar", "hygon", "kunlunxin"])
+    @pytest.mark.parametrize("vendor", ["hygon", "kunlunxin"])
     def test_kunlunxin_routes_to_resolve_others_to_generic(self, monkeypatch, vendor):
-        """kunlunxin resolves the vendor op; iluvatar/hygon fall back.
+        """kunlunxin resolves the vendor op; hygon falls back.
 
         Both arms are driven through recording doubles so the routing
         decision itself (which arm's boundary is consulted) is the
@@ -621,7 +621,7 @@ class TestVendorRoutingMatrix:
             assert kwargs["apply_router_weight_on_input"] is False
             assert kwargs["global_num_experts"] == 2
         else:
-            # iluvatar/hygon: no vendor op resolution, no FlagGems fast
+            # hygon: no vendor op resolution, no FlagGems fast
             # path — the generic two-GEMM pipeline owns the call.
             assert vendor_calls["resolve"] == []
             assert vendor_calls["flaggems"] == []
