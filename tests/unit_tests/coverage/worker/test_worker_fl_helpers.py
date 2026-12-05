@@ -27,7 +27,7 @@ import __future__
 import ast
 from contextlib import nullcontext
 from pathlib import Path
-from types import ModuleType, SimpleNamespace as NS
+from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
