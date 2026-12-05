@@ -154,6 +154,11 @@ def test_worker_roles_thread_setup(worker_env):
 
     consumer = worker_env.make_worker(role="kv_consumer")
     try:
+        # The receiver thread may not have been scheduled yet when we reach
+        # this point on a busy CI host; give run_forever a moment to start.
+        deadline = time.monotonic() + 5.0
+        while not consumer.receiver_loop.is_running() and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert consumer.receiver_loop.is_running()
         assert not hasattr(consumer, "_sender_executor")
         finished_send, finished_recv = consumer.get_finished()
