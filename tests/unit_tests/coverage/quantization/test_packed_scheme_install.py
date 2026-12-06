@@ -71,12 +71,22 @@ class TestInstallPackedScheme:
         # local ``_Config`` would never see the patch. monkeypatch restores
         # the real entry on teardown, so the lane's installed state is
         # untouched afterwards.
-        monkeypatch.setitem(
-            sys.modules,
+        leaf = (
             "vllm.model_executor.layers.quantization.compressed_tensors"
-            ".compressed_tensors",
-            ct_module,
+            ".compressed_tensors"
         )
+        monkeypatch.setitem(sys.modules, leaf, ct_module)
+        # ``from X.Y import Z`` resolves through the already-imported
+        # parent's attribute when the parent is in sys.modules (real-vllm
+        # hosts), bypassing the leaf entry above. Point the parent's
+        # ``compressed_tensors`` attribute at the fake as well so the
+        # production import inside install_packed_w8a8_scheme_scheme()
+        # lands on it either way; monkeypatch restores both on teardown.
+        parent = sys.modules.get(
+            "vllm.model_executor.layers.quantization.compressed_tensors"
+        )
+        if parent is not None:
+            monkeypatch.setattr(parent, "compressed_tensors", ct_module)
         return ct_module, _Config
 
     def test_install_patches_scheme_selector(self, monkeypatch):
