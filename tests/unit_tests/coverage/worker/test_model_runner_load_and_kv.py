@@ -520,9 +520,7 @@ class TestLoadModel:
             def __exit__(self, exc_type, exc_val, exc_tb):
                 return False
 
-        monkeypatch.setattr(
-            patched_module, "DeviceMemoryProfiler", _FakeMemoryProfiler
-        )
+        monkeypatch.setattr(patched_module, "DeviceMemoryProfiler", _FakeMemoryProfiler)
         monkeypatch.setattr(
             patched_module, "get_model_loader", lambda load_config: loader
         )
