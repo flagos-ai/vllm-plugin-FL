@@ -8,8 +8,12 @@ import pytest
 import torch
 
 pytest.importorskip("vllm", reason="requires real vllm")
-
-import vllm_fl.compilation.graph as graph_mod  # noqa: E402
+try:
+    import vllm_fl.compilation.graph as graph_mod  # noqa: E402
+except NotImplementedError:
+    pytest.skip(
+        "graph module requires an accelerator-shaped platform", allow_module_level=True
+    )
 
 
 def _platform(monkeypatch, device_type="cuda", vendor="nvidia"):
