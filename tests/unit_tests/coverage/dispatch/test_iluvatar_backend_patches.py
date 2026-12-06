@@ -552,11 +552,24 @@ class TestPatchSamplerCompile:
         assert topk._iluvatar_compile_patched is True
 
     def test_import_failure_strict_raises(self, iluvatar, monkeypatch):
+        # importlib.import_module returns a CACHED leaf without touching the
+        # (None) parent, so pop the leaves too: otherwise an earlier file that
+        # imported the real sampler chain masks the failure path under test.
+        for leaf in (
+            "vllm.v1.sample.ops.topk_topp_sampler",
+            "vllm.v1.sample.ops.logprobs",
+        ):
+            monkeypatch.setitem(sys.modules, leaf, None)
         monkeypatch.setitem(sys.modules, "vllm.v1", None)
         with pytest.raises(RuntimeError, match="sampler patch failed"):
             iluvatar.patch_sampler_compile_for_iluvatar(strict=True)
 
     def test_import_failure_lenient_warns(self, iluvatar, monkeypatch, caplog):
+        for leaf in (
+            "vllm.v1.sample.ops.topk_topp_sampler",
+            "vllm.v1.sample.ops.logprobs",
+        ):
+            monkeypatch.setitem(sys.modules, leaf, None)
         monkeypatch.setitem(sys.modules, "vllm.v1", None)
         with caplog.at_level("WARNING"):
             iluvatar.patch_sampler_compile_for_iluvatar(strict=False)
