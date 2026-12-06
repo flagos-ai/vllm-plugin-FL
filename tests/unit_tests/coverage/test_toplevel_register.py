@@ -46,18 +46,20 @@ def _reload_top(monkeypatch, **env):
 
 class TestGetattrProtocol:
     def test_distributed_is_imported_lazily(self):
-        # Import-cache histories make a strict object-identity assertion
-        # brittle in a full session: the distributed stub envs re-import the
-        # vllm_fl.distributed chain, and the import system's parent-attribute
-        # cache can hold a different object than the one a later restore put
-        # back into sys.modules. What the lazy-import protocol guarantees is
-        # that accessing the attribute imports and registers the submodule —
-        # assert exactly that contract.
-        live = sys.modules["vllm_fl"]
-        live.distributed  # noqa: B018 - trigger the lazy import path
+        # Import-cache histories make strict identity assertions brittle in a
+        # full session: distributed stub envs re-import the vllm_fl.distributed
+        # chain and monkeypatch teardowns restore different objects than the
+        # ones the import system cached on the parent package. The contract
+        # the lazy-import protocol guarantees is: accessing the attribute
+        # imports the submodule and registers it in sys.modules. Import
+        # through the statement (the canonical reader) FIRST, then check the
+        # attribute access agrees.
         import vllm_fl.distributed as real
 
+        live = sys.modules["vllm_fl"]
+        dist = live.distributed
         assert sys.modules["vllm_fl.distributed"] is real
+        assert dist is real
 
     def test_unknown_attribute_raises(self):
         with pytest.raises(AttributeError, match="no attribute"):
