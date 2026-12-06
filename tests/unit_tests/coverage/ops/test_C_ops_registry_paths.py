@@ -47,7 +47,7 @@ def _make_module(name: str, **attrs):
     return module
 
 
-def _load_registry(monkeypatch, schemas, *, native=False):
+def _load_registry(monkeypatch, schemas, *, native=False, pin_present=True):
     """Load a fresh registry copy against stubbed vllm/mcoplib/schema modules.
 
     Mirrors the core suite's loader: ``vllm._C`` is importable when *native*
@@ -66,7 +66,8 @@ def _load_registry(monkeypatch, schemas, *, native=False):
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "_C_ops_present", lambda: False)
+    if pin_present:
+        monkeypatch.setattr(module, "_C_ops_present", lambda: False)
     monkeypatch.setattr(module, "_is_metax_backend", lambda: False)
     return module
 
@@ -351,3 +352,90 @@ class TestRegisterOpSchemasCorners:
         finally:
             _destroy(getattr(registry.register_op_schemas, "_libs", None))
         gc.collect()
+
+
+class TestCOpsPresentNone:
+    """``_C_ops_present`` with the ``_C`` namespace itself absent."""
+
+    def test_absent_namespace_reports_false(self, monkeypatch):
+        """A torch build whose torch.ops carries no _C namespace at all."""
+        registry = _load_registry(monkeypatch, [], pin_present=False)
+        # _C_ops_present reads getattr(torch.ops, "_C", None): hide it.
+        monkeypatch.setattr(torch.ops, "_C", None, raising=False)
+        assert registry._C_ops_present() is False
+
+    def test_absent_namespace_still_registers(self, monkeypatch):
+        """Registration proceeds when no _C namespace exists to skip it."""
+        prefix = "supp_cops_absent_reg_" + uuid.uuid4().hex[:8]
+        schemas = [(prefix, "copy(Tensor input) -> Tensor")]
+        registry = _load_registry(monkeypatch, schemas)
+        monkeypatch.setattr(torch.ops, "_C", None, raising=False)
+        try:
+            registry.register_op_schemas()
+            assert prefix in registry.register_op_schemas._libs
+        finally:
+            _destroy(registry.register_op_schemas._libs)
+
+
+class TestCpuViewImplGuard:
+    """The suppress(RuntimeError) around the CPU host-view registration."""
+
+    def test_cpu_view_rejection_is_suppressed(self, monkeypatch):
+        """A Library rejecting the CPU host-view impl does not abort the
+        registration of the remaining fallback kernels.
+
+        The registration defines the real _CPU_VIEW_OP schema through a
+        real torch Library (so hasattr(torch.ops._C, name) turns true), then
+        the CPU impl registration is made to raise: the production
+        contextlib.suppress must swallow it while the query ops still
+        register their CompositeImplicitAutograd kernels.
+        """
+        from vllm_fl.ops._C_ops_schemas import SCHEMAS as real_schemas
+
+        view_schema = next(
+            (
+                schema
+                for namespace, schema in real_schemas
+                if schema.startswith("get_cuda_view_from_cpu_tensor")
+            ),
+            None,
+        )
+        if view_schema is None:
+            pytest.skip("the view op is absent from the current schema table")
+
+        # The CPU host-view registration runs on NON-metax hosts whose
+        # schema table still defines the view op; _load_registry already
+        # pins _is_metax_backend False.
+        # One query-op schema joins the view op so the query impl loop has a
+        # name to register its CompositeImplicitAutograd kernel for.
+        query_schema = "cutlass_scaled_mm_supports_fp8(int capability) -> bool"
+        registry = _load_registry(
+            monkeypatch, [("_C", view_schema), ("_C", query_schema)]
+        )
+        attempts = []
+        real_impl = torch.library.Library.impl
+
+        def recording_impl(self_lib, name, fn, key="CompositeImplicitAutograd"):
+            attempts.append((name, key))
+            if key == "CPU":
+                raise RuntimeError("CPU impl rejected")
+            return real_impl(self_lib, name, fn, key)
+
+        monkeypatch.setattr(torch.library.Library, "impl", recording_impl)
+        libs = None
+        try:
+            registry.register_op_schemas()
+            libs = registry.register_op_schemas._libs
+            # The CPU registration was attempted and its rejection did not
+            # propagate: the metax-path query ops still registered.
+            assert ("get_cuda_view_from_cpu_tensor", "CPU") in attempts
+            assert any(key == "CompositeImplicitAutograd" for _, key in attempts)
+        finally:
+            _destroy(libs)
+
+
+def registry_name():
+    """The first query-op name from the production table."""
+    import vllm_fl.ops._C_ops_registry as registry_module
+
+    return registry_module._QUERY_OP_IMPLS[0][0]
