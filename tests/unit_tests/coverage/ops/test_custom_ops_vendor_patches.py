@@ -318,7 +318,21 @@ def _ensure_imported():
     one before importing; an already-imported custom_ops keeps working
     either way because the fixture restored its original import state.
     """
-    if "vllm_fl.ops.custom_ops" not in sys.modules:
+
+    def _stub_graph_is_live():
+        from vllm.model_executor.custom_op import CustomOp
+
+        return hasattr(CustomOp, "registry")
+
+    if "vllm_fl.ops.custom_ops" not in sys.modules or not _stub_graph_is_live():
+        # A prior file's teardown (fl_sys_modules restores the real vllm.*
+        # entries; the module-level defusal evicts vllm_fl.* deltas) can leave
+        # the real vllm.model_executor.custom_op cached — its CustomOp has no
+        # recording registry. Re-install the stub graph whenever the recorder
+        # is absent, and drop the cached custom_ops so it re-imports against
+        # the stubs.
+        sys.modules.pop("vllm_fl.ops.custom_ops", None)
+        sys.modules.pop("vllm_fl.ops", None)
         _install_vllm_graph()
     from vllm.model_executor.custom_op import CustomOp
 
