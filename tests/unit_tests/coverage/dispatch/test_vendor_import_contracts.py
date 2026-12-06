@@ -47,11 +47,13 @@ class TestVendorBackendClass:
     def test_hygon_patch_entry_point(self):
         # hygon's public surface is the patch entry, not a backend class:
         # three assertions, matching the sibling vendors' contract strength.
-        import vllm_fl.dispatch.backends.vendor.hygon.patch as hygon_patch
+        from vllm_fl.dispatch.backends.vendor.hygon.patch import (
+            apply_hygon_patches,
+        )
 
         # 1. The entry point exists and is callable (a bare hasattr cannot
         #    tell a function from a stale module attribute).
-        assert callable(hygon_patch.apply_hygon_patches)
+        assert callable(apply_hygon_patches)
         # 2. The package does not (yet) export a backend class, and the
         #    vendor directory ships no register_ops.py — that absence is why
         #    the vendor:hygon token in hygon.yaml matches no impl. If
@@ -66,10 +68,9 @@ class TestVendorBackendClass:
             os.path.join(os.path.dirname(hygon_pkg.__file__ or ""), "register_ops.py")
         )
         # 3. The patch entry is the process-level entry the startup hook
-        #    routes to: same object reachable through the documented name.
-        from vllm_fl.dispatch.backends.vendor.hygon.patch import (
-            apply_hygon_patches,
-        )
+        #    routes to: same object reachable through the documented name
+        #    whether imported directly or read off the module.
+        import vllm_fl.dispatch.backends.vendor.hygon.patch as hygon_patch
 
         assert apply_hygon_patches is hygon_patch.apply_hygon_patches
         # lru_cache(maxsize=1) wraps it: the once-per-process semantics are

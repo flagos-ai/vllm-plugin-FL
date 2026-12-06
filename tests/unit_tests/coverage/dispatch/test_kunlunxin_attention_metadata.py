@@ -38,6 +38,9 @@ import torch
 pytestmark = [pytest.mark.supplementary]
 
 
+_IMPL_MODULE_NAME = "vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention"
+
+
 def _module_importable(name: str) -> bool:
     """True when the named top-level module can be found on this host."""
     import importlib.util
@@ -616,7 +619,10 @@ class TestPagedAttentionHelpers:
 
 class TestAvailabilityHelpers:
     def test_ops_unavailable_on_cpu(self):
-        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_mod
+        from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
+            _KUNLUNXIN_OPS_AVAILABLE,
+            is_kunlunxin_ops_available,
+        )
 
         # The module-level availability flag is latched at import time from
         # the try-import of torch_xmlir + xtorch_ops. On a CPU host without
@@ -627,9 +633,9 @@ class TestAvailabilityHelpers:
                 "xtorch_ops is importable on this host; the "
                 "unavailable-SDK branch cannot be observed"
             )
-        assert att_mod._KUNLUNXIN_OPS_AVAILABLE is False
+        assert _KUNLUNXIN_OPS_AVAILABLE is False
         # the probe answers the flag, not a fresh probe
-        assert att_mod.is_kunlunxin_ops_available() is False
+        assert is_kunlunxin_ops_available() is False
 
     def test_is_full_graph_runtime_false_without_context(self):
         import vllm.forward_context as forward_context_module
@@ -706,16 +712,18 @@ class TestImplValidation:
         return KunlunxinAttentionBackendImpl(**defaults)
 
     def test_raises_without_xtorch_ops(self):
-        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_mod
+        from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
+            _KUNLUNXIN_OPS_AVAILABLE,
+        )
 
-        real_flag = att_mod._KUNLUNXIN_OPS_AVAILABLE
+        real_flag = _KUNLUNXIN_OPS_AVAILABLE
         if real_flag:
             pytest.skip("xtorch_ops present; the unavailable path cannot run")
         with pytest.raises(RuntimeError, match="xtorch_ops is required"):
             self._impl()
 
     def test_init_validations_with_flag_forced(self):
-        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_mod
+        att_mod = importlib.import_module(_IMPL_MODULE_NAME)
 
         real_flag = att_mod._KUNLUNXIN_OPS_AVAILABLE
         att_mod._KUNLUNXIN_OPS_AVAILABLE = True
@@ -738,7 +746,7 @@ class TestImplValidation:
     def test_window_size_variants(self):
         from vllm.v1.attention.backend import AttentionType
 
-        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_mod
+        att_mod = importlib.import_module(_IMPL_MODULE_NAME)
 
         real_flag = att_mod._KUNLUNXIN_OPS_AVAILABLE
         att_mod._KUNLUNXIN_OPS_AVAILABLE = True
@@ -770,7 +778,7 @@ class TestForwardProfilingPath:
             calls.append(("cache",))
 
         xmlir = ModuleType("torch_xmlir")
-        impl_name = "vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention"
+        impl_name = _IMPL_MODULE_NAME
         saved_xml = sys.modules.get("torch_xmlir")
         saved_impl = sys.modules.get(impl_name)
         # "import a.b as m" binds m through the PARENT package attribute,
@@ -904,7 +912,7 @@ class TestReshapeAndCacheFlashRejections:
         # record; the guard must not reject it
         calls = []
         xmlir = ModuleType("torch_xmlir")
-        impl_name = "vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention"
+        impl_name = _IMPL_MODULE_NAME
         saved_xml = sys.modules.get("torch_xmlir")
         saved_impl = sys.modules.get(impl_name)
         # "import a.b as m" binds m through the PARENT package attribute,

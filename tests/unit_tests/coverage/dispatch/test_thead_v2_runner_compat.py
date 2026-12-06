@@ -34,8 +34,6 @@ import pytest
 
 pytestmark = [pytest.mark.supplementary]
 
-_GRAPH_CAPTURE_KEY = "vllm.v1.worker.gpu.cudagraph_utils.graph_capture"
-
 
 @pytest.fixture(autouse=True)
 def probe_recorder(monkeypatch):

@@ -86,23 +86,6 @@ class TestTheadPlatformRows:
         )
         return module.PlatformFL
 
-    def _bound(self, platform_class, **overrides):
-        fields = dict(device_type="cuda", vendor_name="thead")
-        fields.update(overrides)
-        return (
-            SimpleNamespace(**fields).__class__
-            and platform_class.__new__(platform_class)
-            if False
-            else SimpleNamespace(
-                # The methods only read the two vendor fields off self; a
-                # SimpleNamespace carrying the class's unbound functions keeps
-                # them callable exactly as production calls them.
-                vendor_name=fields["vendor_name"],
-                device_type=fields["device_type"],
-                is_cuda_alike=platform_class.is_cuda_alike.__get__(SimpleNamespace()),
-            )
-        )
-
     def test_thead_is_cuda_alike(self, platform_class):
         # The PPU is CUDA-compatible and NOT in the exclusion set
         # (hygon/amd), so upstream's cuda-alike execution paths
@@ -192,11 +175,12 @@ class _FakeTriton:
 
     def __init__(self):
         self.launches = []
+        launches = self.launches
 
         class Kernel:
-            def __getitem__(inner_self, grid):
+            def __getitem__(self, grid):
                 def launch(*args, **kwargs):
-                    self.launches.append((grid, args, kwargs))
+                    launches.append((grid, args, kwargs))
 
                 return launch
 

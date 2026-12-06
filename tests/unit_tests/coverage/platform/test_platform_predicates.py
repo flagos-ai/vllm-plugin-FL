@@ -445,7 +445,6 @@ class TestGetDeviceCapability:
     def test_gcu_without_torch_gcu_returns_none(self, monkeypatch):
         import torch
 
-        stub = self._stub(monkeypatch, "gcu")
         # Some host shims (hygon vendor patch) attach torch.gcu regardless;
         # None clears both the attribute and the fall-through.
         monkeypatch.setattr(torch, "gcu", None, raising=False)
@@ -454,7 +453,6 @@ class TestGetDeviceCapability:
     def test_gcu_with_capability(self, monkeypatch):
         import torch
 
-        stub = self._stub(monkeypatch, "gcu")
         fake_gcu = SimpleNamespace(get_device_capability=lambda device_id: (2, 1))
         monkeypatch.setattr(torch, "gcu", fake_gcu, raising=False)
         cap = self._production_gdc(device_type="gcu")(0)

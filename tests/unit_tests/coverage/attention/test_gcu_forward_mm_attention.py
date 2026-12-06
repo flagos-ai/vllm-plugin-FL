@@ -30,10 +30,6 @@ def fake_flash(monkeypatch):
         # Per-request attention in the flattened (varlen) layout: each
         # request attends over its own keys only.
         scale = kw.get("softmax_scale", 1.0)
-        q_len_r, kv_len_r = (
-            q.shape[0] // max(k.shape[0] // q.shape[0], 1) or 1,
-            k.shape[0],
-        )
         rows = q.shape[0]
         per_req = k.shape[0]  # keys per request when cu_seqlens splits evenly
         out_rows = []
@@ -45,7 +41,6 @@ def fake_flash(monkeypatch):
 
     provider = ModuleType("vllm_flash_attn")
     provider.flash_attn_varlen_func = fake_varlen
-    vllm_pkg = ModuleType("vllm")
     monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn", provider)
     # The adapter does `from flash_attn.vllm_flash_attn import flash_attn_varlen_func`
     flash_attn = ModuleType("flash_attn")

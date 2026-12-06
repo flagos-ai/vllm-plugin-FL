@@ -382,6 +382,19 @@ class TestAttentionBackendRegistry:
 # ---------------------------------------------------------------------------
 
 
+def _tp_group_double(broadcasted):
+    """A world-size-4 TP group whose broadcast records (tensor, src)."""
+
+    class _Group:
+        world_size = 4
+
+        @staticmethod
+        def broadcast(tensor, src=0):
+            broadcasted.append((tensor, src))
+
+    return _Group()
+
+
 class TestSamplerRng:
     @pytest.mark.platforms("kunlunxin")
     def test_wrapped_sample_broadcasts_across_tp(self, monkeypatch):
@@ -396,16 +409,7 @@ class TestSamplerRng:
         broadcasted = []
         monkeypatch.setattr(
             "vllm.distributed.get_tp_group",
-            lambda: type(
-                "Group",
-                (),
-                {
-                    "world_size": 4,
-                    "broadcast": staticmethod(
-                        lambda tensor, src=0: broadcasted.append((tensor, src))
-                    ),
-                },
-            )(),
+            lambda: _tp_group_double(broadcasted),
         )
 
         try:
@@ -901,13 +905,15 @@ class TestSsmCacheUpdate:
     @pytest.mark.platforms("kunlunxin")
     def test_write_ssm_cache_reshapes_and_calls_flash_op(self):
         """The helper flattens states and calls reshape_and_cache_flash."""
-        import vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention as att_mod
+        from vllm_fl.dispatch.backends.vendor.kunlunxin.impl.attention import (
+            KunlunxinPagedAttention,
+        )
         from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.patch_forward_core import (
             _kunlunxin_write_ssm_cache,
         )
 
         calls = []
-        real_flash = att_mod.KunlunxinPagedAttention.reshape_and_cache_flash
+        real_flash = KunlunxinPagedAttention.reshape_and_cache_flash
 
         def recording_flash(last, none1, cast_state, none2, indices):
             calls.append(
@@ -919,9 +925,7 @@ class TestSsmCacheUpdate:
             )
             return 0
 
-        att_mod.KunlunxinPagedAttention.reshape_and_cache_flash = staticmethod(
-            recording_flash
-        )
+        KunlunxinPagedAttention.reshape_and_cache_flash = staticmethod(recording_flash)
         try:
             # ssm_state (N, HV, K, V) with HV=2, K=3, V=5
             ssm_state = torch.zeros(4, 2, 3, 5)
@@ -930,7 +934,7 @@ class TestSsmCacheUpdate:
             indices = torch.tensor([0, 2])
             _kunlunxin_write_ssm_cache(ssm_state, last, indices)
         finally:
-            att_mod.KunlunxinPagedAttention.reshape_and_cache_flash = real_flash
+            KunlunxinPagedAttention.reshape_and_cache_flash = real_flash
 
         assert len(calls) == 1
         call = calls[0]

@@ -34,13 +34,6 @@ import torch.nn.functional as F
 pytestmark = [pytest.mark.supplementary, pytest.mark.platforms("thead")]
 
 _MODULE = "vllm_fl.dispatch.backends.vendor.thead.impl.attention"
-_INJECTED_NAMES = (
-    "flash_attn_varlen_func",
-    "get_scheduler_metadata",
-    "get_flash_attn_version",
-    "reshape_and_cache_flash",
-)
-_FLASH_ATTN_MOD = "vllm.v1.attention.backends.flash_attn"
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +74,7 @@ def ppu_attention():
         return importlib.import_module(_MODULE)
     except ImportError:
         pytest.skip(f"PPU bridge module failed to import: {_MODULE}")
+    return None
 
 
 def _varlen_inputs(num_seqs=2, seq_len=64, head_dim=128, dtype=torch.bfloat16):

@@ -52,7 +52,7 @@ class TestModuleCountersStage4:
     def test_reset_clears_indices(self):
         ioc.next_module_counter("A")
         ioc.next_module_counter("B")
-        seen_m, seen_o = ioc._reset_per_step_counters()
+        ioc._reset_per_step_counters()
         # after reset, A starts over at index 0
         idx, count = ioc.next_module_counter("A")
         assert idx == 0

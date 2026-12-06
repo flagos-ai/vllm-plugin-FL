@@ -72,12 +72,13 @@ class TestInstallPackedScheme:
             "vllm.model_executor",
             "vllm",
         ):
-            if pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__"):
-                if (
-                    pkg
-                    == "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"
-                ):
-                    monkeypatch.setitem(sys.modules, pkg, ct_module)
+            if (
+                pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__")
+            ) and (
+                pkg
+                == "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"
+            ):
+                monkeypatch.setitem(sys.modules, pkg, ct_module)
         return ct_module, _Config
 
     def test_install_patches_scheme_selector(self, monkeypatch):
@@ -97,7 +98,6 @@ class TestInstallPackedScheme:
 
     def test_patched_selector_packed_path(self, monkeypatch):
         ct_module, _Config = self._fake_ct(monkeypatch)
-        original = _Config._get_scheme_from_parts
         packed.install_packed_w8a8_scheme()
         patched = _Config._get_scheme_from_parts
         cfg = _Config()

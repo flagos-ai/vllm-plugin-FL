@@ -35,6 +35,7 @@ import pytest
 
 from vllm_fl.dispatch import io_dumper
 from vllm_fl.dispatch.manager import (
+    _RECORDED_FLAGOS_OPS,
     OpManager,
     _can_retry_failed_op,
     _record_default_flagos_op,
@@ -118,12 +119,11 @@ class TestRecordDefaultFlagosOp:
         return handler, stream
 
     def test_writes_through_flaggems_handlers_once(self, monkeypatch):
-        import vllm_fl.dispatch.manager as mgr_mod
 
         handler, stream = self._owned_handler([])
         fg_logger = logging.getLogger("flag_gems")
         monkeypatch.setattr(fg_logger, "handlers", [handler])
-        mgr_mod._RECORDED_FLAGOS_OPS.clear()
+        _RECORDED_FLAGOS_OPS.clear()
         impl = _impl("rms_norm", "flaggems.rms_norm", kind=BackendImplKind.DEFAULT)
         _record_default_flagos_op("rms_norm", impl)
         assert stream.written == [
@@ -134,7 +134,6 @@ class TestRecordDefaultFlagosOp:
         assert len(stream.written) == 1
 
     def test_handler_write_failure_is_swallowed(self, monkeypatch):
-        import vllm_fl.dispatch.manager as mgr_mod
 
         class _BadHandler(logging.FileHandler):
             pass
@@ -148,7 +147,7 @@ class TestRecordDefaultFlagosOp:
         bad.stream = SimpleNamespace(write=boom, flush=lambda: None)
         fg_logger = logging.getLogger("flag_gems")
         monkeypatch.setattr(fg_logger, "handlers", [bad])
-        mgr_mod._RECORDED_FLAGOS_OPS.clear()
+        _RECORDED_FLAGOS_OPS.clear()
         impl = _impl("silu_and_mul", "flaggems.silu", kind=BackendImplKind.DEFAULT)
         _record_default_flagos_op("silu_and_mul", impl)  # must not raise
 
@@ -223,13 +222,12 @@ class TestEnsureInitialized:
     def test_debug_listing_printed_when_enabled(
         self, fresh_manager, caplog, monkeypatch
     ):
-        import vllm_fl.dispatch.manager as mgr_mod
 
         fresh_manager._registry.register_impl(
             _impl("dbg_op", "ref.one", kind=BackendImplKind.REFERENCE, vendor="VND")
         )
         fresh_manager._registry.register_impl(_impl("dbg_op", "ref.two"))
-        monkeypatch.setattr(mgr_mod, "_DISPATCH_DEBUG", True)
+        monkeypatch.setattr("vllm_fl.dispatch.manager._DISPATCH_DEBUG", True)
         fresh_manager._state.initialized = False
         with caplog.at_level(logging.INFO, logger="vllm_fl.dispatch.manager"):
             fresh_manager.ensure_initialized()
@@ -411,11 +409,10 @@ class TestResolveErrors:
         assert any("probe exploded" in r.getMessage() for r in caplog.records)
 
     def test_debug_resolve_log_line(self, fresh_manager, caplog, monkeypatch):
-        import vllm_fl.dispatch.manager as mgr_mod
 
         impl = _impl("dbg_res", "ref.pick", vendor="VND")
         fresh_manager._registry.register_impl(impl)
-        monkeypatch.setattr(mgr_mod, "_DISPATCH_DEBUG", True)
+        monkeypatch.setattr("vllm_fl.dispatch.manager._DISPATCH_DEBUG", True)
         fresh_manager._state.policy_epoch += 1  # invalidate any stale cache
         fresh_manager._dispatch_cache.clear()
         with caplog.at_level(logging.DEBUG, logger="vllm_fl.dispatch.manager"):
