@@ -4,19 +4,57 @@ Two runtime stacks are supported by the same plugin:
 
 | Platform | SoC | Runtime | Worker | ViT attention |
 |---|---|---|---|---|
-| S60 | gcu300 | torch 2.13 + FlagGems + FlagGems-vllm + triton_gcu | WorkerGCU | vendor FA / SDPA per platform |
+| S60 | gcu300 | torch 2.13 + FlagGems + FlagGems-vllm + FlagTree (no triton/triton_gcu) | WorkerGCU | vendor FA / SDPA per platform |
 | L600 | gcu400 | torch 2.13 + FlagGems + FlagGems-vllm + FlagTree (no triton/triton_gcu) | WorkerFL (V1) | FLASH_ATTN |
 
-The pinned image and deployment instructions below describe the published vLLM 0.32.0 Enflame image.
+## S60 (gcu300) FlagTree deployment
+
+Use this stack for S60. Do not install `triton` or `triton_gcu`; the FlagTree
+wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
+
+| Component | Version |
+|---|---|
+| PyTorch / torch_gcu | `2.13.0+cpu` / `2.13.0+3.8.20261020` |
+| FlagTree | `0.7.0+enflame` |
+| FlashAttention | `2.7.2+torch.2.13.0.gcu.3.8.20261103` |
+| FlagGems | `5.5.0.dev0` (includes the gcu300 `clone` registration) |
+| FlagGems-vllm | `0.3.0.dev1` |
+| vLLM | `0.32.0` |
+| TOPS runtime / topsaten / ECCL | `1.5.20260929` / `3.8.20261118` / `3.5.4.8` |
+| Validated container base | `artifact.enflame.cn/enflame_docker_images/ubuntu/test_2404_vllm:1.4.1` |
+| Base image digest | `sha256:c74d1ac2d2bb2064aec4f45fc468df82960fcac531097db54ccf1de496bd30d9` |
+
+Required environment:
+
+```bash
+export VLLM_PLUGINS=fl
+export TOPS_VISIBLE_DEVICES=0,1
+export TENSOR_PARALLEL_SIZE=2
+export TORCH_GCU_ENABLE_INT64_AND_UINT64=1
+export ENABLE_I64_CHECK=0
+export TORCHGCU_INDUCTOR_ENABLE=1
+export VLLM_FL_FLAGOS_BLACKLIST_APPEND=linear,mm
+export GRAPH_COMPILATION_CONFIG='{"mode":"none","cudagraph_mode":"none"}'
+```
+
+Run the four-combination gate with the S60 scripts:
+
+```bash
+cd Qwen3.6-35B-A3B/docs-s60/run-scripts
+./run_all_s60.sh 8000
+```
+
 For the image build requirements, see the
 [image recipe](../../docker/enflame/README.md).
 
-This guide starts an OpenAI-compatible vLLM service on Enflame S60 GCUs using
-the dependency stack validated by this repository. Use the pinned image and
-install the plugin from the revision you intend to deploy; the image does not
-contain each candidate's plugin changes.
 
-## Published image and expected software stack
+This guide starts an OpenAI-compatible vLLM service on Enflame GCUs. Use the
+versions in the platform section that matches the target hardware and install
+the plugin from the revision you intend to deploy. The S60 TorchGCU 2.11 CI
+image section below documents an earlier image; it is not the FlagTree stack
+used for the current S60 104-case validation.
+
+## S60 TorchGCU 2.11 CI image
 
 | Component | Version or configuration |
 |---|---|
@@ -34,7 +72,9 @@ contain each candidate's plugin changes.
 | Preinstalled FlagGems-vllm | `0.3.0.dev1`; local wheel provenance, public source SHA unverified |
 | OpenAI SDK / pandas | `3.28.0` / `3.0.6` |
 
-The pinned image's package metadata records the following installation sources.
+The table below documents the earlier S60 TorchGCU 2.11 CI image; it is not the
+FlagTree stack used for the 104-case S60 validation above. Its package metadata
+records the following installation sources.
 Wheel hashes identify installed artifacts; they do not identify public source commits.
 
 | Component | Recorded source |
@@ -77,6 +117,17 @@ wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
 | FlagGems-vllm | `0.3.0.dev1` (`FlagGems-vllm-enflame-1128-1755`) |
 | vLLM | `0.32.0` |
 | Validation image | `harbor.baai.ac.cn/plugin/flaggem-vllm-plugin-fl-torch2.13.0-l600-flagtree:v1.0` |
+
+L600 launch parameters:
+
+| Item | L600 |
+|---|---|
+| Tensor parallel | 1 |
+| Max model length | 32768 |
+| Runner | `WorkerFL` / `ModelRunnerFL` (V1) |
+| Eager GPU memory utilization | 0.85 |
+| Graph GPU memory utilization / max num seqs | 0.65 / 512 |
+
 
 Required environment:
 
@@ -325,7 +376,7 @@ session before using the same devices for another model, mode, or test.
 - **Runner or speculative-decoding error:** Enflame does not force the runner environment variable. When unset, vLLM
   0.32 selects the runner from Triton availability and configuration; eligible
   configurations can select `GPUModelRunnerFLV2` automatically. Explicit `0`
-  selects the legacy runner and `1` requests V2. Record the actual runner
+  selects the V1 runner and `1` requests V2. Record the actual runner
   class from startup logs; a V1 result is not evidence for V2.
   Validate the selected runner and execution mode on hardware. Hybrid models with speculative decoding and
   `mamba_cache_mode=align` are rejected because the fused Mamba state-copy path
