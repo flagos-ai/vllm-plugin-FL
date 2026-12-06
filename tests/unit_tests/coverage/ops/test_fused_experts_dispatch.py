@@ -456,6 +456,74 @@ class TestFusedExpertsImplContracts:
         # FlagTree triton kernel over CPU tensors. Replace it at the vendor
         # module boundary so the contract under test stays the GEMM/activation
         # orchestration, not the vendor kernel.
+        # Importing that module first executes the metax impl package
+        # __init__ (activation/layernorm/rotary), which imports
+        # vllm.model_executor.layers.activation, and then
+        # moe_align_block_size itself imports vllm.triton_utils — entries
+        # the module-level stub graph above never installed (and whose
+        # module-level restore evicted after the fused_moe import anyway:
+        # the real vllm is absent on this host, so every vllm.* name now
+        # resolves to nothing). Reinstall the two leaves the import chain
+        # reads plus a package-shaped vllm parent so find_spec accepts them.
+        if not _HAS_VLLM:
+            _vllm_parent = _make_module("vllm")
+            _vllm_parent.__path__ = []
+            _me_parent = _make_module("vllm.model_executor")
+            _me_parent.__path__ = []
+            _layers_parent = _make_module("vllm.model_executor.layers")
+            _layers_parent.__path__ = []
+            _activation_leaf = _make_module(
+                "vllm.model_executor.layers.activation",
+                SiluAndMul=object,
+                GeluAndMul=object,
+            )
+
+            # moe_align_block_size decorates real kernels with @triton.jit
+            # and annotates signatures with tl.constexpr at def time. The
+            # identity decorator keeps the definitions importable without
+            # compiling; the kernels themselves are replaced by the vendor
+            # boundary stub above.
+            def _identity_jit(fn=None, **kwargs):
+                if fn is None:
+                    return lambda inner: inner
+                return fn
+
+            _tl_markers = types.SimpleNamespace(
+                bfloat16="bf16",
+                float16="f16",
+                float32="f32",
+                int32="i32",
+                uint8="u8",
+                constexpr=lambda annotation: annotation,
+                program_id=lambda axis: ("program_id", axis),
+                arange=lambda start, end: ("arange", start, end),
+                load=lambda *a, **k: ("load", a, k),
+                store=lambda *a, **k: ("store", a, k),
+                atomic_add=lambda *a, **k: ("atomic_add", a, k),
+                where=lambda c, a, b: ("where", c, a, b),
+                zeros=lambda shape, dtype="f32": ("zeros", shape, dtype),
+                sum=lambda value, axis=0: ("sum", value, axis),
+                max=lambda value, axis=0: ("max", value, axis),
+                minimum=lambda a, b: ("minimum", a, b),
+                maximum=lambda a, b: ("maximum", a, b),
+                static_assert=lambda cond, msg="": ("static_assert", cond, msg),
+            )
+            _tu_leaf = _make_module(
+                "vllm.triton_utils",
+                tl=_tl_markers,
+                triton=types.SimpleNamespace(jit=_identity_jit),
+            )
+            monkeypatch.setitem(sys.modules, "vllm", _vllm_parent)
+            monkeypatch.setitem(sys.modules, "vllm.model_executor", _me_parent)
+            monkeypatch.setitem(
+                sys.modules, "vllm.model_executor.layers", _layers_parent
+            )
+            monkeypatch.setitem(
+                sys.modules,
+                "vllm.model_executor.layers.activation",
+                _activation_leaf,
+            )
+            monkeypatch.setitem(sys.modules, "vllm.triton_utils", _tu_leaf)
         metax_vendor = import_module(
             "vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size"
         )
