@@ -397,6 +397,20 @@ class TestFusedExpertsImplContracts:
         """Record every boundary call fused_experts_impl makes."""
         calls = {"align": [], "kernel": [], "moe_sum": [], "config": []}
 
+        # On a CUDA-less host vllm sets HAS_TRITON=False and
+        # vllm.triton_utils.tl becomes TritonLanguagePlaceholder, which lacks
+        # the dtype markers (tl.float32 & friends) that fused_experts_impl
+        # reads at runtime (they are only markers, never compiled). Bind the
+        # real triton.language module in the module under test so the
+        # compute_type selection runs; on GPU/CI hosts this is a no-op
+        # rebind of the identical module.
+        try:
+            import triton.language as _real_tl
+
+            monkeypatch.setattr(fl_fused, "tl", _real_tl, raising=False)
+        except ImportError:  # pragma: no cover - hosts without any triton
+            pass
+
         def fake_align(ids, block_size, num_experts, expert_map, **kwargs):
             calls["align"].append((tuple(ids.shape), block_size, num_experts))
             return (

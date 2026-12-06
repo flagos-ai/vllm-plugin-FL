@@ -137,10 +137,15 @@ def patched_module(model_runner_module, monkeypatch):
         is_cpu=lambda: False,
         vendor_name=None,
         check_runner_kv_caches_multi_layer=lambda: None,
+        get_current_memory_usage=lambda device=None: 0.0,
     )
     # Delegate anything else the production code may read to the real
     # platform (device_type stays "cuda" for the import-time checks).
-    for attr in ("is_rocm", "is_xpu", "is_npu", "is_musa", "get_current_memory_usage"):
+    # get_current_memory_usage is NOT delegated: on CPU-only hosts the real
+    # PlatformFL implementation reaches torch._C._cuda_reset_peak_memory_stats,
+    # which does not exist in a CUDA-less torch build; the DeviceMemoryProfiler
+    # around load_model only needs a monotonic byte count, so 0.0 suffices.
+    for attr in ("is_rocm", "is_xpu", "is_npu", "is_musa"):
         if hasattr(real, attr):
             value = getattr(real, attr)
             setattr(fake_platform, attr, value)
@@ -497,6 +502,27 @@ class TestLoadModel:
         comm_buffers = []
         io_hooks = []
         post_inits = []
+
+        class _FakeMemoryProfiler:
+            """Stand-in for vllm.utils.mem_utils.DeviceMemoryProfiler.
+
+            The real profiler resolves ``current_platform`` through a
+            from-import bound at ITS import time, so patching
+            ``vllm.platforms.current_platform`` (or the runner module's own
+            reference) never reaches it — on a CUDA-less torch build it dies
+            in torch._C. load_model only reads ``consumed_memory``.
+            """
+
+            def __enter__(self):
+                self.consumed_memory = 0.0
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+        monkeypatch.setattr(
+            patched_module, "DeviceMemoryProfiler", _FakeMemoryProfiler
+        )
         monkeypatch.setattr(
             patched_module, "get_model_loader", lambda load_config: loader
         )
