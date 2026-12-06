@@ -68,6 +68,15 @@ class _VllmStubTree:
         self._put("vllm.triton_utils", tl=object(), triton=object())
         self._put("vllm._aiter_ops", rocm_aiter_ops=object())
         self._put("vllm.model_executor")
+        # The merged base's apply_worker_symbols_032 imports the models
+        # subpackage chain; stub it so the import resolves inside the tree.
+        self._put("vllm.model_executor.models")
+        self._put("vllm.model_executor.models.interfaces")
+        # apply_worker_symbols_032 also imports vllm.v1.outputs and the
+        # rotary module from the merged base.
+        self._put("vllm.v1.outputs")
+        self._put("vllm.v1.worker")
+        self._put("vllm.v1.worker.utils")
 
         class _CustomOp:
             register_oot = MagicMock()
