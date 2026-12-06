@@ -30,8 +30,12 @@ class TestHookFailureIsolation:
             raise RuntimeError("dump_before exploded")
 
         monkeypatch.setattr(manager_mod, "dump_before", broken_before)
+
+        def add_fn(a, b):
+            return a + b
+
         try:
-            out = manager._call_with_hooks("op", lambda a, b: a + b, (1, 2), {})
+            out = manager._call_with_hooks("op", add_fn, (1, 2), {})
             assert out == 3  # the operator result survives the hook failure
         finally:
             io_dumper.disable_io_dump()
@@ -43,8 +47,12 @@ class TestHookFailureIsolation:
             raise RuntimeError("dump_after exploded")
 
         monkeypatch.setattr(manager_mod, "dump_after", broken_after)
+
+        def plain_fn():
+            return 7
+
         try:
-            assert manager._call_with_hooks("op", lambda: 7, (), {}) == 7
+            assert manager._call_with_hooks("op", plain_fn, (), {}) == 7
         finally:
             io_dumper.disable_io_dump()
 
