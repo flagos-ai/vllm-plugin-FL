@@ -67,7 +67,11 @@ class TestHookFailureIsolation:
     def test_successful_cleanup_runs_on_fn_raise(self, tmp_path, monkeypatch):
         manager, io_dumper = _manager_with_dump(tmp_path, monkeypatch)
         cleaned = []
-        monkeypatch.setattr(manager_mod, "dump_cleanup", lambda op: cleaned.append(op))
+
+        def record_cleanup(op):
+            cleaned.append(op)
+
+        monkeypatch.setattr(manager_mod, "dump_cleanup", record_cleanup)
 
         def boom(*args, **kwargs):
             raise ValueError("fn failed 2")
