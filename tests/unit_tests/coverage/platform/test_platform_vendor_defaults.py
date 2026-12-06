@@ -720,6 +720,13 @@ class TestCompileBackend:
     def test_cuda_defers_to_super(self, monkeypatch):
         """Non-npu/musa platforms inherit the base backend (inductor)."""
         _pin_platform(monkeypatch, device_type="cuda", vendor="nvidia")
+        # simple_compile_backend is a CLASS attribute computed at import from
+        # the HOST's device_type: on npu/ptpu/txda/amd lanes it froze to
+        # "eager", so the inherited super() result is host-dependent. Pin the
+        # attribute the assertion reads so the test asserts the DISPATCH
+        # (device_type not in npu/musa -> defer to super) rather than the
+        # host's import-time class body.
+        monkeypatch.setattr(pl.PlatformFL, "simple_compile_backend", "inductor")
         assert pl.PlatformFL.get_compile_backend() == "inductor"
 
 

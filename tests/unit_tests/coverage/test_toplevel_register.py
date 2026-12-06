@@ -46,7 +46,16 @@ def _reload_top(monkeypatch, **env):
 
 class TestGetattrProtocol:
     def test_distributed_is_imported_lazily(self):
-        dist = fl.distributed
+        # Bind through the LIVE sys.modules package: in a full xdist session an
+        # earlier coverage file's defusal may have re-imported vllm_fl, leaving
+        # this module's file-scope ``fl`` a stale package object whose
+        # ``__getattr__`` resolves ``.distributed`` as a second, distinct
+        # module object (same file path). Resolving both sides through the
+        # current sys.modules entry keeps the identity assertion about the
+        # lazy-import protocol itself, not about interpreter module-cache
+        # history.
+        live = sys.modules["vllm_fl"]
+        dist = live.distributed
         import vllm_fl.distributed as real
 
         assert dist is real

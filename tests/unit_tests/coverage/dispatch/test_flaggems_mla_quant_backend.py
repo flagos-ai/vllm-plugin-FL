@@ -39,6 +39,7 @@ Known source quirks pinned here (documented, not mocked away):
 import contextlib
 import logging
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Generic, TypeVar
 
@@ -47,6 +48,7 @@ import torch
 
 _STUB_ROOTS = ("vllm", "vllm_fl", "flag_gems", "flaggems_vllm", "triton")
 _MISSING = object()
+_ROOT = Path(__file__).resolve().parents[4]
 
 
 @pytest.fixture(autouse=True)
@@ -692,13 +694,34 @@ class TestQuantizationTritonPath:
         return launches
 
     def _load_module(self, stubs):
-        """Import impl.quantization fresh under the installed stubs."""
-        import importlib
+        """Import impl.quantization fresh under the installed stubs.
 
-        mod = importlib.import_module(
-            "vllm_fl.dispatch.backends.flaggems.impl.quantization"
+        The import is NOT importlib.reload: a reload re-executes the module
+        body IN sys.modules' shared object, permanently rebinding its module
+        globals (the @triton.jit kernels) to the fabricated triton's
+        identity decorator for every later user of that object on real-triton
+        hosts — the base dispatch suite then dies with
+        "'function' object is not subscriptable" at kernel-launch time.
+        Instead the module is loaded as a private spec copy
+        (spec_from_file_location under a unique name) so the real
+        sys.modules entry keeps its original GPU binding.
+        """
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "_fl_cov_flaggems_quant_under_test",
+            _ROOT
+            / "vllm_fl"
+            / "dispatch"
+            / "backends"
+            / "flaggems"
+            / "impl"
+            / "quantization.py",
         )
-        return importlib.reload(mod)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
 
     def test_buffers_grid_and_launch_contract(
         self, flaggems_backend, stubs, monkeypatch
