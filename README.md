@@ -15,7 +15,10 @@ matrix, scenarios, and usage.
 |-----------------------|------------------------|
 | `release/0.2` | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
 | `main` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
-| `0.5.0-dev` (NVIDIA CUDA adaptation) | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+| `0.5.0-dev` (NVIDIA CUDA / Sunrise PTPU adaptation) | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+
+For the Sunrise/PTPU vLLM 0.32.0 empty build on the vendor Python 3.10 stack,
+see the [Sunrise build and validation guide](./docker/sunrise/README.md).
 
 ## Supported Models and Chips
 
@@ -49,7 +52,7 @@ In theory, vllm-plugin-FL can support all models available in vLLM, as long as n
 | Moore Threads | Supported | [deployment guide](./docs/usage/musa.md) |
 | Hygon | Supported | [deployment guide](./docs/usage/hygon.md) |
 | AMD | Supported (eager) | [deployment guide](./docs/usage/amd.md) |
-| Sunrise | Supported | - |
+| Sunrise | Supported | [deployment guide](./docs/usage/sunrise.md) |
 | ARM64 CPU | Supported | - |
 
 ## Quick Start
@@ -59,6 +62,8 @@ In theory, vllm-plugin-FL can support all models available in vLLM, as long as n
 For NVIDIA on `0.5.0-dev`, follow the [NVIDIA guide](./docs/usage/nvidia.md)
 for the full official vLLM 0.32 CUDA image, pinned development dependencies,
 upstream V1/V2 runners and regression commands. FlagGems remains enabled.
+For MetaX C550, follow the [MetaX guide](./docs/usage/metax.md) for the pinned
+vLLM 0.32 MetaX image, setup, and serving commands.
 The NVIDIA setup targets vLLM 0.32.
 The source installation example below targets `0.5.0-dev` and uses vLLM 0.32.0,
 matching this branch's dependency declaration. Backend validation is tracked
