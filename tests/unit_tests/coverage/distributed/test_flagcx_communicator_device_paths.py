@@ -54,6 +54,37 @@ _MODULE_NAME = "fl_cov_flagcx_comm_under_test"
 with contextlib.suppress(RuntimeError):  # noqa: SIM115 - idempotent rename
     torch.utils.rename_privateuse1_backend("npu")
 
+# The rename is process-global and NOT reversible, and it makes
+# ``torch._C._accelerator_getAccelerator()`` report "npu" for the rest of
+# this xdist worker. That alone is harmless — the poison comes from
+# ``torch.accelerator.is_available()`` / ``torch.get_device_module`` raising
+# "Device 'npu' does not have a corresponding module registered as
+# 'torch.npu'" for every LATER test that touches dynamo, opcheck or
+# accelerator state (the 197-failure cascade on the CUDA CI lanes).
+# Registering a ``torch.npu`` module shim alongside the rename keeps every
+# accelerator API working: ``is_available`` consults the shim and reports
+# False (there is no real NPU here), so later tests see "no accelerator"
+# exactly as on an unpoisoned CPU build. The shim is idempotent and never
+# removed, matching the once-per-interpreter rename above.
+if not hasattr(torch, "npu"):
+    _npu_shim = ModuleType("torch.npu")
+
+    class _npu_device_ctx:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    _npu_shim.device = _npu_device_ctx
+    _npu_shim.is_available = lambda: False
+    _npu_shim.Event = object
+    _npu_shim.Stream = object
+    torch.npu = _npu_shim
+
 
 def _leaf(name, **attrs):
     module = ModuleType(name)

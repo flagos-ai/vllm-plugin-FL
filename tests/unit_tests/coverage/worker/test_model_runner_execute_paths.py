@@ -154,6 +154,11 @@ def patched_module(model_runner_module, monkeypatch):
     monkeypatch.setattr(model_runner_module, "get_pp_group", lambda: pp_group)
     monkeypatch.setattr(model_runner_module, "current_platform", fake_platform)
     monkeypatch.setattr(model_runner_module, "num_compute_units", lambda device_id: 108)
+    # __init__'s bare ``torch.Event()`` transfer-event allocation follows the
+    # accelerator registry; a privateuse1 rename by an earlier suite in the
+    # same process breaks it on CPU-only torch builds, so pin the module's
+    # torch.Event to the recording fake (restored by monkeypatch).
+    monkeypatch.setattr(model_runner_module.torch, "Event", _FakeEvent)
     return model_runner_module
 
 

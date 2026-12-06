@@ -152,6 +152,13 @@ def patched_module(model_runner_module, monkeypatch):
     monkeypatch.setattr(model_runner_module, "get_pp_group", lambda: pp_group)
     monkeypatch.setattr(model_runner_module, "current_platform", fake_platform)
     monkeypatch.setattr(model_runner_module, "num_compute_units", lambda device_id: 108)
+    # The constructor allocates the transfer event through a bare
+    # ``torch.Event()`` on the module's torch binding; on CPU-only builds
+    # that only works while no privateuse1 backend rename is live (other
+    # suites rename it to "npu" for vendor-device tests).  Pin the fake
+    # event class for the duration of the test so construction stays
+    # order-independent; monkeypatch restores the real symbol afterwards.
+    monkeypatch.setattr(model_runner_module.torch, "Event", _FakeEvent)
     return model_runner_module
 
 

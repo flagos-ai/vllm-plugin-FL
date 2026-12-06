@@ -102,9 +102,15 @@ class TestCompileOrWarmUp:
         import vllm.utils.jit_monitor as _jm
 
         monkeypatch.setattr(_jm, "activate", lambda **kw: None, raising=False)
-        import vllm.utils as _vu
-
-        monkeypatch.setattr(_vu, "set_random_seed", lambda seed: None, raising=False)
+        # worker.py resolves set_random_seed at import time through
+        # ``from vllm.utils.torch_utils import set_random_seed``, so the
+        # module-level binding on worker_mod (not vllm.utils) is the one the
+        # production call site reads; patching vllm.utils leaves a live
+        # manual_seed_all on CPU-only vllm builds and the tests raise
+        # NotImplementedError from the real platform interface.
+        monkeypatch.setattr(
+            worker_mod, "set_random_seed", lambda seed: None, raising=False
+        )
 
     def test_none_mode_no_compile_sizes_runs_nothing(self, monkeypatch):
 

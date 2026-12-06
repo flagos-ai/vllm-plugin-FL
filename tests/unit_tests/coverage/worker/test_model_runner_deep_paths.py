@@ -137,6 +137,14 @@ def patched_module(model_runner_module, monkeypatch):
     # upstream helper is ``@cache``-decorated, so patching the module-bound
     # name (not the helper itself) keeps the effect test-local.
     monkeypatch.setattr(model_runner_module, "num_compute_units", lambda device_id: 108)
+    # __init__ allocates ``self.transfer_event = torch.Event()`` directly on
+    # the module's torch binding.  On CPU-only torch builds that call only
+    # succeeds while no privateuse1 backend has been renamed (an earlier file
+    # in the same process renaming privateuse1 to "npu" redirects the bare
+    # ``torch.Event()`` accelerator resolution and raises); a file-local
+    # ``torch.Event`` patch keeps the constructor runnable regardless of
+    # interpreter-global backend renames done by other suites.
+    monkeypatch.setattr(model_runner_module.torch, "Event", _FakeEvent)
     return model_runner_module
 
 
