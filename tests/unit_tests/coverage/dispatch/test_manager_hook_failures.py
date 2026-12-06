@@ -42,9 +42,12 @@ class TestHookFailureIsolation:
         def broken_after(*args, **kwargs):
             raise RuntimeError("dump_after exploded")
 
+        def constant_fn(*args, **kwargs):
+            return 7
+
         monkeypatch.setattr(manager_mod, "dump_after", broken_after)
         try:
-            assert manager._call_with_hooks("op", lambda: 7, (), {}) == 7
+            assert manager._call_with_hooks("op", constant_fn, (), {}) == 7
         finally:
             io_dumper.disable_io_dump()
 
