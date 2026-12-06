@@ -24,8 +24,17 @@ SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261203
+ARG FLAGGEMS_VERSION=5.5.0.dev20261206
+ARG TORCHADA_VERSION=0.1.54
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_MUSA_INDEX_URL
+
+# Install FlagGems and TorchAda
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir --no-deps \
+        --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
+        "flag_gems==${FLAGGEMS_VERSION}" \
+        "torchada==${TORCHADA_VERSION}"
 
 # Install FlagGems-vLLM
 RUN PYTHONPATH=/opt/triton \
