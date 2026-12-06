@@ -8,7 +8,12 @@ import torch
 
 pytest.importorskip("vllm", reason="requires real vllm")
 
-MR = pytest.importorskip("vllm_fl.worker.model_runner")
+try:
+    MR = pytest.importorskip("vllm_fl.worker.model_runner")
+except NotImplementedError:
+    pytest.skip(
+        "model_runner needs an accelerator-shaped platform", allow_module_level=True
+    )
 
 
 def _plain_buffer(self, shape_args, dtype, device):
