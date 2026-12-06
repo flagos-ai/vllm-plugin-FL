@@ -64,21 +64,19 @@ class TestInstallPackedScheme:
 
         calls["original"] = _Config._get_scheme_from_parts
         ct_module.CompressedTensorsConfig = _Config
-        for pkg in (
-            "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
-            "vllm.model_executor.layers.quantization.compressed_tensors",
-            "vllm.model_executor.layers.quantization",
-            "vllm.model_executor.layers",
-            "vllm.model_executor",
-            "vllm",
-        ):
-            if (
-                pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__")
-            ) and (
-                pkg
-                == "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"
-            ):
-                monkeypatch.setitem(sys.modules, pkg, ct_module)
+        # Install the fake unconditionally under the leaf name. On hosts
+        # with the real vllm wheel, sys.modules already holds the real
+        # package (with ``__path__``); a conditional install would leave it
+        # in place, production would patch the real class, and this test's
+        # local ``_Config`` would never see the patch. monkeypatch restores
+        # the real entry on teardown, so the lane's installed state is
+        # untouched afterwards.
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.model_executor.layers.quantization.compressed_tensors"
+            ".compressed_tensors",
+            ct_module,
+        )
         return ct_module, _Config
 
     def test_install_patches_scheme_selector(self, monkeypatch):

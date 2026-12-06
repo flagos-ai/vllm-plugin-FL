@@ -29,6 +29,15 @@ class TestVersionResolution:
         fake_pkg = ModuleType("vllm_fl")
         fake_pkg.__path__ = []
         monkeypatch.setitem(sys.modules, "vllm_fl", fake_pkg)
+        # On installed hosts sys.modules already carries the real
+        # ``vllm_fl._version`` (the wheel's setuptools-scm file);
+        # ``from . import _version`` consults that entry BEFORE the faked
+        # parent's empty __path__, so the import would succeed and return
+        # the built version instead of the sentinel. A None entry makes
+        # the submodule import fail (Python treats None in sys.modules as
+        # a halted import) without evicting the real module: monkeypatch
+        # restores the original entry on teardown.
+        monkeypatch.setitem(sys.modules, "vllm_fl._version", None)
         assert ver._pkg_version() == "0.0.0+unknown"
 
     def test_git_version_is_string(self):

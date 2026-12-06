@@ -122,6 +122,27 @@ def _cpu_compat_shims(monkeypatch):
     monkeypatch.setattr(tu.tl, "bfloat16", torch.bfloat16, raising=False)
     monkeypatch.setattr(tu.tl, "float16", torch.float16, raising=False)
 
+    # vLLM's try_get_optimal_moe_config walks into get_moe_configs ->
+    # current_platform.get_device_name; on lanes whose vllm wheel resolves
+    # no named platform (the empty-build CI wheel, resolution order depends
+    # on which tests ran before in the worker) that raises
+    # NotImplementedError before any FL code runs. Return the documented
+    # default config instead: only BLOCK_SIZE_M is consumed (by the
+    # alignment call below, itself stubbed); the kernel double ignores
+    # the remaining tuning keys.
+    monkeypatch.setattr(
+        ffm,
+        "try_get_optimal_moe_config",
+        lambda *a, **kw: {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        },
+    )
+
     # CPU stubs for the three CachedOp dispatch points the pipeline hits.
     # Neither registered implementation of invoke_fused_moe_triton_kernel
     # runs on a CPU host (triton driver absent), so emulate the documented
