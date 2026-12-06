@@ -198,6 +198,19 @@ def _defuse_stubs_after_file():
     yield
     for name in [n for n in list(sys.modules) if n.split(".")[0] in _defusal_roots]:
         mod = sys.modules.get(name)
+        # Production-installed fallback: vllm_fl/__init__ replaces a failed
+        # CUDA-extension import with a spec-less 'vllm.vllm_flash_attn' stub
+        # on non-nvidia hosts. Evicting it makes the next file's
+        # mm_encoder_attention import chain re-import the real
+        # vllm.vllm_flash_attn, which raises ImportError on CPU-only hosts
+        # (fa_utils has no guard for that path). Its signature (FA2_AVAILABLE
+        # attribute) distinguishes it from test-fabricated leaves.
+        if (
+            name == "vllm.vllm_flash_attn"
+            and mod is not None
+            and hasattr(mod, "FA2_AVAILABLE")
+        ):
+            continue
         if (
             mod is None
             or getattr(mod, "__spec__", None) is None
