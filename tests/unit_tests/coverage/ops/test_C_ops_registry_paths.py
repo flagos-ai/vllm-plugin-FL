@@ -421,6 +421,23 @@ class TestCpuViewImplGuard:
                 raise RuntimeError("CPU impl rejected")
             return real_impl(self_lib, name, fn, key)
 
+        # On hosts with a real vllm import, torch.ops._C already carries a
+        # native PYTHON kernel for the query ops; torch's library guard then
+        # rejects any further CompositeImplicitAutograd registration for the
+        # same op — exactly the collision the production has_native gate
+        # exists to avoid. The suppression contract under test (a rejecting
+        # CPU impl not aborting registration) can only be observed where no
+        # native kernel pre-exists; skip on such hosts. A missing op raises
+        # from the probe and means no kernel exists (Windows hosts): run.
+        try:
+            has_native_kernel = torch._C._dispatch_has_kernel_for_dispatch_key(
+                "_C::cutlass_scaled_mm_supports_fp8", "CompositeImplicitAutograd"
+            )
+        except RuntimeError:
+            has_native_kernel = False
+        if has_native_kernel:
+            pytest.skip("real vllm already registered the query op kernel")
+
         monkeypatch.setattr(torch.library.Library, "impl", recording_impl)
         libs = None
         try:
