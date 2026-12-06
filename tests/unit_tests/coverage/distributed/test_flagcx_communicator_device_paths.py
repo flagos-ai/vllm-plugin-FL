@@ -30,7 +30,6 @@ fake ``torch.<vendor>`` module. The native FlagCX boundary is a recording
 mock; every tensor the code under test touches is a plain CPU tensor.
 """
 
-import contextlib
 import ctypes
 import sys
 import threading
@@ -48,42 +47,17 @@ _MODULE_NAME = "fl_cov_flagcx_comm_under_test"
 
 # The constructor asserts ``isinstance(device, torch.device)`` and then
 # dispatches on ``device.type``; vendor types do not exist on CPU builds.
-# Registering "npu" as the privateuse1 backend makes ``torch.device("npu:0")``
-# constructible exactly once per interpreter — this module is the only
-# privateuse1 consumer in the suite, so the global slot is free.
-with contextlib.suppress(RuntimeError):  # noqa: SIM115 - idempotent rename
-    torch.utils.rename_privateuse1_backend("npu")
-
-# The rename is process-global and NOT reversible, and it makes
-# ``torch._C._accelerator_getAccelerator()`` report "npu" for the rest of
-# this xdist worker. That alone is harmless — the poison comes from
-# ``torch.accelerator.is_available()`` / ``torch.get_device_module`` raising
+# The obvious trick — ``torch.utils.rename_privateuse1_backend("npu")`` to
+# make ``torch.device("npu:0")`` constructible — is FORBIDDEN here: the
+# rename is process-global and NOT reversible, and on GPU CI lanes it makes
+# every later test's dynamo/accelerator probe raise
 # "Device 'npu' does not have a corresponding module registered as
-# 'torch.npu'" for every LATER test that touches dynamo, opcheck or
-# accelerator state (the 197-failure cascade on the CUDA CI lanes).
-# Registering a ``torch.npu`` module shim alongside the rename keeps every
-# accelerator API working: ``is_available`` consults the shim and reports
-# False (there is no real NPU here), so later tests see "no accelerator"
-# exactly as on an unpoisoned CPU build. The shim is idempotent and never
-# removed, matching the once-per-interpreter rename above.
-if not hasattr(torch, "npu"):
-    _npu_shim = ModuleType("torch.npu")
-
-    class _npu_device_ctx:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    _npu_shim.device = _npu_device_ctx
-    _npu_shim.is_available = lambda: False
-    _npu_shim.Event = object
-    _npu_shim.Stream = object
-    torch.npu = _npu_shim
+# 'torch.npu'" (a 200+-failure cascade across compilation/worker files).
+# Instead, the vendor-branch dispatch is exercised with the suite's
+# standard SimpleNamespace device double (``SimpleNamespace(type="npu")``
+# passes the isinstance assert below only through the real-torch.device
+# paths, so the full constructor test below pins ``torch.device`` to a
+# fake class while the dispatch runs for real).
 
 
 def _leaf(name, **attrs):
@@ -359,10 +333,23 @@ class TestConstructor:
     def test_vendor_device_context_entered(self, flagcx_module, monkeypatch):
         """A vendor torch.<dev> module is preferred over the cuda fallback.
 
-        The "npu" privateuse1 registration at module import makes a real
-        ``torch.device("npu:0")`` constructible on CPU builds, so the
-        constructor's isinstance guard passes and the npu branch runs.
+        The constructor guards with ``assert isinstance(device,
+        torch.device)``; on CPU builds ``torch.device("npu:0")`` is not
+        constructible and the privateuse1 rename needed to make it so is
+        process-poisoning (see the module comment). The module under test
+        imports real torch, so pin its ``torch.device`` to a permissive
+        double for this one test: the isinstance guard passes for the
+        recorded device object, and the npu-branch dispatch under test
+        (``torch.npu.device(self.device)``) runs for real against the
+        recording stub.
         """
+
+        class _FakeDevice:
+            type = "npu"
+
+            def __repr__(self):
+                return "npu:0"
+
         native, _ = _make_native(monkeypatch, flagcx_module)
         _arm_ctypes_bindings(monkeypatch, flagcx_module)
         monkeypatch.setattr(flagcx_module, "flagcxUniqueId", lambda: _FakeUniqueId())
@@ -382,15 +369,17 @@ class TestConstructor:
         # device-context selection under test still runs for real.
         warmup_data = torch.zeros(1, device="meta")
         monkeypatch.setattr(flagcx_module.torch, "zeros", lambda *a, **k: warmup_data)
+        fake_device = _FakeDevice()
+        monkeypatch.setattr(flagcx_module.torch, "device", _FakeDevice)
         comm, cuda_stub, _ = _full_constructor(
             flagcx_module,
             monkeypatch,
             group,
-            torch.device("npu:0"),
+            fake_device,
             library=native,
             wheel_library=None,
         )
-        assert npu_stub.entered == [torch.device("npu:0")]
+        assert npu_stub.entered == [fake_device]
         assert cuda_stub.entered == []  # cuda fallback untouched
 
     def test_world_size_one_disables_communicator(self, flagcx_module, monkeypatch):
