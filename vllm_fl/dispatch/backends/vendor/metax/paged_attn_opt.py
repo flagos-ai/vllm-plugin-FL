@@ -765,32 +765,46 @@ if HAS_TRITON:
             threshold = high
 
         if need_p:
-            if (1.0 / d_i) >= p_val:
-                threshold = tl.maximum(threshold, m_i)
-            else:
-                target_sum = p_val * d_i
-                low = tl.maximum(min_i, m_i - 16.0)
-                if need_k:
-                    low = tl.maximum(low, threshold)
-                high = m_i
-                for _ in range(13):
-                    mid = 0.5 * (low + high)
-                    s_exp = 0.0
-                    for t in range(0, num_tiles):
-                        t_max = tl.load(tmax_row_ptr + t)
-                        if t_max >= mid:
-                            offs = t * BLOCK_N + tl.arange(0, BLOCK_N)
-                            mask = offs < vocab_size
-                            x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(
-                                tl.float32
-                            )
-                            keep = mask & (x >= mid)
-                            p_blk = tl.where(keep, tl.exp(x - m_i), 0.0)
-                            s_exp += tl.sum(p_blk, axis=0)
-                    cond_p = s_exp >= target_sum
-                    low = tl.where(cond_p, mid, low)
-                    high = tl.where(cond_p, high, mid)
-                threshold = tl.maximum(threshold, low)
+            d_p = d_i
+            if need_k:
+                d_p = 0.0
+                for t in range(0, num_tiles):
+                    t_max = tl.load(tmax_row_ptr + t)
+                    if t_max >= threshold:
+                        offs = t * BLOCK_N + tl.arange(0, BLOCK_N)
+                        mask = offs < vocab_size
+                        x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(
+                            tl.float32
+                        )
+                        keep = mask & (x >= threshold)
+                        d_p += tl.sum(tl.where(keep, tl.exp(x - m_i), 0.0), axis=0)
+            if d_p > 0.0:
+                if (1.0 / d_p) >= p_val:
+                    threshold = tl.maximum(threshold, m_i)
+                else:
+                    target_sum = p_val * d_p
+                    low = tl.maximum(min_i, m_i - 16.0)
+                    if need_k:
+                        low = tl.maximum(low, threshold)
+                    high = m_i
+                    for _ in range(13):
+                        mid = 0.5 * (low + high)
+                        s_exp = 0.0
+                        for t in range(0, num_tiles):
+                            t_max = tl.load(tmax_row_ptr + t)
+                            if t_max >= mid:
+                                offs = t * BLOCK_N + tl.arange(0, BLOCK_N)
+                                mask = offs < vocab_size
+                                x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(
+                                    tl.float32
+                                )
+                                keep = mask & (x >= mid)
+                                p_blk = tl.where(keep, tl.exp(x - m_i), 0.0)
+                                s_exp += tl.sum(p_blk, axis=0)
+                        cond_p = s_exp >= target_sum
+                        low = tl.where(cond_p, mid, low)
+                        high = tl.where(cond_p, high, mid)
+                    threshold = tl.maximum(threshold, low)
 
         if not WRITE_MASK:
             tl.store(thresh_ptr + row_idx, threshold)
@@ -1030,6 +1044,7 @@ def patch_iluvatar_sampler(components=None) -> bool:
         can_use_gumbel = (
             logprobs_mode not in ("processed_logits", "processed_logprobs")
             and not getattr(self, "use_fp64_gumbel", False)
+            and not generators
             and logits.is_cuda
             and logits.ndim == 2
             and logits.shape[0] > 0
