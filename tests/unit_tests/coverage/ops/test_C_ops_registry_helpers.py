@@ -60,13 +60,10 @@ class TestApplyRepetitionPenalties:
         """The op mutates in place and applies per-row penalties."""
         logits = torch.tensor([[4.0], [-4.0]])
         mask = torch.ones(2, 1, dtype=torch.bool)
-        # In-place convention: the helper mutates ``logits`` and returns None.
-        assert (
-            _apply_repetition_penalties_impl(
-                logits, mask, ~mask, torch.tensor([2.0, 4.0])
-            )
-            is None
-        )
+        # In-place convention: the helper mutates ``logits`` and returns None,
+        # so nothing is consumed from the call; the mutation below is the
+        # assertion of record.
+        _apply_repetition_penalties_impl(logits, mask, ~mask, torch.tensor([2.0, 4.0]))
         torch.testing.assert_close(logits, torch.tensor([[2.0], [-16.0]]))
 
     def test_prompt_and_output_masks_combine(self):

@@ -4,7 +4,6 @@
 import pytest
 
 import vllm_fl.dispatch.manager as manager_mod
-from vllm_fl.dispatch.manager import OpManager
 
 pytest.importorskip("vllm", reason="requires real vllm")
 
@@ -13,7 +12,7 @@ def _manager_with_dump(tmp_path, monkeypatch):
     from vllm_fl.dispatch import io_dumper
 
     io_dumper.enable_io_dump(dump_dir=str(tmp_path), with_metas=True)
-    manager = OpManager()
+    manager = manager_mod.OpManager()
     manager._state.initialized = True
     manager._state.init_pid = __import__("os").getpid()
     # A swallowed dump_after failure leaves the pairing entry behind; clear

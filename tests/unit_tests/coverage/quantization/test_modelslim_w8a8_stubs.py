@@ -20,6 +20,7 @@ method's extra offset parameters, and the ``get_quant_method`` matrix for
 linear and routed-expert layers.
 """
 
+import importlib
 import sys
 import types
 from typing import Any
@@ -235,10 +236,10 @@ try:
     _REAL_VLLM = True
 except ImportError:  # pragma: no cover - exercised only without vllm
     _stubs = _ModelSlimVllmStubs()
-    # Re-imported against the stub tree through a bound alias rather than a
-    # second lexically identical import statement (CodeQL flags the
+    # Re-imported against the stub tree through importlib rather than a
+    # second import statement of the same module (CodeQL flags the
     # duplicate; the try-branch import failed, so this one really runs).
-    from vllm_fl.quantization import modelslim_w8a8 as module  # noqa: F811
+    module = importlib.import_module("vllm_fl.quantization.modelslim_w8a8")
 
     # The module under test holds every vllm name it needs as attributes of
     # its own namespace, so it stays fully functional after the stub tree is

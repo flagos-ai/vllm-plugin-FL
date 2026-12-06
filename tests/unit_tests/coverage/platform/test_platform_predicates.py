@@ -396,16 +396,6 @@ class TestGetDeviceUuid:
 
 
 class TestGetDeviceCapability:
-    def _stub(self, monkeypatch, device_type, torch_device_fn=None):
-        if torch_device_fn is None:
-            # The production fall-through reaches torch.cuda lazy init on
-            # CPU-only hosts; keep the torch boundary explicit.
-            torch_device_fn = SimpleNamespace(
-                get_device_capability=lambda device_id: (9, 0)
-            )
-        stub = SimpleNamespace(device_type=device_type, torch_device_fn=torch_device_fn)
-        return stub
-
     @staticmethod
     def _production_gdc(device_type=None, torch_device_fn=None):
         """Load get_device_capability fresh from the production source.
@@ -445,7 +435,6 @@ class TestGetDeviceCapability:
     def test_gcu_without_torch_gcu_returns_none(self, monkeypatch):
         import torch
 
-        stub = self._stub(monkeypatch, "gcu")
         # Some host shims (hygon vendor patch) attach torch.gcu regardless;
         # None clears both the attribute and the fall-through.
         monkeypatch.setattr(torch, "gcu", None, raising=False)
@@ -454,7 +443,6 @@ class TestGetDeviceCapability:
     def test_gcu_with_capability(self, monkeypatch):
         import torch
 
-        stub = self._stub(monkeypatch, "gcu")
         fake_gcu = SimpleNamespace(get_device_capability=lambda device_id: (2, 1))
         monkeypatch.setattr(torch, "gcu", fake_gcu, raising=False)
         cap = self._production_gdc(device_type="gcu")(0)

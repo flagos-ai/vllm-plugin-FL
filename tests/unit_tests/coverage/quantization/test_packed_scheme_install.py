@@ -72,12 +72,14 @@ class TestInstallPackedScheme:
             "vllm.model_executor",
             "vllm",
         ):
-            if pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__"):
-                if (
-                    pkg
-                    == "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"
-                ):
-                    monkeypatch.setitem(sys.modules, pkg, ct_module)
+            if (
+                pkg
+                == "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"
+                and (
+                    pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__")
+                )
+            ):
+                monkeypatch.setitem(sys.modules, pkg, ct_module)
         return ct_module, _Config
 
     def test_install_patches_scheme_selector(self, monkeypatch):
@@ -97,7 +99,6 @@ class TestInstallPackedScheme:
 
     def test_patched_selector_packed_path(self, monkeypatch):
         ct_module, _Config = self._fake_ct(monkeypatch)
-        original = _Config._get_scheme_from_parts
         packed.install_packed_w8a8_scheme()
         patched = _Config._get_scheme_from_parts
         cfg = _Config()
@@ -132,13 +133,11 @@ class TestCreateWeightsGuard:
 
         # Drive the guard through the class without full vLLM config objects:
         # the guard runs before super().create_weights.
-        from vllm_fl.quantization.w8a8.packed import (  # noqa: E402
-            CompressedTensorsPackedW8A8Int8,
-        )
+        scheme = packed.CompressedTensorsPackedW8A8Int8
 
         with pytest.raises(ValueError, match="divisible by 4"):
-            CompressedTensorsPackedW8A8Int8.create_weights(
-                object.__new__(CompressedTensorsPackedW8A8Int8),
+            scheme.create_weights(
+                object.__new__(scheme),
                 "layer",
                 [4, 2],
                 6,  # input_size_per_partition not divisible by 4

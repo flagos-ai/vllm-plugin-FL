@@ -19,8 +19,6 @@ import types
 
 import pytest
 
-_VLLM_FL_UTILS = __import__("vllm_fl.utils", fromlist=["utils"])
-
 
 def _make_module(name):
     module = types.ModuleType(name)
