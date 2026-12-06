@@ -28,6 +28,11 @@ class TestVersionResolution:
         )
         fake_pkg = ModuleType("vllm_fl")
         fake_pkg.__path__ = []
+        # On wheel installs (CI) the real vllm_fl._version is already in
+        # sys.modules; ``from . import _version`` reuses that cache entry
+        # regardless of the fake parent's empty __path__, so remove it to
+        # make the submodule import genuinely fail.
+        monkeypatch.delitem(sys.modules, "vllm_fl._version", raising=False)
         monkeypatch.setitem(sys.modules, "vllm_fl", fake_pkg)
         assert ver._pkg_version() == "0.0.0+unknown"
 

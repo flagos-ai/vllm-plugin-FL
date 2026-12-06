@@ -64,22 +64,21 @@ class TestInstallPackedScheme:
 
         calls["original"] = _Config._get_scheme_from_parts
         ct_module.CompressedTensorsConfig = _Config
-        for pkg in (
-            "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
-            "vllm.model_executor.layers.quantization.compressed_tensors",
-            "vllm.model_executor.layers.quantization",
-            "vllm.model_executor.layers",
-            "vllm.model_executor",
-            "vllm",
-        ):
-            if (
-                pkg
-                == "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"
-                and (
-                    pkg not in sys.modules or not hasattr(sys.modules[pkg], "__path__")
-                )
-            ):
-                monkeypatch.setitem(sys.modules, pkg, ct_module)
+        # The production installer resolves the module through
+        # ``from vllm.model_executor.layers.quantization.compressed_tensors
+        # import compressed_tensors`` — a from-import that walks the parent
+        # package chain in sys.modules. On real-vllm hosts the real parent
+        # (and its cached attribute) would win, so the fake is installed
+        # unconditionally at both entries: the parent becomes a stub package
+        # whose only attribute is the fake ct module, and the ct module name
+        # itself is bound to the fake. Hosts without vllm behave identically.
+        ct_parent = "vllm.model_executor.layers.quantization.compressed_tensors"
+        ct_name = ct_parent + ".compressed_tensors"
+        parent_stub = ModuleType(ct_parent)
+        parent_stub.__path__ = []
+        parent_stub.compressed_tensors = ct_module
+        monkeypatch.setitem(sys.modules, ct_parent, parent_stub)
+        monkeypatch.setitem(sys.modules, ct_name, ct_module)
         return ct_module, _Config
 
     def test_install_patches_scheme_selector(self, monkeypatch):

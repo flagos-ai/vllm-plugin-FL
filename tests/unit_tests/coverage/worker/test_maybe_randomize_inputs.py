@@ -66,7 +66,12 @@ class TestMaybeRandomizeInputs:
         runner, ids, _ = self._runner()
         with MR.ModelRunnerFL.maybe_randomize_inputs(runner, ids, None):
             after = ids.clone()
-            assert (after != 0).all()  # randomized inside
+            # randint over [0, vocab) legitimately lands on 0 for individual
+            # elements, so "randomized" means at least one nonzero element
+            # (P(all-zero) = (1/64)^8); the restore assertion below pins the
+            # overwrite/restore contract, and all() here only made the test
+            # flaky on real hosts (1 - (63/64)^8 ≈ 12% per run).
+            assert (after != 0).any()  # randomized inside
         assert (ids == 0).all()  # zeroed on exit
 
     def test_randomize_embeds_overwrites_and_restores(self, monkeypatch):

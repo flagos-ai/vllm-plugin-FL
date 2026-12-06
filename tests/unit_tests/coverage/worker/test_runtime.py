@@ -328,10 +328,24 @@ def _fresh_runtime(vllm_stubs, vendor_name="nvidia", device_type="cuda"):
 
     Returns ``(runtime_module, stub_tree)`` so tests can also inspect the
     fake vllm modules the initializer mutated.
+
+    ``vllm_fl.ops.custom_ops`` is reloaded as well: on hosts with a real
+    vllm wheel, its module-level ``CustomOp``/``PluggableLayer`` bindings
+    were resolved against the REAL vllm classes when some earlier import
+    first loaded it (the module is cached from then on). Re-running its
+    body under the stub tree rebinds those names to the fake classes whose
+    ``register_oot`` is a MagicMock — without this, ``register_oot_ops``
+    would call the real registry, which already holds ``SiluAndMul`` from
+    the real initialization in the same worker, and assert with
+    ``Duplicate op name: SiluAndMul`` (the CI failure mode on vllm hosts;
+    absent on Windows where the first import always resolved the stubs).
     """
     tree = vllm_stubs(vendor_name=vendor_name, device_type=device_type)
     import importlib
 
+    import vllm_fl.ops.custom_ops as custom_ops_mod
+
+    importlib.reload(custom_ops_mod)
     import vllm_fl.worker.runtime as runtime
 
     return importlib.reload(runtime), tree
@@ -529,11 +543,16 @@ class TestOotRegistrationStillRuns:
         tree = vllm_stubs()
         import importlib
 
+        # Rebind CustomOp/PluggableLayer to the stub classes for the same
+        # reason as in _fresh_runtime (real-vllm hosts cache the real
+        # classes, whose register_oot would hit the duplicate-name assert).
+        import vllm_fl.ops.custom_ops as custom_ops
+
+        custom_ops = importlib.reload(custom_ops)
         import vllm_fl.worker.runtime as runtime
 
         runtime = importlib.reload(runtime)
         runtime._initialize_fl_runtime(0)
-        import vllm_fl.ops.custom_ops as custom_ops
 
         assert custom_ops.FusedMoEFL is custom_ops.FusedMoEFactoryFL
         # The factory replacement was applied to both upstream spellings.
