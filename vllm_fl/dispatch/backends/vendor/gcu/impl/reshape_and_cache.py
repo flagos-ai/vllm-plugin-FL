@@ -9,6 +9,8 @@ from flag_gems.fused.reshape_and_cache_flash import (
     reshape_and_cache_flash as _gems_reshape_and_cache_flash,
 )
 
+from .scratch import lookup_scratch
+
 _INT32_MAX = 2**31 - 1
 _MAX_GRID_X = 65535
 
@@ -19,14 +21,16 @@ _MAX_GRID_X = 65535
 # Allocating them inside a CUDA-graph capture region hands the block to
 # vLLM's shared graph memory pool; a later capture can reuse the same address
 # while the first graph is still replayed, which corrupts whichever tensor now
-# owns it.  Keep one buffer per (tag, device, dtype, shape) alive for the
-# process; the layers run sequentially, so one pair of buffers is enough.
+# owns it.  Buffers are keyed by (tag, device, dtype, shape, stream scope):
+# default stream and graph capture/replay share one buffer, while other eager
+# streams get isolated buffers.  They live for the process lifetime and are
+# reused sequentially; same-stream reuse is ordered by the stream, and
+# capture/replay is serialized by vLLM.
 _RESHAPE_SCRATCH: dict[tuple, torch.Tensor] = {}
 
 
 def _reshape_scratch(tag: str, cache: torch.Tensor) -> torch.Tensor:
-    key = (tag, cache.device.index, cache.dtype, tuple(cache.shape))
-    target = _RESHAPE_SCRATCH.get(key)
+    key, target = lookup_scratch(_RESHAPE_SCRATCH, tag, cache)
     if target is None:
         if torch.gcu.is_current_stream_capturing():
             raise RuntimeError(

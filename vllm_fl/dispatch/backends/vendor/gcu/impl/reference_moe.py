@@ -185,6 +185,44 @@ def topk_softmax_gcu(
     return topk_weights, topk_indices
 
 
+_MISSING = object()
+
+
+def _install_reference_moe_patches(reference, ref_impl, router) -> None:
+    """Apply the three reference-MoE patches atomically.
+
+    The callers mutate only plain class/module attributes, but restoring the
+    originals on any failure keeps the patch retryable and avoids a half
+    installed backend if a future import/assignment grows a failure mode.
+    """
+    targets = (
+        (reference.ReferenceBackend, "moe_align_block_size"),
+        (ref_impl, "topk_softmax"),
+        (router, "_has_native_moe_topk"),
+    )
+    originals = [
+        (owner, name, getattr(owner, name, _MISSING))
+        for owner, name in targets
+    ]
+    try:
+        reference.ReferenceBackend.moe_align_block_size = moe_align_block_size_gcu
+        ref_impl.topk_softmax = topk_softmax_gcu
+
+        # vLLM 0.32's router prefers the CUDA-only ``_moe_C`` topk kernel
+        # whenever it is present; on GCU that kernel is 6-arg (no is_padding)
+        # and hangs for the padded eager batches. Force the FL dispatch path,
+        # which already applies the padding mask in torch.
+        router._has_native_moe_topk = lambda: False
+    except Exception:
+        for owner, name, original in reversed(originals):
+            if original is _MISSING:
+                if hasattr(owner, name):
+                    delattr(owner, name)
+            else:
+                setattr(owner, name, original)
+        raise
+
+
 def apply_reference_moe_gcu_patch() -> None:
     """Install the GCU variants of the reference MoE helpers."""
     if _PATCH_STATE["applied"]:
@@ -193,18 +231,11 @@ def apply_reference_moe_gcu_patch() -> None:
     # when the GCU backend initialises.
     from vllm_fl.dispatch.backends.reference import reference as _reference
     from vllm_fl.dispatch.backends.reference.impl import fused_moe as _ref_impl
-    # Import the last dependency before mutating anything so a failed import
+    # Import all dependencies before mutating anything so a failed import
     # cannot leave a partially patched reference backend behind.
     from vllm_fl.ops.fused_moe import router as _router
 
-    _reference.ReferenceBackend.moe_align_block_size = moe_align_block_size_gcu
-    _ref_impl.topk_softmax = topk_softmax_gcu
-
-    # vLLM 0.32's router prefers the CUDA-only ``_moe_C`` topk kernel whenever
-    # it is present; on GCU that kernel is 6-arg (no is_padding) and hangs for
-    # the padded eager batches. Force the FL dispatch path, which already
-    # applies the padding mask in torch.
-    _router._has_native_moe_topk = lambda: False
+    _install_reference_moe_patches(_reference, _ref_impl, _router)
     logger.info(
         "Patched reference MoE backend for GCU (int32 routing, chunked counts, "
         "topk weights without gather)"

@@ -13,6 +13,8 @@ from typing import ClassVar
 import numpy as np
 import torch
 
+from .scratch import lookup_scratch
+
 # GCU: use Enflame-native flash_attn_varlen_func for best performance,
 # plus PyTorch native reshape_and_cache_flash (upstream triton kernel has
 # GCU compatibility issues — see reshape_and_cache.py for details).
@@ -69,12 +71,13 @@ logger = init_logger(__name__)
 # temporary.  Allocating that temporary inside the CUDA-graph capture region
 # puts it into vLLM's shared graph memory pool and corrupts later graphs, so it
 # is allocated before capture and kept alive for the process.
+# Same ownership rule as reshape_and_cache: default stream and graph
+# capture/replay share a buffer; other eager streams are isolated.
 _DEALIAS_SCRATCH: dict[tuple, torch.Tensor] = {}
 
 
 def _dealiased_value_cache(value_cache: torch.Tensor) -> torch.Tensor:
-    key = (value_cache.device.index, value_cache.dtype, tuple(value_cache.shape))
-    target = _DEALIAS_SCRATCH.get(key)
+    key, target = lookup_scratch(_DEALIAS_SCRATCH, "value", value_cache)
     if target is None:
         if torch.gcu.is_current_stream_capturing():
             raise RuntimeError(

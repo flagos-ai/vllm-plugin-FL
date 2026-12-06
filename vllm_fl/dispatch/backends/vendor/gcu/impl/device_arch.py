@@ -42,11 +42,8 @@ def _normalize(arch: str | None) -> str | None:
 
 
 @functools.lru_cache(maxsize=1)
-def get_gcu_arch() -> str | None:
-    """Return ``"gcu300"`` / ``"gcu400"`` for the active device, or None.
-
-    The result is cached: the architecture cannot change within a process.
-    """
+def _detected_gcu_arch() -> str | None:
+    """Best-effort SoC probe; cached because the device cannot change."""
     try:
         from triton_gcu.triton.driver import _GCUDriver
 
@@ -65,6 +62,20 @@ def get_gcu_arch() -> str | None:
         pass
 
     return _normalize(os.environ.get("ARCH"))
+
+
+def get_gcu_arch() -> str | None:
+    """Return ``"gcu300"`` / ``"gcu400"`` for the active device, or None.
+
+    ``VLLM_FL_GCU_FORCE_ARCH`` takes precedence over the probe so a delayed or
+    unavailable vendor driver can be overridden explicitly. Probe results are
+    cached; the override is read on every call so it can be set by launchers
+    before the platform hook runs.
+    """
+    forced = _normalize(os.environ.get("VLLM_FL_GCU_FORCE_ARCH"))
+    if forced:
+        return forced
+    return _detected_gcu_arch()
 
 
 def is_gcu300() -> bool:

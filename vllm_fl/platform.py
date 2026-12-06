@@ -584,15 +584,13 @@ class PlatformFL(Platform):
             elif arch == "gcu400":
                 parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
             else:
-                # The probe can be unavailable before the GCU driver is fully
-                # initialised. Keep the safe L600/V1 default, but make the
-                # fallback explicit instead of silently treating S60 as L600.
-                logger.warning_once(
-                    "GCU architecture probe failed/unknown (%r); defaulting to "
-                    "WorkerFL. Set VLLM_FL_GCU_FORCE_ARCH=gcu300 if this is S60.",
-                    arch,
+                # Never silently treat an unavailable probe as L600. Fail
+                # loudly and ask the launcher to pin the SoC explicitly.
+                raise RuntimeError(
+                    "GCU architecture probe failed/unknown (%r). Set "
+                    "VLLM_FL_GCU_FORCE_ARCH=gcu300 or gcu400 to select the "
+                    "worker explicitly." % (arch,)
                 )
-                parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
         elif cls.vendor_name == "iluvatar":
             parallel_config.worker_cls = "vllm_fl.dispatch.backends.vendor.iluvatar.worker.worker.IluvatarWorkerFL"
         else:
