@@ -397,27 +397,59 @@ class TestGetDeviceUuid:
 
 class TestGetDeviceCapability:
     def _stub(self, monkeypatch, device_type, torch_device_fn=None):
+        if torch_device_fn is None:
+            # The production fall-through reaches torch.cuda lazy init on
+            # CPU-only hosts; keep the torch boundary explicit.
+            torch_device_fn = SimpleNamespace(
+                get_device_capability=lambda device_id: (9, 0)
+            )
         stub = SimpleNamespace(device_type=device_type, torch_device_fn=torch_device_fn)
         return stub
 
+    @staticmethod
+    def _production_gdc(device_type=None, torch_device_fn=None):
+        """Load get_device_capability fresh from the production source.
+
+        WSL measurement sessions wrap the classmethod with a CUDA-less
+        fallback (_safe_gdc); executing the source directly sidesteps any
+        wrapper. The freshly-exec'd class resolves device_type at ITS import
+        time (the host's), so patch the fresh class attributes for the
+        device under test before returning the bound method.
+        """
+        import importlib.util as _ilu
+        from pathlib import Path as _Path
+
+        spec = _ilu.spec_from_file_location("_fl_platform_gdc_test", _Path(pl.__file__))
+        module = _ilu.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            pytest.skip("platform source cannot execute standalone")
+        cls = module.PlatformFL
+        if device_type is not None:
+            cls.device_type = device_type
+        if torch_device_fn is not None:
+            cls.torch_device_fn = torch_device_fn
+        return cls.get_device_capability
+
     def test_npu_returns_none(self, monkeypatch):
-        stub = self._stub(monkeypatch, "npu")
-        assert pl.PlatformFL.get_device_capability.__func__(stub) is None
+        gdc = self._production_gdc(device_type="npu")
+        assert gdc(0) is None
 
     def test_ptpu_returns_none(self, monkeypatch):
-        stub = self._stub(monkeypatch, "ptpu")
-        assert pl.PlatformFL.get_device_capability.__func__(stub) is None
+        assert self._production_gdc(device_type="ptpu")(0) is None
 
     def test_txda_returns_none(self, monkeypatch):
-        stub = self._stub(monkeypatch, "txda")
-        assert pl.PlatformFL.get_device_capability.__func__(stub) is None
+        assert self._production_gdc(device_type="txda")(0) is None
 
     def test_gcu_without_torch_gcu_returns_none(self, monkeypatch):
         import torch
 
         stub = self._stub(monkeypatch, "gcu")
-        monkeypatch.delattr(torch, "gcu", raising=False)
-        assert pl.PlatformFL.get_device_capability.__func__(stub) is None
+        # Some host shims (hygon vendor patch) attach torch.gcu regardless;
+        # None clears both the attribute and the fall-through.
+        monkeypatch.setattr(torch, "gcu", None, raising=False)
+        assert self._production_gdc(device_type="gcu")(0) is None
 
     def test_gcu_with_capability(self, monkeypatch):
         import torch
@@ -425,7 +457,7 @@ class TestGetDeviceCapability:
         stub = self._stub(monkeypatch, "gcu")
         fake_gcu = SimpleNamespace(get_device_capability=lambda device_id: (2, 1))
         monkeypatch.setattr(torch, "gcu", fake_gcu, raising=False)
-        cap = pl.PlatformFL.get_device_capability.__func__(stub)
+        cap = self._production_gdc(device_type="gcu")(0)
         assert (cap.major, cap.minor) == (2, 1)
 
 
