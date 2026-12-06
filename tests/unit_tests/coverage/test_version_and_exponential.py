@@ -4,7 +4,7 @@
 import subprocess
 import sys
 from importlib import metadata
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,26 +21,35 @@ class TestVersionResolution:
 
     def test_pkg_version_fallback_chain(self, monkeypatch):
         # metadata fails AND _version module fails → sentinel
-        # Both failure modes are forced against the production module's own
-        # bindings: replacing ``ver.metadata`` (rather than patching the
-        # shared importlib.metadata attribute) guarantees the first branch
-        # raises even if some other import chain holds a stale function
-        # reference, and removing the cached ``vllm_fl._version`` entry (plus
-        # the empty-path fake parent) forces the relative import to fail on
-        # wheel/source installs where the real submodule exists.
-        real_pkg_not_found = metadata.PackageNotFoundError
+        # The chain is exercised on a fresh top-level copy of the source:
+        # on CI hosts the real ``vllm_fl`` package is importable from
+        # site-packages, so a spec-less fake parent in sys.modules cannot
+        # reliably block ``from . import _version`` there (the wheel
+        # metadata and the on-disk _version.py both win). A module loaded
+        # under a private top-level name has ``__package__ = ''``, which
+        # makes the relative import itself raise ImportError — the
+        # "no known parent package" branch — deterministically on every
+        # host, while the raising metadata stand-in forces the first
+        # branch to fail too.
+        import importlib.util
+        from pathlib import Path
+
+        source = Path(ver.__file__)
+        spec = importlib.util.spec_from_file_location(
+            "_fl_version_chain_under_test", source
+        )
+        fresh = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, fresh)
+        spec.loader.exec_module(fresh)
 
         class _RaisingMetadata:
             @staticmethod
             def version(name):
-                raise real_pkg_not_found(name)
+                raise metadata.PackageNotFoundError(name)
 
-        monkeypatch.setattr(ver, "metadata", _RaisingMetadata)
-        fake_pkg = ModuleType("vllm_fl")
-        fake_pkg.__path__ = []
-        monkeypatch.delitem(sys.modules, "vllm_fl._version", raising=False)
-        monkeypatch.setitem(sys.modules, "vllm_fl", fake_pkg)
-        assert ver._pkg_version() == "0.0.0+unknown"
+        monkeypatch.setattr(fresh, "metadata", _RaisingMetadata)
+        assert fresh.__package__ == ""
+        assert fresh._pkg_version() == "0.0.0+unknown"
 
     def test_git_version_is_string(self):
         assert isinstance(ver.git_version, str)
