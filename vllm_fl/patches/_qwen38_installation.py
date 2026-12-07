@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rollback setup mutations; never catch errors from model execution."""
 
+from contextlib import ExitStack
 from inspect import getattr_static
 
 _MISSING = object()
@@ -69,11 +70,17 @@ class InstallationTransaction:
     def __exit__(self, kind, error, traceback):
         if kind is not None:
             failures = []
-            for restore in reversed(self._undo):
+
+            def undo(restore):
                 try:
                     restore()
-                except BaseException as failure:
+                except Exception as failure:
                     failures.append(failure)
+
+            # An interrupt during cleanup still unwinds all remaining callbacks.
+            with ExitStack() as rollback:
+                for restore in self._undo:
+                    rollback.callback(undo, restore)
             if failures:
                 raise RuntimeError(
                     "Qwen setup rollback failed; the worker must exit"

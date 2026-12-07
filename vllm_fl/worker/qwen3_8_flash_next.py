@@ -196,6 +196,7 @@ def install_qwen38_runner_hooks(runner_cls):
         for columns in (0, 8192, 2048, 512):
             with qsa_capture_columns(columns):
                 original_capture(self, *args, **kwargs)
+        return None
 
     if original_capture is not None:
         runner_cls._warmup_and_capture = warmup_and_capture

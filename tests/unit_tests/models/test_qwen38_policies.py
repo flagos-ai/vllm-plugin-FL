@@ -192,6 +192,27 @@ def test_native_rng_context_restores_after_an_exception():
     assert module._sample_with_exponential_noise(object(), object()) == "native_noise"
 
 
+@pytest.mark.parametrize("signal", [KeyboardInterrupt(), SystemExit(7)])
+def test_setup_rollback_restores_remaining_state_on_interrupt(signal):
+    from vllm_fl.patches._qwen38_installation import InstallationTransaction
+
+    class InterruptedList(list):
+        def __setitem__(self, key, value):
+            raise signal
+
+    state = [1]
+    with (
+        pytest.raises(type(signal)) as raised,
+        InstallationTransaction() as transaction,
+    ):
+        transaction.sequence(state)
+        transaction.sequence(InterruptedList())
+        state.clear()
+        raise ValueError("setup failed")
+    assert raised.value is signal
+    assert state == [1]
+
+
 def test_runner_import_resolves_real_ple_state_without_gpu_initialization():
     # Other tests may have initialized an accelerator in this pytest worker.
     # Check the import contract in a fresh interpreter instead of process order.
