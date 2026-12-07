@@ -8,6 +8,7 @@ import torch
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 
 from vllm_fl.dispatch import resolve_op
+from vllm_fl.utils import use_flaggems_op
 
 
 def _native_head(layer, x, bias=None):
@@ -20,6 +21,8 @@ def _head_forward(provider, layer, x):
 
 def bind_linear_policy(model):
     """Freeze this model's provider; retain native methods and parameter objects."""
+    if not use_flaggems_op("bge_m3_linear"):
+        return
     provider = resolve_op("bge_m3_linear")
     for layer in model.modules():
         if isinstance(layer, LinearBase):

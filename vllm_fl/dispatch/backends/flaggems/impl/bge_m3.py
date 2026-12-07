@@ -24,17 +24,18 @@ def linear(native_apply, layer, x, bias=None):
 
 
 def register_bge_m3_operators(registry, *, allow):
-    registry.register_many(
-        [
-            OpImpl(
-                "bge_m3_linear",
-                "default.flagos",
-                BackendImplKind.DEFAULT,
-                linear,
-                priority=BackendPriority.DEFAULT,
-            )
-        ]
-    )
+    if allow("bge_m3_linear"):
+        registry.register_many(
+            [
+                OpImpl(
+                    "bge_m3_linear",
+                    "default.flagos",
+                    BackendImplKind.DEFAULT,
+                    linear,
+                    priority=BackendPriority.DEFAULT,
+                )
+            ]
+        )
     if not allow("bge_m3_encoder_attention"):
         return
 

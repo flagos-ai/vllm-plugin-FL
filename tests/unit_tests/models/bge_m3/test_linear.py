@@ -12,7 +12,6 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.parameter import ModelWeightParameter
 
 from vllm_fl.dispatch.backends.flaggems.impl import bge_m3 as portable
-from vllm_fl.dispatch.backends.vendor.metax.impl import bge_m3 as metax
 from vllm_fl.models.bge_m3 import linear as binding
 
 
@@ -61,10 +60,7 @@ def test_quantized_method_is_not_replaced(monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_cpu_keeps_native_without_importing_kernel(monkeypatch, dtype):
-    monkeypatch.setattr(
-        metax, "_linear_entry", lambda: pytest.fail("unexpected kernel import")
-    )
+def test_cpu_keeps_native(dtype, bge_metax_impl):
     x = torch.randn(2, 1024, dtype=dtype)
     layer = SimpleNamespace(weight=torch.randn(1024, 1024, dtype=dtype))
     seen = []
@@ -74,7 +70,7 @@ def test_cpu_keeps_native_without_importing_kernel(monkeypatch, dtype):
         seen.append(args)
         return sentinel
 
-    assert metax.linear(native, layer, x) is sentinel
+    assert bge_metax_impl.linear(native, layer, x) is sentinel
     assert seen == [(layer, x, None)]
 
 
@@ -97,16 +93,19 @@ def test_cpu_keeps_native_without_importing_kernel(monkeypatch, dtype):
 )
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("parameter_kind", ["tensor", "vllm"])
-def test_metax_matches_independent_fp64_and_keeps_global_fg(
-    monkeypatch, rows, n, k, has_bias, parameter_kind
+def test_metax_matches_independent_fp64_via_public_linear(
+    monkeypatch, rows, n, k, has_bias, parameter_kind, bge_metax_impl
 ):
-    import importlib
-
     import flag_gems
 
-    module = importlib.import_module(flag_gems.linear.__module__)
-    original_entry = module.linear_kernel
-    before = [dict(c.all_kwargs()) for c in original_entry.fn.configs]
+    public_linear = flag_gems.linear
+    calls = []
+
+    def record_linear(value, weight, bias):
+        calls.append((value, weight, bias))
+        return public_linear(value, weight, bias)
+
+    monkeypatch.setattr(flag_gems, "linear", record_linear)
     x = torch.randn(rows, k, device="cuda", dtype=torch.float32) * 0.1
     weight = torch.randn(n, k, device="cuda", dtype=torch.float32) * 0.1
     bias = torch.randn(n, device="cuda") if has_bias else None
@@ -120,10 +119,10 @@ def test_metax_matches_independent_fp64_and_keeps_global_fg(
 
     def native(layer, value, b):
         seen.append("native")
-        return flag_gems.linear(value, layer.weight, b)
+        return nn.functional.linear(value, layer.weight, b)
 
     with torch.inference_mode():
-        actual = metax.linear(native, layer, x, bias)
+        actual = bge_metax_impl.linear(native, layer, x, bias)
     expected = nn.functional.linear(
         x.cpu().double(),
         weight.cpu().double(),
@@ -133,10 +132,15 @@ def test_metax_matches_independent_fp64_and_keeps_global_fg(
     assert seen == (["native"] if rows > 1024 else [])
     assert layer.weight is parameter
     assert layer.weight.data_ptr() == weight.data_ptr()
-    assert module.linear_kernel is original_entry
     if rows <= 1024:
-        assert [dict(c.all_kwargs()) for c in original_entry.fn.configs] == before
-        assert metax._linear_entry()[0].jit_function is original_entry.jit_function
+        assert len(calls) == 1
+        value, passed_weight, passed_bias = calls[0]
+        assert value is x and passed_bias is bias
+        assert type(passed_weight) is torch.Tensor
+        assert passed_weight.data_ptr() == weight.data_ptr()
+        assert passed_weight.stride() == weight.stride()
+    else:
+        assert calls == []
 
 
 @pytest.mark.gpu
@@ -148,22 +152,21 @@ def test_metax_matches_independent_fp64_and_keeps_global_fg(
     "condition",
     ["gradient", "batch_invariant", "noncontiguous", "other_features", "half"],
 )
-def test_metax_preserves_native_contract_outside_scope(monkeypatch, condition):
+def test_metax_preserves_native_contract_outside_scope(
+    monkeypatch, condition, bge_metax_impl
+):
     x = torch.randn(2, 1024, device="cuda")
     weight = torch.randn(1024, 1024, device="cuda")
     if condition == "gradient":
         x.requires_grad_(True)
     if condition == "batch_invariant":
-        monkeypatch.setattr(metax.vllm_envs, "VLLM_BATCH_INVARIANT", True)
+        monkeypatch.setattr(bge_metax_impl.vllm_envs, "VLLM_BATCH_INVARIANT", True)
     if condition == "noncontiguous":
         x = torch.randn(1024, 2, device="cuda").t()
     if condition == "other_features":
         weight = weight[:17]
     if condition == "half":
         x, weight = x.half(), weight.half()
-    monkeypatch.setattr(
-        metax, "_linear_entry", lambda: pytest.fail("unexpected tuning")
-    )
     seen = []
 
     def native(layer, value, bias):
@@ -171,7 +174,7 @@ def test_metax_preserves_native_contract_outside_scope(monkeypatch, condition):
         return nn.functional.linear(value, layer.weight, bias)
 
     with torch.enable_grad():
-        actual = metax.linear(native, SimpleNamespace(weight=weight), x)
+        actual = bge_metax_impl.linear(native, SimpleNamespace(weight=weight), x)
     torch.testing.assert_close(actual, nn.functional.linear(x, weight))
     assert seen == [True]
 
@@ -203,3 +206,11 @@ def test_policy_is_resolved_once_per_model_and_isolated(monkeypatch):
     first(x)
     assert selected == ["bge_m3_linear", "bge_m3_linear"]
     assert calls == ["first", "second", "first"]
+
+
+def test_excluded_linear_keeps_native_method(monkeypatch):
+    monkeypatch.setattr(binding, "use_flaggems_op", lambda name: False)
+    layer = FakeLinear()
+    original = layer.quant_method.apply
+    binding.bind_linear_policy(layer)
+    assert layer.quant_method.apply == original
