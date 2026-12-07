@@ -3,14 +3,8 @@
 # Setup script for Enflame S60 CI.
 set -euo pipefail
 
-# The validated S60 image follows PEP 668; prefer its packaged Python
-# environment when present and keep pip writable as a fallback.
-if [[ -x /flagos/bin/python ]]; then
-  export PATH="/flagos/bin:${PATH}"
-  if [[ -n "${GITHUB_ENV:-}" ]]; then
-    echo "PATH=${PATH}" >> "${GITHUB_ENV}"
-  fi
-fi
+# The validated S60 image follows PEP 668; CI installs only test/plugin
+# packages into its system Python, so allow pip to write there.
 export PIP_BREAK_SYSTEM_PACKAGES=1
 
 : "${VLLM_PLUGINS:?VLLM_PLUGINS is not set}"
@@ -35,6 +29,10 @@ fi
 # Resolve only this test tool (and execnet), never the project's runtime extras.
 # The SDK's private pip index lacks xdist; override it for this command only.
 python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple 'pytest-xdist>=3.0.0,<4'
+
+# The S60 image's setuptools predates PEP 639; the plugin's pyproject requires
+# setuptools>=77 for its SPDX license expression. Upgrade only the build tool.
+python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple 'setuptools>=77,<81'
 
 # Reinstall only the checked-out plugin without resolving image dependencies.
 unset PYTHONPATH
