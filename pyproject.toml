@@ -48,6 +48,7 @@ glm5 = [
     "tilelang==0.1.9",
 ]
 test = [
+    "flaggems_vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@80a8e9716abed1bac3fc0ba5fd4e9f650ae3f989",
     "pytest",
     "pytest-cov",
     "pytest-timeout",
