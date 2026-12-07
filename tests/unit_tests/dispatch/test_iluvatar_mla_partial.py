@@ -1,14 +1,29 @@
 import pytest
 import torch
 
-from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla_prefill import attention_partial
+
+@pytest.fixture
+def iluvatar_platform():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires accelerator")
+    from vllm.platforms import current_platform
+
+    if getattr(current_platform, "vendor_name", None) != "iluvatar":
+        pytest.skip("Requires Iluvatar accelerator")
+
+    from vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla_prefill import (
+        attention_partial,
+    )
+
+    return attention_partial
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("strided", [False, True])
-def test_partial_matches_cpu_reference(dtype, causal, strided):
+def test_partial_matches_cpu_reference(dtype, causal, strided, iluvatar_platform):
+    attention_partial = iluvatar_platform
     torch.manual_seed(42)
     width = 2 if strided else 1
     query = torch.randn(13, 2, 192 * width, device="cuda", dtype=dtype)[..., ::width]
@@ -49,7 +64,8 @@ def test_partial_matches_cpu_reference(dtype, causal, strided):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
-def test_partial_empty_context():
+def test_partial_empty_context(iluvatar_platform):
+    attention_partial = iluvatar_platform
     query = torch.randn(3, 2, 192, device="cuda", dtype=torch.bfloat16)
     key = torch.empty(0, 2, 192, device="cuda", dtype=torch.bfloat16)
     value = torch.empty(0, 2, 128, device="cuda", dtype=torch.bfloat16)
@@ -63,7 +79,8 @@ def test_partial_empty_context():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires accelerator")
-def test_partial_empty_queries():
+def test_partial_empty_queries(iluvatar_platform):
+    attention_partial = iluvatar_platform
     query = torch.empty(0, 2, 192, device="cuda", dtype=torch.bfloat16)
     key = torch.empty_like(query)
     value = torch.empty(0, 2, 128, device="cuda", dtype=torch.bfloat16)
@@ -73,3 +90,38 @@ def test_partial_empty_queries():
     )
     assert output.shape == (0, 2, 128)
     assert lse.shape == (2, 0)
+
+
+@pytest.mark.parametrize(
+    "vendor,available,should_skip",
+    [
+        ("kunlunxin", True, True),
+        ("nvidia", True, True),
+        (None, True, True),
+        ("iluvatar", False, True),
+        ("iluvatar", True, False),
+    ],
+)
+def test_partial_platform_guard(monkeypatch, vendor, available, should_skip):
+    import sys
+    from types import SimpleNamespace
+
+    # Exercise the guard without depending on the host accelerator or loading
+    # the vendor kernel. The sentinel proves the supported branch is preserved.
+    kernel = object()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms",
+        SimpleNamespace(current_platform=SimpleNamespace(vendor_name=vendor)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla_prefill",
+        SimpleNamespace(attention_partial=kernel),
+    )
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            iluvatar_platform.__wrapped__()
+    else:
+        assert iluvatar_platform.__wrapped__() is kernel
