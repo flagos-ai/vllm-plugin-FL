@@ -3,6 +3,16 @@
 # Setup script for Enflame S60 CI.
 set -euo pipefail
 
+# The validated S60 image follows PEP 668; prefer its packaged Python
+# environment when present and keep pip writable as a fallback.
+if [[ -x /flagos/bin/python ]]; then
+  export PATH="/flagos/bin:${PATH}"
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    echo "PATH=${PATH}" >> "${GITHUB_ENV}"
+  fi
+fi
+export PIP_BREAK_SYSTEM_PACKAGES=1
+
 : "${VLLM_PLUGINS:?VLLM_PLUGINS is not set}"
 : "${TOPS_VISIBLE_DEVICES:?TOPS_VISIBLE_DEVICES is not set}"
 
