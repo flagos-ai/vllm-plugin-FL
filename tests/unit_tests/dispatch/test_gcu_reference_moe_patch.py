@@ -26,9 +26,7 @@ def test_reference_moe_patch_rolls_back_on_install_failure(monkeypatch):
     router = _Router()
 
     with pytest.raises(RuntimeError, match="injected router failure"):
-        reference_moe._install_reference_moe_patches(
-            _Reference, ref_impl, router
-        )
+        reference_moe._install_reference_moe_patches(_Reference, ref_impl, router)
 
     assert _Reference.ReferenceBackend.moe_align_block_size == "original-align"
     assert ref_impl.topk_softmax == "original-topk"

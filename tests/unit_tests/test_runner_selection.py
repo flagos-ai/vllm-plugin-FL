@@ -730,9 +730,7 @@ def test_gcu_registration_preserves_upstream_v2_selection(
     ],
 )
 @pytest.mark.parametrize("vendor", ["enflame", "gcu"])
-def test_gcu_worker_selection_by_detected_arch(
-    monkeypatch, vendor, arch, expected
-):
+def test_gcu_worker_selection_by_detected_arch(monkeypatch, vendor, arch, expected):
     from vllm_fl.platform import PlatformFL
 
     monkeypatch.setattr(PlatformFL, "device_type", "gcu")
