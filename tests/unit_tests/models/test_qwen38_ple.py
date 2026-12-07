@@ -830,3 +830,48 @@ def test_host_ple_loading_direct_call_requires_all_rows(monkeypatch):
             ]
         )
     assert not hasattr(host, "_ple_embedding_load_state")
+
+
+def test_spec_short_conv_metadata_matches_runtime_contract(backend):
+    if backend != "metax":
+        pytest.skip("requires the MetaX vLLM 0.32 runtime")
+
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    from vllm_fl.models.qwen4_exp.metax.common.short_conv_attn import (
+        PleShortConvAttentionMetadataBuilder,
+    )
+
+    builder = object.__new__(PleShortConvAttentionMetadataBuilder)
+    builder.use_spec_decode = True
+    builder.use_full_cuda_graph = False
+    builder.num_spec = 1
+    builder.kv_cache_spec = None
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(mamba_cache_mode="none")
+    )
+
+    starts = torch.tensor([0, 3, 5, 6], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor([3, 8, 10], dtype=torch.int32),
+        num_reqs=3,
+        num_actual_tokens=6,
+        max_query_len=3,
+        max_seq_len=10,
+        block_table_tensor=torch.tensor([[7], [4], [2]], dtype=torch.int32),
+        slot_mapping=torch.arange(6),
+    )
+    result = builder.build(
+        0,
+        common,
+        num_accepted_tokens=torch.tensor([1, 2, 1]),
+        num_decode_draft_tokens_cpu=torch.tensor([-1, 1, -1]),
+    )
+    assert result.spec_token_indx.tolist() == [3, 4]
+    assert result.non_spec_token_indx.tolist() == [5, 0, 1, 2]
+    assert result.num_accepted_tokens.tolist() == [2]
+    assert result.state_indices_tensor.tolist() == [2, 7]
+    assert result.has_initial_states_p.tolist() == [False]
+    assert result.has_initial_states_d.tolist() == [True]
