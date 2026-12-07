@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_fl.dispatch.backends.flaggems.impl import w8a8_moe as fg_provider
 from vllm_fl.quantization.w8a8 import moe_experts
 
 
@@ -60,6 +62,37 @@ def _experts_instance(quant_config=None, *, clamp_limit=None):
         quant_config=_quant_config() if quant_config is None else quant_config,
         activation_config=SimpleNamespace(clamp_limit=clamp_limit),
         _lora_context=None,
+    )
+
+
+@pytest.mark.skipif(os.getenv("GEMS_VENDOR") != "metax", reason="requires MACA")
+def test_metax_clamped_experts_apply_before_second_quantization():
+    from vllm_fl.dispatch import get_default_manager
+
+    h = 128
+    arguments = _apply_arguments()
+    arguments.update(
+        hidden_states=torch.ones(2, h, dtype=torch.bfloat16, device="cuda"),
+        output=torch.empty(2, h, dtype=torch.bfloat16, device="cuda"),
+        w1=torch.ones(2, 2 * h, h, dtype=torch.int8, device="cuda"),
+        w2=torch.eye(h, dtype=torch.int8, device="cuda").repeat(2, 1, 1),
+        topk_ids=torch.arange(2, dtype=torch.int32, device="cuda").view(2, 1),
+        topk_weights=torch.ones(2, 1, device="cuda"),
+    )
+    arguments["w1"][1, h:].neg_()
+    quant = _quant_config()
+    quant.w1_scale = torch.ones(2, 2 * h, 1, device="cuda")
+    quant.w2_scale = torch.ones(2, h, 1, device="cuda")
+    moe_experts.FlagGemsW8A8Experts.apply(
+        _experts_instance(quant, clamp_limit=10.0), **arguments
+    )
+    # Gate and up have magnitude 128 before the clamp. After clamping,
+    # SiLU(10) * (+/-10) rounds to +/-100 in BF16.
+    expected = torch.tensor([100, -100], dtype=torch.bfloat16)[:, None].expand(-1, h)
+    torch.testing.assert_close(arguments["output"].cpu(), expected, rtol=0, atol=0)
+    assert (
+        get_default_manager().get_selected_impl_id("w8a8_moe_experts")
+        == "default.flagos"
     )
 
 
@@ -173,7 +206,7 @@ def test_vllm_functional_experts_call_only_native_vllm(monkeypatch):
         fake_vllm_fused_experts,
     )
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("NVIDIA must not dispatch through FlagGems"),
     )
@@ -196,6 +229,13 @@ def test_vllm_functional_experts_call_only_native_vllm(monkeypatch):
 
 
 def test_non_npu_small_batch_calls_flaggems_with_exact_w8a8_contract(monkeypatch):
+    import vllm_fl.dispatch as dispatch
+
+    def selected_provider(op_name, **kwargs):
+        assert op_name == "w8a8_moe_experts"
+        return fg_provider.w8a8_moe_experts(**kwargs)
+
+    monkeypatch.setattr(dispatch, "call_op", selected_provider)
     calls = []
 
     def fake_fused_experts_impl(**kwargs):
@@ -203,7 +243,7 @@ def test_non_npu_small_batch_calls_flaggems_with_exact_w8a8_contract(monkeypatch
         return torch.full_like(kwargs["hidden_states"], 3)
 
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         fake_fused_experts_impl,
     )
@@ -241,10 +281,9 @@ def test_ascend_with_unsupported_bias_uses_native_w8a8_fallback(monkeypatch):
         assert op_name == "w8a8_moe_experts"
         return ascend_ops._w8a8_moe_experts(**kwargs)
 
-    monkeypatch.setattr(moe_experts, "_is_ascend_npu_tensor", lambda value: True)
     monkeypatch.setattr(dispatch, "call_op", call_ascend_provider)
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("Ascend must bypass FlagGems Triton"),
     )
@@ -679,10 +718,9 @@ def test_npu_w8a8_experts_bypass_flaggems_triton(monkeypatch):
         assert op_name == "w8a8_moe_experts"
         return ascend_ops._w8a8_moe_experts(**kwargs)
 
-    monkeypatch.setattr(moe_experts, "_is_ascend_npu_tensor", lambda value: True)
     monkeypatch.setattr(dispatch, "call_op", call_ascend_provider)
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("Ascend must bypass FlagGems Triton MoE"),
     )
@@ -721,7 +759,6 @@ def test_npu_w8a8_experts_keep_float_bias_on_reference_path(monkeypatch):
         assert op_name == "w8a8_moe_experts"
         return ascend_ops._w8a8_moe_experts(**kwargs)
 
-    monkeypatch.setattr(moe_experts, "_is_ascend_npu_tensor", lambda value: True)
     monkeypatch.setattr(dispatch, "call_op", call_ascend_provider)
     monkeypatch.setattr(
         moe_experts,
@@ -729,7 +766,7 @@ def test_npu_w8a8_experts_keep_float_bias_on_reference_path(monkeypatch):
         lambda **kwargs: pytest.fail("quantized GMM requires int32 bias"),
     )
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("Ascend must bypass FlagGems Triton MoE"),
     )
@@ -830,7 +867,7 @@ def test_ascend_w8a8_provider_rejects_unsupported_activation(monkeypatch):
 
 def test_functional_experts_rejects_prequantized_input(monkeypatch):
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("FlagGems fused_experts must not run"),
     )
@@ -847,7 +884,7 @@ def test_functional_experts_rejects_activation_not_supported_by_flaggems(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("FlagGems fused_experts must not run"),
     )
@@ -875,7 +912,7 @@ def test_functional_experts_rejects_incompatible_weight_scale(
     bad_scale,
 ):
     monkeypatch.setattr(
-        moe_experts,
+        fg_provider,
         "_flaggems_fused_experts_impl",
         lambda **kwargs: pytest.fail("FlagGems fused_experts must not run"),
     )

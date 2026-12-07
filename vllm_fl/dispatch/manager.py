@@ -38,6 +38,9 @@ _RECORDED_FLAGOS_OPS: Set[Tuple[str, str]] = set()  # (op_name, impl_id)
 def _can_retry_failed_op(op_name: str) -> bool:
     if get_policy().strict:
         return False
+    if op_name in ("w8a8_scaled_mm", "w8a8_moe_experts"):
+        # These paths may already have launched quantization or a GEMM.
+        return False
     if op_name not in ("rms_norm", "rotary_embedding"):
         return True
     try:

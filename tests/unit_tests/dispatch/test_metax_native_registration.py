@@ -23,6 +23,9 @@ def _load(monkeypatch, name, path):
 
 @pytest.fixture
 def registration(monkeypatch):
+    # This fixture covers the empty-wheel/MCOPLIB capability checks without
+    # independently installed FlagGems vendor extensions.
+    monkeypatch.setitem(sys.modules, "flag_gems", ModuleType("flag_gems"))
     package = ModuleType("metax_native_registration_test")
     package.__path__ = [str(SOURCE)]
     monkeypatch.setitem(sys.modules, package.__name__, package)

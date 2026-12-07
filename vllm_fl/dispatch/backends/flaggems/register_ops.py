@@ -14,7 +14,7 @@ import functools
 from vllm.logger import init_logger
 
 from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
-from vllm_fl.utils import use_flaggems_op
+from vllm_fl.utils import get_flag_gems_whitelist_blacklist, use_flaggems_op
 
 logger = init_logger(__name__)
 
@@ -44,6 +44,7 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
+    import flag_gems
     import flaggems_vllm
 
     from .flaggems import FlagGemsBackend
@@ -183,5 +184,23 @@ def register_builtins(registry) -> None:
         ),
     ]
 
-    filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
-    registry.register_many(filtered)
+    scaled_mm = getattr(flag_gems, "scaled_mm", None)
+    if callable(scaled_mm):
+        impls.append(
+            OpImpl(
+                op_name="w8a8_scaled_mm",
+                impl_id="default.flagos",
+                kind=BackendImplKind.DEFAULT,
+                fn=_bind_is_available(scaled_mm, is_avail),
+                vendor=None,
+                priority=BackendPriority.DEFAULT,
+            )
+        )
+    # Existing allowlists may select the complete layer instead of its inner op.
+    whitelist, _ = get_flag_gems_whitelist_blacklist()
+    parents = {"w8a8_scaled_mm": "w8a8_dynamic_per_token_linear", "w8a8_moe_experts": "fused_moe"}
+    def enabled(name):
+        parent = parents.get(name)
+        return use_flaggems_op(parent if whitelist and parent in whitelist else name)
+
+    registry.register_many([impl for impl in impls if enabled(impl.op_name)])

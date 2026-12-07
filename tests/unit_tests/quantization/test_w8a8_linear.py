@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -155,14 +156,12 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
         "_dynamic_per_token_quant_int8",
         lambda value: (x_q, x_scale),
     )
-    flag_gems = ModuleType("flag_gems")
 
     def fake_scaled_mm(*args, **kwargs):
         calls.append((args, kwargs))
         return expected
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    monkeypatch.setattr(linear, "_w8a8_scaled_mm", fake_scaled_mm)
 
     kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
     kernel.layer_param_names = [
@@ -257,7 +256,6 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
         "_dynamic_per_token_quant_int8",
         dynamic_per_token_quant_int8,
     )
-    flag_gems = ModuleType("flag_gems")
 
     def fake_scaled_mm(
         x_q,
@@ -278,10 +276,59 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
             output += bias.reshape(1, -1)
         return output.to(out_dtype)
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    monkeypatch.setattr(linear, "_w8a8_scaled_mm", fake_scaled_mm)
 
     actual = kernel.apply_weights(layer, x, bias)
 
     assert actual.shape == (1, 2, 3)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(os.getenv("GEMS_VENDOR") != "metax", reason="requires MACA")
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_metax_scaled_mm_uses_int8_provider(with_bias):
+    from vllm_fl.dispatch import get_default_manager
+
+    rng = torch.Generator().manual_seed(318)
+    a = torch.randint(-126, 127, (3, 512), generator=rng, dtype=torch.int8)
+    b = torch.randint(-126, 127, (512, 128), generator=rng, dtype=torch.int8)
+    sa = torch.rand((3, 1), generator=rng) * 0.01
+    sb = torch.rand(128, generator=rng) * 0.02
+    bias = torch.randn(128, generator=rng).bfloat16() if with_bias else None
+    ref = (a.int() @ b.int()).float() * sa * sb
+    if bias is not None:
+        ref += bias.float()
+    actual = linear._w8a8_scaled_mm(
+        a.cuda(),
+        b.cuda(),
+        sa.cuda(),
+        sb.cuda(),
+        bias=bias.cuda() if bias is not None else None,
+        out_dtype=torch.bfloat16,
+    )
+    assert (
+        get_default_manager().get_selected_impl_id("w8a8_scaled_mm") == "vendor.metax"
+    )
+    torch.testing.assert_close(actual.cpu(), ref.bfloat16(), rtol=0.01, atol=0.01)
+
+
+def test_existing_w8a8_allowlist_registers_default_product(monkeypatch):
+    from vllm_fl.dispatch.backends.flaggems.register_ops import register_builtins
+
+    monkeypatch.setitem(
+        sys.modules, "flag_gems", SimpleNamespace(scaled_mm=lambda: None)
+    )
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", SimpleNamespace())
+    monkeypatch.setenv("USE_FLAGGEMS", "1")
+    monkeypatch.setenv("VLLM_FL_PREFER_ENABLED", "1")
+    monkeypatch.setenv("VLLM_FL_PREFER", "flagos")
+    monkeypatch.setenv(
+        "VLLM_FL_FLAGOS_WHITELIST", "w8a8_dynamic_per_token_linear,fused_moe"
+    )
+    monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST", raising=False)
+    implementations = []
+    register_builtins(SimpleNamespace(register_many=implementations.extend))
+    defaults = {
+        impl.op_name for impl in implementations if impl.impl_id == "default.flagos"
+    }
+    assert {"w8a8_scaled_mm", "w8a8_moe_experts"} <= defaults

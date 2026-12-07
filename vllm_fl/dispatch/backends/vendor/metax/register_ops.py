@@ -150,4 +150,21 @@ def register_builtins(registry) -> None:
         ),
     ]
 
+    try:
+        scaled_mm = getattr(importlib.import_module("flag_gems"), "mm_w8a8_int8", None)
+    except ModuleNotFoundError as error:
+        if error.name != "flag_gems":
+            raise
+        scaled_mm = None
+    if callable(scaled_mm):
+        impls.append(
+            OpImpl(
+                op_name="w8a8_scaled_mm",
+                impl_id="vendor.metax",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(scaled_mm, is_avail),
+                vendor="metax",
+                priority=BackendPriority.VENDOR,
+            )
+        )
     registry.register_many(impls)

@@ -27,13 +27,6 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
 )
 
 
-def _flaggems_fused_experts_impl(**kwargs) -> torch.Tensor:
-    """Resolve FlagGems lazily after the platform runtime is initialized."""
-    from flaggems_vllm import fused_experts_impl
-
-    return fused_experts_impl(**kwargs)
-
-
 def _dynamic_int8_qdq(value: torch.Tensor) -> torch.Tensor:
     """Emulate per-token symmetric INT8 quantization in the source dtype."""
     value_float = value.float()
@@ -108,10 +101,6 @@ def _native_w8a8_fused_experts(
             output[token_mask] += expert_output
 
     return output
-
-
-def _is_ascend_npu_tensor(value: torch.Tensor) -> bool:
-    return value.device.type == "npu"
 
 
 def _local_expert_ids(
@@ -424,54 +413,25 @@ class FlagGemsW8A8Experts(TritonExperts):
             quant_config.w2_bias,
         )
 
-        clamp_limit = self.activation_config.clamp_limit
-        if _is_ascend_npu_tensor(hidden_states):
-            # Ascend policy selects the provider. The vendor provider checks
-            # the checkpoint's bias contract before using grouped CANN matmul.
-            from vllm_fl.dispatch import call_op
+        from vllm_fl.dispatch import call_op
 
-            result = call_op(
-                "w8a8_moe_experts",
-                hidden_states=hidden_states,
-                w1=w1,
-                w2=w2,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                w1_scale=quant_config.w1_scale,
-                w2_scale=quant_config.w2_scale,
-                w1_bias=quant_config.w1_bias,
-                w2_bias=quant_config.w2_bias,
-                expert_map=expert_map,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                activation=activation.value,
-                global_num_experts=global_num_experts,
-                clamp_limit=clamp_limit,
-            )
-        else:
-            result = _flaggems_fused_experts_impl(
-                hidden_states=hidden_states,
-                w1=w1,
-                w2=w2,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                inplace=False,
-                activation=activation.value,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                use_fp8_w8a8=False,
-                use_int8_w8a8=True,
-                use_int8_w8a16=False,
-                use_int4_w4a16=False,
-                per_channel_quant=True,
-                global_num_experts=global_num_experts,
-                expert_map=expert_map,
-                w1_scale=quant_config.w1_scale,
-                w2_scale=quant_config.w2_scale,
-                a1_scale=None,
-                a2_scale=None,
-                block_shape=None,
-                w1_bias=quant_config.w1_bias,
-                w2_bias=quant_config.w2_bias,
-            )
+        result = call_op(
+            "w8a8_moe_experts",
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            w1_scale=quant_config.w1_scale,
+            w2_scale=quant_config.w2_scale,
+            w1_bias=quant_config.w1_bias,
+            w2_bias=quant_config.w2_bias,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            activation=activation.value,
+            global_num_experts=global_num_experts,
+            clamp_limit=self.activation_config.clamp_limit,
+        )
         output.copy_(result)
 
 

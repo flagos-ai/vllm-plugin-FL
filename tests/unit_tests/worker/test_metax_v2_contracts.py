@@ -402,6 +402,7 @@ def test_worker_warms_cached_dispatch_after_model_load_only_when_needed(
         "current_platform": SimpleNamespace(vendor_name=vendor),
         "CompilationMode": SimpleNamespace(NONE=0),
         "set_current_vllm_config": context,
+        "install_glm5next_w8a8": lambda config: None,
         "set_torch_threads_for_runtime": lambda: events.append("threads"),
     }
     exec(
