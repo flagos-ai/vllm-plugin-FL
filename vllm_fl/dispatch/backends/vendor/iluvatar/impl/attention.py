@@ -337,3 +337,11 @@ class IluvatarAttentionBackend(TritonAttentionBackend):
     def get_builder_cls():
         """Return vLLM's `TritonAttentionMetadataBuilder`."""
         return TritonAttentionMetadataBuilder
+
+
+class IluvatarPagedAttentionBackend(IluvatarAttentionBackend):
+    """Expose fixed-size kernel pages for the opt-in BF16 attention path."""
+
+    @staticmethod
+    def get_supported_kernel_block_sizes() -> list[int]:
+        return [16]

@@ -557,6 +557,25 @@ class PlatformFL(Platform):
                 if cls.vendor_name == "iluvatar":
                     return "vllm_fl.dispatch.backends.vendor.iluvatar.impl.attention.IluvatarAttentionBackend"
                 return "vllm_fl.dispatch.backends.vendor.metax.impl.attention.minicpm5_flash_attn.MacaFlashAttentionBackend"
+            if cls.vendor_name == "iluvatar" and selected_backend in (
+                None,
+                AttentionBackendEnum.TRITON_ATTN,
+            ):
+                from vllm_fl import envs as fl_envs
+
+                if fl_envs.VLLM_FL_ILUVATAR_PAGED_ATTENTION:
+                    from vllm_fl.dispatch.backends.vendor.iluvatar.paged_attention import (
+                        supports_paged_attention,
+                    )
+
+                    if supports_paged_attention(
+                        get_current_vllm_config_or_none(), attn_selector_config
+                    ):
+                        logger.info_once("Using Iluvatar BF16 paged attention.")
+                        return (
+                            "vllm_fl.dispatch.backends.vendor.iluvatar.impl.attention."
+                            "IluvatarPagedAttentionBackend"
+                        )
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
