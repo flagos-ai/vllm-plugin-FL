@@ -24,53 +24,155 @@ wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
 | Validated container base | `artifact.enflame.cn/enflame_docker_images/ubuntu/test_2404_vllm:1.4.1` |
 | Base image digest | `sha256:c74d1ac2d2bb2064aec4f45fc468df82960fcac531097db54ccf1de496bd30d9` |
 
-Required environment:
+Required environment for both modes:
 
 ```bash
 export VLLM_PLUGINS=fl
 export TOPS_VISIBLE_DEVICES=0,1
-export TENSOR_PARALLEL_SIZE=2
 export TORCH_GCU_ENABLE_INT64_AND_UINT64=1
 export ENABLE_I64_CHECK=0
-export TORCHGCU_INDUCTOR_ENABLE=1
 export VLLM_FL_FLAGOS_BLACKLIST_APPEND=linear,mm
-export GRAPH_COMPILATION_CONFIG='{"mode":"none","cudagraph_mode":"none"}'
 ```
 
-### Optional S60 decode-only cudagraph
+Common launch paths:
 
-The S60 gate in this repository defaults to compile/capture disabled
-(`{"mode":"none","cudagraph_mode":"none"}`). For a decode-only cudagraph
-server, the following configuration was validated on the 27B/35B graph cases:
+```bash
+MODEL=/path/to/Qwen3.6-35B-A3B
+IMAGES=/path/to/adaptation-gate-cases/images
+```
+
+### S60 eager
+
+Use `--enforce-eager`; do not pass `--compilation-config`:
+
+```bash
+export TORCHGCU_INDUCTOR_ENABLE=1
+
+vllm serve "$MODEL" \
+  --served-model-name qwen \
+  --host 0.0.0.0 --port 8000 \
+  --tensor-parallel-size 2 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.9 \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code \
+  --enforce-eager
+```
+
+For 27B use `--gpu-memory-utilization 0.85`.
+
+### S60 decode-only cudagraph
+
+This captures and replays decode graphs; prefill remains eager:
 
 ```bash
 export TORCHGCU_INDUCTOR_ENABLE=0
 export MAX_NUM_SEQS=128
-export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+vllm serve "$MODEL" \
+  --served-model-name qwen \
+  --host 0.0.0.0 --port 8000 \
+  --tensor-parallel-size 2 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.9 \
+  --max-num-seqs 128 \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code \
+  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
 Notes:
 
 - `mode=NONE` disables torch.compile/Inductor; `TORCHGCU_INDUCTOR_ENABLE=0`
   keeps this path away from the gcu300 Inductor fallback.
-- `FULL_DECODE_ONLY` captures and replays only decode graphs; prefill remains
-  eager.
 - `MAX_NUM_SEQS=128` was used for the validated runs. The 27B run reported 242
   available Mamba cache blocks and failed at 256; keep the value within the
   blocks available for the target model/configuration.
 - Validated on S60: 27B and 35B graph each 26/26; logs show real
   `Capturing CUDA graphs (FULL)`.
-- This is optional and not the default; eager launches do not pass
-  `--compilation-config` and are unaffected.
 - FULL graph (prefill + decode) replay is not validated; keep
   `FULL_DECODE_ONLY` unless that path is separately verified.
+- For 27B use `--gpu-memory-utilization 0.85`.
 
-Run the four-combination gate with the S60 scripts:
+In another terminal, run the gate client from the checked-out plugin:
 
 ```bash
-cd Qwen3.6-35B-A3B/docs-s60/run-scripts
-./run_all_s60.sh 8000
+cd tools/adaptation-gate-cases
+MODEL_PATH="$MODEL" PORT=8000 SERVED_MODEL_NAME=qwen ./run_test.sh
 ```
+
+### S60 104-case gate matrix
+
+The gate is four combinations of 26 requests. Use separate ports; start one
+server at a time and stop it before the next combination. In terminal 2, run
+the client with the matching model and port after the server is ready.
+
+```bash
+MODEL_27B=/path/to/Qwen3.6-27B
+MODEL_35B=/path/to/Qwen3.6-35B-A3B
+IMAGES=/path/to/adaptation-gate-cases/images
+```
+
+27B eager:
+
+```bash
+MODEL="$MODEL_27B" PORT=8000 GPU_UTIL=0.85
+vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
+  --tensor-parallel-size 2 --max-model-len 32768 \
+  --gpu-memory-utilization "$GPU_UTIL" \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code --enforce-eager
+```
+
+27B decode-only cudagraph:
+
+```bash
+MODEL="$MODEL_27B" PORT=8001 GPU_UTIL=0.85
+export TORCHGCU_INDUCTOR_ENABLE=0 MAX_NUM_SEQS=128
+vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
+  --tensor-parallel-size 2 --max-model-len 32768 \
+  --gpu-memory-utilization "$GPU_UTIL" --max-num-seqs 128 \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code \
+  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+35B eager:
+
+```bash
+MODEL="$MODEL_35B" PORT=8002 GPU_UTIL=0.9
+vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
+  --tensor-parallel-size 2 --max-model-len 32768 \
+  --gpu-memory-utilization "$GPU_UTIL" \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code --enforce-eager
+```
+
+35B decode-only cudagraph:
+
+```bash
+MODEL="$MODEL_35B" PORT=8003 GPU_UTIL=0.9
+export TORCHGCU_INDUCTOR_ENABLE=0 MAX_NUM_SEQS=128
+vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
+  --tensor-parallel-size 2 --max-model-len 32768 \
+  --gpu-memory-utilization "$GPU_UTIL" --max-num-seqs 128 \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code \
+  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+Client commands (one per combination):
+
+```bash
+cd tools/adaptation-gate-cases
+MODEL_PATH="$MODEL_27B" PORT=8000 SERVED_MODEL_NAME=qwen ./run_test.sh
+MODEL_PATH="$MODEL_27B" PORT=8001 SERVED_MODEL_NAME=qwen ./run_test.sh
+MODEL_PATH="$MODEL_35B" PORT=8002 SERVED_MODEL_NAME=qwen ./run_test.sh
+MODEL_PATH="$MODEL_35B" PORT=8003 SERVED_MODEL_NAME=qwen ./run_test.sh
+```
+
+Each `run_test.sh` writes five JSON files and must report 26/26; the four
+combinations total 104 requests.
 
 For the image build requirements, see the
 [image recipe](../../docker/enflame/README.md).
