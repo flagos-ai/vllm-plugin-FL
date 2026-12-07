@@ -60,20 +60,48 @@ def _fallback(tensors, dim):
 
 
 def _cat_uint8_flat(tensors: Iterable[torch.Tensor], dim: int = 0) -> torch.Tensor:
-    """``torch.cat`` on uint8 by concatenating an int16 view of the bytes."""
+    """``torch.cat`` on uint8 by concatenating an int16 view of the bytes.
+
+    Raises ``TypeError`` unless the inputs match the contract the rewrite
+    relies on, so the caller can fall back to the real ``cat`` instead of
+    producing a wrong result or an error the original operator would not
+    raise. The contract:
+
+    * non-empty input list, no tensor is empty (a zero-size slice needs no
+      copying at all), ``dim`` is the outer dimension;
+    * every tensor is a contiguous uint8 tensor with identical rank and
+      identical sizes on every dimension except the concatenated one;
+    * each slice's storage offset and element count are int16-aligned, so
+      the byte range can be re-viewed as int16 exactly.
+    """
     tensors = list(tensors)
-    first = tensors[0]
-    shape = list(first.shape)
-    shape[dim] = sum(t.shape[dim] for t in tensors)
-    # The int16 view needs both an even element count per flat buffer and a
-    # last-dim stride of 1, i.e. a contiguous buffer whose base dim is the
-    # outer one. ``vision.py`` slices rows out of a contiguous patch tensor.
-    flats = [t.reshape(-1) for t in tensors]
-    if dim not in (0, -first.ndim):
+    if not tensors:
+        raise TypeError("empty tensor list")
+    ndim = tensors[0].dim()
+    dim = (dim + ndim) % ndim if ndim else 0
+    if dim != 0:
         raise TypeError("only dim=0 is rewritten")
-    if any(f.numel() % 2 != 0 for f in flats):
-        raise TypeError("element count is not int16-aligned")
-    joined = torch.cat([f.view(torch.int16) for f in flats], dim=0)
+
+    expected_tail = tuple(tensors[0].shape[1:])
+    for t in tensors:
+        if t.dim() != ndim or tuple(t.shape[1:]) != expected_tail:
+            # The real ``cat`` rejects mismatched non-cat dimensions; never
+            # let the flat rewrite paper over that with a silently wrong
+            # shape.
+            raise TypeError("non-cat dimensions differ")
+        if not t.is_contiguous():
+            raise TypeError("tensor is not contiguous")
+        if t.numel() == 0:
+            raise TypeError("empty tensor slice")
+        # ``view(torch.int16)`` needs the byte range to be 2-byte aligned at
+        # the base *and* even in length; both must be pre-checked because
+        # ``view`` raises RuntimeError, not TypeError, when they are not.
+        if t.storage_offset() % 2 != 0 or t.numel() % 2 != 0:
+            raise TypeError("slice is not int16-aligned")
+
+    shape = list(tensors[0].shape)
+    shape[dim] = sum(t.shape[dim] for t in tensors)
+    joined = torch.cat([t.reshape(-1).view(torch.int16) for t in tensors], dim=0)
     return joined.view(torch.uint8).reshape(shape)
 
 
