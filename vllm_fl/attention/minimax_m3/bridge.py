@@ -189,8 +189,9 @@ def sparse_attn(
     )
     cfg = policy.choose_prefill(q.shape[0], maxq) if ok else None
     if cfg is None:
-        return oldp(q, kv, ids, bt, cu, lens, prefix, maxq, nkv, scale, out)
-    kernels.prefill(q, kv, ids, bt, cu, lens, prefix, maxq, nkv, scale, out, cfg)
+        oldp(q, kv, ids, bt, cu, lens, prefix, maxq, nkv, scale, out)
+    else:
+        kernels.prefill(q, kv, ids, bt, cu, lens, prefix, maxq, nkv, scale, out, cfg)
 
 
 def sparse_decode(
@@ -221,21 +222,20 @@ def sparse_decode(
     )
     cfg = policy.choose_decode(q.shape[0]) if ok else None
     if cfg is None:
-        return oldd(q, kv, ids, bt, lens, nkv, scale, out, decode_query_len)
-    kernels.decode(q, kv, ids, bt, lens, nkv, scale, out, decode_query_len, cfg)
+        oldd(q, kv, ids, bt, lens, nkv, scale, out, decode_query_len)
+    else:
+        kernels.decode(q, kv, ids, bt, lens, nkv, scale, out, decode_query_len, cfg)
 
 
-def initialize_consumer_contract():
+def initialize_consumer_contract(model_cls):
     """Capture the approved caller identities once; kernels never inspect this context."""
     global _STATE
     from vllm.models.minimax_m3.common import indexer, sparse_attention as caller
 
-    from vllm_fl.models.minimax_m3_metax.model import MiniMaxM3SparseAttention
-
     wanted = dict(
         caller=caller,
-        model_cls=MiniMaxM3SparseAttention,
-        model_run=MiniMaxM3SparseAttention._run_attention,
+        model_cls=model_cls,
+        model_run=model_cls._run_attention,
         impl_cls=caller.MiniMaxM3SparseTritonImpl,
         impl_forward=caller.MiniMaxM3SparseTritonImpl.forward,
         index_impl_cls=indexer.MiniMaxM3IndexerTritonImpl,

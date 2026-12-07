@@ -45,6 +45,25 @@ class ProfileTests(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
+    def test_audit_environment_uses_exact_keys(self):
+        with patch.dict(sys.modules, {"vllm_fl.minimax_m3_config": self.config}):
+            bootstrap = load_file(
+                ROOT / "vllm_fl/patches/minimax_m3_metax/bootstrap.py",
+                "_m3_audit_test",
+            )
+        env = {
+            "GEMS_VENDOR": "metax",
+            "NCCL_NET": "IB",
+            "NCCL_NET_TOKEN": "private-marker",
+            "VLLM_API_KEY": "private-marker",
+            "FLAGGEMS_FUTURE_SETTING": "private-marker",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                bootstrap._audit_environment(),
+                {"GEMS_VENDOR": "metax", "NCCL_NET": "IB"},
+            )
+
     def write(self):
         self.path.write_text(json.dumps(self.data))
         self.config.load.cache_clear()

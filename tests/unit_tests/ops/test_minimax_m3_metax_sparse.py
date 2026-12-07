@@ -31,7 +31,7 @@ def metax_runtime():
     _, blacklist = get_flag_gems_whitelist_blacklist()
     old_threads = torch.get_num_threads()
     try:
-        with torch.random.fork_rng(), flag_gems.use_gems(unused=blacklist or []):
+        with torch.random.fork_rng(), flag_gems.use_gems(exclude=blacklist or []):
             yield
     finally:
         torch.set_num_threads(old_threads)
@@ -46,6 +46,10 @@ def test_initial_baseline_cases():
     torch.manual_seed(702)
 
     from vllm_fl.dispatch import resolve_op
+    from vllm_fl.dispatch.backends.vendor.metax.impl.minimax_m3 import (
+        attention_launch,
+        native_index,
+    )
     from vllm_fl.ops.minimax_m3.msa import (
         minimax_m3_index_decode,
         minimax_m3_index_score,
@@ -54,14 +58,14 @@ def test_initial_baseline_cases():
         minimax_m3_sparse_attn_decode,
     )
 
-    for name in (
-        "index_score",
-        "index_topk",
-        "index_decode",
-        "sparse_attn",
-        "sparse_decode",
-    ):
-        assert resolve_op("m3_" + name).__module__ == "vllm_fl.ops.minimax_m3.torch_ops"
+    for name, expected_op in {
+        "m3_index_score": attention_launch.index_score,
+        "m3_index_topk": native_index.minimax_m3_index_topk,
+        "m3_index_decode_native": native_index.minimax_m3_index_decode,
+        "m3_sparse_attn": attention_launch.prefill,
+        "m3_sparse_decode": attention_launch.decode,
+    }.items():
+        assert resolve_op(name) is expected_op
     report = []
 
     # Fixed thresholds before execution: score rtol .001/atol .01;

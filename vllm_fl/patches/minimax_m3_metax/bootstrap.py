@@ -17,6 +17,29 @@ from vllm_fl.minimax_m3_config import load, thaw
 
 _INITIALIZED = False
 
+# Audit only the process settings used to select the M3 runtime and transport.
+_AUDIT_ENV_KEYS = (
+    "DNN_VENDOR",
+    "GEMS_VENDOR",
+    "MCCL_BUFFSIZE",
+    "MCCL_IB_DISABLE",
+    "MCCL_MAX_NCHANNELS",
+    "MCCL_MIN_NCHANNELS",
+    "MCCL_NET",
+    "NCCL_BUFFSIZE",
+    "NCCL_IB_DISABLE",
+    "NCCL_MAX_NCHANNELS",
+    "NCCL_MIN_NCHANNELS",
+    "NCCL_NET",
+    "USE_FLAGGEMS",
+    "VLLM_FL_USE_FLAGGEMS_VLLM",
+    "VLLM_WORKER_MULTIPROC_METHOD",
+)
+
+
+def _audit_environment():
+    return {key: os.environ[key] for key in _AUDIT_ENV_KEYS if key in os.environ}
+
 
 def _identity(fn):
     while hasattr(fn, "fn"):
@@ -111,7 +134,9 @@ def initialize():
     assert profile.kernels.moe_alignment_tle is False
     from vllm_fl.attention.minimax_m3.bridge import initialize_consumer_contract
 
-    initialize_consumer_contract()
+    from vllm_fl.models.minimax_m3_metax.model import MiniMaxM3SparseAttention
+
+    initialize_consumer_contract(MiniMaxM3SparseAttention)
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
         FusedTopKBiasRouter,
     )
@@ -276,25 +301,7 @@ def audit_effective(stage, runner=None):
         native_router_unchanged=True,
         native_moe_sum_unchanged=True,
         original_model_loaded=bool(original_model_modules),
-        effective_env={
-            k: v
-            for k, v in os.environ.items()
-            if k.startswith(
-                (
-                    "VLLM_",
-                    "FLAG",
-                    "GEMS",
-                    "USE_FLAG",
-                    "TRITON_",
-                    "TORCHINDUCTOR_",
-                    "MCCL_",
-                    "NCCL_",
-                    "GLOO_",
-                    "MACA_",
-                    "PYTHONPATH",
-                )
-            )
-        },
+        effective_env=_audit_environment(),
     )
     if runner is not None:
         record["runner"] = type(runner).__module__ + "." + type(runner).__name__

@@ -6,7 +6,6 @@ import pytest
 import torch
 
 import vllm_fl.dispatch as dispatch
-from vllm_fl.dispatch import CachedOp
 from vllm_fl.dispatch.manager import OpManager
 from vllm_fl.dispatch.policy import SelectionPolicy, policy_context
 from vllm_fl.dispatch.types import BackendImplKind, OpImpl
@@ -36,7 +35,7 @@ def test_started_operation_error_does_not_retry(monkeypatch, fast):
         ]
     )
     monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    binding = CachedOp("m3_swiglu", retry_on_error=False)
+    binding = dispatch.CachedOp("m3_swiglu", retry_on_error=False)
     monkeypatch.setattr(torch_ops, "_swiglu", binding)
     x = torch.ones((1, 8), device="cuda", dtype=torch.bfloat16)
     out = torch.zeros((1, 4), device="cuda", dtype=x.dtype)
@@ -72,7 +71,7 @@ def test_torch_boundary_obeys_explicit_provider_selection(monkeypatch):
         ]
     )
     monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    binding = CachedOp("m3_swiglu", retry_on_error=False)
+    binding = dispatch.CachedOp("m3_swiglu", retry_on_error=False)
     monkeypatch.setattr(torch_ops, "_swiglu", binding)
     x = torch.ones((1, 8), device="cuda", dtype=torch.bfloat16)
     out = torch.zeros((1, 4), device="cuda", dtype=x.dtype)

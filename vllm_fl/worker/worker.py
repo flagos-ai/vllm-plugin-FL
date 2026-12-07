@@ -239,10 +239,6 @@ class WorkerFL(WorkerBase):
         if self.profiler_config.profiler not in ("torch", "cuda", None):
             raise ValueError(f"Unknown profiler type: {self.profiler_config.profiler}")
 
-        logger.debug("=== ENVIRONMENT VARIABLES ===")
-        for k, v in sorted(os.environ.items()):
-            logger.debug("%s=%r", k, v)
-
         # Apply the MM encoder / partial-RoPE dispatch fixes before model
         # construction: CustomOp caches its selected forward method in __init__.
         from vllm_fl.attention.utils import (

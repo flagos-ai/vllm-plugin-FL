@@ -7,6 +7,7 @@ import triton
 from . import index_score as idx
 from . import long_decode as sd
 from . import long_prefill as sp
+from .native_sparse import _merge_topk_attn_out_kernel
 
 
 def index_score(q, kv, bt, cu, lens, prefix, maxq, maxseq, nkv, config):
@@ -85,7 +86,7 @@ def decode(q, kv, ids, bt, lens, nkv, scale, out, decode_query_len, config):
         num_warps=config["warps"],
         num_stages=config["stages"],
     )
-    b = sd._merge_topk_attn_out_kernel[total, heads](
+    b = _merge_topk_attn_out_kernel[total, heads](
         op,
         lp,
         out,

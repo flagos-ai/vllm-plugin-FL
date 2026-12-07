@@ -173,18 +173,10 @@ def minimax_m3_index_decode(
     assert total_q == seq_lens.shape[0] * decode_query_len
     batch = total_q
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
-    use_pdl = False
-    # `launch_pdl` is a Triton runtime kwarg only some backends accept (CUDA
-    # SM9+); this ROCm Triton rejects it even when False ("Keyword argument
-    # launch_pdl was specified but unrecognised"). Only pass it when PDL is
-    # actually supported -- on ROCm use_pdl is always False, so it's omitted.
-    pdl_kwargs: dict[str, bool | int] = {}
-    if use_pdl:
-        pdl_kwargs.update({"launch_pdl": True})
     # TP=1 spec decode scores a wide 4-head x 4-position query tile per K block;
     # reduce stages to ease memory/register pressure. Keep no-spec and TP=4
     # single-head codegen unchanged.
-    score_kwargs = pdl_kwargs.copy()
+    score_kwargs = {}
     if num_idx_heads > 1 and max_decode_query_len > 1:
         score_kwargs.update({"num_warps": 4, "num_stages": 2})
 
@@ -236,7 +228,7 @@ def minimax_m3_index_decode(
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
         num_kv_chunks=num_kv_chunks,
-        USE_PDL=use_pdl,
+        USE_PDL=False,
         **score_kwargs,
     )
 
@@ -294,12 +286,11 @@ def minimax_m3_index_decode(
         topk_idx_partial.stride(1),
         topk_idx_partial.stride(2),
         topk_idx_partial.stride(3),
-        USE_PDL=use_pdl,
+        USE_PDL=False,
         BLOCK_SIZE_T=triton.next_power_of_2(topk),
         BLOCK_SIZE_K=64,
         num_warps=2,
         num_stages=1,
-        **pdl_kwargs,
     )
     _topk_index_merge_kernel[(batch, num_idx_heads)](
         topk_score_partial,
@@ -321,7 +312,6 @@ def minimax_m3_index_decode(
         topk_idx.stride(1),
         topk_idx.stride(2),
         num_topk_chunks=num_topk_chunks,
-        USE_PDL=use_pdl,
-        **pdl_kwargs,
+        USE_PDL=False,
     )
     return topk_idx

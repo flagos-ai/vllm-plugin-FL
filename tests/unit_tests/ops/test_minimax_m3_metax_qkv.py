@@ -31,7 +31,7 @@ def metax_runtime():
     _, blacklist = get_flag_gems_whitelist_blacklist()
     old_threads = torch.get_num_threads()
     try:
-        with torch.random.fork_rng(), flag_gems.use_gems(unused=blacklist or []):
+        with torch.random.fork_rng(), flag_gems.use_gems(exclude=blacklist or []):
             yield
     finally:
         torch.set_num_threads(old_threads)
