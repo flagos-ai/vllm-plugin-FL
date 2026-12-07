@@ -37,6 +37,34 @@ export VLLM_FL_FLAGOS_BLACKLIST_APPEND=linear,mm
 export GRAPH_COMPILATION_CONFIG='{"mode":"none","cudagraph_mode":"none"}'
 ```
 
+### Optional S60 decode-only cudagraph
+
+The S60 gate in this repository defaults to compile/capture disabled
+(`{"mode":"none","cudagraph_mode":"none"}`). For a decode-only cudagraph
+server, the following configuration was validated on the 27B/35B graph cases:
+
+```bash
+export TORCHGCU_INDUCTOR_ENABLE=0
+export MAX_NUM_SEQS=128
+export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+Notes:
+
+- `mode=NONE` disables torch.compile/Inductor; `TORCHGCU_INDUCTOR_ENABLE=0`
+  keeps this path away from the gcu300 Inductor fallback.
+- `FULL_DECODE_ONLY` captures and replays only decode graphs; prefill remains
+  eager.
+- `MAX_NUM_SEQS=128` was used for the validated runs. The 27B run reported 242
+  available Mamba cache blocks and failed at 256; keep the value within the
+  blocks available for the target model/configuration.
+- Validated on S60: 27B and 35B graph each 26/26; logs show real
+  `Capturing CUDA graphs (FULL)`.
+- This is optional and not the default; eager launches do not pass
+  `--compilation-config` and are unaffected.
+- FULL graph (prefill + decode) replay is not validated; keep
+  `FULL_DECODE_ONLY` unless that path is separately verified.
+
 Run the four-combination gate with the S60 scripts:
 
 ```bash
