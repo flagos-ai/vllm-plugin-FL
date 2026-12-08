@@ -10,7 +10,14 @@ Note: Common fixtures (device, has_accelerator, markers) are inherited
 from the root tests/conftest.py. Only functional-specific fixtures belong here.
 """
 
+import importlib
+
 import pytest
+
+
+def pytest_sessionstart(session):
+    if session.config.getoption("--platform") == "enflame":
+        importlib.import_module("vllm._custom_ops")
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

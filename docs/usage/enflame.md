@@ -24,61 +24,58 @@ wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
 | Validated container base | `artifact.enflame.cn/enflame_docker_images/ubuntu/test_2404_vllm:1.4.1` |
 | Base image digest | `sha256:c74d1ac2d2bb2064aec4f45fc468df82960fcac531097db54ccf1de496bd30d9` |
 
-Required environment for both modes:
+Use the S60 CI environment for both modes:
 
 ```bash
-export VLLM_PLUGINS=fl
-export TOPS_VISIBLE_DEVICES=0,1
-export TORCH_GCU_ENABLE_INT64_AND_UINT64=1
-export ENABLE_I64_CHECK=0
-export VLLM_FL_FLAGOS_BLACKLIST_APPEND=linear,mm
+unset VLLM_USE_V2_MODEL_RUNNER
+export VLLM_PLUGINS=fl VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999
+export TOPS_VISIBLE_DEVICES=0,1,2,3
+export TORCH_GCU_ENABLE_INT64_AND_UINT64=1 ENABLE_I64_CHECK=0
+export TORCHGCU_INDUCTOR_ENABLE=0 OMP_NUM_THREADS=4 MAX_NUM_SEQS=128
+export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
 Common launch paths:
 
 ```bash
-MODEL=/path/to/Qwen3.6-35B-A3B
-IMAGES=/path/to/adaptation-gate-cases/images
+MODEL=/models/Qwen3.6-35B-A3B
+IMAGES="$PWD/tools/adaptation-gate-cases/images"
 ```
 
 ### S60 eager
 
-Use `--enforce-eager`; do not pass `--compilation-config`:
+Use `--enforce-eager` for eager inference:
 
 ```bash
-export TORCHGCU_INDUCTOR_ENABLE=1
-
 vllm serve "$MODEL" \
   --served-model-name qwen \
   --host 0.0.0.0 --port 8000 \
-  --tensor-parallel-size 2 \
+  --tensor-parallel-size 4 \
   --max-model-len 32768 \
-  --gpu-memory-utilization 0.9 \
+  --gpu-memory-utilization 0.78 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --max-num-batched-tokens 4096 \
   --allowed-local-media-path "$IMAGES" \
   --trust-remote-code \
   --enforce-eager
 ```
-
-For 27B use `--gpu-memory-utilization 0.85`.
 
 ### S60 decode-only cudagraph
 
 This captures and replays decode graphs; prefill remains eager:
 
 ```bash
-export TORCHGCU_INDUCTOR_ENABLE=0
-export MAX_NUM_SEQS=128
-
 vllm serve "$MODEL" \
   --served-model-name qwen \
   --host 0.0.0.0 --port 8000 \
-  --tensor-parallel-size 2 \
+  --tensor-parallel-size 4 \
   --max-model-len 32768 \
-  --gpu-memory-utilization 0.9 \
-  --max-num-seqs 128 \
+  --gpu-memory-utilization 0.78 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --max-num-batched-tokens 4096 \
   --allowed-local-media-path "$IMAGES" \
   --trust-remote-code \
-  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+  --compilation-config "$GRAPH_COMPILATION_CONFIG"
 ```
 
 Notes:
@@ -88,91 +85,28 @@ Notes:
 - `MAX_NUM_SEQS=128` was used for the validated runs. The 27B run reported 242
   available Mamba cache blocks and failed at 256; keep the value within the
   blocks available for the target model/configuration.
-- Validated on S60: 27B and 35B graph each 26/26; logs show real
-  `Capturing CUDA graphs (FULL)`.
+- Confirm graph capture via `Capturing CUDA graphs (FULL)` in the startup log.
 - FULL graph (prefill + decode) replay is not validated; keep
   `FULL_DECODE_ONLY` unless that path is separately verified.
-- For 27B use `--gpu-memory-utilization 0.85`.
 
 In another terminal, run the gate client from the checked-out plugin:
 
 ```bash
 cd tools/adaptation-gate-cases
-MODEL_PATH="$MODEL" PORT=8000 SERVED_MODEL_NAME=qwen ./run_test.sh
+MODEL_PATH="$MODEL" PORT=8000 SERVED_MODEL_NAME=qwen REQUEST_TIMEOUT=1200 ./run_test.sh
 ```
 
 ### S60 104-case gate matrix
 
-The gate is four combinations of 26 requests. Use separate ports; start one
-server at a time and stop it before the next combination. In terminal 2, run
-the client with the matching model and port after the server is ready.
-
-```bash
-MODEL_27B=/path/to/Qwen3.6-27B
-MODEL_35B=/path/to/Qwen3.6-35B-A3B
-IMAGES=/path/to/adaptation-gate-cases/images
-```
-
-27B eager:
-
-```bash
-MODEL="$MODEL_27B" PORT=8000 GPU_UTIL=0.85
-vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
-  --tensor-parallel-size 2 --max-model-len 32768 \
-  --gpu-memory-utilization "$GPU_UTIL" \
-  --allowed-local-media-path "$IMAGES" \
-  --trust-remote-code --enforce-eager
-```
-
-27B decode-only cudagraph:
-
-```bash
-MODEL="$MODEL_27B" PORT=8001 GPU_UTIL=0.85
-export TORCHGCU_INDUCTOR_ENABLE=0 MAX_NUM_SEQS=128
-vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
-  --tensor-parallel-size 2 --max-model-len 32768 \
-  --gpu-memory-utilization "$GPU_UTIL" --max-num-seqs 128 \
-  --allowed-local-media-path "$IMAGES" \
-  --trust-remote-code \
-  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
-```
-
-35B eager:
-
-```bash
-MODEL="$MODEL_35B" PORT=8002 GPU_UTIL=0.9
-vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
-  --tensor-parallel-size 2 --max-model-len 32768 \
-  --gpu-memory-utilization "$GPU_UTIL" \
-  --allowed-local-media-path "$IMAGES" \
-  --trust-remote-code --enforce-eager
-```
-
-35B decode-only cudagraph:
-
-```bash
-MODEL="$MODEL_35B" PORT=8003 GPU_UTIL=0.9
-export TORCHGCU_INDUCTOR_ENABLE=0 MAX_NUM_SEQS=128
-vllm serve "$MODEL" --served-model-name qwen --host 0.0.0.0 --port "$PORT" \
-  --tensor-parallel-size 2 --max-model-len 32768 \
-  --gpu-memory-utilization "$GPU_UTIL" --max-num-seqs 128 \
-  --allowed-local-media-path "$IMAGES" \
-  --trust-remote-code \
-  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
-```
-
-Client commands (one per combination):
-
-```bash
-cd tools/adaptation-gate-cases
-MODEL_PATH="$MODEL_27B" PORT=8000 SERVED_MODEL_NAME=qwen ./run_test.sh
-MODEL_PATH="$MODEL_27B" PORT=8001 SERVED_MODEL_NAME=qwen ./run_test.sh
-MODEL_PATH="$MODEL_35B" PORT=8002 SERVED_MODEL_NAME=qwen ./run_test.sh
-MODEL_PATH="$MODEL_35B" PORT=8003 SERVED_MODEL_NAME=qwen ./run_test.sh
-```
+Run each model in eager and decode-only graph mode using the commands above.
+Set `MODEL` to `/models/Qwen3.6-27B` or `/models/Qwen3.6-35B-A3B` for each run.
+Use the matching model and port for the client. On a shared card group, stop
+each service before starting the next combination.
 
 Each `run_test.sh` writes five JSON files and must report 26/26; the four
-combinations total 104 requests.
+combinations total 104 requests. S60 CI sets
+`FL_ADAPTATION_GATE_REQUEST_TIMEOUT=1200` for these gate tests. The 35B-A3B
+long-text request can take more than 300 seconds on S60.
 
 For the image build requirements, see the
 [image recipe](../../docker/enflame/README.md).
@@ -184,7 +118,7 @@ the plugin from the revision you intend to deploy. The S60 TorchGCU 2.11 CI
 image section below documents an earlier image; it is not the FlagTree stack
 used for the current S60 104-case validation.
 
-## S60 TorchGCU 2.11 CI image
+## Historical S60 TorchGCU 2.11 CI image
 
 | Component | Version or configuration |
 |---|---|
@@ -282,11 +216,12 @@ Relevant switches:
 | `VLLM_FL_GCU_KEEP_CUDAGRAPH_CAP=1` | keep the user capture cap; disable graph replay to avoid the known hybrid+MoE GDN-NaN compiled fallback |
 | `VLLM_FL_GCU_BREAK_NORM_FUSION` | disable the opaque gcu300 gated-RMSNorm op when debugging |
 
-Image startup:
+Set `MODEL_ROOT` to the absolute host directory containing the model weights
+before starting the L600 image:
 
 ```bash
 docker run --rm --privileged --ipc=host \
-  -v /home/pretrained_models:/home/pretrained_models:ro \
+  -v "$MODEL_ROOT:$MODEL_ROOT:ro" \
   harbor.baai.ac.cn/plugin/flaggem-vllm-plugin-fl-torch2.13.0-l600-flagtree:v1.0 \
   /opt/flagtree/run_gate.sh --no-wait --stamp customer
 ```
@@ -295,7 +230,7 @@ docker run --rm --privileged --ipc=host \
 
 Run Docker commands on the S60 host. It needs the compatible Enflame driver,
 Docker, and tmux. Check accelerator memory and process ownership before choosing
-two available devices for tensor parallelism:
+four available devices for tensor parallelism:
 
 ```bash
 efsmi
@@ -303,9 +238,8 @@ docker version
 tmux -V
 ```
 
-The checked-in CI configuration uses devices `2,3`; those IDs are an example,
-not a guarantee that they are free. Do not stop another user's service to make
-room. The examples below run one model and execution mode at a time on two GCUs.
+The checked-in CI configuration uses devices `0,1,2,3`. Select four free cards
+for each local run. The examples run one model and mode at a time.
 
 Start a unique tmux session before cloning, pulling the image, or running setup
 and validation. Run the following host steps inside that session so an SSH
@@ -318,18 +252,17 @@ tmux new-session -s "enflame-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 ## 2. Prepare the checkout and models
 
 Use a private checkout at the branch, tag, or commit you intend to deploy.
-The example selects the vLLM 0.32 adaptation branch `0.5.0-dev`; before the
-Enflame PR is merged, select its reviewed commit instead of assuming the target
-branch contains the adaptation. Keep model weights on the host and mount them read-only. The native test YAMLs
-expect the following two directories under `/data/models/Qwen` in the container:
+The example selects the vLLM 0.32 adaptation branch `0.5.0-dev`. Keep model
+weights on the host and mount them read-only. The examples read weights from
+`/models`, and the CI test YAMLs read them from `/data/models/Qwen`.
 
 ```bash
 git clone --branch 0.5.0-dev https://github.com/flagos-ai/vllm-plugin-FL.git
 cd vllm-plugin-FL
 
 export REPO_DIR="$PWD"
-export MODEL_ROOT=/data/models/Qwen
-export TOPS_VISIBLE_DEVICES=2,3  # Replace with the available device pair.
+export MODEL_ROOT=/public-flash/models
+export TOPS_VISIBLE_DEVICES=0,1,2,3
 
 test -f "$MODEL_ROOT/Qwen3.6-27B/config.json"
 test -f "$MODEL_ROOT/Qwen3.6-35B-A3B/config.json"
@@ -346,7 +279,7 @@ The digest pins the dependency image even if its tag changes. Authenticate with
 `docker login harbor.baai.ac.cn` only if required by your registry access.
 
 ```bash
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-enflame-ci@sha256:732e3d505e89203215727189b0820dd601dc426c4b05092259bdabeec7c68b71
+export IMAGE=harbor.baai.ac.cn/plugin/enflame002-gcu300-gems5.5.0-tree0.7.0-cxnone-plugin0.5.0-vllm0.32.0-cp312-pt213-x64-driver1.9.10:202612071554@sha256:f6f41ef49bd092e5746b4e206ec674a064f4bf2f210f9ae5990245ca4d79be6c
 docker pull "$IMAGE"
 docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
 
@@ -366,8 +299,11 @@ docker run --detach \
   --privileged \
   --ipc=host \
   --ulimit nofile=65535:65535 \
-  -p "$PORT:8000" \
+  -p "127.0.0.1:$PORT:8000" \
+  -w /workspace \
+  -v /dev:/dev \
   -v "$REPO_DIR:/workspace/vllm-plugin-FL" \
+  -v "$MODEL_ROOT:/models:ro" \
   -v "$MODEL_ROOT:/data/models/Qwen:ro" \
   -v "$LOG_DIR:/logs" \
   -e VLLM_PLUGINS=fl \
@@ -375,7 +311,8 @@ docker run --detach \
   -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999 \
   -e TORCH_GCU_ENABLE_INT64_AND_UINT64=1 \
   -e ENABLE_I64_CHECK=0 \
-  -e TORCHGCU_INDUCTOR_ENABLE=1 \
+  -e TORCHGCU_INDUCTOR_ENABLE=0 \
+  -e OMP_NUM_THREADS=4 \
   -e MODEL_NAME="$MODEL_NAME" \
   -e MODE="$MODE" \
   --entrypoint /bin/bash \
@@ -411,11 +348,11 @@ bash .github/scripts/enflame/check.sh 2>&1 | tee /logs/check.log
 bash .github/scripts/enflame/setup.sh 2>&1 | tee /logs/setup.log
 ```
 
-`check.sh` requires at least two visible GCUs and creates a small GCU tensor.
+`check.sh` requires at least four visible GCUs and creates a small GCU tensor.
 The image supplies vLLM, flaggems-vllm, the vendor runtime, and test dependencies.
-`setup.sh` installs `pytest-xdist>=3.0.0,<4` (and its dependencies) from the
-configured public mirror, then reinstalls the selected plugin checkout with
-`--no-build-isolation --no-deps -e .` and checks imports and device availability.
+`setup.sh` installs `pytest-xdist` and `pytest-json-report` from the configured
+mirror. It builds the checkout's wheel with a separate setuptools installation,
+installs the wheel with `--no-deps`, and checks imports and device availability.
 It preserves the image's runtime dependencies; setup still needs network access
 for the test-tool installation.
 
@@ -427,9 +364,7 @@ for diagnosing the image stack.
 
 ## 5. Start and query the service
 
-Continue inside the container. These examples use the native TP2 model settings
-and the S60 overrides: `max_model_len=8192`, memory utilization `0.90`, and the
-GCU collective path. Graph mode omits `--enforce-eager`.
+Continue inside the container. Use the S60 CI runtime settings for either mode.
 
 ```bash
 case "$MODEL_NAME" in
@@ -437,22 +372,26 @@ case "$MODEL_NAME" in
   *) echo "Unsupported example MODEL_NAME: $MODEL_NAME" >&2; exit 2 ;;
 esac
 mode_args=()
+unset VLLM_USE_V2_MODEL_RUNNER
+export MAX_NUM_SEQS=128
+export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
 case "$MODE" in
   eager) mode_args+=(--enforce-eager) ;;
-  graph) ;;
+  graph) mode_args+=(--compilation-config "$GRAPH_COMPILATION_CONFIG") ;;
   *) echo "MODE must be eager or graph" >&2; exit 2 ;;
 esac
 
-vllm serve "/data/models/Qwen/$MODEL_NAME" \
+vllm serve "/models/$MODEL_NAME" \
   --served-model-name qwen \
   --host 0.0.0.0 \
   --port 8000 \
-  --tensor-parallel-size 2 \
-  --max-model-len 8192 \
-  --gpu-memory-utilization 0.90 \
-  --max-num-seqs 64 \
+  --tensor-parallel-size 4 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.78 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
   --max-num-batched-tokens 4096 \
-  --compilation-config '{"custom_ops":["none","+SiluAndMul"],"cudagraph_capture_sizes":[1,2,4,8,16,32]}' \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --trust-remote-code \
   "${mode_args[@]}" 2>&1 | tee "/logs/$MODEL_NAME-$MODE-server.log"
 ```
 
@@ -460,16 +399,13 @@ These settings match the checked-in S60 inference configurations:
 
 | Setting | Purpose |
 |---|---|
-| `gpu_memory_utilization=0.90` | Sets vLLM's device-memory budget; leaves room for runtime and compilation allocations. |
-| `max_num_seqs=64` | Caps the number of sequences scheduled together. |
+| `gpu_memory_utilization=0.78` | Sets the tested vLLM device-memory budget. |
+| `max_num_seqs=128` | Caps the number of sequences scheduled together. |
 | `max_num_batched_tokens=4096` | Caps tokens processed in one scheduling iteration, including chunked prefill. |
-| `custom_ops=["none","+SiluAndMul"]` | Disables optional custom-op paths globally, then enables `SiluAndMul` for this tested backend configuration. |
-| `cudagraph_capture_sizes=[1,2,4,8,16,32]` | Bounds the graph batch sizes captured during startup; these sizes do not set the sequence limit. |
+| `NONE` / `FULL_DECODE_ONLY` | Disables Inductor compilation and captures decode graphs. |
 
-The observed graph-capture stack for the validated 27B configuration used
-`vllm/v1/worker/gpu/model_runner.py`, the V2 runner path in vLLM 0.32.
-This observation applies to that configuration; record the actual runner for each
-new model or configuration rather than inferring it from an unset environment variable.
+Check the runner selection in the startup log. The TP4 graph verification used
+the V1 model runner with `VLLM_USE_V2_MODEL_RUNNER` unset.
 
 Cold-cache compilation and graph capture can take substantial time. The native
 S60 inference jobs allow 120 minutes. Follow the service log and wait for startup to
@@ -499,8 +435,8 @@ session before using the same devices for another model, mode, or test.
   success alone does not establish GCU availability.
 - **Compiler guard fails:** retain its output and recreate the container from
   the pinned image. Do not bypass the guard or install a generic Triton wheel.
-- **Out of memory:** first check that the selected pair is available and that
-  the S60 `0.90` budget is applied. Changing context length, concurrency,
+- **Out of memory:** check that the four selected cards are available and that
+  the S60 `0.78` budget is applied. Changing context length, concurrency,
   precision, or tensor parallelism requires separate validation of that new
   configuration.
 - **Runner or speculative-decoding error:** Enflame does not force the runner environment variable. When unset, vLLM

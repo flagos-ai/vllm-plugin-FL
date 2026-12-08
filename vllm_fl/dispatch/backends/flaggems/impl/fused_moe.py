@@ -5,6 +5,7 @@ FlagGems fused moe operator implementations.
 """
 
 import torch
+
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
@@ -26,6 +27,12 @@ def moe_align_block_size_flaggems(
         # GCU implementation until the new provider has a native implementation
         # that passes the align value/padding and graph replay regressions.
         from flag_gems import moe_align_block_size_triton
+
+        if topk_ids.dtype == torch.int64 and num_experts <= 2**31:
+            from vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch import is_gcu300
+
+            if is_gcu300():
+                topk_ids = topk_ids.to(torch.int32)
     else:
         from flaggems_vllm import moe_align_block_size_triton
 

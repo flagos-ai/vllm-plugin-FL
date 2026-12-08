@@ -150,12 +150,15 @@ def test_enflame_s60_compilation_config_reaches_engine_and_cli(case, monkeypatch
     monkeypatch.delenv("FL_TEST_DEVICE", raising=False)
     cfg = ModelConfig.load("qwen3_6", case, platform="enflame", device="s60")
     expected = {
-        "custom_ops": ["none", "+SiluAndMul"],
-        "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32],
+        "mode": "NONE",
+        "cudagraph_mode": "FULL_DECODE_ONLY",
     }
     assert cfg.engine_kwargs()["compilation_config"] == expected
     assert cfg.engine_kwargs()["max_num_batched_tokens"] == 4096
-    assert cfg.engine_kwargs()["max_model_len"] == 8192
+    assert cfg.engine_kwargs()["max_model_len"] == 32768
+    assert cfg.engine_kwargs()["tensor_parallel_size"] == 4
+    assert cfg.engine_kwargs()["enforce_eager"] == case.endswith("_eager")
+    assert cfg.engine_kwargs()["trust_remote_code"] is True
     args = cfg.serve_args()
     assert json.loads(args[args.index("--compilation-config") + 1]) == expected
     assert args[args.index("--max-num-batched-tokens") + 1] == "4096"
@@ -175,8 +178,8 @@ def test_enflame_s60_compilation_config_inherits_runner_environment(case, monkey
     explicit = ModelConfig.load("qwen3_6", case, platform="enflame", device="s60")
     assert inherited.engine_kwargs() == explicit.engine_kwargs()
     assert inherited.engine_kwargs()["compilation_config"] == {
-        "custom_ops": ["none", "+SiluAndMul"],
-        "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32],
+        "mode": "NONE",
+        "cudagraph_mode": "FULL_DECODE_ONLY",
     }
     assert inherited.serve_args() == explicit.serve_args()
 
@@ -218,19 +221,22 @@ def test_ascend_910c_caps_offline_profile_batch():
     )
 
 
-def test_enflame_ci_does_not_mask_known_failures_or_expand_defaults():
+def test_enflame_ci_preserves_coverage_with_tp4_defaults():
     from tests.utils.platform_config import PlatformConfig
 
     config = PlatformConfig.load("enflame", device="s60")
     assert "TORCHINDUCTOR_EMULATE_PRECISION_CASTS" not in config.env_defaults
+    assert config.env_defaults["TORCHGCU_INDUCTOR_ENABLE"] == "0"
+    assert config.env_defaults["OMP_NUM_THREADS"] == "4"
+    assert config.env_defaults["FL_ADAPTATION_GATE_REQUEST_TIMEOUT"] == "1200"
     overrides = config.get_device_case_overrides("qwen3_6", "35b_a3b_tp2_graph")
-    assert overrides["llm"]["gpu_memory_utilization"] == 0.90
+    assert overrides["llm"]["gpu_memory_utilization"] == 0.78
     cfg = ModelConfig.load(
         "qwen3_6", "35b_a3b_tp2_graph", platform="enflame", device="s60"
     )
-    assert cfg.engine_kwargs()["max_num_seqs"] == 64
+    assert cfg.engine_kwargs()["max_num_seqs"] == 128
     args = cfg.serve_args()
-    assert args[args.index("--max-num-seqs") + 1] == "64"
+    assert args[args.index("--max-num-seqs") + 1] == "128"
     assert overrides["serve"] == {"startup_retries": 240}
     assert cfg.serve.startup_retries == 240
     for phase in ("pr", "nightly"):
