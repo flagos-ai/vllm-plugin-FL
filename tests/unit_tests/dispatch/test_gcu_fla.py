@@ -141,3 +141,11 @@ def test_gcu_output_grid_dimensions_do_not_specialize():
         parameter = next(param for param in kernel.params if param.name == name)
         assert parameter.do_not_specialize
         assert not parameter.is_constexpr
+
+
+def test_fla_grid_bounded_and_rejects_overflow():
+    from vllm_fl.dispatch.backends.vendor.gcu.impl.fla_grid import gcu_flat_grid
+
+    assert gcu_flat_grid(255 * 65535) == (65535, 255)
+    with pytest.raises(ValueError, match="exceeds GCU grid capacity"):
+        gcu_flat_grid(255 * 65535 + 1)
