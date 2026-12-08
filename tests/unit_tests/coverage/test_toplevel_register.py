@@ -59,8 +59,14 @@ class TestGetattrProtocol:
         live = sys.modules["vllm_fl"]
         dist = live.distributed
         registered = sys.modules["vllm_fl.distributed"]
-        assert registered is real or registered is dist
-        assert getattr(real, "__file__", None) == getattr(dist, "__file__", None)
+        # Identity is host-history-dependent (see the note above): a
+        # previous test may have swapped sys.modules["vllm_fl"] and a
+        # monkeypatch teardown can leave a third object alive. The
+        # protocol only promises that attribute access registers a module
+        # backed by the same source file.
+        assert registered.__name__ == "vllm_fl.distributed"
+        assert Path(registered.__file__).resolve() == Path(real.__file__).resolve()
+        assert Path(dist.__file__).resolve() == Path(real.__file__).resolve()
 
     def test_unknown_attribute_raises(self):
         with pytest.raises(AttributeError, match="no attribute"):
