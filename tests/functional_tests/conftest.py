@@ -16,7 +16,7 @@ import pytest
 
 
 def pytest_sessionstart(session):
-    if session.config.getoption("--platform") == "enflame":
+    if session.config.getoption("--platform", default="") == "enflame":
         importlib.import_module("vllm._custom_ops")
 
 
