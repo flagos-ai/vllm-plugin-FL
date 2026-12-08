@@ -1,28 +1,11 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""Enflame S60 contracts for the fused sigmoid-gating delta-rule launcher.
+"""Enflame contracts for the fused sigmoid-gating delta-rule launcher.
 
-``fused_sigmoid_gating_delta_rule_update``
-(vllm_fl/dispatch/backends/vendor/gcu/impl/fused_sigmoid_gating_gcu.py:190)
-is the Qwen GDN prefill production path wired by ``gcu/patch.py``; the
-enflame unit baseline covers only its import shell (7/117 statements, and
-81 of the missing lines are the JIT kernel body which never executes as
-Python).  These contracts lock the remaining launcher logic with real GCU
-tensors and an independent fp64 CPU recurrence:
-
-* the delta-rule recurrence — softplus decay gating, sigmoid-gated residual
-  update, per-token outputs and the non-inplace per-token state trajectory;
-* the continuous-batching state pool — ``ssm_state_indices`` is addressed
-  by the kernel as ``i_n * stride_indices_seq + i_t`` (source lines 119 and
-  168), so 2-D per-token slot columns store every token of a sequence while
-  the 1-D form maps batch entries to slots when each sequence holds one
-  token; sentinel slots (``<= 0``) skip the whole sequence before any load
-  or store, leaving the unselected pool slots and the sentinel output rows
-  untouched — unlike the packed-decode kernel, which zero-writes them;
-* the input-validation errors — unflattened varlen batches and the
-  positive-scale guard — plus the default ``scale = K**-0.5``.
-
-Vendor scope: enflame-only increment under ``tests/unit_tests/coverage/``.
+The GCU launcher uses a flattened two-dimensional grid and selects masks
+for partial key and value tiles. Host tests capture launch arguments without
+running the kernel. Device tests compare outputs and recurrent states with
+an independent float64 CPU recurrence and check continuous-batching writes.
 """
 
 import math
@@ -31,22 +14,21 @@ import os
 import pytest
 import torch
 
-# Vendor-scope gate, following tests/unit_tests/dispatch/test_gcu_fla.py: every vendor CI job runs the whole
-# ``tests/unit_tests`` tree on hardware without a GCU runtime, so
-# non-enflame platforms must skip this module before its vendor import.
+# Other vendor CI jobs collect this tree without an Enflame runtime.
 _test_platform = os.environ.get("FL_TEST_PLATFORM")
 if _test_platform and _test_platform != "enflame":
     pytest.skip("GCU-specific unit tests only run on Enflame", allow_module_level=True)
 
-from vllm_fl.dispatch.backends.vendor.gcu.impl.fused_sigmoid_gating_gcu import (
-    fused_sigmoid_gating_delta_rule_update,
+from vllm_fl.dispatch.backends.vendor.gcu.impl import fused_sigmoid_gating
+from vllm_fl.dispatch.backends.vendor.gcu.impl.fused_sigmoid_gating import (
+    fused_sigmoid_gating_delta_rule_update_gcu,
 )
 
 
 def _recurrence(query, key, value, a, b, A_log, dt_bias, initial_state, scale):
     """Independent fp64 CPU recurrence for one (sequence, value-head) pair.
 
-    Mirrors the kernel math (source lines 131-163): ``x = a + dt_bias``
+    Mirrors the kernel math: ``x = a + dt_bias``
     through the thresholded softplus gives the decay ``exp(-exp(A_log) *
     softplus)``; the gated delta rule then runs ``h <- h * decay``,
     ``v' = (v - h k) * sigmoid(b)``, ``h <- h + v' (x) k`` and
@@ -112,7 +94,7 @@ def test_sigmoid_gating_matches_cpu_recurrence_with_state_trajectory():
         )
     }
 
-    o, final_state = fused_sigmoid_gating_delta_rule_update(
+    o, final_state = fused_sigmoid_gating_delta_rule_update_gcu(
         A_log=device["A_log"],
         a=device["a"],
         b=device["b"],
@@ -142,13 +124,13 @@ def test_sigmoid_gating_matches_cpu_recurrence_with_state_trajectory():
 
 
 @pytest.mark.gpu
-def test_sigmoid_gating_varlen_sentinel_updates_only_selected_slot():
+def test_sigmoid_gating_varlen_sentinel_updates_only_selected_slot(monkeypatch):
     # Varlen token stream cu_seqlens=[0, 2, 5] over a six-slot pool: seq0
     # (tokens 0-1) owns slot 3, seq1 (tokens 2-4) is the sentinel.  The 2-D
     # state indices carry one slot column per token because the kernel
     # addresses indices[i_n, i_t] (flat ``i_n * stride_indices_seq + i_t``),
     # so seq0 stores both tokens back into slot 3 and the sentinel's leading
-    # 0 makes its program return before any load or store.
+    # 0 makes its program return before reading the pool or writing output.
     value_heads, value_dim, key_dim = 2, 2, 2
     q = torch.tensor(
         [
@@ -228,7 +210,6 @@ def test_sigmoid_gating_varlen_sentinel_updates_only_selected_slot():
     expected_scale = key_dim**-0.5
     expected_seq0_o = torch.zeros(2, value_heads, value_dim, dtype=torch.float64)
     expected_slot3 = cpu_pool[3].to(torch.float64).clone()
-    misfire_o = torch.zeros(3, value_heads, value_dim, dtype=torch.float64)
     for hv in range(value_heads):
         outs, trace = _recurrence(
             q[0, :2, 0],
@@ -243,18 +224,6 @@ def test_sigmoid_gating_varlen_sentinel_updates_only_selected_slot():
         )
         expected_seq0_o[:, hv] = outs
         expected_slot3[hv] = trace[-1]
-        outs_misfire, _ = _recurrence(
-            q[0, 2:, 0],
-            k[0, 2:, 0],
-            v[0, 2:, hv],
-            a[0, 2:, hv],
-            b[0, 2:, hv],
-            A_log[hv],
-            dt_bias[hv],
-            cpu_pool[0, hv],
-            expected_scale,
-        )
-        misfire_o[:, hv] = outs_misfire
     device = {
         name: tensor.to("gcu")
         for name, tensor in (
@@ -271,7 +240,16 @@ def test_sigmoid_gating_varlen_sentinel_updates_only_selected_slot():
         )
     }
 
-    o, final_state = fused_sigmoid_gating_delta_rule_update(
+    # Seed the output allocation so the skipped rows can be checked exactly.
+    allocate_output = device["q"].new_empty
+    sentinel_output = -123.0
+
+    def new_empty(*shape, **kwargs):
+        return allocate_output(*shape, **kwargs).fill_(sentinel_output)
+
+    monkeypatch.setattr(device["q"], "new_empty", new_empty)
+
+    o, final_state = fused_sigmoid_gating_delta_rule_update_gcu(
         A_log=device["A_log"],
         a=device["a"],
         b=device["b"],
@@ -291,12 +269,8 @@ def test_sigmoid_gating_varlen_sentinel_updates_only_selected_slot():
     torch.testing.assert_close(
         actual_o[:2], expected_seq0_o.to(torch.float32), rtol=1e-4, atol=1e-4
     )
-    # The sentinel sequence leaves its output rows at whatever the internal
-    # new_empty returned (this kernel does not zero-write them, unlike the
-    # packed-decode kernel); they must not match the recurrence a broken
-    # sentinel check would produce from slot 0 with the filler tokens.
-    assert not torch.allclose(
-        actual_o[2:], misfire_o.to(torch.float32), rtol=1e-3, atol=1e-3
+    torch.testing.assert_close(
+        actual_o[2:], torch.full_like(actual_o[2:], sentinel_output), rtol=0, atol=0
     )
     actual_pool = final_state.cpu()
     torch.testing.assert_close(
@@ -361,7 +335,7 @@ def test_sigmoid_gating_1d_state_indices_map_batch_to_slots():
         )
     }
 
-    o, final_state = fused_sigmoid_gating_delta_rule_update(
+    o, final_state = fused_sigmoid_gating_delta_rule_update_gcu(
         A_log=device["A_log"],
         a=device["a"],
         b=device["b"],
@@ -401,7 +375,7 @@ def test_sigmoid_gating_rejects_unflattened_varlen_batch():
     b = torch.zeros(2, 3, 1)
 
     with pytest.raises(ValueError, match="expected to be 1"):
-        fused_sigmoid_gating_delta_rule_update(
+        fused_sigmoid_gating_delta_rule_update_gcu(
             A_log=torch.zeros(1),
             a=a,
             b=b,
@@ -414,13 +388,14 @@ def test_sigmoid_gating_rejects_unflattened_varlen_batch():
         )
 
 
-def test_sigmoid_gating_rejects_non_positive_scale():
+@pytest.mark.parametrize("scale", [0.0, -1.0])
+def test_sigmoid_gating_rejects_non_positive_scale(scale):
     q = torch.zeros(1, 2, 1, 2)
     k = torch.zeros(1, 2, 1, 2)
     v = torch.zeros(1, 2, 1, 2)
 
     with pytest.raises(AssertionError, match="scale must be positive"):
-        fused_sigmoid_gating_delta_rule_update(
+        fused_sigmoid_gating_delta_rule_update_gcu(
             A_log=torch.zeros(1),
             a=torch.zeros(1, 2, 1),
             b=torch.zeros(1, 2, 1),
@@ -428,6 +403,62 @@ def test_sigmoid_gating_rejects_non_positive_scale():
             q=q,
             k=k,
             v=v,
-            scale=-1.0,
+            scale=scale,
             initial_state=torch.zeros(1, 1, 2, 2),
         )
+
+
+@pytest.mark.parametrize(
+    ("batch", "key_dim", "value_dim", "expected_grid", "expected_tiles"),
+    [
+        (256, 2, 2, (256, 1), (2, 2, 1, False, False)),
+        (2, 3, 33, (4, 1), (4, 32, 2, True, True)),
+    ],
+)
+def test_sigmoid_gating_passes_grid_and_tile_masks(
+    monkeypatch, batch, key_dim, value_dim, expected_grid, expected_tiles
+):
+    launch = {}
+
+    class RecordingKernel:
+        def __getitem__(self, grid):
+            launch["grid"] = grid
+            return self.record
+
+        def record(self, **kwargs):
+            launch.update(kwargs)
+
+    monkeypatch.setattr(fused_sigmoid_gating, "_kernel_gcu", RecordingKernel())
+    q = torch.zeros(batch, 1, 1, 2 * key_dim)[..., ::2]
+    k = torch.zeros(batch, 1, 1, key_dim)
+    v = torch.zeros(batch, 1, 1, value_dim)
+    initial_state = torch.zeros(batch + 1, 1, value_dim, key_dim)
+    output, final_state = fused_sigmoid_gating_delta_rule_update_gcu(
+        A_log=torch.zeros(1),
+        a=torch.zeros(batch, 1, 1),
+        b=torch.zeros(batch, 1, 1),
+        dt_bias=torch.zeros(1),
+        q=q,
+        k=k,
+        v=v,
+        initial_state=initial_state,
+        ssm_state_indices=torch.arange(1, batch + 1, dtype=torch.int32),
+    )
+
+    assert launch["grid"] == expected_grid
+    tile_args = tuple(launch[key] for key in ("BK", "BV", "NV", "MASK_K", "MASK_V"))
+    assert tile_args == expected_tiles
+    assert launch["q"].is_contiguous()
+    torch.testing.assert_close(launch["q"], q)
+    assert launch["k"] is k
+    assert launch["scale"] == key_dim**-0.5
+    assert output.shape == v.shape
+    assert final_state is initial_state
+
+
+@pytest.mark.parametrize(
+    ("work_items", "expected_grid"),
+    [(65536, (65535, 2)), (65535 * 255, (65535, 255))],
+)
+def test_sigmoid_gating_grid_respects_gcu_axis_limits(work_items, expected_grid):
+    assert fused_sigmoid_gating._gcu_grid(work_items) == expected_grid
