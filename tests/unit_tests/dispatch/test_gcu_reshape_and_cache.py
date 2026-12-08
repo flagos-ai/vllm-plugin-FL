@@ -183,7 +183,7 @@ def test_standardized_cache_device_readback(monkeypatch, head_major, dtype, grap
     args["key"] = args["key"].to(dtype)
     args["value"] = args["value"].to(dtype)
     monkeypatch.setattr(
-        impl, "_strided_cache_kernel", None
+        impl, "_strided_cache_kernel", None, raising=False
     )  # These layouts must use the public provider, not the local kernel.
     if head_major:
         cache = torch.full((16, 2, 4, 8), -91.0, device="gcu", dtype=dtype)
@@ -211,3 +211,51 @@ def test_standardized_cache_device_readback(monkeypatch, head_major, dtype, grap
         cache.fill_(-91.0)
         graph.replay()
     torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
+
+
+def test_reshape_scratch_is_isolated_per_stream(monkeypatch):
+    from types import SimpleNamespace
+
+    impl._RESHAPE_SCRATCH.clear()
+    state = {"stream": 0, "capturing": False}
+    monkeypatch.setattr(
+        impl.torch.gcu,
+        "is_current_stream_capturing",
+        lambda: state["capturing"],
+    )
+    monkeypatch.setattr(
+        impl.torch.gcu,
+        "current_stream",
+        lambda: SimpleNamespace(stream_id=state["stream"]),
+    )
+    cache = torch.empty((2, 2, 2, 2))
+
+    default_buf = impl._reshape_scratch("key", cache)
+    state["stream"] = 7
+    other_stream_buf = impl._reshape_scratch("key", cache)
+    assert other_stream_buf is not default_buf
+
+    # Graph capture/replay shares the default-stream buffer.
+    state.update(stream=9, capturing=True)
+    assert impl._reshape_scratch("key", cache) is default_buf
+    impl._RESHAPE_SCRATCH.clear()
+
+
+def test_scratch_over_budget_reuses_shared_buffer(monkeypatch):
+    from types import SimpleNamespace
+
+    impl._RESHAPE_SCRATCH.clear()
+    state = {"stream": 0}
+    monkeypatch.setattr(impl.torch.gcu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        impl.torch.gcu,
+        "current_stream",
+        lambda: SimpleNamespace(stream_id=state["stream"]),
+    )
+    monkeypatch.setenv("VLLM_FL_GCU_SCRATCH_PER_STREAM_MAX_MB", "0")
+    cache = torch.empty((2, 2, 2, 2))
+
+    default_buf = impl._reshape_scratch("key", cache)
+    state["stream"] = 7
+    assert impl._reshape_scratch("key", cache) is default_buf
+    impl._RESHAPE_SCRATCH.clear()
