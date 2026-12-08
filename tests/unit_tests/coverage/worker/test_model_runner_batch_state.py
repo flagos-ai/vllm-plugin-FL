@@ -974,7 +974,7 @@ class TestUpdateStatesAfterModelExecute:
     def _runner(self, model_runner_module, *, hybrid=True, mode="none"):
         torch = import_module("torch")
         batch = _make_input_batch(model_runner_module)
-        spec = SimpleNamespace(method="ngram") if True else None
+        spec = SimpleNamespace(method="ngram")
         runner = _base_runner(
             model_runner_module,
             batch,

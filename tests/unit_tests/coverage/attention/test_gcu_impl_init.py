@@ -244,7 +244,7 @@ def gcu_impl_mod():
     )
     _leaf(
         modules,
-        "vllm.fl.triton_utils" if False else "vllm.triton_utils",
+        "vllm.triton_utils",
         tl=SimpleNamespace(constexpr="constexpr"),
         triton=SimpleNamespace(
             jit=lambda fn=None, **k: (lambda f: f) if fn is None else fn,

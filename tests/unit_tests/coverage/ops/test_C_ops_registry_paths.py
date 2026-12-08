@@ -421,24 +421,53 @@ class TestCpuViewImplGuard:
                 raise RuntimeError("CPU impl rejected")
             return real_impl(self_lib, name, fn, key)
 
-        # On hosts with a real vllm import, torch.ops._C already carries a
-        # native PYTHON kernel for the query ops; torch's library guard then
-        # rejects any further CompositeImplicitAutograd registration for the
-        # same op — exactly the collision the production has_native gate
-        # exists to avoid. The suppression contract under test (a rejecting
-        # CPU impl not aborting registration) can only be observed where no
-        # native kernel pre-exists; skip on such hosts. A missing op raises
-        # from the probe and means no kernel exists (Windows hosts): run.
+        # On hosts with a real vllm import, torch may already hold native
+        # kernels for the query ops under ANY dispatch key (h20's empty CUDA
+        # wheel registers some, none of them CompositeImplicitAutograd); the
+        # production has_native gate then skips re-registering them, so the
+        # suppression contract under test (a rejecting CPU impl not aborting
+        # the CompositeImplicitAutograd registrations) cannot be observed.
+        # Mirror the production probe exactly: any key in the full keyset.
         try:
-            has_native_kernel = torch._C._dispatch_has_kernel_for_dispatch_key(
-                "_C::cutlass_scaled_mm_supports_fp8", "CompositeImplicitAutograd"
+            has_native_kernel = torch._C._dispatch_has_kernel_for_any_dispatch_key(
+                "_C::cutlass_scaled_mm_supports_fp8",
+                torch._C._dispatch_keyset_full(),
             )
-        except RuntimeError:
+        except (RuntimeError, AttributeError):
             has_native_kernel = False
         if has_native_kernel:
             pytest.skip("real vllm already registered the query op kernel")
 
-        monkeypatch.setattr(torch.library.Library, "impl", recording_impl)
+        # The production has_native gate consults the LIVE dispatch tables;
+        # on real-vllm hosts vllm_fl's startup (or the vendor wheel) may
+        # already hold kernels for the query ops, in which case torch's
+        # library guard rejects any re-registration and the suppression
+        # contract cannot be observed — the same collision the production
+        # gate exists to avoid. Pin the fresh copy's probes to "absent" so
+        # the loop attempts every impl, and convert a mid-test collision
+        # with a pre-registered kernel into a skip.
+        monkeypatch.setattr(
+            registry, "_has_composite_kernel", lambda name: False, raising=False
+        )
+        monkeypatch.setattr(
+            torch._C,
+            "_dispatch_has_kernel_for_any_dispatch_key",
+            lambda name, keyset: False,
+            raising=False,
+        )
+
+        def recording_impl_or_skip(self_lib, name, fn, key="CompositeImplicitAutograd"):
+            try:
+                attempts.append((name, key))
+                if key == "CPU":
+                    raise RuntimeError("CPU impl rejected")
+                return real_impl(self_lib, name, fn, key)
+            except RuntimeError as exc:
+                if "already a kernel registered" in str(exc):
+                    pytest.skip("real vllm already registered the query op kernel")
+                raise
+
+        monkeypatch.setattr(torch.library.Library, "impl", recording_impl_or_skip)
         libs = None
         try:
             registry.register_op_schemas()

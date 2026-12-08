@@ -41,7 +41,6 @@ _ROOT = Path(__file__).resolve().parents[4]
 _SOURCE = (
     _ROOT / "vllm_fl" / "dispatch" / "backends" / "vendor" / "iluvatar" / "iluvatar.py"
 )
-_MODULE_NAME = "fl_cov_iluvatar_under_test"
 
 _PLATFORM = SimpleNamespace(vendor_name=None, device_type="cpu", is_cuda=lambda: False)
 
@@ -334,10 +333,6 @@ class TestPatchTritonLanguage:
 
     def test_import_failure_warns(self, iluvatar, monkeypatch, caplog):
         """A triton.language import failure warns instead of raising."""
-
-        class _Missing:
-            def __getitem__(self, name):
-                raise ImportError(name)
 
         monkeypatch.setitem(sys.modules, "triton.language", None)
         with caplog.at_level("WARNING"):

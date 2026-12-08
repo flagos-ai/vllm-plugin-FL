@@ -359,12 +359,7 @@ class TestGCUBackendMetadata:
                 mamba_ssm_cache_dtype="float32", mamba_cache_dtype="auto"
             ),
         )
-        monkeypatch.setitem(
-            sys.modules["vllm.config.vllm"].__dict__,
-            "get_current_vllm_config_or_none",
-            lambda: cfg,
-            # setattr through the module object:
-        ) if False else monkeypatch.setattr(
+        monkeypatch.setattr(
             sys.modules["vllm.config.vllm"],
             "get_current_vllm_config_or_none",
             lambda: cfg,

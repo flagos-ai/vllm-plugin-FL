@@ -38,8 +38,6 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-_SOURCE_STUBS = ("vllm", "vllm_fl")
-
 
 def _make_heuristics(
     precompile_params=("self", "cfg"),
@@ -605,18 +603,6 @@ class TestDtypePreservingCodegen:
                 )
                 return "module"
 
-        # Give the static function a genuine closure: the adapter inspects
-        # original.__closure__ AFTER the source match, so a real cell with
-        # the right body is what reaches the rejection.
-
-        def make_closure(body):
-            cell = {"keep": body}
-
-            def closed(*args, **kwargs):
-                return cell["keep"](*args, **kwargs)
-
-            return closed
-
         # inspect.getsource must resolve, so the closure function lives in
         # a real file on disk; exec-ing from that file keeps the source
         # readable AND the closure cell live.
@@ -711,10 +697,6 @@ class TestApplyInductorGcuPatch:
         monkeypatch.setitem(
             sys.modules, "torch._inductor.runtime.triton_heuristics", heuristics
         )
-
-        class _Provider:
-            GCUTritonConfigGenerator = None
-            GCUInductorPatcher = None
 
         backend_register = ModuleType("torch_gcu.gcu.inductor.backend_register")
         for name, path in (

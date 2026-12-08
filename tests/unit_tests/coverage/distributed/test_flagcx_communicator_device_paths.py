@@ -121,11 +121,11 @@ class _RecordingTorchDeviceFn:
         outer = self
 
         class _Ctx:
-            def __enter__(inner):
+            def __enter__(self):
                 outer.entered.append(device)
-                return inner
+                return self
 
-            def __exit__(inner, *exc):
+            def __exit__(self, *exc):
                 outer.exited += 1
                 return False
 
@@ -166,7 +166,7 @@ def flagcx_module(monkeypatch):
         "vllm.logger": _leaf("vllm.logger", init_logger=_OnceLogger),
         "vllm.utils": _leaf("vllm.utils", __path__=[]),
         "vllm.utils.torch_utils": _leaf(
-            "vllm.utils.torch_utils", current_stream=lambda: _SyncStream()
+            "vllm.utils.torch_utils", current_stream=_SyncStream
         ),
         "vllm.platforms": _leaf(
             "vllm.platforms",
@@ -352,7 +352,7 @@ class TestConstructor:
 
         native, _ = _make_native(monkeypatch, flagcx_module)
         _arm_ctypes_bindings(monkeypatch, flagcx_module)
-        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", lambda: _FakeUniqueId())
+        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", _FakeUniqueId)
         # wheel_library=None clears the default library location, so give
         # the ctor the FLAGCX_PATH fallback instead of letting it disable.
         monkeypatch.setenv("FLAGCX_PATH", "/opt/flagcx")
@@ -423,7 +423,7 @@ class TestConstructor:
         """Without an explicit path the wheel library location is passed on."""
         native, _ = _make_native(monkeypatch, flagcx_module)
         _arm_ctypes_bindings(monkeypatch, flagcx_module)
-        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", lambda: _FakeUniqueId())
+        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", _FakeUniqueId)
         warmup = _SyncStream()
         monkeypatch.setattr(flagcx_module, "current_stream", lambda: warmup)
         seen = []
@@ -444,7 +444,7 @@ class TestConstructor:
         """No wheel library: FLAGCX_PATH/build/lib is the default location."""
         native, _ = _make_native(monkeypatch, flagcx_module)
         _arm_ctypes_bindings(monkeypatch, flagcx_module)
-        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", lambda: _FakeUniqueId())
+        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", _FakeUniqueId)
         warmup = _SyncStream()
         monkeypatch.setattr(flagcx_module, "current_stream", lambda: warmup)
         monkeypatch.setattr(flagcx_module, "_flagcx_wheel_library", None)
@@ -618,7 +618,7 @@ class TestTorchDistributedGroupConstruction:
             ),
         )
         native_id = SimpleNamespace(internal=list(range(16)))
-        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", lambda: _FakeUniqueId())
+        monkeypatch.setattr(flagcx_module, "flagcxUniqueId", _FakeUniqueId)
         native.flagcxGetUniqueId.return_value = native_id
         warmup = _SyncStream()
         monkeypatch.setattr(flagcx_module, "current_stream", lambda: warmup)

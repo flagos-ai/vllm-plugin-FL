@@ -116,6 +116,11 @@ def test_communicator_loads_matched_api_and_library(monkeypatch, api, explicit_l
 
 def test_wheel_fallback_is_not_enabled_on_other_platforms(monkeypatch):
     monkeypatch.setenv("GEMS_VENDOR", "nvidia")
+    # Runners that ship a FlagCX checkout export FLAGCX_PATH; the prebuilt
+    # wheel branch would then find libflagcx.so and mark FlagCX available on
+    # a host whose vendor is not sunrise. Unset it so the test observes the
+    # "no checkout, no wheel" contract it is about.
+    monkeypatch.delenv("FLAGCX_PATH", raising=False)
     install_module(monkeypatch, "vllm.distributed.utils", StatelessProcessGroup=object)
     install_module(monkeypatch, "vllm.logger", init_logger=logging.getLogger)
     install_module(monkeypatch, "vllm.utils.torch_utils", current_stream=Mock())
