@@ -3,6 +3,10 @@
 # Setup script for Enflame S60 CI.
 set -euo pipefail
 
+# The validated S60 image follows PEP 668; CI installs only test/plugin
+# packages into its system Python, so allow pip to write there.
+export PIP_BREAK_SYSTEM_PACKAGES=1
+
 : "${VLLM_PLUGINS:?VLLM_PLUGINS is not set}"
 : "${TOPS_VISIBLE_DEVICES:?TOPS_VISIBLE_DEVICES is not set}"
 
@@ -26,13 +30,23 @@ fi
 # The SDK's private pip index lacks xdist; override it for this command only.
 python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple 'pytest-xdist>=3.0.0,<4'
 
-# Reinstall only the checked-out plugin without resolving image dependencies.
+# The S60 image's setuptools predates PEP 639; the plugin's pyproject requires
+# setuptools>=77 for its SPDX license expression. Build the wheel with an
+# isolated newer setuptools, then install it --no-deps into the image runtime
+# so vendor-pinned setuptools 69.5.1 remains untouched.
+plugin_build_dir=$(mktemp -d)
+trap 'rm -rf "${plugin_build_dir}"' EXIT
+python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple \
+  --target "${plugin_build_dir}/setuptools" --no-deps 'setuptools>=77,<81'
 unset PYTHONPATH
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   echo 'PYTHONPATH=' >> "${GITHUB_ENV}"
 fi
-
-python -m pip install --no-build-isolation --no-deps -e .
+mkdir -p "${plugin_build_dir}/wheel"
+PYTHONPATH="${plugin_build_dir}/setuptools" \
+  python -m pip wheel . --no-deps --no-build-isolation \
+  -w "${plugin_build_dir}/wheel"
+python -m pip install --break-system-packages --no-deps --force-reinstall "${plugin_build_dir}/wheel/"*.whl
 
 python - <<'PY'
 import flag_gems
