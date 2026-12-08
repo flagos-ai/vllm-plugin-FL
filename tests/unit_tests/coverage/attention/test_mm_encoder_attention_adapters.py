@@ -38,6 +38,56 @@ _SOURCE = Path(__file__).resolve().parents[4] / "vllm_fl/attention/utils.py"
 _MODULE_NAME = "supp_attention_utils_under_test"
 
 _VIT_LEAVES = ("vllm.v1.attention.ops.vit_attn_wrappers",)
+
+
+def _bshd_sdpa_with_gqa_support():
+    """F.scaled_dot_product_attention, plus a GQA broadcast shim if needed.
+
+    Enflame ships a torch_gcu SDPA that ignores ``enable_gqa`` and raises a
+    head-size mismatch for 4 query heads / 2 kv heads. The Hygon adapter is
+    a thin layout/padding wrapper around this entry point, so repeating the
+    kv heads keeps the numeric contract testable on that torch build.
+    """
+    probe_q = torch.randn(1, 4, 3, 8)
+    probe_k = torch.randn(1, 2, 3, 8)
+    try:
+        F.scaled_dot_product_attention(probe_q, probe_k, probe_k, enable_gqa=True)
+        return F.scaled_dot_product_attention
+    except Exception:  # noqa: BLE001 - probe of a vendor SDPA replacement
+        real = F.scaled_dot_product_attention
+
+        def sdpa(
+            q,
+            k,
+            v,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=None,
+            enable_gqa=False,
+            **kwargs,
+        ):
+            # Inputs are BHSD here (the adapter rearranges before calling).
+            if enable_gqa and k.shape[1] != q.shape[1]:
+                repeats = q.shape[1] // k.shape[1]
+                k = k.repeat_interleave(repeats, dim=1)
+                v = v.repeat_interleave(repeats, dim=1)
+                enable_gqa = False
+            return real(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
+                enable_gqa=enable_gqa,
+                **kwargs,
+            )
+
+        return sdpa
+
+
 _MM_LEAVES = ("vllm.model_executor.layers.attention.mm_encoder_attention",)
 
 
@@ -86,7 +136,7 @@ def _install_vllm_stubs(monkeypatch, vendor_name, is_cuda=False):
     vit = modules[_VIT_LEAVES[0]]
     vit.einops = SimpleNamespace(rearrange=_rearrange_bshd_bhsd)
     vit.F = SimpleNamespace(
-        pad=F.pad, scaled_dot_product_attention=F.scaled_dot_product_attention
+        pad=F.pad, scaled_dot_product_attention=_bshd_sdpa_with_gqa_support()
     )
     original_calls = []
 

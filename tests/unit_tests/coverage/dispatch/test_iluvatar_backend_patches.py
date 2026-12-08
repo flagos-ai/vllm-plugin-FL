@@ -45,6 +45,23 @@ _SOURCE = (
 _PLATFORM = SimpleNamespace(vendor_name=None, device_type="cpu", is_cuda=lambda: False)
 
 
+def _isolated_heuristics(monkeypatch):
+    """A private torch._inductor.runtime.triton_heuristics module.
+
+    Vendor wheels (torch_gcu, ...) install their own GPUTarget remap and
+    marker on the real module at import time. Patching the real module here
+    would make the probe depend on host history (on an Enflame runner the
+    marker is already set and the remap points at "gcu"); a private module
+    keeps this test's stub tree and the production patch independent.
+    """
+    import torch._inductor.runtime as inductor_runtime
+
+    module = ModuleType("torch._inductor.runtime.triton_heuristics")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(inductor_runtime, "triton_heuristics", module, raising=False)
+    return module
+
+
 def _leaf(name, **attrs):
     module = ModuleType(name)
     for key, value in attrs.items():
@@ -628,24 +645,15 @@ class TestPatchTorchInductor:
         monkeypatch.setitem(sys.modules, "triton.backends.compiler", compiler_mod)
         monkeypatch.setattr(vendor_stub, "compiler", compiler_mod)
 
-        import torch._inductor.runtime.triton_heuristics as real_heuristics
+        heuristics = _isolated_heuristics(monkeypatch)
 
-        try:
-            iluvatar.patch_torch_inductor_for_iluvatar(strict=True)
-            assert getattr(real_heuristics, "_iluvatar_gputarget_patched", False)
-            patched = real_heuristics.GPUTarget
-            instance = patched("cuda", 90, False)
-            assert instance.backend == "corex"
-            # The non-cuda passthrough keeps its name.
-            assert patched("corex", 90, False).backend == "corex"
-        finally:
-            # Restore the real heuristics module so later files see the
-            # unpatched GPUTarget (the marker would suppress re-patching).
-            import importlib
-
-            if getattr(real_heuristics, "_iluvatar_gputarget_patched", False):
-                del real_heuristics._iluvatar_gputarget_patched
-                importlib.reload(real_heuristics)
+        iluvatar.patch_torch_inductor_for_iluvatar(strict=True)
+        assert getattr(heuristics, "_iluvatar_gputarget_patched", False)
+        patched = heuristics.GPUTarget
+        instance = patched("cuda", 90, False)
+        assert instance.backend == "corex"
+        # The non-cuda passthrough keeps its name.
+        assert patched("corex", 90, False).backend == "corex"
 
 
 # ---------------------------------------------------------------------------
@@ -928,19 +936,12 @@ class TestInductorTargetFallback:
         monkeypatch.setitem(sys.modules, "triton.backends.compiler", compiler_mod)
         vendor_stub.compiler = compiler_mod
 
-        import torch._inductor.runtime.triton_heuristics as real_heuristics
+        heuristics = _isolated_heuristics(monkeypatch)
 
-        try:
-            # Non-strict: the fallback target is 'corex' and the patch runs.
-            iluvatar.patch_torch_inductor_for_iluvatar(strict=False)
-            assert getattr(real_heuristics, "_iluvatar_gputarget_patched", False)
-            assert real_heuristics.GPUTarget("cuda", 90, False).backend == "corex"
-        finally:
-            import importlib
-
-            if getattr(real_heuristics, "_iluvatar_gputarget_patched", False):
-                del real_heuristics._iluvatar_gputarget_patched
-                importlib.reload(real_heuristics)
+        # Non-strict: the fallback target is 'corex' and the patch runs.
+        iluvatar.patch_torch_inductor_for_iluvatar(strict=False)
+        assert getattr(heuristics, "_iluvatar_gputarget_patched", False)
+        assert heuristics.GPUTarget("cuda", 90, False).backend == "corex"
 
     def test_no_supported_target_strict_raises(self, iluvatar, monkeypatch):
         """Under strict mode the unsupported-target fallback raises."""
