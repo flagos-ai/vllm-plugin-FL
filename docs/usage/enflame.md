@@ -29,7 +29,7 @@ Use the S60 CI environment for both modes:
 ```bash
 unset VLLM_USE_V2_MODEL_RUNNER
 export VLLM_PLUGINS=fl VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999
-export TOPS_VISIBLE_DEVICES=0,1,2,3
+export TOPS_VISIBLE_DEVICES=2,3
 export TORCH_GCU_ENABLE_INT64_AND_UINT64=1 ENABLE_I64_CHECK=0
 export TORCHGCU_INDUCTOR_ENABLE=0 OMP_NUM_THREADS=4 MAX_NUM_SEQS=128
 export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -50,9 +50,9 @@ Use `--enforce-eager` for eager inference:
 vllm serve "$MODEL" \
   --served-model-name qwen \
   --host 0.0.0.0 --port 8000 \
-  --tensor-parallel-size 4 \
+  --tensor-parallel-size 2 \
   --max-model-len 32768 \
-  --gpu-memory-utilization 0.78 \
+  --gpu-memory-utilization 0.90 \
   --max-num-seqs "$MAX_NUM_SEQS" \
   --max-num-batched-tokens 4096 \
   --allowed-local-media-path "$IMAGES" \
@@ -68,9 +68,9 @@ This captures and replays decode graphs; prefill remains eager:
 vllm serve "$MODEL" \
   --served-model-name qwen \
   --host 0.0.0.0 --port 8000 \
-  --tensor-parallel-size 4 \
+  --tensor-parallel-size 2 \
   --max-model-len 32768 \
-  --gpu-memory-utilization 0.78 \
+  --gpu-memory-utilization 0.90 \
   --max-num-seqs "$MAX_NUM_SEQS" \
   --max-num-batched-tokens 4096 \
   --allowed-local-media-path "$IMAGES" \
@@ -82,9 +82,7 @@ Notes:
 
 - `mode=NONE` disables torch.compile/Inductor; `TORCHGCU_INDUCTOR_ENABLE=0`
   keeps this path away from the gcu300 Inductor fallback.
-- `MAX_NUM_SEQS=128` was used for the validated runs. The 27B run reported 242
-  available Mamba cache blocks and failed at 256; keep the value within the
-  blocks available for the target model/configuration.
+- Keep `MAX_NUM_SEQS` within the Mamba cache blocks available for the model.
 - Confirm graph capture via `Capturing CUDA graphs (FULL)` in the startup log.
 - FULL graph (prefill + decode) replay is not validated; keep
   `FULL_DECODE_ONLY` unless that path is separately verified.
@@ -230,7 +228,7 @@ docker run --rm --privileged --ipc=host \
 
 Run Docker commands on the S60 host. It needs the compatible Enflame driver,
 Docker, and tmux. Check accelerator memory and process ownership before choosing
-four available devices for tensor parallelism:
+two available devices for tensor parallelism:
 
 ```bash
 efsmi
@@ -238,7 +236,7 @@ docker version
 tmux -V
 ```
 
-The checked-in CI configuration uses devices `0,1,2,3`. Select four free cards
+The checked-in CI configuration uses devices `2,3`. Select two free cards
 for each local run. The examples run one model and mode at a time.
 
 Start a unique tmux session before cloning, pulling the image, or running setup
@@ -262,7 +260,7 @@ cd vllm-plugin-FL
 
 export REPO_DIR="$PWD"
 export MODEL_ROOT=/public-flash/models
-export TOPS_VISIBLE_DEVICES=0,1,2,3
+export TOPS_VISIBLE_DEVICES=2,3
 
 test -f "$MODEL_ROOT/Qwen3.6-27B/config.json"
 test -f "$MODEL_ROOT/Qwen3.6-35B-A3B/config.json"
@@ -348,7 +346,7 @@ bash .github/scripts/enflame/check.sh 2>&1 | tee /logs/check.log
 bash .github/scripts/enflame/setup.sh 2>&1 | tee /logs/setup.log
 ```
 
-`check.sh` requires at least four visible GCUs and creates a small GCU tensor.
+`check.sh` requires at least two visible GCUs and creates a small GCU tensor.
 The image supplies vLLM, flaggems-vllm, the vendor runtime, and test dependencies.
 `setup.sh` installs `pytest-xdist` and `pytest-json-report` from the configured
 mirror. It builds the checkout's wheel with a separate setuptools installation,
@@ -385,9 +383,9 @@ vllm serve "/models/$MODEL_NAME" \
   --served-model-name qwen \
   --host 0.0.0.0 \
   --port 8000 \
-  --tensor-parallel-size 4 \
+  --tensor-parallel-size 2 \
   --max-model-len 32768 \
-  --gpu-memory-utilization 0.78 \
+  --gpu-memory-utilization 0.90 \
   --max-num-seqs "$MAX_NUM_SEQS" \
   --max-num-batched-tokens 4096 \
   --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
@@ -399,13 +397,12 @@ These settings match the checked-in S60 inference configurations:
 
 | Setting | Purpose |
 |---|---|
-| `gpu_memory_utilization=0.78` | Sets the tested vLLM device-memory budget. |
+| `gpu_memory_utilization=0.90` | Sets the vLLM device-memory budget for TP2. |
 | `max_num_seqs=128` | Caps the number of sequences scheduled together. |
 | `max_num_batched_tokens=4096` | Caps tokens processed in one scheduling iteration, including chunked prefill. |
 | `NONE` / `FULL_DECODE_ONLY` | Disables Inductor compilation and captures decode graphs. |
 
-Check the runner selection in the startup log. The TP4 graph verification used
-the V1 model runner with `VLLM_USE_V2_MODEL_RUNNER` unset.
+Check the runner selection in the startup log.
 
 Cold-cache compilation and graph capture can take substantial time. The native
 S60 inference jobs allow 120 minutes. Follow the service log and wait for startup to
@@ -435,8 +432,8 @@ session before using the same devices for another model, mode, or test.
   success alone does not establish GCU availability.
 - **Compiler guard fails:** retain its output and recreate the container from
   the pinned image. Do not bypass the guard or install a generic Triton wheel.
-- **Out of memory:** check that the four selected cards are available and that
-  the S60 `0.78` budget is applied. Changing context length, concurrency,
+- **Out of memory:** check that both selected cards are available and that
+  the S60 `0.90` budget is applied. Changing context length, concurrency,
   precision, or tensor parallelism requires separate validation of that new
   configuration.
 - **Runner or speculative-decoding error:** Enflame does not force the runner environment variable. When unset, vLLM

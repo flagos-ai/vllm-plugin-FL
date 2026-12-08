@@ -156,7 +156,7 @@ def test_enflame_s60_compilation_config_reaches_engine_and_cli(case, monkeypatch
     assert cfg.engine_kwargs()["compilation_config"] == expected
     assert cfg.engine_kwargs()["max_num_batched_tokens"] == 4096
     assert cfg.engine_kwargs()["max_model_len"] == 32768
-    assert cfg.engine_kwargs()["tensor_parallel_size"] == 4
+    assert cfg.engine_kwargs()["tensor_parallel_size"] == 2
     assert cfg.engine_kwargs()["enforce_eager"] == case.endswith("_eager")
     assert cfg.engine_kwargs()["trust_remote_code"] is True
     args = cfg.serve_args()
@@ -221,7 +221,7 @@ def test_ascend_910c_caps_offline_profile_batch():
     )
 
 
-def test_enflame_ci_preserves_coverage_with_tp4_defaults():
+def test_enflame_ci_preserves_coverage_with_tp2_defaults():
     from tests.utils.platform_config import PlatformConfig
 
     config = PlatformConfig.load("enflame", device="s60")
@@ -230,7 +230,7 @@ def test_enflame_ci_preserves_coverage_with_tp4_defaults():
     assert config.env_defaults["OMP_NUM_THREADS"] == "4"
     assert config.env_defaults["FL_ADAPTATION_GATE_REQUEST_TIMEOUT"] == "1200"
     overrides = config.get_device_case_overrides("qwen3_6", "35b_a3b_tp2_graph")
-    assert overrides["llm"]["gpu_memory_utilization"] == 0.78
+    assert overrides["llm"]["gpu_memory_utilization"] == 0.90
     cfg = ModelConfig.load(
         "qwen3_6", "35b_a3b_tp2_graph", platform="enflame", device="s60"
     )

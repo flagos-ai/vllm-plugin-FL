@@ -37,9 +37,8 @@ device_overrides:
       - qwen3_6/35b_a3b_tp2_eager
       - qwen3_6/35b_a3b_tp2_graph
     llm:
-      tensor_parallel_size: 4
       max_model_len: 32768
-      gpu_memory_utilization: 0.78
+      gpu_memory_utilization: 0.90
       max_num_seqs: 128
       trust_remote_code: true
       # Bound prefill/profile workspace independently of decode capture sizes.

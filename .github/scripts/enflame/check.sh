@@ -23,8 +23,8 @@ if not hasattr(torch, "gcu") or not torch.gcu.is_available():
 
 count = torch.gcu.device_count()
 print(f"Enflame GCU count: {count}")
-if count < 4:
-    raise RuntimeError(f"At least 4 GCUs are required, found {count}")
+if count < 2:
+    raise RuntimeError(f"At least 2 GCUs are required, found {count}")
 
 tensor = torch.ones((32, 32), device="gcu:0")
 torch.gcu.synchronize()
