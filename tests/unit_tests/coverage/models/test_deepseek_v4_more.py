@@ -1388,6 +1388,41 @@ def _real_vllm_config(
     return shell
 
 
+@pytest.fixture(autouse=True)
+def _restore_distributed_state():
+    """Tear down the one-process gloo group this module may start.
+
+    ``_init_gloo_dist`` initialises the *default* process group. Leaving it
+    alive leaks a rank-0 world into every later test on the same xdist
+    worker; ``io_common.get_rank`` then prefers the stale group over the
+    ``RANK`` env var and the base suite's rank-directory tests fail.
+    vLLM's own group/state bookkeeping is reset too, so a second test in
+    this module can initialise a fresh group.
+    """
+    import torch.distributed as torch_dist
+
+    already_initialized = torch_dist.is_initialized()
+    yield
+    if already_initialized or not torch_dist.is_initialized():
+        return
+    try:
+        import vllm.distributed as vdist
+
+        vdist.destroy_model_parallel()
+        vdist.destroy_distributed_environment()
+    except Exception:  # noqa: BLE001 - cleanup must never fail the test
+        pass
+    if torch_dist.is_initialized():
+        torch_dist.destroy_process_group()
+    if torch_dist.is_initialized():
+        # Some vendor builds keep is_initialized() True after destroy.
+        import torch.distributed.distributed_c10d as c10d
+
+        torch_dist._world = None  # type: ignore[attr-defined]
+        c10d._world = None
+        c10d._default_pg = None
+
+
 def _init_gloo_dist():
     """One-process gloo distributed group (idempotent within a session)."""
     import tempfile
