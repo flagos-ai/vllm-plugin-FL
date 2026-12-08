@@ -114,9 +114,10 @@ and no existing service is stopped. No compiler caches or timing databases are
 distributed. Fresh caches require warmup/compilation.
 
 Defaults: TP16, BF16 main/index KV, block128, maxlen131072, maxseq64, MBT8192,
-gpu-memory-utilization0.96, standard vLLM Scheduler, watermark0, no prefix cache
-and no async scheduling. The accepted FULL_AND_PIECEWISE graph configuration is
-retained, with one capture warmup; the model's Inductor compilation mode is NONE.
+gpu-memory-utilization0.96, watermark0, and no prefix cache. The launcher passes
+`--async-scheduling` and lets vLLM select its native async scheduler.
+The accepted FULL_AND_PIECEWISE graph configuration is retained, with one capture
+warmup; the model's Inductor compilation mode is NONE.
 There is no custom KV admission scheduler in this profile.
 
 The communication example uses four MCCL channels, P2P cap4 and a 1MiB buffer.
