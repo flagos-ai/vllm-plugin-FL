@@ -1,9 +1,28 @@
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm_fl.dispatch.backends.vendor.iluvatar import paged_attention
+
+
+def test_importing_paged_attention_does_not_load_backend():
+    probe = """
+import sys
+from vllm_fl.dispatch.backends.vendor.iluvatar import paged_attention
+
+backend_module = 'vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar'
+assert backend_module not in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, "-c", probe],
+        env={**os.environ, "VLLM_PLUGINS": ""},
+        check=True,
+        timeout=60,
+    )
 
 
 @pytest.fixture
