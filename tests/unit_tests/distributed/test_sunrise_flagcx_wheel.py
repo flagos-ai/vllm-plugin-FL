@@ -17,6 +17,13 @@ from vllm_fl.dispatch.backends.vendor.sunrise import patch
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.fixture(autouse=True)
+def isolate_flagcx_path(monkeypatch):
+    # Vendor CI images may point this at a real packaged API. Each simulated
+    # platform test must opt into its own path instead of loading the host SDK.
+    monkeypatch.delenv("FLAGCX_PATH", raising=False)
+
+
 def install_module(monkeypatch, name, **attrs):
     module = ModuleType(name)
     module.__dict__.update(attrs)
@@ -114,9 +121,26 @@ def test_communicator_loads_matched_api_and_library(monkeypatch, api, explicit_l
     assert communicator._legacy_unique_id_api is (api == "legacy")
 
 
-def test_wheel_fallback_is_not_enabled_on_other_platforms(monkeypatch):
-    monkeypatch.delenv("FLAGCX_PATH", raising=False)
+@pytest.mark.parametrize("explicit_wheel", [False, True])
+def test_wheel_fallback_is_not_enabled_on_other_platforms(
+    monkeypatch, tmp_path, explicit_wheel
+):
     monkeypatch.setenv("GEMS_VENDOR", "nvidia")
+    if explicit_wheel:
+        # Explicit wheel paths are supported outside Sunrise too. They must not
+        # be confused with the implicit Sunrise-only import fallback below.
+        (tmp_path / "lib").mkdir()
+        (tmp_path / "lib" / "libflagcx.so").touch()
+        (tmp_path / "api.py").write_text(
+            "FLAGCXLibrary = object()\n"
+            "buffer_type = flagcxComm_t = flagcxDataTypeEnum = object\n"
+            "flagcxUniqueId = flagcxRedOpTypeEnum = object\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("FLAGCX_PATH", str(tmp_path))
+        monkeypatch.delitem(
+            sys.modules, "_sunrise_flagcx_other_test._wheel_api", raising=False
+        )
     install_module(monkeypatch, "vllm.distributed.utils", StatelessProcessGroup=object)
     install_module(monkeypatch, "vllm.logger", init_logger=logging.getLogger)
     install_module(monkeypatch, "vllm.utils.torch_utils", current_stream=Mock())
@@ -131,8 +155,14 @@ def test_wheel_fallback_is_not_enabled_on_other_platforms(monkeypatch):
     spec = importlib.util.spec_from_file_location("_sunrise_flagcx_other_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert not module._flagcx_available
+    assert module._flagcx_available is explicit_wheel
     assert not module._flagcx_packaged_library
+    if explicit_wheel:
+        assert module._flagcx_wheel_library == str(
+            (tmp_path / "lib" / "libflagcx.so").absolute()
+        )
+    else:
+        assert module._flagcx_wheel_library is None
 
 
 @pytest.fixture
