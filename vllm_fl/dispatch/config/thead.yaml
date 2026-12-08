@@ -42,5 +42,11 @@ op_backends:
     - reference
 
 # FlagOS operator blacklist
+# Kernel function name, not ATen op name (FlagGems matches item[1].__name__).
+# mm_out: FlagGems Triton GEMM (kernel fn `mm_out`) corrupts PPU TP>1 full-graph
+# CUDA Graph decode output (qwen3.6-27B MLA: text_concurrent_8 degrades to
+# repeated token 1111). Keep native mm_out for PPU until FlagGems fixes it.
+# Tracked internally as T-Head output-1111 graph-mode regression.
 flagos_blacklist:
+  - mm_out
 
