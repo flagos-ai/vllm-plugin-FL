@@ -24,11 +24,10 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   done
 fi
 
-# Preserve the image's vendor SDK, vLLM and flaggems-vllm. Older CI image
-# digests lack xdist, which tests/run.py and session-finish probes require.
-# Resolve only this test tool (and execnet), never the project's runtime extras.
-# The SDK's private pip index lacks xdist; override it for this command only.
-python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple 'pytest-xdist>=3.0.0,<4'
+# Preserve the image's vendor SDK, vLLM and flaggems-vllm. Install the
+# pytest plugins required by tests/run.py without resolving runtime extras.
+python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple \
+  'pytest-xdist>=3.0.0,<4' pytest-json-report
 
 # The S60 image's setuptools predates PEP 639; the plugin's pyproject requires
 # setuptools>=77 for its SPDX license expression. Build the wheel with an

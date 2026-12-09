@@ -73,3 +73,5 @@ flagos_blacklist:
   - fill_scalar_
   # Singleton cumsum_out returns its input without writing graph metadata.
   - cumsum_out
+  - linear
+  - mm

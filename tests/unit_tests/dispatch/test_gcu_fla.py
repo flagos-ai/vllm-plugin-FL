@@ -33,6 +33,7 @@ class _CaptureKernel:
 @pytest.mark.parametrize("use_exp2", [False, True])
 def test_chunk_wrapper_preserves_kda_exp2_option(monkeypatch, use_exp2):
     kernel = _CaptureKernel()
+    monkeypatch.setattr(chunk_delta_h, "_upstream_launcher", None)
     monkeypatch.setattr(
         chunk_delta_h, "chunk_gated_delta_rule_fwd_kernel_h_blockdim64_gcu", kernel
     )

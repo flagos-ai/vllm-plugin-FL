@@ -52,6 +52,7 @@ def adapter(monkeypatch):
     # Tests use CPU allocations while retaining accelerator device metadata.
     module.torch = SimpleNamespace(
         int32=torch.int32,
+        int64=torch.int64,
         empty=lambda shape, *, dtype, device: torch.empty(shape, dtype=dtype),
     )
     return module, platform
@@ -60,6 +61,7 @@ def adapter(monkeypatch):
 class _Ids:
     def __init__(self, device):
         self.device = SimpleNamespace(type=device)
+        self.dtype = torch.int32
 
     def numel(self):
         return 12
