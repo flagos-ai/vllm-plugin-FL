@@ -41,25 +41,64 @@ pytestmark = [pytest.mark.supplementary]
 # ---------------------------------------------------------------------------
 
 
+#: ``import a.b.c as x`` binds through the parent package attribute, not the
+#: ``sys.modules`` entry, so both surfaces must be restored after these tests.
+_MAMBA_HYBRID_NAME = "vllm.v1.worker.gpu.model_states.mamba_hybrid"
+_MAMBA_PARENT_NAME = "vllm.v1.worker.gpu.model_states"
+_NOT_PRESENT = object()
+
+
+@contextlib.contextmanager
+def _mamba_hybrid_import_restored():
+    """Leave the real ``mamba_hybrid`` import state exactly as found.
+
+    Importing the module caches it in ``sys.modules`` *and* wires the
+    parent-package attribute. The base hybrid-compat suite seeds a fake
+    leaf but only pre-seeds *absent* parents, so a leftover wired parent
+    attribute makes its ``apply_mamba_hybrid_compat`` import bind the real
+    module (the parent attribute wins over the ``sys.modules`` entry) and
+    those base tests then see unpatched fake kernels. Restore both surfaces
+    so later tests observe the pre-test import state on every lane.
+    """
+    saved_module = sys.modules.get(_MAMBA_HYBRID_NAME, _NOT_PRESENT)
+    import vllm.v1.worker.gpu.model_states as parent_pkg
+
+    attr_present = hasattr(parent_pkg, "mamba_hybrid")
+    saved_attr = getattr(parent_pkg, "mamba_hybrid", None)
+    try:
+        yield
+    finally:
+        if saved_module is _NOT_PRESENT:
+            sys.modules.pop(_MAMBA_HYBRID_NAME, None)
+        else:
+            sys.modules[_MAMBA_HYBRID_NAME] = saved_module
+        if attr_present:
+            parent_pkg.mamba_hybrid = saved_attr
+        else:
+            with contextlib.suppress(AttributeError):
+                delattr(parent_pkg, "mamba_hybrid")
+
+
 @contextlib.contextmanager
 def _mamba_align_applied():
     """Apply mamba_align_compat and restore the class binding on exit."""
-    import vllm.v1.worker.gpu.model_states.mamba_hybrid as mh
-    from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
+    with _mamba_hybrid_import_restored():
+        import vllm.v1.worker.gpu.model_states.mamba_hybrid as mh
+        from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
-    from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.mamba_align_compat import (
-        apply_mamba_align_compat,
-    )
+        from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.mamba_align_compat import (
+            apply_mamba_align_compat,
+        )
 
-    real = mh.MambaSpecDecodeGPUContext
-    # the guard returns early when already applied
-    apply_mamba_align_compat()
-    installed = mh.MambaSpecDecodeGPUContext
-    try:
-        assert installed is not MambaSpecDecodeGPUContext
-        yield installed
-    finally:
-        mh.MambaSpecDecodeGPUContext = real
+        real = mh.MambaSpecDecodeGPUContext
+        # the guard returns early when already applied
+        apply_mamba_align_compat()
+        installed = mh.MambaSpecDecodeGPUContext
+        try:
+            assert installed is not MambaSpecDecodeGPUContext
+            yield installed
+        finally:
+            mh.MambaSpecDecodeGPUContext = real
 
 
 def _make_context(cls, *, block_size=4, groups=None, is_initialized=True):
@@ -93,21 +132,22 @@ class TestMambaAlignApply:
 
     @pytest.mark.platforms("kunlunxin")
     def test_apply_is_guarded_by_identity(self):
-        import vllm.v1.worker.gpu.model_states.mamba_hybrid as mh
+        with _mamba_hybrid_import_restored():
+            import vllm.v1.worker.gpu.model_states.mamba_hybrid as mh
 
-        from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.mamba_align_compat import (
-            apply_mamba_align_compat,
-        )
+            from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.mamba_align_compat import (
+                apply_mamba_align_compat,
+            )
 
-        real = mh.MambaSpecDecodeGPUContext
-        try:
-            apply_mamba_align_compat()
-            first = mh.MambaSpecDecodeGPUContext
-            # a second application over the already-installed class is a no-op
-            apply_mamba_align_compat()
-            assert mh.MambaSpecDecodeGPUContext is first
-        finally:
-            mh.MambaSpecDecodeGPUContext = real
+            real = mh.MambaSpecDecodeGPUContext
+            try:
+                apply_mamba_align_compat()
+                first = mh.MambaSpecDecodeGPUContext
+                # a second application over the already-installed class is a no-op
+                apply_mamba_align_compat()
+                assert mh.MambaSpecDecodeGPUContext is first
+            finally:
+                mh.MambaSpecDecodeGPUContext = real
 
 
 class TestInitializeFromForwardContext:
@@ -770,6 +810,7 @@ class TestEnsureFlaCompatPatchedShortCircuit:
 
 
 class TestMambaAlignUniformSpecsUnpacking:
+    @pytest.mark.platforms("kunlunxin")
     def test_uniform_specs_unpacks_to_the_layer_spec(self):
         """A UniformTypeKVCacheSpecs group resolves the per-layer spec.
 
