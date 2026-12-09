@@ -117,7 +117,7 @@ def _configure_sunrise_compilation_defaults(vllm_config: "VllmConfig") -> None:
     if vllm_config.parallel_config.use_ubatching:
         raise NotImplementedError("Sunrise/PTPU graphs do not support ubatching")
     if getattr(compilation, "cudagraph_mm_encoder", False):
-        raise NotImplementedError("Sunrise/PTPU encoder graphs are unsupported")
+        raise NotImplementedError("Sunrise/PTPU encoder graphs are unsupported.")
     if compilation.use_inductor_graph_partition:
         raise NotImplementedError(
             "Sunrise/PTPU graphs do not support Inductor partitioning"
@@ -1446,7 +1446,7 @@ class PlatformFL(Platform):
     def manual_seed_all(cls, seed: int) -> None:
         """Set RNG seed across all devices for the current platform."""
         # torch_ptpu.ptpu doesn't have manual_seed_all, implement it manually
-        if hasattr(cls.torch_device_fn, "manual_seed_all"):
+        if hasattr(cls.torch_device_fn, "manual_seed_all") and True:
             cls.torch_device_fn.manual_seed_all(seed)
         else:
             # Fallback for devices without manual_seed_all (e.g., ptpu)
