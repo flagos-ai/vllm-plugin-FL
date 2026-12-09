@@ -404,10 +404,10 @@ These settings match the checked-in S60 inference configurations:
 
 Check the runner selection in the startup log.
 
-Cold-cache compilation and graph capture can take substantial time. The native
-S60 inference jobs allow 120 minutes. Follow the service log and wait for startup to
-finish before sending requests. In a second host terminal, use the host port
-selected above (8000 in this example):
+Cold-cache compilation and graph capture can take substantial time. S60 CI
+allows up to 60 minutes for the service to become ready. Follow the service log
+and wait for startup to finish before sending requests. In a second host
+terminal, use the host port selected above (8000 in this example):
 
 ```bash
 curl --fail http://127.0.0.1:8000/v1/models

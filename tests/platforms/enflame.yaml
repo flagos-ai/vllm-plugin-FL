@@ -48,9 +48,9 @@ device_overrides:
         mode: NONE
         cudagraph_mode: FULL_DECODE_ONLY
     serve:
-      # Cold-cache 35B graph startup approaches the default 20-minute limit.
-      # Preserve the existing 40-minute budget at 10-second polling intervals.
-      startup_retries: 240
+      # Cold-cache 35B graph profiling and warmup can exceed 40 minutes.
+      # Allow 60 minutes for the service to become ready at 10-second intervals.
+      startup_retries: 360
 
 env_defaults:
   VLLM_PLUGINS: "fl"

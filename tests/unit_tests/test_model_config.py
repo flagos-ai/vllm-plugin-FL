@@ -237,8 +237,8 @@ def test_enflame_ci_preserves_coverage_with_tp2_defaults():
     assert cfg.engine_kwargs()["max_num_seqs"] == 128
     args = cfg.serve_args()
     assert args[args.index("--max-num-seqs") + 1] == "128"
-    assert overrides["serve"] == {"startup_retries": 240}
-    assert cfg.serve.startup_retries == 240
+    assert overrides["serve"] == {"startup_retries": 360}
+    assert cfg.serve.startup_retries == 360
     for phase in ("pr", "nightly"):
         tasks = config.device_tests["s60"]["tests"]["e2e"][phase]
         for families in tasks.values():
