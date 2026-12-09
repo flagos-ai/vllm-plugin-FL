@@ -263,11 +263,11 @@ class TestRotaryEmbeddingCorrectness:
         positions = torch.arange(num_tokens, device=device)
 
         # Create cos/sin cache
-        inv_freq = 1.0 / (
-            10000.0
-            ** (torch.arange(0, rotary_dim, 2, device=device).float() / rotary_dim)
+        frequency_steps = torch.arange(
+            0, rotary_dim, 2, device=device, dtype=torch.float32
         )
-        t = torch.arange(max_position, device=device).float()
+        inv_freq = 1.0 / (10000.0 ** (frequency_steps / rotary_dim))
+        t = torch.arange(max_position, device=device, dtype=torch.float32)
         freqs = torch.outer(t, inv_freq)
         cos = freqs.cos()
         sin = freqs.sin()
