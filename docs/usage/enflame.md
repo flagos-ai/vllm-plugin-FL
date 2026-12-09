@@ -24,22 +24,22 @@ wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
 | Validated container base | `artifact.enflame.cn/enflame_docker_images/ubuntu/test_2404_vllm:1.4.1` |
 | Base image digest | `sha256:c74d1ac2d2bb2064aec4f45fc468df82960fcac531097db54ccf1de496bd30d9` |
 
-Use the S60 CI environment for both modes:
+Set the shared S60 environment for both modes:
 
 ```bash
 unset VLLM_USE_V2_MODEL_RUNNER
 export VLLM_PLUGINS=fl VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999
 export TOPS_VISIBLE_DEVICES=2,3
 export TORCH_GCU_ENABLE_INT64_AND_UINT64=1 ENABLE_I64_CHECK=0
-export TORCHGCU_INDUCTOR_ENABLE=0 OMP_NUM_THREADS=4 MAX_NUM_SEQS=128
-export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+export OMP_NUM_THREADS=4
+MAX_NUM_SEQS=128
 ```
 
 Common launch paths:
 
 ```bash
-MODEL=/models/Qwen3.6-35B-A3B
-IMAGES="$PWD/tools/adaptation-gate-cases/images"
+MODEL=/path/to/Qwen3.6-35B-A3B
+IMAGES=/path/to/adaptation-gate-cases/images
 ```
 
 ### S60 eager
@@ -65,6 +65,9 @@ vllm serve "$MODEL" \
 This captures and replays decode graphs; prefill remains eager:
 
 ```bash
+export TORCHGCU_INDUCTOR_ENABLE=0
+GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+
 vllm serve "$MODEL" \
   --served-model-name qwen \
   --host 0.0.0.0 --port 8000 \
@@ -97,7 +100,7 @@ MODEL_PATH="$MODEL" PORT=8000 SERVED_MODEL_NAME=qwen REQUEST_TIMEOUT=1200 ./run_
 ### S60 104-case gate matrix
 
 Run each model in eager and decode-only graph mode using the commands above.
-Set `MODEL` to `/models/Qwen3.6-27B` or `/models/Qwen3.6-35B-A3B` for each run.
+Set `MODEL` to the absolute path of `Qwen3.6-27B` or `Qwen3.6-35B-A3B` for each run.
 Use the matching model and port for the client. On a shared card group, stop
 each service before starting the next combination.
 
@@ -250,9 +253,11 @@ tmux new-session -s "enflame-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 ## 2. Prepare the checkout and models
 
 Use a private checkout at the branch, tag, or commit you intend to deploy.
-The example selects the vLLM 0.32 adaptation branch `0.5.0-dev`. Keep model
-weights on the host and mount them read-only. The examples read weights from
-`/models`, and the CI test YAMLs read them from `/data/models/Qwen`.
+The example selects the vLLM 0.32 adaptation branch `0.5.0-dev`; before the
+Enflame PR is merged, select its reviewed commit instead of assuming the target
+branch contains the adaptation. Keep model weights on the host and mount them
+read-only. The native test YAMLs expect the following two directories under
+`/data/models/Qwen` in the container:
 
 ```bash
 git clone --branch 0.5.0-dev https://github.com/flagos-ai/vllm-plugin-FL.git
@@ -371,11 +376,13 @@ case "$MODEL_NAME" in
 esac
 mode_args=()
 unset VLLM_USE_V2_MODEL_RUNNER
-export MAX_NUM_SEQS=128
-export GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+MAX_NUM_SEQS=128
 case "$MODE" in
   eager) mode_args+=(--enforce-eager) ;;
-  graph) mode_args+=(--compilation-config "$GRAPH_COMPILATION_CONFIG") ;;
+  graph)
+    GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+    mode_args+=(--compilation-config "$GRAPH_COMPILATION_CONFIG")
+    ;;
   *) echo "MODE must be eager or graph" >&2; exit 2 ;;
 esac
 
