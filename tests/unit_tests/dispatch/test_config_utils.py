@@ -90,12 +90,23 @@ def test_gcu_vendor_alias_loads_enflame_native_config():
     ]
     assert config["flagos_blacklist"] == [
         "scaled_dot_product_attention",
+        "embedding",
+        "full",
+        "index.Tensor",
+        "add.Tensor",
+        "silu_and_mul",
+        "invoke_fused_moe_triton_kernel",
+        "topk_softmax",
+        "moe_align_block_size",
+        "moe_sum",
         "index_put_",
         "_index_put_impl_",
         "mm_out",
         "slice",
         "fill_scalar_",
         "cumsum_out",
+        "linear",
+        "mm",
     ]
 
 
@@ -123,12 +134,23 @@ def test_enflame_default_policy_keeps_unsupported_variants_native(monkeypatch):
                 None,
                 [
                     "scaled_dot_product_attention",
+                    "embedding",
+                    "full",
+                    "index.Tensor",
+                    "add.Tensor",
+                    "silu_and_mul",
+                    "invoke_fused_moe_triton_kernel",
+                    "topk_softmax",
+                    "moe_align_block_size",
+                    "moe_sum",
                     "index_put_",
                     "_index_put_impl_",
                     "mm_out",
                     "slice",
                     "fill_scalar_",
                     "cumsum_out",
+                    "linear",
+                    "mm",
                 ],
             )
             assert use_flaggems_op("index_put_") is False
@@ -140,7 +162,8 @@ def test_enflame_default_policy_keeps_unsupported_variants_native(monkeypatch):
             assert use_flaggems_op("cumsum") is True
             assert use_flaggems_op("slice") is False
             assert use_flaggems_op("mm_out") is False
-            assert use_flaggems_op("mm") is True
+            assert use_flaggems_op("mm") is False
+            assert use_flaggems_op("linear") is False
             assert use_flaggems_op("index_put") is True
             assert use_flaggems_op("rms_norm") is True
 

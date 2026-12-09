@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[3]
 PATCH = ROOT / "vllm_fl/dispatch/backends/vendor/txda/impl/patchs/mamba_memcpy.py"
 
 
+_MAMBA_TYPE = "linear_attention"
+
+
 @pytest.fixture
 def patched(monkeypatch):
     worker = ModuleType("vllm.v1.worker")
@@ -22,6 +25,10 @@ def patched(monkeypatch):
     monkeypatch.setitem(sys.modules, worker.__name__, worker)
     monkeypatch.setitem(sys.modules, mamba.__name__, mamba)
 
+    def get_mamba_spec_for_layer(kv_cache_group, layer_name):
+        # Every group in these tests uses a single mamba type.
+        return SimpleNamespace(mamba_type=_MAMBA_TYPE)
+
     def collect(bufs, config, funcs, groups, src, dst, bias, request, context):
         if src == dst and bias == 0:
             return
@@ -29,7 +36,8 @@ def patched(monkeypatch):
         for group in groups:
             blocks = request.block_ids[group]
             for name in config.kv_cache_groups[group].layer_names:
-                for state, copy_func in zip(context[name].kv_cache, funcs):
+                state_copy_funcs = funcs[_MAMBA_TYPE]
+                for state, copy_func in zip(context[name].kv_cache, state_copy_funcs):
                     spec = copy_func(state, blocks, src, bias + 1)
                     bufs.src_ptrs.np[offset] = spec.start_addr
                     bufs.dst_ptrs.np[offset] = state[blocks[dst]].data_ptr()
@@ -37,6 +45,7 @@ def patched(monkeypatch):
                     offset += 1
         bufs.offset = offset
 
+    mamba._get_mamba_spec_for_layer = get_mamba_spec_for_layer
     mamba.collect_mamba_copy_meta = collect
     mamba.do_mamba_copy_block = lambda _: pytest.fail("raw-pointer kernel was used")
     mamba.MambaCopyBuffers = SimpleNamespace(create=object())
@@ -98,7 +107,7 @@ def arguments(bufs, states, *, src=0, dst=1, bias=0, function=copy_spec):
     return (
         bufs,
         config,
-        (function,),
+        {_MAMBA_TYPE: (function,)},
         [0],
         src,
         dst,
@@ -233,3 +242,45 @@ def test_patch_idempotent_and_preserves_buffer_creation(patched):
     assert patched.mamba.do_mamba_copy_block is execute
     assert collect.__wrapped__ is patched.original_collect
     assert patched.mamba.MambaCopyBuffers.create is patched.descriptor
+
+
+def test_multiple_state_tensors_per_layer_are_all_planned(patched):
+    """Regression: vLLM 0.32 keys copy funcs by mamba type as a dict.
+
+    The patch used to zip the states against the dict itself, which iterated
+    its *keys* and planned one entry per layer instead of one per state; the
+    consistency guard then aborted the engine on the first block-boundary
+    copy (a long multimodal prefill).
+    """
+    conv_backing, conv_state = padded_state()
+    temporal_backing, temporal_state = padded_state()
+    conv_before, temporal_before = conv_backing.clone(), temporal_backing.clone()
+    bufs = buffers()
+
+    names = ["layer.0"]
+    config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=names, kv_cache_spec=None)]
+    )
+    context = {
+        "layer.0": SimpleNamespace(kv_cache=[conv_state, temporal_state]),
+    }
+    args = (
+        bufs,
+        config,
+        {_MAMBA_TYPE: (copy_spec, copy_spec)},
+        [0],
+        0,
+        1,
+        0,
+        SimpleNamespace(block_ids=[[0, 1, 2]]),
+        context,
+    )
+    patched.alias(*args)
+    assert bufs.offset == 2
+
+    expected_conv = conv_before.clone()
+    expected_conv[23:31] = conv_before[7:15]
+    expected_temporal = temporal_before.clone()
+    expected_temporal[23:31] = temporal_before[7:15]
+    torch.testing.assert_close(conv_backing, expected_conv, rtol=0, atol=0)
+    torch.testing.assert_close(temporal_backing, expected_temporal, rtol=0, atol=0)
