@@ -322,6 +322,14 @@ if not _HAS_VLLM:  # pragma: no cover - Windows machines without vllm
     _install_stub_vllm_graph()
 try:
     import vllm_fl.ops.fused_moe.router as fl_router  # noqa: E402
+
+    # GCU startup replaces the shared probe to keep CUDA-only kernels
+    # disabled. The standalone router retains the portable implementation.
+    _probe_spec = importlib.util.spec_from_file_location(
+        "_coverage_moe_router_probe", fl_router.__file__
+    )
+    _unpatched_router = importlib.util.module_from_spec(_probe_spec)
+    _probe_spec.loader.exec_module(_unpatched_router)
 finally:
     if not _HAS_VLLM:  # pragma: no cover - restore only what stubs touched
         for name in [
@@ -437,7 +445,7 @@ class TestHasNativeMoeTopk:
     def test_reports_false_without_topk_softmax(self, monkeypatch):
         """A _moe_C namespace lacking topk_softmax keeps the probe False."""
         monkeypatch.setattr(torch.ops, "_moe_C", types.SimpleNamespace(), raising=False)
-        assert fl_router._has_native_moe_topk() is False
+        assert _unpatched_router._has_native_moe_topk() is False
 
     def test_reports_true_with_topk_softmax(self, monkeypatch):
         """A _moe_C namespace exposing topk_softmax makes the probe True."""
@@ -447,7 +455,7 @@ class TestHasNativeMoeTopk:
             types.SimpleNamespace(topk_softmax=lambda *a: None),
             raising=False,
         )
-        assert fl_router._has_native_moe_topk() is True
+        assert _unpatched_router._has_native_moe_topk() is True
 
 
 # ---------------------------------------------------------------------------
