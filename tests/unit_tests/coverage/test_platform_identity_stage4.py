@@ -84,10 +84,8 @@ class TestDeviceIdentityStage4:
 
 class TestVisibleDeviceMappingStage4:
     def test_visible_device_id_to_physical_passthrough(self, monkeypatch):
-        # default arm: identity unless a vendor override is registered
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        result = plat.PlatformFL.visible_device_id_to_physical_device_id(3)
-        assert isinstance(result, int)
+        monkeypatch.delenv(plat.PlatformFL.device_control_env_var, raising=False)
+        assert plat.PlatformFL.visible_device_id_to_physical_device_id(3) == 3
 
     def test_visible_devices_parsed(self, monkeypatch):
         # The device-control env var is vendor-specific (ALIXPU_VISIBLE_DEVICES

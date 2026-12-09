@@ -125,16 +125,12 @@ def test_reference_impl_normalization_functions_defined():
     assert funcs, "normalization reference impl defines no functions"
 
 
-def test_reference_impl_fused_moe_functions_defined():
+def test_reference_impl_fused_moe_exposes_topk_softmax():
     module = importlib.import_module(
         "vllm_fl.dispatch.backends.reference.impl.fused_moe"
     )
-    funcs = [
-        o
-        for _, o in vars(module).items()
-        if inspect.isfunction(o) and o.__module__ == module.__name__
-    ]
-    assert funcs, "fused_moe reference impl defines no functions"
+    # Enflame replaces this callable with its GCU-compatible implementation.
+    assert callable(module.topk_softmax)
 
 
 def test_reference_impl_activation_functions_defined():

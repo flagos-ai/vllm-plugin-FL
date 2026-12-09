@@ -862,9 +862,12 @@ class TestCurrentStreamSelection:
 
     def test_cuda_uses_upstream_helper(self, monkeypatch):
         module = _import_fresh()
+        monkeypatch.setattr(module, "_flagcx_amd_source", False)
         expected = object()
         monkeypatch.setattr(module, "current_stream", lambda: expected)
-        c = _make_comm(module, RecordingLibrary(), device="cuda:0")
+        c = _make_comm(module, RecordingLibrary())
+        # TorchGCU can normalize torch.device("cuda") to gcu.
+        c.device = SimpleNamespace(type="cuda", index=0)
         assert c._current_stream() is expected
 
     def test_amd_source_selects_torch_cuda_current_stream(self, monkeypatch):
@@ -872,7 +875,8 @@ class TestCurrentStreamSelection:
         monkeypatch.setattr(module, "_flagcx_amd_source", True)
         expected = object()
         monkeypatch.setattr(torch.cuda, "current_stream", lambda device: expected)
-        c = _make_comm(module, RecordingLibrary(), device="cuda:0")
+        c = _make_comm(module, RecordingLibrary())
+        c.device = SimpleNamespace(type="cuda", index=0)
         assert c._current_stream() is expected
 
 
