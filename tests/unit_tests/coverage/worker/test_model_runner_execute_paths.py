@@ -11,8 +11,8 @@ Targets the largest remaining uncovered regions of
 ``_allow_microbatching``, ``_get_nans_in_logits`` and
 ``_get_spec_decode_draft_probs``.
 
-The module is imported through the same CUDA-ness proxy fixture the
-constructor sweep uses (see ``test_model_runner_deep_paths.py``), and the
+The module is imported through a CUDA-ness proxy fixture (delegating
+platform proxy installed before the first import), and the
 runners are real ``ModelRunnerFL`` instances built via the raw
 ``__init__.__wrapped__`` entry point.  Only well-identified GPU boundaries
 are replaced:

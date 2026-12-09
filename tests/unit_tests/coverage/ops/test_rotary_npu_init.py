@@ -12,9 +12,8 @@ Coverage gaps in ``vllm_fl/ops/rotary_embedding.py`` (10 statements):
   ``rotary_dim == head_size`` reshape arm and the ``key is None``
   native-path arm.
 
-The ``forward_cuda`` delegate is the same one-line delegation kept as a
-single pattern exemplar in ``test_activation_compile_routing.py``; it is not
-duplicated here.  The module under test imports the external ``vllm``
+The ``forward_cuda`` delegate is the same one-line delegation as the
+activation ops; it is not duplicated here.  The module under test imports the external ``vllm``
 package at module level, which is absent on CPU-only test machines, so a
 minimal stub ``vllm`` graph is installed first; the plugin sources
 themselves run verbatim, so coverage attributes every executed statement to
