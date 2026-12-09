@@ -13,8 +13,8 @@ runtime baseline is:
 | Component | Version |
 |---|---|
 | Python | 3.10 |
-| PyTorch / TorchMUSA | 2.9.0 (`torch.version.musa` = `40306`) / 2.9.0 |
-| MUSA SDK | 4.3.6 |
+| PyTorch / TorchMUSA | 2.9.1 (`torch.version.musa` = `50200`) / 2.9.1 |
+| MUSA SDK | 5.2.0 |
 | vLLM | 0.32.0 `empty` build |
 | FlagGems | `5.4.0` |
 | FlagTree | `0.7.0+mthreads3.6` (also provides Triton 3.6.0) |
@@ -30,8 +30,8 @@ the vLLM 0.32.0 empty wheel, the shared `flaggems-vllm` provider preinstalled at
 the pinned commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19`, and the test
 tooling; only the plugin itself is installed from the checkout at job time by
 [`.github/scripts/musa/setup.sh`](../../.github/scripts/musa/setup.sh). The
-0.32.0 adaptation was additionally validated on the FlagOS 2.2 runtime image
-`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa4.3.6:2.2.0`
+0.32.0 adaptation was additionally validated on the FlagOS 2.3 runtime image
+`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0`
 with the plugin installed editable (see below).
 
 The image provides the vendor runtime and an ordinary empty vLLM wheel. Preserve
@@ -78,7 +78,7 @@ set -euo pipefail
 # Validated runtime. The CI image adds the same vLLM 0.32.0 empty wheel:
 #   harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-musa-ci
 # Installing the plugin editable from the checkout below works on either image.
-IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa4.3.6:2.2.0
+IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
 MODEL_DIR="$HOME/models/Qwen3-0.6B"
 SOURCE_DIR="$PWD/vllm-plugin-FL"
 PHYSICAL_DEVICE=0  # Replace with the host card allocated to your job.
@@ -182,7 +182,7 @@ expected = {
 }
 for package, wanted in expected.items():
     assert version(package).startswith(wanted), (package, version(package))
-assert torch.__version__.startswith("2.9.0"), torch.__version__
+assert torch.__version__.startswith("2.9.1"), torch.__version__
 assert triton.__version__.startswith("3.6."), triton.__version__
 assert torch.musa.is_available(), "Check the host driver and allocated devices"
 assert torch.musa.device_count() == 1, "This example expects one exposed card"
@@ -283,16 +283,26 @@ they do not establish a latency or throughput guarantee.
   The 0.32 `is_padding` mask is applied after the FL routing kernel when the
   native `_moe_C` implementation is absent; `e_score_correction_bias` is
   accepted but not applied, so MoE bias correction is not exercised on MUSA yet.
+- MLA prefill runs on vLLM's dense PyTorch backend
+  (`vendor/musa/mla_prefill.py`, reported as `MUSA_SDPA_MLA`) rather than
+  `F.scaled_dot_product_attention`. torch_musa 2.9.1 rejects the MLA dimension
+  pair (`qk_head_dim` 576 vs `v_head_dim` 512) with `MuDNNMathSDPAFwd ... failed`;
+  the dense path materialises the score matrix and accepts arbitrary dimension
+  pairs. MLA decode keeps using upstream `TRITON_MLA`.
 
 ## CI coverage
 
 The `v0.32.0-musa-ci` image referenced by the CI configuration is built with
-`./docker/build.sh --platform musa --target ci` and pushed to the `plugin`
-project. The 0.32.0 adaptation was verified on the FlagOS 2.2 runtime image with
-the plugin installed editable, using
+`./docker/build.sh --platform musa --target ci` on the FlagOS 2.3 runtime
+(`flagos-runtime-mthreads-musa5.2.0:2.3.0`) and pushed to the `plugin` project.
+The 0.32.0 adaptation was verified on that runtime with the plugin installed
+editable, using
 `tools/adaptation-gate-cases/run_serve_graph.sh` / `run_serve_eager.sh` followed
 by `run_test.sh` for Qwen3.6-27B and Qwen3.6-35B-A3B in both eager and graph
-modes.
+modes. On this runtime the four gate groups finish with `GATE_TEST_RC=0`
+(5/5 request-level scenarios each), MLA unit tests pass
+(`test_musa_mla_prefill.py`, 8 cases), and DeepSeek-V2-Lite returns identical
+greedy token ids in eager and PIECEWISE graph mode.
 
 MUSA uses the repository's
 [shared platform workflow](../../.github/workflows/_platform_test.yml) for a
@@ -331,3 +341,7 @@ not here.
 - The CI platform configuration lowers `gpu_memory_utilization` to 0.6 for the
   V2 warmup, and `.github/scripts/musa/setup.sh` asserts the pinned dependency
   tuple (vLLM 0.32, FlagGems 5.4, FlagTree 0.7, Triton 3.6, torch 2.9).
+- MLA support lives entirely in the vendor package:
+  `PlatformFL.get_mla_prefill_backend_cls` returns `MUSA_SDPA_MLA`, and
+  `_C_cache_ops::concat_and_cache_mla` is registered for `PrivateUse1`,
+  skipping padding slots (`slot_mapping == -1`) like the upstream kernels.

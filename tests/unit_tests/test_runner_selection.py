@@ -320,6 +320,11 @@ def test_enflame_rejects_only_hybrid_speculative_align_cache(
     monkeypatch.setattr(
         "vllm_fl.attention.utils.patch_mm_encoder_attention", lambda: None
     )
+    if vendor in ("enflame", "gcu"):
+        monkeypatch.setattr(
+            "vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch.get_gcu_arch",
+            lambda: "gcu300",
+        )
     config = _make_ascend_vllm_config()
     config.model_config.is_hybrid = is_hybrid
     config.speculative_config = (
@@ -351,6 +356,29 @@ def test_enflame_rejects_only_hybrid_speculative_align_cache(
     # requested Mamba cache policy to avoid the unsupported fused-copy path.
     assert (config.speculative_config is not None) == has_speculative_config
     assert config.cache_config.mamba_cache_mode == mamba_cache_mode
+
+
+def test_sunrise_selects_ptpu_worker_for_native_v2(monkeypatch):
+    from vllm.config import CUDAGraphMode
+    from vllm.config.compilation import CompilationMode
+
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "ptpu")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "sunrise")
+    config = _make_ascend_vllm_config(
+        compilation_mode=CompilationMode.NONE,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    config.use_v2_model_runner = True
+    config.is_mm_encoder_only = False
+
+    PlatformFL.check_and_update_config(config)
+
+    assert config.use_v2_model_runner is True
+    assert config.parallel_config.worker_cls == (
+        "vllm_fl.worker.sunrise_worker.SunriseWorker"
+    )
 
 
 @pytest.mark.parametrize("use_v2", [False, True])
@@ -636,6 +664,34 @@ def test_ascend_allows_layer_only_vllm_config(monkeypatch):
     assert config.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
 
 
+@pytest.mark.parametrize("requested", [None, "0", "1"])
+def test_sunrise_preserves_upstream_v2_runner_selection(monkeypatch, requested):
+    import os
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    plugin = import_module("vllm_fl")
+    plugin_utils = import_module("vllm_fl.utils")
+
+    if requested is None:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", requested)
+    for name in (
+        "_arm_cpu_platform",
+        "_init_vendor_device",
+        "_patch_custom_ops",
+        "_patch_flash_attn_import",
+        "_get_op_config",
+    ):
+        monkeypatch.setattr(plugin, name, lambda: None)
+    monkeypatch.setattr(
+        plugin_utils, "DeviceInfo", lambda: SimpleNamespace(vendor_name="sunrise")
+    )
+    assert plugin.register() == "vllm_fl.platform.PlatformFL"
+    assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == requested
+
+
 @pytest.mark.parametrize("vendor", ["enflame", "gcu"])
 @pytest.mark.parametrize("requested", [None, "0", "1"])
 def test_gcu_registration_preserves_upstream_v2_selection(
@@ -666,6 +722,59 @@ def test_gcu_registration_preserves_upstream_v2_selection(
     assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == requested
 
 
+@pytest.mark.parametrize(
+    ("arch", "expected"),
+    [
+        ("gcu300", "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"),
+        ("gcu400", "vllm_fl.worker.worker.WorkerFL"),
+    ],
+)
+@pytest.mark.parametrize("vendor", ["enflame", "gcu"])
+def test_gcu_worker_selection_by_detected_arch(monkeypatch, vendor, arch, expected):
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "gcu")
+    monkeypatch.setattr(PlatformFL, "vendor_name", vendor)
+    monkeypatch.setattr(
+        "vllm_fl.attention.utils.patch_mm_encoder_attention", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch.get_gcu_arch",
+        lambda: arch,
+    )
+    config = _make_ascend_vllm_config()
+    PlatformFL.check_and_update_config(config)
+    assert config.parallel_config.worker_cls == expected
+
+
+@pytest.mark.parametrize("vendor", ["enflame", "gcu"])
+def test_gcu_worker_selection_unknown_arch_raises(monkeypatch, vendor):
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "gcu")
+    monkeypatch.setattr(PlatformFL, "vendor_name", vendor)
+    monkeypatch.setattr(
+        "vllm_fl.attention.utils.patch_mm_encoder_attention", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch.get_gcu_arch",
+        lambda: None,
+    )
+    config = _make_ascend_vllm_config()
+    with pytest.raises(RuntimeError, match="VLLM_FL_GCU_FORCE_ARCH"):
+        PlatformFL.check_and_update_config(config)
+
+
+def test_force_gcu_arch_overrides_failed_probe(monkeypatch):
+    from vllm_fl.dispatch.backends.vendor.gcu.impl import device_arch
+
+    monkeypatch.setattr(device_arch, "_detected_gcu_arch", lambda: None)
+    monkeypatch.setenv("VLLM_FL_GCU_FORCE_ARCH", "gcu300")
+    assert device_arch.get_gcu_arch() == "gcu300"
+    monkeypatch.setenv("VLLM_FL_GCU_FORCE_ARCH", "gcu400")
+    assert device_arch.get_gcu_arch() == "gcu400"
+
+
 @pytest.mark.parametrize("vendor", ["enflame", "gcu"])
 def test_gcu_config_accepts_v2_runner(monkeypatch, vendor):
     from vllm_fl.platform import PlatformFL
@@ -674,6 +783,10 @@ def test_gcu_config_accepts_v2_runner(monkeypatch, vendor):
     monkeypatch.setattr(PlatformFL, "vendor_name", vendor)
     monkeypatch.setattr(
         "vllm_fl.attention.utils.patch_mm_encoder_attention", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch.get_gcu_arch",
+        lambda: "gcu300",
     )
     config = _make_ascend_vllm_config()
     config.use_v2_model_runner = True

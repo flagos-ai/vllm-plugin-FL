@@ -2,9 +2,9 @@
 # --no-deps on the Moore Threads stack.
 #
 # Keep torch / torch_musa / triton / flagtree / flag_gems out of this list: they are
-# provisioned by the FlagOS 2.2 runtime image, and letting pip resolve vLLM's tree
+# provisioned by the FlagOS 2.3 runtime image, and letting pip resolve vLLM's tree
 # replaces them (compressed-tensors==0.17.0 asks for torch>=2.10, which pulls an
-# upstream CUDA torch 2.14 wheel over the MUSA torch 2.9.0 build).
+# upstream CUDA torch 2.14 wheel over the MUSA torch 2.9.1 build).
 #
 # blake3 is pinned: 1.0.11 ships no cp310 wheel, so pip falls back to the sdist and
 # tries to bootstrap a Rust toolchain from static.rust-lang.org inside the build.
