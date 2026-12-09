@@ -16,6 +16,8 @@ import logging
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
+from io import StringIO
 
 import pytest
 import torch
@@ -31,7 +33,29 @@ from vllm_fl.dispatch.io_dumper import (
     init_io_dump_from_env,
 )
 
-PRINT_LOGGER = "vllm_fl.dispatch.io_print"
+
+@pytest.fixture(params=[True, False], ids=["propagated", "nonpropagated"])
+def capture_print_log(request, monkeypatch):
+    """Capture the print logger directly, even when propagation is disabled."""
+    logger = logging.getLogger("vllm_fl.dispatch.io_print")
+    monkeypatch.setattr(logging.getLogger("vllm_fl"), "propagate", request.param)
+    monkeypatch.setattr(logger, "propagate", request.param)
+
+    @contextmanager
+    def capture():
+        with StringIO() as stream:
+            handler = logging.StreamHandler(stream)
+            previous_level = logger.level
+            logger.setLevel(logging.INFO)
+            logger.addHandler(handler)
+            try:
+                yield stream
+            finally:
+                logger.removeHandler(handler)
+                logger.setLevel(previous_level)
+                handler.close()
+
+    return capture
 
 
 @pytest.fixture
@@ -59,39 +83,39 @@ class TestWithPrintPairing:
         reset_step()
         io_dumper._print_pairing.stack = {}
 
-    def test_combined_inputs_outputs_block(self, dump_dir, caplog):
+    def test_combined_inputs_outputs_block(self, dump_dir, capture_print_log):
         module = torch.nn.Linear(4, 3)
         tensor = torch.zeros(2)
         result = torch.ones(2)
         enable_io_dump(dump_dir, with_metas=True, with_print=True)
 
         dump_before("print_op", (module, tensor), {"epsilon": 1e-6})
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger=PRINT_LOGGER):
+        with capture_print_log() as stream:
             dump_after("print_op", (module, tensor), result)
+            log_text = stream.getvalue()
 
-        assert "[IO_PRINT]" in caplog.text
-        assert "INPUTS:" in caplog.text
-        assert "OUTPUTS:" in caplog.text
+        assert "[IO_PRINT]" in log_text
+        assert "INPUTS:" in log_text
+        assert "OUTPUTS:" in log_text
         # The module argument is skipped by the print formatter.
-        assert "arg[0]" not in caplog.text
-        assert "arg[1]" in caplog.text
-        assert "epsilon" in caplog.text
+        assert "arg[0]" not in log_text
+        assert "arg[1]" in log_text
+        assert "epsilon" in log_text
 
-    def test_outputs_only_when_pairing_is_missing(self, dump_dir, caplog):
+    def test_outputs_only_when_pairing_is_missing(self, dump_dir, capture_print_log):
         tensor = torch.zeros(2)
         result = torch.ones(2)
         enable_io_dump(dump_dir, with_metas=True, with_print=True)
 
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger=PRINT_LOGGER):
+        with capture_print_log() as stream:
             dump_after("orphan_op", (tensor,), result)
+            log_text = stream.getvalue()
 
-        assert "[IO_PRINT]" in caplog.text
-        assert "OUTPUTS:" in caplog.text
-        assert "INPUTS:" not in caplog.text
+        assert "[IO_PRINT]" in log_text
+        assert "OUTPUTS:" in log_text
+        assert "INPUTS:" not in log_text
 
-    def test_dump_cleanup_pops_print_pairing(self, dump_dir, caplog):
+    def test_dump_cleanup_pops_print_pairing(self, dump_dir, capture_print_log):
         tensor = torch.zeros(2)
         result = torch.ones(2)
         enable_io_dump(dump_dir, with_metas=True, with_print=True)
@@ -102,25 +126,25 @@ class TestWithPrintPairing:
         assert not stack.get("cleanup_op")
 
         # With the pairing consumed, the fallback outputs-only path runs.
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger=PRINT_LOGGER):
+        with capture_print_log() as stream:
             dump_after("cleanup_op", (tensor,), result)
-        assert "[IO_PRINT]" in caplog.text
-        assert "INPUTS:" not in caplog.text
+            log_text = stream.getvalue()
+        assert "[IO_PRINT]" in log_text
+        assert "INPUTS:" not in log_text
 
-    def test_step_summary_prints_once_per_step(self, dump_dir, caplog):
+    def test_step_summary_prints_once_per_step(self, dump_dir, capture_print_log):
         tensor = torch.zeros(2)
         enable_io_dump(dump_dir, with_metas=True, with_print=True)
         dump_before("summary_op", (tensor,), {})
         dump_after("summary_op", (tensor,), tensor)
 
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger=PRINT_LOGGER):
+        with capture_print_log() as stream:
             advance_step()
+            log_text = stream.getvalue()
 
-        assert "[IO_PRINT]" in caplog.text
-        assert "Step summary" in caplog.text
-        assert "summary_op" in caplog.text
+        assert "[IO_PRINT]" in log_text
+        assert "Step summary" in log_text
+        assert "summary_op" in log_text
 
 
 class TestWithPrintConfiguration:
@@ -168,7 +192,7 @@ io_dump:
         finally:
             os.unlink(cfg_path)
 
-    def test_print_only_mode_skips_file_io(self, monkeypatch, caplog):
+    def test_print_only_mode_skips_file_io(self, monkeypatch, capture_print_log):
         monkeypatch.delenv("VLLM_FL_IO_DUMP", raising=False)
         tensor = torch.zeros(2)
         enable_io_dump(with_metas=True, with_print=True)
@@ -177,10 +201,10 @@ io_dump:
         assert io_dumper._dump_dir == ""
 
         dump_before("print_only_op", (tensor,), {})
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger=PRINT_LOGGER):
+        with capture_print_log() as stream:
             dump_after("print_only_op", (tensor,), tensor)
+            log_text = stream.getvalue()
 
         # Console logging still runs without any file dump directory.
-        assert "[IO_PRINT]" in caplog.text
-        assert "INPUTS:" in caplog.text
+        assert "[IO_PRINT]" in log_text
+        assert "INPUTS:" in log_text

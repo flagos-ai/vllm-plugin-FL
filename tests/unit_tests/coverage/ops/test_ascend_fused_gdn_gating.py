@@ -89,7 +89,9 @@ def test_large_batch_splits_rows_across_vector_cores():
 
     generator = torch.Generator().manual_seed(19)
     num_cores = get_vectorcore_num()
-    batch, num_heads = num_cores + 8, 8
+    # With 128 heads, BF16 uses 64 rows per tile. Cross both the core-count
+    # threshold and the first tile boundary so multiple programs process rows.
+    batch, num_heads = num_cores + 64, 128
     A_log = (torch.randn(num_heads, generator=generator) - 1.0).npu()
     a = (
         (torch.randn(batch, num_heads, generator=generator) * 0.5)
