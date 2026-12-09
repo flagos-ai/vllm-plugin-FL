@@ -52,15 +52,25 @@ def _config(**overrides):
 
 
 def _platform(monkeypatch, device_type="cuda", vendor="nvidia", dist_backend="nccl"):
-    stub = SimpleNamespace(
-        device_type=device_type,
-        vendor_name=vendor,
-        dist_backend=dist_backend,
-    )
     monkeypatch.setattr(pl.PlatformFL, "device_type", device_type, raising=False)
     monkeypatch.setattr(pl.PlatformFL, "vendor_name", vendor, raising=False)
     monkeypatch.setattr(pl.PlatformFL, "dist_backend", dist_backend, raising=False)
-    return stub
+
+
+@pytest.fixture
+def stub_gcu_backend(monkeypatch):
+    arch = ModuleType("vllm_fl.dispatch.backends.vendor.gcu.impl.device_arch")
+    arch.get_gcu_arch = lambda: "gcu300"
+    monkeypatch.setitem(sys.modules, arch.__name__, arch)
+
+    compilation = ModuleType("vllm_fl.dispatch.backends.vendor.gcu.compilation_config")
+    compilation.configure_codegen_cache = lambda cc: setattr(
+        cc, "codegen_cache_called", True
+    )
+    monkeypatch.setitem(sys.modules, compilation.__name__, compilation)
+    monkeypatch.setattr(
+        "vllm_fl.attention.utils.patch_mm_encoder_attention", lambda: None
+    )
 
 
 class TestCheckAndUpdateConfig:
@@ -85,6 +95,7 @@ class TestCheckAndUpdateConfig:
         with pytest.raises(ValueError, match="mamba_cache_mode='align'"):
             pl.PlatformFL.check_and_update_config(cfg)
 
+    @pytest.mark.usefixtures("stub_gcu_backend")
     def test_gcu_compilation_config_combo_kernels_off(self, monkeypatch):
         _platform(monkeypatch, device_type="gcu", vendor="enflame")
         icc = {}
@@ -97,33 +108,12 @@ class TestCheckAndUpdateConfig:
                 inductor_compile_config=icc,
             )
         )
-        # Stub the gcu compilation_config module the branch imports
-        gcu_mod = ModuleType("vllm_fl.dispatch.backends.vendor.gcu.compilation_config")
-        gcu_mod.configure_codegen_cache = lambda cc: setattr(
-            cc, "codegen_cache_called", True
-        )
-        for name in (
-            "vllm_fl.dispatch.backends.vendor.gcu.compilation_config",
-            "vllm_fl.dispatch.backends.vendor.gcu",
-            "vllm_fl.dispatch.backends.vendor",
-            "vllm_fl.dispatch.backends",
-        ):
-            sys.modules.setdefault(name, ModuleType(name))
-        sys.modules["vllm_fl.dispatch.backends.vendor.gcu.compilation_config"] = gcu_mod
-        try:
-            monkeypatch.setattr(
-                "vllm_fl.attention.utils.patch_mm_encoder_attention",
-                lambda: None,
-            )
-            pl.PlatformFL.check_and_update_config(cfg)
-            assert cfg.compilation_config.inductor_compile_config == {
-                "combo_kernels": False,
-                "benchmark_combo_kernel": False,
-            }
-        finally:
-            sys.modules.pop(
-                "vllm_fl.dispatch.backends.vendor.gcu.compilation_config", None
-            )
+        pl.PlatformFL.check_and_update_config(cfg)
+        assert cfg.compilation_config.codegen_cache_called
+        assert cfg.compilation_config.inductor_compile_config == {
+            "combo_kernels": False,
+            "benchmark_combo_kernel": False,
+        }
 
     def test_txda_context_parallel_rejected(self, monkeypatch):
         _platform(monkeypatch, device_type="txda", vendor="tsingmicro")
@@ -173,6 +163,7 @@ class TestCheckAndUpdateConfig:
         with pytest.raises(ValueError, match="eager execution only"):
             pl.PlatformFL.check_and_update_config(cfg)
 
+    @pytest.mark.usefixtures("stub_gcu_backend")
     def test_worker_cls_by_platform(self, monkeypatch):
         cases = [
             ("ptpu", "sunrise", "vllm_fl.worker.sunrise_worker.SunriseWorker"),
@@ -225,19 +216,7 @@ class TestCheckAndUpdateConfig:
         called = []
         fake = ModuleType("vllm_fl.dispatch.backends.vendor.iluvatar.compilation")
         fake.configure_compilation = lambda cc, mc: called.append((cc, mc))
-        for name in (
-            "vllm_fl.dispatch.backends.vendor.iluvatar.compilation",
-            "vllm_fl.dispatch.backends.vendor.iluvatar",
-            "vllm_fl.dispatch.backends.vendor",
-            "vllm_fl.dispatch.backends",
-        ):
-            sys.modules.setdefault(name, ModuleType(name))
-        sys.modules["vllm_fl.dispatch.backends.vendor.iluvatar.compilation"] = fake
-        try:
-            cfg = _config()
-            pl.PlatformFL.check_and_update_config(cfg)
-            assert called and called[0][0] is cfg.compilation_config
-        finally:
-            sys.modules.pop(
-                "vllm_fl.dispatch.backends.vendor.iluvatar.compilation", None
-            )
+        monkeypatch.setitem(sys.modules, fake.__name__, fake)
+        cfg = _config()
+        pl.PlatformFL.check_and_update_config(cfg)
+        assert called == [(cfg.compilation_config, cfg.model_config)]

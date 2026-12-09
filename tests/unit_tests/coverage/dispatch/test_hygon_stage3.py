@@ -435,18 +435,14 @@ class TestInitVendorDeviceHygonParameters:
         import vllm_fl
         import vllm_fl.utils as utils_module
 
-        original_module = sys.modules.get(self.HYGON_PATCH_NAME)
-        original_device_info = utils_module.DeviceInfo
-        sys.modules[self.HYGON_PATCH_NAME] = patch_entry
-        utils_module.DeviceInfo = lambda: SimpleNamespace(vendor_name=vendor_name)
-        try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(sys.modules, self.HYGON_PATCH_NAME, patch_entry)
+            patch.setattr(
+                utils_module,
+                "DeviceInfo",
+                lambda: SimpleNamespace(vendor_name=vendor_name),
+            )
             vllm_fl._init_vendor_device()
-        finally:
-            if original_module is None:
-                sys.modules.pop(self.HYGON_PATCH_NAME, None)
-            else:
-                sys.modules[self.HYGON_PATCH_NAME] = original_module
-            utils_module.DeviceInfo = original_device_info
 
     def test_second_call_hits_the_lru_cache(self, monkeypatch):
         # The real apply_hygon_patches is lru_cache(maxsize=1); the branch

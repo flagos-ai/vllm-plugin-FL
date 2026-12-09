@@ -48,7 +48,8 @@ class TestHookFailureIsolation:
 
         monkeypatch.setattr(manager_mod, "dump_after", broken_after)
 
-        def plain_fn():
+        def plain_fn(*args, **kwargs):
+            assert not args and not kwargs
             return 7
 
         try:

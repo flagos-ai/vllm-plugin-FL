@@ -176,20 +176,15 @@ class TestInitVendorDeviceHygonBranch:
 
         ``patch_entry`` is what ``sys.modules[HYGON_PATCH_NAME]`` becomes for
         the call (a fake module, or ``None`` to poison the from-import).
-        Every restore is manual try/finally so no stub survives the test.
         """
-        original_module = sys.modules.get(self.HYGON_PATCH_NAME)
-        original_device_info = utils_module.DeviceInfo
-        sys.modules[self.HYGON_PATCH_NAME] = patch_entry
-        utils_module.DeviceInfo = lambda: SimpleNamespace(vendor_name=vendor_name)
-        try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(sys.modules, self.HYGON_PATCH_NAME, patch_entry)
+            patch.setattr(
+                utils_module,
+                "DeviceInfo",
+                lambda: SimpleNamespace(vendor_name=vendor_name),
+            )
             vllm_fl._init_vendor_device()
-        finally:
-            if original_module is None:
-                sys.modules.pop(self.HYGON_PATCH_NAME, None)
-            else:
-                sys.modules[self.HYGON_PATCH_NAME] = original_module
-            utils_module.DeviceInfo = original_device_info
 
     @pytest.mark.platforms("hygon")
     def test_hygon_routes_to_apply_hygon_patches(self):
