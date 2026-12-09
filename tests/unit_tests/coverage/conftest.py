@@ -17,12 +17,41 @@ spread across worker/ops/quantization/patches conftests):
 import logging
 import os
 import sys
+from types import ModuleType
 
 import pytest
 
 _STUB_ROOTS = ("vllm", "vllm_fl", "flag_gems", "torch_npu")
 
 _MISSING = object()
+
+
+def _evict_module(name):
+    module = sys.modules.pop(name, None)
+    parent_name, _, leaf = name.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    if (
+        module is not None
+        and isinstance(parent, ModuleType)
+        and vars(parent).get(leaf) is module
+    ):
+        del vars(parent)[leaf]
+
+
+def _restore_fl_module_links(saved):
+    # Dotted lookups and from-imports must see the same production module after
+    # a test has replaced a package or restored its children independently.
+    for name, module in saved.items():
+        if not name.startswith("vllm_fl.") or getattr(module, "__spec__", None) is None:
+            continue
+        parent_name, _, leaf = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if getattr(parent, "__spec__", None) is None:
+            continue
+        namespace = vars(parent)
+        current = namespace.get(leaf, _MISSING)
+        if current is _MISSING or getattr(current, "__name__", None) == name:
+            namespace[leaf] = module
 
 
 def _pin_real_parallel_state(saved: dict) -> None:
@@ -106,14 +135,14 @@ def fl_sys_modules():
                 # would make a later re-import re-run torch.library op
                 # registrations (CustomOp duplicate-name assert on CI).
                 continue
-            del sys.modules[name]
+            _evict_module(name)
         for name, module in saved.items():
             if module is _MISSING:
                 if name in real_vllm:
                     # the real module may have been re-imported over the stub;
                     # keep whichever instance is loaded now rather than evicting
                     continue
-                sys.modules.pop(name, None)
+                _evict_module(name)
             else:
                 sys.modules[name] = module
         # vllm_fl modules FIRST-IMPORTED during this test (absent from the
@@ -128,7 +157,8 @@ def fl_sys_modules():
             for n in list(sys.modules)
             if n.split(".")[0] == "vllm_fl" and n not in saved
         ]:
-            sys.modules.pop(name, None)
+            _evict_module(name)
+        _restore_fl_module_links(saved)
 
 
 @pytest.fixture
@@ -217,4 +247,4 @@ def _defuse_stubs_after_file():
             or name.split(".")[0] == "vllm_fl"
             and name not in before
         ):
-            sys.modules.pop(name, None)
+            _evict_module(name)
