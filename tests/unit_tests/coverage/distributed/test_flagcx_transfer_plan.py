@@ -1548,7 +1548,8 @@ def load_communicator(monkeypatch):
         "vllm.utils.torch_utils",
         SimpleNamespace(current_stream=Mock()),
     )
-    monkeypatch.delenv("GEMS_VENDOR", raising=False)
+    # Use the generic wrapper unless a test explicitly selects a vendor.
+    monkeypatch.setenv("GEMS_VENDOR", "nvidia")
     monkeypatch.delenv("FLAGCX_PATH", raising=False)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     _install_wrapper_stub(monkeypatch)

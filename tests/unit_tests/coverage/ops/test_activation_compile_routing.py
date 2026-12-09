@@ -198,11 +198,10 @@ class TestSiluAndMulAmdGraphOps:
         try:
 
             def _trivial(x):
-                return x * 2
+                return x * 2 if torch.compiler.is_compiling() else x
 
             compiled = torch.compile(_trivial, backend="eager", fullgraph=True)
-            compiled(torch.ones(2))
-            return True
+            return torch.equal(compiled(torch.ones(2)), torch.full((2,), 2.0))
         except Exception:
             with contextlib.suppress(Exception):
                 torch._dynamo.reset()
@@ -229,7 +228,7 @@ class TestSiluAndMulAmdGraphOps:
         layer = activation.SiluAndMulFL.__new__(activation.SiluAndMulFL)
         layer._use_amd_graph_ops = True
         if not self._fullgraph_compile_works():
-            pytest.skip("this torch build cannot fullgraph-compile (dynamo broken)")
+            pytest.skip("this torch build cannot enter fullgraph compile mode")
         compiled = None  # set below unless the skip below fires first
         try:
             compiled = torch.compile(layer.forward_oot, backend="eager", fullgraph=True)
