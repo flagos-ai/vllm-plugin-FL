@@ -24,10 +24,21 @@ import pytest
 _STUB_ROOTS = ("vllm", "vllm_fl", "flag_gems", "torch_npu")
 
 _MISSING = object()
+_GCU_MODULE = "vllm_fl.dispatch.backends.vendor.gcu"
+
+
+def _is_gcu_module_link(name):
+    return (
+        name == _GCU_MODULE
+        or name.startswith(f"{_GCU_MODULE}.")
+        or _GCU_MODULE.startswith(f"{name}.")
+    )
 
 
 def _evict_module(name):
     module = sys.modules.pop(name, None)
+    if not _is_gcu_module_link(name):
+        return
     parent_name, _, leaf = name.rpartition(".")
     parent = sys.modules.get(parent_name)
     if (
@@ -38,11 +49,13 @@ def _evict_module(name):
         del vars(parent)[leaf]
 
 
-def _restore_fl_module_links(saved):
+def _restore_gcu_module_links():
     # Dotted lookups and from-imports must see the same production module after
     # a test has replaced a package or restored its children independently.
-    for name, module in saved.items():
-        if not name.startswith("vllm_fl.") or getattr(module, "__spec__", None) is None:
+    for name, module in list(sys.modules.items()):
+        if not _is_gcu_module_link(name):
+            continue
+        if getattr(module, "__spec__", None) is None:
             continue
         parent_name, _, leaf = name.rpartition(".")
         parent = sys.modules.get(parent_name)
@@ -158,7 +171,7 @@ def fl_sys_modules():
             if n.split(".")[0] == "vllm_fl" and n not in saved
         ]:
             _evict_module(name)
-        _restore_fl_module_links(saved)
+        _restore_gcu_module_links()
 
 
 @pytest.fixture
@@ -248,3 +261,4 @@ def _defuse_stubs_after_file():
             and name not in before
         ):
             _evict_module(name)
+    _restore_gcu_module_links()
