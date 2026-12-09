@@ -133,19 +133,6 @@ def test_empty_slots_do_not_launch(monkeypatch):
         ),
         (lambda a: a.update(key=a["key"][:6]), ValueError, "within tokens"),
         (lambda a: a.update(key=a["key"].transpose(1, 2)), ValueError, "within tokens"),
-        (
-            lambda a: a.update(value_cache=a["value_cache"].contiguous()),
-            ValueError,
-            "matching strides",
-        ),
-        (
-            lambda a: a.update(
-                key_cache=a["key_cache"].transpose(1, 3),
-                value_cache=a["value_cache"].transpose(1, 3),
-            ),
-            ValueError,
-            "contiguous blocks",
-        ),
     ],
 )
 def test_unsupported_metadata_is_rejected_before_launch(
@@ -158,6 +145,42 @@ def test_unsupported_metadata_is_rejected_before_launch(
     )
     with pytest.raises(error, match=message):
         impl.reshape_and_cache_flash(**args)
+
+
+@pytest.mark.parametrize("layout", ["different-strides", "transposed"])
+def test_noncontiguous_cache_writes_preserve_other_slots(monkeypatch, layout):
+    args, _ = _inputs()
+    if layout == "different-strides":
+        args["value_cache"] = args["value_cache"].contiguous()
+    else:
+        args["key_cache"] = (
+            args["key_cache"].transpose(1, 3).clone(memory_format=torch.preserve_format)
+        )
+        args["value_cache"] = (
+            args["value_cache"]
+            .transpose(1, 3)
+            .clone(memory_format=torch.preserve_format)
+        )
+    args["slot_mapping"] = torch.tensor([0, 1, -1, 18, 63, -1, 30])
+    expected = [args[name].clone() for name in ("key_cache", "value_cache")]
+    for token, slot in enumerate(args["slot_mapping"].tolist()):
+        if slot >= 0:
+            block, offset = divmod(slot, 4)
+            expected[0][block, offset].copy_(args["key"][token])
+            expected[1][block, offset].copy_(args["value"][token])
+
+    def provider(key, value, key_cache, value_cache, slots, *rest):
+        assert key_cache.is_contiguous() and value_cache.is_contiguous()
+        for token, slot in enumerate(slots.tolist()):
+            if slot >= 0:
+                block, offset = divmod(slot, 4)
+                key_cache[block, offset].copy_(key[token])
+                value_cache[block, offset].copy_(value[token])
+
+    monkeypatch.setattr(impl, "_gems_reshape_and_cache_flash", provider)
+    impl.reshape_and_cache_flash(**args)
+    torch.testing.assert_close(args["key_cache"], expected[0])
+    torch.testing.assert_close(args["value_cache"], expected[1])
 
 
 def test_cache_address_overflow_is_rejected_without_allocating_device_memory(
