@@ -459,9 +459,21 @@ def conn_env(monkeypatch):
         env.fc = fc
 
         def make_worker(role="kv_both", config=None):
-            return fc.FlagCXConnectorWorker(
+            worker = fc.FlagCXConnectorWorker(
                 VllmConfigDouble(role), "e0", config or make_kv_cache_config()
             )
+            # The receiver thread reaches run_forever asynchronously; under a
+            # loaded 16-worker xdist runner the main thread can assert
+            # receiver_loop.is_running() before the thread was first
+            # scheduled (is_running only reports True while run_forever is
+            # executing). Bounded-wait here so every consumer test observes
+            # a running loop without depending on thread scheduling latency.
+            loop = getattr(worker, "receiver_loop", None)
+            if loop is not None:
+                deadline = time.perf_counter() + 5
+                while not loop.is_running() and time.perf_counter() < deadline:
+                    time.sleep(0.01)
+            return worker
 
         env.make_worker = make_worker
         yield env
@@ -1493,7 +1505,17 @@ class TestWorkerConstruction:
             assert worker.hostname == "10.0.0.1"
             # kv_cache_config may be required
             assert worker.kv_cache_config is not None
-            # consumer: receiver loop thread runs; no sender executor.
+            # consumer: the receiver loop runs on a freshly started daemon
+            # thread whose run_forever() may not have been scheduled yet
+            # when the assertion fires (observed once on the hygon lane as
+            # a pure race). Poll briefly for it instead of asserting
+            # immediately; no sender executor exists for consumers.
+
+            deadline = time.monotonic() + 5.0
+            while not worker.receiver_loop.is_running():
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
             assert worker.receiver_loop.is_running()
             assert not hasattr(worker, "_sender_executor")
         finally:
