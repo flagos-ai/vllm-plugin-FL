@@ -26,8 +26,6 @@ container_volumes:
   - /data:/data
   - /dev:/dev
   - /lib/modules:/lib/modules
-  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1
-  - /usr/local/corex-4.5.0/bin/ixsmi:/usr/local/corex/bin/ixsmi
   - /mnt/share/user_homes/models:/data/models/Qwen:ro
 
 container_options: >-
