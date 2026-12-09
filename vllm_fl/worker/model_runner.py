@@ -251,6 +251,28 @@ try:
 except ImportError:  # vLLM >= 0.28 moved it here
     from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+
+
+def _is_gcu_platform() -> bool:
+    """GCU-only compatibility shims must not change other vendors' behavior."""
+    return getattr(current_platform, "vendor_name", "") in ("gcu", "enflame")
+
+
+def _input_batch_kernel_block_sizes_kwarg(kernel_block_sizes: list[int]) -> dict:
+    """Build the optional ``kernel_block_sizes`` kwarg for ``InputBatch`` on GCU.
+
+    The vendor 0.30.0 stack used on S60 declares ``kernel_block_sizes`` as a
+    required parameter while vLLM 0.32 makes it optional.  Other vendors keep
+    the upstream call (no extra kwarg) so their runners are unaffected.
+    """
+    if not _is_gcu_platform():
+        return {}
+    import inspect
+
+    parameters = inspect.signature(InputBatch.__init__).parameters
+    if "kernel_block_sizes" in parameters:
+        return {"kernel_block_sizes": kernel_block_sizes}
+    return {}
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
@@ -870,6 +892,9 @@ class ModelRunnerFL(
             block_sizes=[placeholder_block_size],
             max_num_blocks_per_req=[placeholder_max_num_blocks],
             num_spec_tokens=self.num_spec_tokens,
+            **_input_batch_kernel_block_sizes_kwarg(
+                self._init_kernel_block_sizes
+            ),
             logitsprocs=build_logitsprocs(
                 self.vllm_config,
                 self.device,
@@ -2726,28 +2751,52 @@ class ModelRunnerFL(
                     ],
                 )
 
+            # vLLM >= 0.32 moved the per-layer build calls onto AttentionGroup
+            # (build_metadata / build_metadata_for_cudagraph_capture /
+            # map_to_kernel_block_table).  The vendor 0.30 build used on S60
+            # still exposes only the builder-level API and no kernel-block
+            # table mapping; fall back there on GCU only, other vendors keep
+            # the upstream calls.
+            group_has_build = hasattr(attn_group, "build_metadata")
             if for_cudagraph_capture:
-                attn_metadata_i = attn_group.build_metadata_for_cudagraph_capture(
-                    common_attn_metadata, ubid or 0
-                )
+                if group_has_build or not _is_gcu_platform():
+                    attn_metadata_i = attn_group.build_metadata_for_cudagraph_capture(
+                        common_attn_metadata, ubid or 0
+                    )
+                else:
+                    attn_metadata_i = builder.build_for_cudagraph_capture(
+                        common_attn_metadata
+                    )
             elif (
                 cache_key in cached_attn_metadata
                 and builder.supports_update_block_table
             ):
+                has_block_table = hasattr(attn_group, "map_to_kernel_block_table")
+                if has_block_table or not _is_gcu_platform():
+                    block_table = attn_group.map_to_kernel_block_table(
+                        common_attn_metadata.block_table_tensor, ubid or 0
+                    )
+                else:
+                    block_table = common_attn_metadata.block_table_tensor
                 attn_metadata_i = builder.update_block_table(
                     cached_attn_metadata[cache_key],
-                    attn_group.map_to_kernel_block_table(
-                        common_attn_metadata.block_table_tensor, ubid or 0
-                    ),
+                    block_table,
                     common_attn_metadata.slot_mapping,
                 )
             else:
-                attn_metadata_i = attn_group.build_metadata(
-                    common_attn_metadata,
-                    ubid or 0,
-                    common_prefix_len=cascade_attn_prefix_len,
-                    **extra_attn_metadata_args,
-                )
+                if group_has_build or not _is_gcu_platform():
+                    attn_metadata_i = attn_group.build_metadata(
+                        common_attn_metadata,
+                        ubid or 0,
+                        common_prefix_len=cascade_attn_prefix_len,
+                        **extra_attn_metadata_args,
+                    )
+                else:
+                    attn_metadata_i = builder.build(
+                        common_prefix_len=cascade_attn_prefix_len,
+                        common_attn_metadata=common_attn_metadata,
+                        **extra_attn_metadata_args,
+                    )
                 if builder.supports_update_block_table:
                     cached_attn_metadata[cache_key] = attn_metadata_i
 
@@ -6803,7 +6852,9 @@ class ModelRunnerFL(
         max_task = max(output_size.items(), key=lambda x: x[1])[0]
         return self._dummy_pooler_run_task(hidden_states, max_task)
 
-    def profile_run(self) -> None:
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        # vLLM 0.32 forwards this flag to _dummy_run; keep the public
+        # ModelRunnerFL contract identical to upstream.
         # Profile with multimodal encoder & encoder cache.
         if self.supports_mm_inputs:
             mm_config = self.model_config.multimodal_config
@@ -6864,7 +6915,9 @@ class ModelRunnerFL(
 
         # Add `is_profile` here to pre-allocate communication buffers
         hidden_states, last_hidden_states = self._dummy_run(
-            self.max_num_tokens, is_profile=True
+            self.max_num_tokens,
+            is_profile=True,
+            randomize_inputs=randomize_inputs,
         )
         if get_pp_group().is_last_rank:
             if self.is_pooling_model:
@@ -7884,6 +7937,7 @@ class ModelRunnerFL(
                     block_sizes=block_sizes,
                     max_num_blocks_per_req=max_num_blocks,
                     num_spec_tokens=self.num_spec_tokens,
+                    **_input_batch_kernel_block_sizes_kwarg(kernel_block_sizes),
                     logitsprocs=self.input_batch.logitsprocs,
                     logitsprocs_need_output_token_ids=self.input_batch.logitsprocs_need_output_token_ids,
                     is_pooling_model=self.is_pooling_model,

@@ -15,9 +15,10 @@
 # Enflame S60 hardware configuration.
 platform: enflame
 
-# Published vLLM 0.32 Enflame image. It supplies the validated vendor
-# runtime; CI installs only the checked-out plugin and test dependencies.
-ci_image: harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-enflame-ci@sha256:732e3d505e89203215727189b0820dd601dc426c4b05092259bdabeec7c68b71
+# Published vLLM 0.32 Enflame S60 image:
+# FlagGems 5.5.0 + FlagTree 0.7.0 + plugin 0.5.0 + torch 2.13 + driver 1.9.10.
+# CI installs only the checked-out plugin and test dependencies.
+ci_image: harbor.baai.ac.cn/plugin/enflame002-gcu300-gems5.5.0-tree0.7.0-cxnone-plugin0.5.0-vllm0.32.0-cp312-pt213-x64-driver1.9.10:202612071554
 
 # Existing Enflame S60 Actions runner label, matching main.
 runner_labels:
