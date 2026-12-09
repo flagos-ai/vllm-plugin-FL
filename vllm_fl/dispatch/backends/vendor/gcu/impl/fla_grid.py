@@ -2,8 +2,6 @@
 
 """Pack FLA logical programs into GCU's bounded physical launch grid."""
 
-import sys
-
 
 def gcu_flat_grid(programs: int) -> tuple[int, int]:
     if programs <= 0:
@@ -16,23 +14,11 @@ def gcu_flat_grid(programs: int) -> tuple[int, int]:
 
 
 def apply_fla_grid_gcu_patch() -> None:
-    import vllm.third_party.flash_linear_attention.ops as ops
+    """Bound chunk_o's grid only; gating is patched by its own module."""
     import vllm.third_party.flash_linear_attention.ops.chunk as chunk
     import vllm.third_party.flash_linear_attention.ops.chunk_o as chunk_o
-    import vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating as gating
 
     from .chunk_o_gcu import chunk_fwd_o
-    from .fused_sigmoid_gating_gcu import fused_sigmoid_gating_delta_rule_update
 
     chunk_o.chunk_fwd_o = chunk_fwd_o
     chunk.chunk_fwd_o = chunk_fwd_o
-    gating.fused_sigmoid_gating_delta_rule_update = (
-        fused_sigmoid_gating_delta_rule_update
-    )
-    ops.fused_sigmoid_gating_delta_rule_update = fused_sigmoid_gating_delta_rule_update
-    # A model already imported by another vendor patch retains its own binding.
-    model = sys.modules.get("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
-    if model is not None:
-        model.fused_sigmoid_gating_delta_rule_update = (
-            fused_sigmoid_gating_delta_rule_update
-        )
