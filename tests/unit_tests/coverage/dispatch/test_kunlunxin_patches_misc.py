@@ -44,7 +44,6 @@ pytestmark = [pytest.mark.supplementary]
 #: ``import a.b.c as x`` binds through the parent package attribute, not the
 #: ``sys.modules`` entry, so both surfaces must be restored after these tests.
 _MAMBA_HYBRID_NAME = "vllm.v1.worker.gpu.model_states.mamba_hybrid"
-_MAMBA_PARENT_NAME = "vllm.v1.worker.gpu.model_states"
 _NOT_PRESENT = object()
 
 
