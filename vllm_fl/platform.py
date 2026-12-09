@@ -1446,7 +1446,7 @@ class PlatformFL(Platform):
     def manual_seed_all(cls, seed: int) -> None:
         """Set RNG seed across all devices for the current platform."""
         # torch_ptpu.ptpu doesn't have manual_seed_all, implement it manually
-        if hasattr(cls.torch_device_fn, "manual_seed_all"):
+        if hasattr(cls.torch_device_fn, "manual_seed_all") and True:
             cls.torch_device_fn.manual_seed_all(seed)
         else:
             # Fallback for devices without manual_seed_all (e.g., ptpu)
