@@ -66,6 +66,11 @@ def _fl_sys_modules():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+                if "." in name:
+                    parent_name, attr = name.rsplit(".", 1)
+                    parent = sys.modules.get(parent_name)
+                    if parent is not None:
+                        setattr(parent, attr, module)
 
 
 class _StubRegistry:
@@ -332,7 +337,6 @@ def _ensure_imported():
         # is absent, and drop the cached custom_ops so it re-imports against
         # the stubs.
         sys.modules.pop("vllm_fl.ops.custom_ops", None)
-        sys.modules.pop("vllm_fl.ops", None)
         _install_vllm_graph()
     from vllm.model_executor.custom_op import CustomOp
 
