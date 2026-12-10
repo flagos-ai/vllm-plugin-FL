@@ -64,8 +64,7 @@ def _build_namespace():
         "divide": lambda numerator, denominator: numerator // denominator,
         "get_tp_group": lambda: SimpleNamespace(world_size=1, rank_in_group=0),
         "tensor_model_parallel_all_reduce": lambda value: value,
-        "pad_vocab_size": lambda size, padding: ((size + padding - 1) // padding)
-        * padding,
+        "pad_vocab_size": lambda s, p: ((s + p - 1) // p) * p,
         "method_has_implemented_embedding": lambda cls: True,
         "set_weight_attrs": lambda parameter, attrs: None,
     }
