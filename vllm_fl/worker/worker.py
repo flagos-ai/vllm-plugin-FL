@@ -877,8 +877,8 @@ class WorkerFL(WorkerBase):
             )
             and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
             and not (
-                self.use_v2_model_runner
-                and getattr(current_platform, "vendor_name", None) == "thead"
+                getattr(current_platform, "vendor_name", None) == "thead"
+                and self.use_v2_model_runner
             )
         ):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
