@@ -6,6 +6,15 @@ import torch
 _test_platform = os.environ.get("FL_TEST_PLATFORM")
 if _test_platform and _test_platform != "enflame":
     pytest.skip("GCU-specific tests", allow_module_level=True)
+if not _test_platform:
+    # Ad-hoc runs do not set FL_TEST_PLATFORM; fall back to probing the
+    # runtime so the module does not fail on non-GCU machines.
+    try:
+        _gcu_available = hasattr(torch, "gcu") and torch.gcu.is_available()
+    except Exception:
+        _gcu_available = False
+    if not _gcu_available:
+        pytest.skip("GCU device is not available", allow_module_level=True)
 
 from vllm_fl.dispatch.backends.vendor.gcu.impl.activation import silu_and_mul_gcu
 

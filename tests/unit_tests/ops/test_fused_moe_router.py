@@ -8,7 +8,13 @@ import torch.nn.functional as F
 
 def test_fused_topk_zeroes_padded_rows_without_native_moe_kernel(monkeypatch):
     """Padded rows must not reach the experts when ``_moe_C`` is absent."""
+    import vllm.platforms as platforms
+
     import vllm_fl.ops.fused_moe.router as router_mod
+
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(vendor_name="thead")
+    )
 
     def fake_topk(weights, ids, token_expert_indices, gating_output, renormalize):
         weights.fill_(1.0)
@@ -41,7 +47,13 @@ def test_fused_topk_zeroes_padded_rows_without_native_moe_kernel(monkeypatch):
 
 
 def test_fused_topk_prefers_upstream_when_native_kernel_takes_the_mask(monkeypatch):
+    import vllm.platforms as platforms
+
     import vllm_fl.ops.fused_moe.router as router_mod
+
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(vendor_name="thead")
+    )
 
     captured = {}
 
@@ -267,7 +279,7 @@ def test_fused_topk_padded_delegates_when_native_op_exists(monkeypatch):
     )
     monkeypatch.setattr(router_mod, "upstream_fused_topk", fake_upstream)
     monkeypatch.setattr(router_mod, "_topk_softmax", fail_kernel)
-    monkeypatch.setattr(torch.ops, "_moe_C", SimpleNamespace(topk_softmax=object()))
+    monkeypatch.setattr(router_mod, "_has_native_moe_topk", lambda: True)
 
     result = router_mod.fused_topk(
         hidden_states=hidden_states,
@@ -301,8 +313,7 @@ def test_fused_topk_padded_zeroes_weights_without_native_op(monkeypatch):
     )
     monkeypatch.setattr(router_mod, "upstream_fused_topk", fake_upstream)
     monkeypatch.setattr(router_mod, "_topk_softmax", fake_kernel)
-    # No topk_softmax on the namespace -> hasattr() is False on every vendor.
-    monkeypatch.setattr(torch.ops, "_moe_C", SimpleNamespace())
+    monkeypatch.setattr(router_mod, "_has_native_moe_topk", lambda: False)
 
     weights, ids, token_expert_indices = router_mod.fused_topk(
         hidden_states=hidden_states,

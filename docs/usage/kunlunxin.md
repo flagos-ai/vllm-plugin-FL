@@ -30,7 +30,7 @@ docker pull "$KUNLUNXIN_IMAGE"
 The runtime build applies the [Python 3.10 compatibility patch](../../docker/kunlunxin/python310_compat.py)
 to the pinned vLLM wheel. To rebuild the runtime from this checkout, use
 `docker build --target runtime -f docker/kunlunxin/Dockerfile -t kunlunxin-vllm:0.32.0 .`.
-The P800 CI jobs start from the published application base and use the same vLLM installer.
+The P800 CI jobs use the same digest-pinned prebuilt runtime and install the checkout under test.
 A source build of [upstream vLLM 0.32.0](https://github.com/vllm-project/vllm/blob/v0.32.0/pyproject.toml)
 in empty mode is also accepted by CI on Python 3.11–3.13.
 

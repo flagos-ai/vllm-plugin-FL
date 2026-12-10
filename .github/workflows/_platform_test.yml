@@ -140,6 +140,7 @@ jobs:
       runner_labels: ${{ toJson(matrix.test.runner_labels || fromJson(needs.setup.outputs.config).device_runner_labels[matrix.test.device] || fromJson(needs.setup.outputs.config).runner_labels) }}
       container_volumes: ${{ toJson(fromJson(needs.setup.outputs.config).container_volumes) }}
       container_options: ${{ matrix.test.container_options || fromJson(needs.setup.outputs.config).container_options }}
+      timeout: ${{ fromJson(needs.setup.outputs.config).functional_job_timeout || 30 }}
 
   # End-to-end model tests.
   # pr stage: pr subset cases (text + multimodal, one device).

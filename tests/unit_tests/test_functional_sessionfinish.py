@@ -13,6 +13,13 @@ import pytest
 
 # These tests spawn their own xdist workers; avoid nested parallel fan-out.
 pytestmark = pytest.mark.serial
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    # The probes inspect the controller's session-finish bookkeeping, so a
+    # nested xdist worker would report its own id instead of "master".
+    pytest.skip(
+        "session-finish probes must run in the pytest controller",
+        allow_module_level=True,
+    )
 ROOT = Path(__file__).resolve().parents[2]
 
 
