@@ -49,6 +49,7 @@ def test_draft_attention_groups_are_only_added_on_last_pp_rank(is_last_rank):
         attn_groups=[[model_group]],
         speculative_config=object(),
         device="cpu",
+        use_ascend_attention=False,
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: "LBNHC",
             cache_dtype="auto",
