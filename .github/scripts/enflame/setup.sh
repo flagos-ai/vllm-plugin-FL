@@ -24,11 +24,6 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   done
 fi
 
-# Preserve the image's vendor SDK, vLLM and flaggems-vllm. Install the
-# pytest plugins required by tests/run.py without resolving runtime extras.
-python -m pip install --index-url https://mirrors.aliyun.com/pypi/simple \
-  'pytest-xdist>=3.0.0,<4' pytest-json-report
-
 # Install the checked-out plugin without resolving runtime extras or overwriting
 # BASH_ENV / PYTHONPATH (which exposes /opt/flagtree for Triton).
 python -m pip install --no-build-isolation --no-deps -e .
