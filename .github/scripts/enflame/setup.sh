@@ -3,10 +3,6 @@
 # Setup script for Enflame S60 CI.
 set -euo pipefail
 
-# The validated S60 image follows PEP 668; CI installs only test/plugin
-# packages into its system Python, so allow pip to write there.
-export PIP_BREAK_SYSTEM_PACKAGES=1
-
 : "${VLLM_PLUGINS:?VLLM_PLUGINS is not set}"
 : "${TOPS_VISIBLE_DEVICES:?TOPS_VISIBLE_DEVICES is not set}"
 
