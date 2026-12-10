@@ -258,12 +258,22 @@ def _build_namespace():
     return SimpleNamespace(**namespace)
 
 
-graph_module = _build_namespace()
-AscendModelGraphManager = graph_module.AscendModelGraphManager
+_LOADED = False
+
+
+def _load_under_test():
+    """Execute the AST-sliced graph manager once, at test time."""
+    global _LOADED, graph_module, AscendModelGraphManager
+    if _LOADED:
+        return
+    graph_module = _build_namespace()
+    AscendModelGraphManager = graph_module.AscendModelGraphManager
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _isolate_state(monkeypatch, request):
+    _load_under_test()
     _reset_state()
     graph_module.compilation_counter.num_cudagraph_captured = 0
     npu = _NpuSpy()

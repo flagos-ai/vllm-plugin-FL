@@ -59,11 +59,7 @@ class _Triton:
 
 
 _TRITON = _Triton()
-_TL = SimpleNamespace()
-_VLLM_TRITON_UTILS = ModuleType("vllm.triton_utils")
-_VLLM_TRITON_UTILS.HAS_TRITON = True
-_VLLM_TRITON_UTILS.triton = _TRITON
-_VLLM_TRITON_UTILS.tl = _TL
+_TL = SimpleNamespace(constexpr=object())
 _REAL_IMPORT = builtins.__import__
 _ACTIVE_MAP = {}
 
@@ -93,57 +89,73 @@ def _load(path, module_name, mapping):
     return module
 
 
-triton_utils = _load(
-    _IMPL / "triton_utils.py",
-    "_ascend_triton_utils_under_test",
-    {("vllm.triton_utils", 0): _VLLM_TRITON_UTILS},
-)
-
 _L2NORM_STUB = ModuleType("l2norm")
 _L2NORM_STUB.l2norm_fwd = lambda value: value
-l2norm = _load(
-    _FLA / "l2norm.py",
-    "_ascend_l2norm_under_test",
-    {
-        ("vllm.triton_utils", 0): _VLLM_TRITON_UTILS,
-        ("triton_utils", 2): triton_utils,
-    },
-)
-
 _UTILS_STUB = ModuleType("utils")
 _UTILS_STUB.input_guard = lambda fn: fn
 _EINOPS = ModuleType("einops")
 _EINOPS.rearrange = lambda tensor, pattern, **kwargs: tensor
 _FLAG_GEMS = ModuleType("flag_gems.runtime.backend._ascend.fla")
 _FLAG_GEMS.chunk_gated_delta_rule_fwd = lambda **kwargs: kwargs
-chunk = _load(
-    _FLA / "chunk.py",
-    "_ascend_chunk_under_test",
-    {
-        ("einops", 0): _EINOPS,
-        ("l2norm", 1): _L2NORM_STUB,
-        ("utils", 1): _UTILS_STUB,
-        ("flag_gems.runtime.backend._ascend.fla", 0): _FLAG_GEMS,
-    },
-)
-
 _CHUNK_STUB = ModuleType("chunk")
 _CHUNK_STUB.chunk_gated_delta_rule = lambda **kwargs: kwargs
-compat = _load(
-    _FLA / "compat.py",
-    "_ascend_fla_compat_under_test",
-    {("chunk", 1): _CHUNK_STUB},
-)
 
-fla_utils = _load(
-    _FLA / "utils.py",
-    "_ascend_fla_utils_under_test",
-    {("vllm.triton_utils", 0): _VLLM_TRITON_UTILS},
-)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the sources under test once, at test time (never at collection).
+
+    The ``tl`` stand-in must expose ``constexpr``: the Ascend FLA kernels
+    annotate launch arguments with ``tl.constexpr``, which eager-annotation
+    Pythons (<3.14) evaluate while the module under test is executed.
+    """
+    global _LOADED, triton_utils, l2norm, chunk, compat, fla_utils
+    if _LOADED:
+        return
+    vllm_triton_utils = ModuleType("vllm.triton_utils")
+    vllm_triton_utils.HAS_TRITON = True
+    vllm_triton_utils.triton = _TRITON
+    vllm_triton_utils.tl = _TL
+    triton_utils = _load(
+        _IMPL / "triton_utils.py",
+        "_ascend_triton_utils_under_test",
+        {("vllm.triton_utils", 0): vllm_triton_utils},
+    )
+    l2norm = _load(
+        _FLA / "l2norm.py",
+        "_ascend_l2norm_under_test",
+        {
+            ("vllm.triton_utils", 0): vllm_triton_utils,
+            ("triton_utils", 2): triton_utils,
+        },
+    )
+    chunk = _load(
+        _FLA / "chunk.py",
+        "_ascend_chunk_under_test",
+        {
+            ("einops", 0): _EINOPS,
+            ("l2norm", 1): _L2NORM_STUB,
+            ("utils", 1): _UTILS_STUB,
+            ("flag_gems.runtime.backend._ascend.fla", 0): _FLAG_GEMS,
+        },
+    )
+    compat = _load(
+        _FLA / "compat.py",
+        "_ascend_fla_compat_under_test",
+        {("chunk", 1): _CHUNK_STUB},
+    )
+    fla_utils = _load(
+        _FLA / "utils.py",
+        "_ascend_fla_utils_under_test",
+        {("vllm.triton_utils", 0): vllm_triton_utils},
+    )
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _reset_triton_globals(monkeypatch):
+    _load_under_test()
     monkeypatch.setattr(triton_utils, "_NUM_AICORE", -1)
     monkeypatch.setattr(triton_utils, "_NUM_VECTORCORE", -1)
     monkeypatch.setattr(triton_utils, "HAS_TRITON", True)

@@ -172,17 +172,30 @@ def _load(path, module_name):
     return module
 
 
-attention = _load(_SOURCE, "_ascend_attention_under_test")
-AscendAttentionMetadataBuilder = attention.AscendAttentionMetadataBuilder
-AscendAttentionBackend = attention.AscendAttentionBackend
-AscendAttentionBackendImpl = attention.AscendAttentionBackendImpl
-AscendAttentionState = attention.AscendAttentionState
-AscendMetadata = attention.AscendMetadata
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the attention sources once, at test time (never at collection)."""
+    global _LOADED, attention, AscendAttentionMetadataBuilder, AscendAttentionBackend
+    global AscendAttentionBackendImpl, AscendAttentionState, AscendMetadata
+    global mm_attention
+    if _LOADED:
+        return
+    attention = _load(_SOURCE, "_ascend_attention_under_test")
+    AscendAttentionMetadataBuilder = attention.AscendAttentionMetadataBuilder
+    AscendAttentionBackend = attention.AscendAttentionBackend
+    AscendAttentionBackendImpl = attention.AscendAttentionBackendImpl
+    AscendAttentionState = attention.AscendAttentionState
+    AscendMetadata = attention.AscendMetadata
+    mm_attention = _load_mm()
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _isolate_module_state(monkeypatch):
     """Keep the class-level mask cache and module registry local to each test."""
+    _load_under_test()
     monkeypatch.setattr(AscendAttentionMetadataBuilder, "_mask_builder", None)
     monkeypatch.setattr(AscendAttentionMetadataBuilder, "_mask_builder_device", None)
     monkeypatch.setattr(_MaskBuilder, "instances", [])
@@ -214,6 +227,9 @@ def _builder(
     return builder
 
 
+_DEFAULT_ATTN_STATE = object()
+
+
 def _common(
     *,
     num_reqs,
@@ -223,9 +239,11 @@ def _common(
     max_query_len=1,
     block_table=None,
     slot_mapping=None,
-    attn_state=AscendAttentionState.DecodeOnly,
+    attn_state=_DEFAULT_ATTN_STATE,
     causal=True,
 ):
+    if attn_state is _DEFAULT_ATTN_STATE:
+        attn_state = AscendAttentionState.DecodeOnly
     metadata = SimpleNamespace(
         num_reqs=num_reqs,
         num_actual_tokens=num_actual_tokens,
@@ -673,9 +691,6 @@ def _load_mm():
     finally:
         del sys.modules["_ascend_mm_encoder_under_test"]
     return module
-
-
-mm_attention = _load_mm()
 
 
 def test_mm_encoder_generates_cu_seqlens_and_pads_head_size():

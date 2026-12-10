@@ -30,13 +30,25 @@ _SOURCE = (
     _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/gcu/impl/norm_gated_compat.py"
 )
 
-_SPEC = importlib.util.spec_from_file_location(f"{_PACKAGE}.norm_gated_compat", _SOURCE)
-norm_gated = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(norm_gated)
-
 _ENV = "VLLM_FL_GCU_BREAK_NORM_FUSION"
 _DEVICE_ARCH = ModuleType(f"{_PACKAGE}.device_arch")
 _DEVICE_ARCH.is_gcu300 = lambda: False
+
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``norm_gated_compat`` under test once, at test time."""
+    global _LOADED, norm_gated
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location(
+        f"{_PACKAGE}.norm_gated_compat", _SOURCE
+    )
+    norm_gated = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(norm_gated)
+    _LOADED = True
+
 
 _INJECTED = []
 
@@ -57,6 +69,7 @@ def _install_module(monkeypatch, name, module):
 
 @pytest.fixture(autouse=True)
 def _isolate_install_state(monkeypatch):
+    _load_under_test()
     monkeypatch.setitem(norm_gated._INSTALL_STATE, "installed", False)
     monkeypatch.delenv(_ENV, raising=False)
     _DEVICE_ARCH.is_gcu300 = lambda: False

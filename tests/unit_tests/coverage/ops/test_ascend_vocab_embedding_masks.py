@@ -86,7 +86,22 @@ def _load():
     return module
 
 
-ascend_vocab = _load()
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the embedding source once, at test time (never at collection)."""
+    global _LOADED, ascend_vocab
+    if _LOADED:
+        return
+    ascend_vocab = _load()
+    _LOADED = True
+
+
+@pytest.fixture(autouse=True)
+def _under_test():
+    _load_under_test()
+    yield
 
 
 def _reference_mask(

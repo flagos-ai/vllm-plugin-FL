@@ -41,15 +41,31 @@ def _stub_relative_import(name, globals=None, locals=None, fromlist=(), level=0)
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-_SPEC = importlib.util.spec_from_file_location(
-    "_ascend_register_ops_under_test", _REGISTER_OPS_SOURCE
-)
-ascend_register_ops = importlib.util.module_from_spec(_SPEC)
-ascend_register_ops.__dict__["__builtins__"] = {
-    **vars(builtins),
-    "__import__": _stub_relative_import,
-}
-_SPEC.loader.exec_module(ascend_register_ops)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``register_ops`` under test once, at test time (never at collection)."""
+    global _LOADED, ascend_register_ops
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location(
+        "_ascend_register_ops_under_test", _REGISTER_OPS_SOURCE
+    )
+    ascend_register_ops = importlib.util.module_from_spec(spec)
+    ascend_register_ops.__dict__["__builtins__"] = {
+        **vars(builtins),
+        "__import__": _stub_relative_import,
+    }
+    spec.loader.exec_module(ascend_register_ops)
+    _LOADED = True
+
+
+@pytest.fixture(autouse=True)
+def _under_test():
+    _load_under_test()
+    yield
+
 
 _EXPECTED_OP_ORDER = (
     "topk_softmax",

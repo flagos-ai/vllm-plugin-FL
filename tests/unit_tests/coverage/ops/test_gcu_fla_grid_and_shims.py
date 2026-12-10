@@ -21,7 +21,7 @@ import builtins
 import importlib.util
 import logging
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -88,44 +88,37 @@ class _FakeTriton:
 
     @staticmethod
     def Config(*args, **kwargs):
-        return SimpleNamespace(kwargs)
+        return SimpleNamespace(**kwargs)
 
 
-def _install_chain_plain(dotted, **attributes):
-    parts = dotted.split(".")
-    parent = None
-    for depth in range(1, len(parts) + 1):
-        name = ".".join(parts[:depth])
-        module = sys.modules.get(name)
-        if module is None:
-            module = ModuleType(name)
-            sys.modules[name] = module
-        if parent is not None:
-            setattr(parent, parts[depth - 1], module)
-        parent = module
-    for name, value in attributes.items():
-        setattr(parent, name, value)
-    return parent
+def _install_common(monkeypatch):
+    """Install the common fake baseline through ``monkeypatch``.
 
-
-def _install_common_plain():
+    Every ``sys.modules`` entry and parent attribute installed here is
+    undone by ``monkeypatch`` teardown, so already-imported real ``vllm``
+    modules in CI never keep a stub attribute after the test.
+    """
     triton = _FakeTriton()
-    _install_chain_plain(
+    _install_chain(
+        monkeypatch,
         "vllm.triton_utils",
         triton=triton,
         tl=SimpleNamespace(constexpr=object(), float32="float32", int32="int32"),
     )
-    _install_chain_plain(
+    _install_chain(
+        monkeypatch,
         "vllm.third_party.flash_linear_attention.ops.index",
         prepare_chunk_indices=_prepare_chunk_indices,
         prepare_chunk_offsets=_prepare_chunk_offsets,
     )
-    _install_chain_plain(
+    _install_chain(
+        monkeypatch,
         "vllm.third_party.flash_linear_attention.ops.op",
         exp=lambda x: x,
         exp2=lambda x: x,
     )
-    _install_chain_plain(
+    _install_chain(
+        monkeypatch,
         "vllm.third_party.flash_linear_attention.ops.utils",
         FLA_CHUNK_SIZE=64,
         use_cuda_graph=False,
@@ -157,51 +150,45 @@ def _load_source(module_name, relative_path, package=None):
     return module
 
 
-_install_common_plain()
-_BASELINE_MODULES = dict(sys.modules)
-
-chunk_delta_h = _load_source(
-    f"{_PACKAGE}.chunk_delta_h",
-    f"{_GCU}/impl/chunk_delta_h.py",
-    package=_PACKAGE,
-)
-fla_grid = _load_source(
-    f"{_PACKAGE}.fla_grid",
-    f"{_GCU}/impl/fla_grid.py",
-    package=_PACKAGE,
-)
-vocab_mask = _load_source(
-    f"{_PACKAGE}.vocab_mask",
-    f"{_GCU}/impl/vocab_mask.py",
-    package=_PACKAGE,
-)
-logprob = _load_source(
-    f"{_PACKAGE}.logprob",
-    f"{_GCU}/impl/logprob.py",
-    package=_PACKAGE,
-)
+_LOADED = False
 
 
-@pytest.fixture(autouse=True)
-def _restore_import_state():
-    saved = dict(sys.modules)
-    yield
-    for name in [name for name in sys.modules if name not in saved and "." in name]:
-        del sys.modules[name]
-    for name, module in saved.items():
-        sys.modules[name] = module
-    for name, module in list(sys.modules.items()):
-        if "." not in name:
-            continue
-        parent_name, _, child = name.rpartition(".")
-        parent = sys.modules.get(parent_name)
-        if parent is not None:
-            with suppress(Exception):
-                setattr(parent, child, module)
+def _load_under_test(monkeypatch):
+    """Load the four GCU sources once, at test time (never at collection).
+
+    Must run while the fake baseline from ``_install_common`` is active so
+    every ``vllm``/Triton import inside the sources resolves to a stub.
+    """
+    global _LOADED, chunk_delta_h, fla_grid, vocab_mask, logprob
+    if _LOADED:
+        return
+    chunk_delta_h = _load_source(
+        f"{_PACKAGE}.chunk_delta_h",
+        f"{_GCU}/impl/chunk_delta_h.py",
+        package=_PACKAGE,
+    )
+    fla_grid = _load_source(
+        f"{_PACKAGE}.fla_grid",
+        f"{_GCU}/impl/fla_grid.py",
+        package=_PACKAGE,
+    )
+    vocab_mask = _load_source(
+        f"{_PACKAGE}.vocab_mask",
+        f"{_GCU}/impl/vocab_mask.py",
+        package=_PACKAGE,
+    )
+    logprob = _load_source(
+        f"{_PACKAGE}.logprob",
+        f"{_GCU}/impl/logprob.py",
+        package=_PACKAGE,
+    )
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch):
+    _install_common(monkeypatch)
+    _load_under_test(monkeypatch)
     _INDEX_CALLS.clear()
     _RELATIVE_STUBS.clear()
     monkeypatch.setattr(chunk_delta_h, "_patched", False)

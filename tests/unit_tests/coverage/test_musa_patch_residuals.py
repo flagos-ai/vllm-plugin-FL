@@ -29,11 +29,18 @@ import torch
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 _SOURCE = _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/musa/patch.py"
 
-_SPEC = importlib.util.spec_from_file_location("musa_patch_under_test", _SOURCE)
-musa_patch = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(musa_patch)
+_LOADED = False
 
-_BASELINE_MODULES = dict(sys.modules)
+
+def _load_under_test():
+    """Load ``musa/patch.py`` under test once, at test time."""
+    global _LOADED, musa_patch
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("musa_patch_under_test", _SOURCE)
+    musa_patch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(musa_patch)
+    _LOADED = True
 
 
 _STUB_ROOTS = ("vllm", "vllm_fl", "torch_musa", "triton", "flag_gems", "flaggems_vllm")
@@ -67,6 +74,7 @@ def _restore_import_state():
 
 @pytest.fixture(autouse=True)
 def _fresh_patch_state(monkeypatch):
+    _load_under_test()
     monkeypatch.setattr(musa_patch, "_patches_applied", False)
     monkeypatch.setattr(musa_patch, "_moe_bias_warned", False)
 

@@ -24,9 +24,24 @@ import torch
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 _SOURCE = _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/gcu/impl/rotary.py"
 
-_SPEC = importlib.util.spec_from_file_location("gcu_rotary_impl_under_test", _SOURCE)
-gcu_rotary = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(gcu_rotary)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``rotary`` under test once, at test time."""
+    global _LOADED, gcu_rotary
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("gcu_rotary_impl_under_test", _SOURCE)
+    gcu_rotary = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gcu_rotary)
+    _LOADED = True
+
+
+@pytest.fixture(autouse=True)
+def _under_test():
+    _load_under_test()
+    yield
 
 
 def _rope_cache(width, max_position, dtype=torch.float32):

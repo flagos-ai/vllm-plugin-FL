@@ -66,13 +66,23 @@ def _load():
     return module
 
 
-gdn = _load()
-AscendQwenGatedDeltaNetAttention = gdn.AscendQwenGatedDeltaNetAttention
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the GDN source once, at test time (never at collection)."""
+    global _LOADED, gdn, AscendQwenGatedDeltaNetAttention
+    if _LOADED:
+        return
+    gdn = _load()
+    AscendQwenGatedDeltaNetAttention = gdn.AscendQwenGatedDeltaNetAttention
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _module_isolation(monkeypatch):
     """Restore injected modules and the module-scoped operator seams."""
+    _load_under_test()
     gdn.get_forward_context = _FAKE_MODULES["vllm.forward_context"].get_forward_context
     yield
     for name in _INJECTED:

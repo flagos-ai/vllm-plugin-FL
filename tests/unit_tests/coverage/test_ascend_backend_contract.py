@@ -77,8 +77,23 @@ def _load_backend_source():
     return module
 
 
-ascend_backend = _load_backend_source()
-AscendBackend = ascend_backend.AscendBackend
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the Ascend facade source once, at test time (never at collection)."""
+    global _LOADED, ascend_backend, AscendBackend
+    if _LOADED:
+        return
+    ascend_backend = _load_backend_source()
+    AscendBackend = ascend_backend.AscendBackend
+    _LOADED = True
+
+
+@pytest.fixture(autouse=True)
+def _under_test():
+    _load_under_test()
+    yield
 
 
 def _inject_impl_module(monkeypatch, submodule, **symbols):

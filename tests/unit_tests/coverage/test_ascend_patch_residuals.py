@@ -41,17 +41,32 @@ def _load_source(name, relative_path):
     return module
 
 
-ascend_patch = _load_source(
-    f"{_VENDOR}.patch", "vllm_fl/dispatch/backends/vendor/ascend/patch.py"
-)
-triton_compat = _load_source(
-    f"{_VENDOR}.patches.triton_compat",
-    "vllm_fl/dispatch/backends/vendor/ascend/patches/triton_compat.py",
-)
-accelerator_compat = _load_source(
-    f"{_VENDOR}.patches.accelerator_compat",
-    "vllm_fl/dispatch/backends/vendor/ascend/patches/accelerator_compat.py",
-)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the three patch sources once, at test time (never at collection)."""
+    global _LOADED, ascend_patch, triton_compat, accelerator_compat
+    if _LOADED:
+        return
+    ascend_patch = _load_source(
+        f"{_VENDOR}.patch", "vllm_fl/dispatch/backends/vendor/ascend/patch.py"
+    )
+    triton_compat = _load_source(
+        f"{_VENDOR}.patches.triton_compat",
+        "vllm_fl/dispatch/backends/vendor/ascend/patches/triton_compat.py",
+    )
+    accelerator_compat = _load_source(
+        f"{_VENDOR}.patches.accelerator_compat",
+        "vllm_fl/dispatch/backends/vendor/ascend/patches/accelerator_compat.py",
+    )
+    _LOADED = True
+
+
+@pytest.fixture(autouse=True)
+def _under_test():
+    _load_under_test()
+    yield
 
 
 def _fake_leaf(monkeypatch, name, **attributes):

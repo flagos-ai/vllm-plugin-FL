@@ -118,12 +118,22 @@ def _load(path, module_name):
     return module
 
 
-fused_moe = _load(_IMPL / "fused_moe.py", "_ascend_fused_moe_under_test")
-grouped_moe = _load(_IMPL / "grouped_moe.py", "_ascend_grouped_moe_under_test")
+_LOADED = False
+
+
+def _load_under_test():
+    """Load the MoE sources once, at test time (never at collection)."""
+    global _LOADED, fused_moe, grouped_moe
+    if _LOADED:
+        return
+    fused_moe = _load(_IMPL / "fused_moe.py", "_ascend_fused_moe_under_test")
+    grouped_moe = _load(_IMPL / "grouped_moe.py", "_ascend_grouped_moe_under_test")
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _reset_recorders(monkeypatch):
+    _load_under_test()
     monkeypatch.setattr(_NPU, "routing_calls", [])
     monkeypatch.setattr(_NPU, "matmul_calls", [])
     monkeypatch.setattr(_NPU, "swiglu_calls", [])

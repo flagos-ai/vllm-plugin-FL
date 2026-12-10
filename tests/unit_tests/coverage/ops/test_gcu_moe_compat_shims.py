@@ -33,14 +33,24 @@ _SOURCE = (
     / "vllm_fl/dispatch/backends/vendor/gcu/impl/moe_align_block_size.py"
 )
 
-_SPEC = importlib.util.spec_from_file_location("gcu_moe_compat_under_test", _SOURCE)
-gcu_compat = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(gcu_compat)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``moe_align_block_size`` under test once, at test time."""
+    global _LOADED, gcu_compat
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("gcu_moe_compat_under_test", _SOURCE)
+    gcu_compat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gcu_compat)
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _fresh_patch_state(monkeypatch):
     """Give every test fresh, restorable patch-state dictionaries."""
+    _load_under_test()
     monkeypatch.setattr(gcu_compat, "_PATCH_STATE", {"applied": False})
     monkeypatch.setattr(gcu_compat, "_TOP_K_STATE", {"applied": False})
 
@@ -294,29 +304,25 @@ def test_topk_softmax_patch_is_idempotent(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("apply", "log_prefix", "state_key"),
+    ("which", "log_prefix", "state_key"),
     [
-        (
-            gcu_compat.apply_moe_align_block_size_gcu_patch,
-            "Failed to patch moe_align_block_size for GCU",
-            "_PATCH_STATE",
-        ),
-        (
-            gcu_compat.apply_topk_softmax_gcu_patch,
-            "Failed to patch topk_softmax for GCU",
-            "_TOP_K_STATE",
-        ),
+        ("align", "Failed to patch moe_align_block_size for GCU", "_PATCH_STATE"),
+        ("topk", "Failed to patch topk_softmax for GCU", "_TOP_K_STATE"),
     ],
-    ids=["align", "topk"],
 )
 def test_import_failure_logs_warning_and_keeps_state_unapplied(
-    monkeypatch, apply, log_prefix, state_key
+    monkeypatch, which, log_prefix, state_key
 ):
     # A vllm stub without the _custom_ops submodule makes the installer's
     # import raise; the installer must degrade to a warning.
     vllm = ModuleType("vllm")
     vllm.__path__ = []
     monkeypatch.setitem(sys.modules, "vllm", vllm)
+
+    apply = {
+        "align": gcu_compat.apply_moe_align_block_size_gcu_patch,
+        "topk": gcu_compat.apply_topk_softmax_gcu_patch,
+    }[which]
 
     with _captured_logger_records(gcu_compat.logger) as stream:
         apply()

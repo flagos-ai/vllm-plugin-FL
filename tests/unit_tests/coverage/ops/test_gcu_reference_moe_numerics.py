@@ -38,16 +38,26 @@ _REFERENCE_IMPL_SOURCE = (
     _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/reference/impl/fused_moe.py"
 )
 
-_SPEC = importlib.util.spec_from_file_location(
-    "gcu_reference_moe_numerics_under_test", _GCU_SOURCE
-)
-gcu_reference_moe = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(gcu_reference_moe)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``reference_moe`` under test once, at test time."""
+    global _LOADED, gcu_reference_moe
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location(
+        "gcu_reference_moe_numerics_under_test", _GCU_SOURCE
+    )
+    gcu_reference_moe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gcu_reference_moe)
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _unapplied_patch_state(monkeypatch):
     """Give every test a fresh, restorable patch-state dictionary."""
+    _load_under_test()
     monkeypatch.setattr(gcu_reference_moe, "_PATCH_STATE", {"applied": False})
 
 

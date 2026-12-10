@@ -25,9 +25,18 @@ import torch
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 _SOURCE = _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/gcu/v2_runtime.py"
 
-_SPEC = importlib.util.spec_from_file_location("gcu_v2_runtime_under_test", _SOURCE)
-gcu_v2_runtime = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(gcu_v2_runtime)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``v2_runtime`` under test once, at test time."""
+    global _LOADED, gcu_v2_runtime
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("gcu_v2_runtime_under_test", _SOURCE)
+    gcu_v2_runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gcu_v2_runtime)
+    _LOADED = True
 
 
 _STUB_ROOTS = ("vllm", "vllm_fl", "torch_gcu", "triton", "flag_gems", "flaggems_vllm")
@@ -36,6 +45,7 @@ _STUB_ROOTS = ("vllm", "vllm_fl", "torch_gcu", "triton", "flag_gems", "flaggems_
 @pytest.fixture(autouse=True)
 def _restore_import_state():
     """Snapshot and restore ``sys.modules`` plus parent attribute links."""
+    _load_under_test()
     saved_modules = {
         name: mod
         for name, mod in sys.modules.items()

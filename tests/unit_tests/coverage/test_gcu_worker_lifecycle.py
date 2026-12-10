@@ -18,7 +18,7 @@ import importlib.util
 import logging
 import os
 import sys
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -36,11 +36,14 @@ _SEED_CALLS = []
 _GC_CALLS = []
 
 
-def _install_chain(dotted, **attributes):
-    """Register every level of ``dotted`` and link parents.
+def _install_chain(monkeypatch, dotted, **attributes):
+    """Register every level of ``dotted`` and link the parents.
 
-    Existing modules are reused so later chains do not reset the
-    attributes installed by an earlier one.
+    Existing modules are reused so later chains do not reset the attributes
+    installed by an earlier one. Every ``sys.modules`` entry and parent
+    attribute written here is undone by ``monkeypatch`` teardown, so an
+    already-imported real ``vllm`` in CI never keeps a stub attribute after
+    the test.
     """
     parts = dotted.split(".")
     parent = None
@@ -49,12 +52,12 @@ def _install_chain(dotted, **attributes):
         module = sys.modules.get(name)
         if module is None:
             module = ModuleType(name)
-            sys.modules[name] = module
+            monkeypatch.setitem(sys.modules, name, module)
         if parent is not None:
-            setattr(parent, parts[depth - 1], module)
+            monkeypatch.setattr(parent, parts[depth - 1], module, raising=False)
         parent = module
     for name, value in attributes.items():
-        setattr(parent, name, value)
+        monkeypatch.setattr(parent, name, value, raising=False)
     return parent
 
 
@@ -153,156 +156,161 @@ def _initialize_fl_runtime(rank):
     _RUNTIME_CALLS.append(rank)
 
 
-_STUB_ROOTS = ("vllm", "vllm_fl", "torch_gcu", "triton", "flag_gems", "flaggems_vllm")
+def _install_worker_stubs(monkeypatch):
+    """Install the fake vLLM baseline the worker source imports against.
+
+    The chains cover every module-level import of ``worker.py``; the whole
+    baseline is restored by ``monkeypatch`` when the test tears down.
+    """
+    _install_chain(
+        monkeypatch,
+        "vllm.config",
+        CUDAGraphMode=_CUDAGraphMode,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.config.compilation",
+        CompilationMode=_CompilationMode,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.device_allocator",
+        get_mem_allocator_instance=lambda: SimpleNamespace(
+            get_current_usage=lambda: 0,
+            use_memory_pool=lambda tag: nullcontext(),
+        ),
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.distributed.parallel_state",
+        get_pp_group=lambda: SimpleNamespace(is_last_rank=True),
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.logger",
+        init_logger=lambda name: logging.getLogger(f"contract.{name}"),
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.model_executor.model_loader",
+        get_model_loader=lambda load_config: SimpleNamespace(
+            get_external_weight_memory=lambda config: 0
+        ),
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.model_executor.warmup.kernel_warmup",
+        kernel_warmup=_kernel_warmup,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.platforms",
+        current_platform=SimpleNamespace(device_type="gcu"),
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.tracing",
+        instrument=_instrument,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.utils.flashinfer",
+        warn_if_flashinfer_kernels_missing=lambda: None,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.utils.gc_utils",
+        freeze_gc_heap=_freeze_gc_heap,
+        maybe_attach_gc_debug_callback=_maybe_attach_gc_debug_callback,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.utils.gpu_sync_debug",
+        enable_gpu_sync_check=_enable_gpu_sync_check,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.utils.mem_constants",
+        GiB_bytes=1 << 30,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.utils.mem_utils",
+        MemorySnapshot=_MemorySnapshot,
+        format_gib=lambda value: f"{value / (1 << 30):.2f}",
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.utils.torch_utils",
+        set_random_seed=_set_random_seed,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.v1.worker.gpu.cudagraph_utils",
+        has_compiled_submodule=lambda model: True,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.v1.worker.gpu.warmup",
+        warmup_kernels=lambda *args: None,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.v1.worker.gpu_worker",
+        Worker=_BaseWorker,
+        init_worker_distributed_environment=lambda *args: None,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.v1.worker.startup_plan",
+        maybe_save_startup_plan=lambda *args: None,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.v1.worker.utils",
+        request_memory=lambda *args: 0,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm.v1.worker.worker_base",
+        CompilationTimes=_CompilationTimes,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm_fl.dispatch.io_common",
+        managed_inference_mode=_managed_inference_mode,
+    )
+    _install_chain(
+        monkeypatch,
+        "vllm_fl.worker.runtime",
+        _initialize_fl_runtime=_initialize_fl_runtime,
+    )
 
 
-def _snapshot_stubs():
-    return {
-        name: mod
-        for name, mod in sys.modules.items()
-        if name.split(".")[0] in _STUB_ROOTS
-    }
+_LOADED = False
 
 
-def _restore_stubs(snapshot):
-    for name in [
-        name
-        for name in list(sys.modules)
-        if name.split(".")[0] in _STUB_ROOTS and name not in snapshot
-    ]:
-        del sys.modules[name]
-    for name, module in snapshot.items():
-        sys.modules[name] = module
-    for name, module in list(sys.modules.items()):
-        if "." not in name or name.split(".")[0] not in _STUB_ROOTS:
-            continue
-        parent_name, _, child = name.rpartition(".")
-        parent = sys.modules.get(parent_name)
-        if parent is not None:
-            with suppress(Exception):
-                setattr(parent, child, module)
+def _load_under_test(monkeypatch):
+    """Load the GCU worker source once, at test time (never at collection).
 
-
-_PRE_LOAD_STUBS = _snapshot_stubs()
-
-_install_chain(
-    "vllm.config",
-    CUDAGraphMode=_CUDAGraphMode,
-)
-_install_chain(
-    "vllm.config.compilation",
-    CompilationMode=_CompilationMode,
-)
-_install_chain(
-    "vllm.device_allocator",
-    get_mem_allocator_instance=lambda: SimpleNamespace(
-        get_current_usage=lambda: 0,
-        use_memory_pool=lambda tag: nullcontext(),
-    ),
-)
-_install_chain(
-    "vllm.distributed.parallel_state",
-    get_pp_group=lambda: SimpleNamespace(is_last_rank=True),
-)
-_install_chain(
-    "vllm.logger",
-    init_logger=lambda name: logging.getLogger(f"contract.{name}"),
-)
-_install_chain(
-    "vllm.model_executor.model_loader",
-    get_model_loader=lambda load_config: SimpleNamespace(
-        get_external_weight_memory=lambda config: 0
-    ),
-)
-_install_chain(
-    "vllm.model_executor.warmup.kernel_warmup",
-    kernel_warmup=_kernel_warmup,
-)
-_install_chain(
-    "vllm.platforms",
-    current_platform=SimpleNamespace(device_type="gcu"),
-)
-_install_chain(
-    "vllm.tracing",
-    instrument=_instrument,
-)
-_install_chain(
-    "vllm.utils.flashinfer",
-    warn_if_flashinfer_kernels_missing=lambda: None,
-)
-_install_chain(
-    "vllm.utils.gc_utils",
-    freeze_gc_heap=_freeze_gc_heap,
-    maybe_attach_gc_debug_callback=_maybe_attach_gc_debug_callback,
-)
-_install_chain(
-    "vllm.utils.gpu_sync_debug",
-    enable_gpu_sync_check=_enable_gpu_sync_check,
-)
-_install_chain(
-    "vllm.utils.mem_constants",
-    GiB_bytes=1 << 30,
-)
-_install_chain(
-    "vllm.utils.mem_utils",
-    MemorySnapshot=_MemorySnapshot,
-    format_gib=lambda value: f"{value / (1 << 30):.2f}",
-)
-_install_chain(
-    "vllm.utils.torch_utils",
-    set_random_seed=_set_random_seed,
-)
-_install_chain(
-    "vllm.v1.worker.gpu.cudagraph_utils",
-    has_compiled_submodule=lambda model: True,
-)
-_install_chain(
-    "vllm.v1.worker.gpu.warmup",
-    warmup_kernels=lambda *args: None,
-)
-_install_chain(
-    "vllm.v1.worker.gpu_worker",
-    Worker=_BaseWorker,
-    init_worker_distributed_environment=lambda *args: None,
-)
-_install_chain(
-    "vllm.v1.worker.startup_plan",
-    maybe_save_startup_plan=lambda *args: None,
-)
-_install_chain(
-    "vllm.v1.worker.utils",
-    request_memory=lambda *args: 0,
-)
-_install_chain(
-    "vllm.v1.worker.worker_base",
-    CompilationTimes=_CompilationTimes,
-)
-_install_chain(
-    "vllm_fl.dispatch.io_common",
-    managed_inference_mode=_managed_inference_mode,
-)
-_install_chain(
-    "vllm_fl.worker.runtime",
-    _initialize_fl_runtime=_initialize_fl_runtime,
-)
-
-_SPEC = importlib.util.spec_from_file_location("gcu_worker_under_test", _SOURCE)
-gcu_worker = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(gcu_worker)
-
-_WORKER_STUBS = _snapshot_stubs()
-_restore_stubs(_PRE_LOAD_STUBS)
+    Must run while the fake baseline from ``_install_worker_stubs`` is
+    active so every ``vllm``/``vllm_fl`` import resolves to a stub.
+    """
+    global _LOADED, gcu_worker
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("gcu_worker_under_test", _SOURCE)
+    gcu_worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gcu_worker)
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
-def _restore_import_state():
-    """Install worker stubs for the test and restore prior ``sys.modules``."""
-    saved = _snapshot_stubs()
-    _restore_stubs(_WORKER_STUBS)
-    try:
-        yield
-    finally:
-        _restore_stubs(saved)
+def _under_test(monkeypatch):
+    """Install the worker stubs and load the source; monkeypatch undoes both."""
+    _install_worker_stubs(monkeypatch)
+    _load_under_test(monkeypatch)
+    yield
 
 
 @pytest.fixture(autouse=True)

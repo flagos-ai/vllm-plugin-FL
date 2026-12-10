@@ -27,11 +27,21 @@ _SOURCE = (
     _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/gcu/impl/platform_config.py"
 )
 
-_SPEC = importlib.util.spec_from_file_location(
-    "gcu_platform_config_under_test", _SOURCE
-)
-platform_config = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(platform_config)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``platform_config`` under test once, at test time."""
+    global _LOADED, platform_config
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location(
+        "gcu_platform_config_under_test", _SOURCE
+    )
+    platform_config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(platform_config)
+    _LOADED = True
+
 
 _ENV = "VLLM_FL_GCU_KEEP_CUDAGRAPH_CAP"
 
@@ -72,6 +82,7 @@ def _install_vllm_config(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _isolate_config_state(monkeypatch):
+    _load_under_test()
     monkeypatch.delenv(_ENV, raising=False)
     yield
     while _INJECTED:

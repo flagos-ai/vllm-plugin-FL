@@ -38,40 +38,39 @@ _BUFFERS_SOURCE = (
 _INJECTED = []
 
 
-def _load_uva_module():
+def _load_uva_module(monkeypatch):
     logger_module = ModuleType("vllm.logger")
     logger_module.init_logger = logging.getLogger
     vllm_module = ModuleType("vllm")
     vllm_module.__path__ = []
-    saved = {
-        "vllm": sys.modules.get("vllm"),
-        "vllm.logger": sys.modules.get("vllm.logger"),
-    }
-    sys.modules["vllm"] = vllm_module
-    sys.modules["vllm.logger"] = logger_module
-    try:
-        spec = importlib.util.spec_from_file_location(
-            f"{_PACKAGE}.impl.uva_compat", _UVA_SOURCE
-        )
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    finally:
-        for name, previous in saved.items():
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
+    monkeypatch.setitem(sys.modules, "vllm", vllm_module)
+    monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+    spec = importlib.util.spec_from_file_location(
+        f"{_PACKAGE}.impl.uva_compat", _UVA_SOURCE
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     return module
 
 
-_SPEC = importlib.util.spec_from_file_location(
-    "gcu_v2_buffers_under_test", _BUFFERS_SOURCE
-)
-v2_buffers = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(v2_buffers)
+_LOADED = False
 
-uva_compat = _load_uva_module()
+
+def _load_under_test(monkeypatch):
+    """Load the UVA and V2 buffer shims once, at test time."""
+    global _LOADED, v2_buffers, uva_compat
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location(
+        "gcu_v2_buffers_under_test", _BUFFERS_SOURCE
+    )
+    v2_buffers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v2_buffers)
+    uva_compat = _load_uva_module(monkeypatch)
+    _LOADED = True
+
+
 _DEVICE_ARCH = ModuleType(f"{_PACKAGE}.impl.device_arch")
 _DEVICE_ARCH.is_gcu300 = lambda: False
 
@@ -103,6 +102,7 @@ def _ensure_package(monkeypatch, name):
 
 @pytest.fixture(autouse=True)
 def _isolate_runtime_state(monkeypatch):
+    _load_under_test(monkeypatch)
     _DEVICE_ARCH.is_gcu300 = lambda: False
     _install_module(monkeypatch, _DEVICE_ARCH.__name__, _DEVICE_ARCH)
     yield

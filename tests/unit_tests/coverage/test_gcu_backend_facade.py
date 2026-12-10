@@ -90,7 +90,7 @@ _EXPECTED_ORDER = [
 ]
 
 
-def _load_facade():
+def _load_facade(monkeypatch):
     base_module = ModuleType("vllm_fl.dispatch.backends.base")
 
     class Backend(ABC):
@@ -108,53 +108,43 @@ def _load_facade():
             return None
 
     base_module.Backend = Backend
-    previous = sys.modules.get(base_module.__name__)
-    sys.modules[base_module.__name__] = base_module
-    try:
-        spec = importlib.util.spec_from_file_location(
-            f"{_GCU_PACKAGE}.gcu", _GCU_SOURCE
-        )
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    finally:
-        if previous is None:
-            sys.modules.pop(base_module.__name__, None)
-        else:
-            sys.modules[base_module.__name__] = previous
+    monkeypatch.setitem(sys.modules, base_module.__name__, base_module)
+    spec = importlib.util.spec_from_file_location(f"{_GCU_PACKAGE}.gcu", _GCU_SOURCE)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     return module, Backend
 
 
-def _load_patch():
-    saved = {}
+def _load_patch(monkeypatch):
     for submodule, symbols in _PATCH_SEAMS.items():
         name = f"{_GCU_PACKAGE}.{submodule}"
         module = ModuleType(name)
         for symbol, label in symbols.items():
             setattr(module, symbol, _recorder(label))
-        saved[name] = sys.modules.get(name)
-        sys.modules[name] = module
-    exp_name = "vllm_fl.patches.exponential_compat"
-    saved[exp_name] = sys.modules.get(exp_name)
-    try:
-        spec = importlib.util.spec_from_file_location(
-            f"{_GCU_PACKAGE}.patch", _PATCH_SOURCE
-        )
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    finally:
-        for name, previous in saved.items():
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location(
+        f"{_GCU_PACKAGE}.patch", _PATCH_SOURCE
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     return module
 
 
-facade_module, _BaseBackend = _load_facade()
-patch_module = _load_patch()
-GCUBackend = facade_module.GCUBackend
+_LOADED = False
+
+
+def _load_under_test(monkeypatch):
+    """Load the facade and patch orchestrator once, at test time."""
+    global _LOADED, facade_module, patch_module, GCUBackend, _BaseBackend
+    if _LOADED:
+        return
+    facade_module, _BaseBackend = _load_facade(monkeypatch)
+    patch_module = _load_patch(monkeypatch)
+    GCUBackend = facade_module.GCUBackend
+    _LOADED = True
+
 
 _INJECTED = []
 
@@ -197,6 +187,7 @@ def _reset_calls():
 
 @pytest.fixture(autouse=True)
 def _fresh_patch_state(monkeypatch):
+    _load_under_test(monkeypatch)
     monkeypatch.setattr(patch_module, "_patches_applied", False)
     exp_module = ModuleType("vllm_fl.patches.exponential_compat")
     exp_module.apply_exponential_compat = _recorder("exponential")

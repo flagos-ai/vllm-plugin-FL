@@ -23,9 +23,19 @@ import torch
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 _SOURCE = _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/gcu/impl/penalties.py"
 
-_SPEC = importlib.util.spec_from_file_location("gcu_penalties_under_test", _SOURCE)
-penalties = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(penalties)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``penalties`` under test once, at test time."""
+    global _LOADED, penalties
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("gcu_penalties_under_test", _SOURCE)
+    penalties = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(penalties)
+    _LOADED = True
+
 
 _INJECTED = []
 
@@ -57,6 +67,7 @@ def _ensure_package(monkeypatch, name):
 
 @pytest.fixture(autouse=True)
 def _restore_injections():
+    _load_under_test()
     yield
     while _INJECTED:
         name, previous, had, parent, child, parent_had, parent_previous = (

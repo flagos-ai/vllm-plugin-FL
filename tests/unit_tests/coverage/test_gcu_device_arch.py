@@ -21,9 +21,19 @@ import torch
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 _SOURCE = _REPOSITORY_ROOT / "vllm_fl/dispatch/backends/vendor/gcu/impl/device_arch.py"
 
-_SPEC = importlib.util.spec_from_file_location("gcu_device_arch_under_test", _SOURCE)
-device_arch = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(device_arch)
+_LOADED = False
+
+
+def _load_under_test():
+    """Load ``device_arch`` under test once, at test time."""
+    global _LOADED, device_arch
+    if _LOADED:
+        return
+    spec = importlib.util.spec_from_file_location("gcu_device_arch_under_test", _SOURCE)
+    device_arch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(device_arch)
+    _LOADED = True
+
 
 _INJECTED = []
 
@@ -50,6 +60,7 @@ def _clear_detection_cache():
 
 @pytest.fixture(autouse=True)
 def _isolate_arch_state(monkeypatch):
+    _load_under_test()
     _clear_detection_cache()
     monkeypatch.delenv("VLLM_FL_GCU_FORCE_ARCH", raising=False)
     monkeypatch.delenv("ARCH", raising=False)

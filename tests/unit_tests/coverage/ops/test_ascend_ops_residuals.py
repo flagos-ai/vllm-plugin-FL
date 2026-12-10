@@ -14,15 +14,16 @@ replaced by fakes:
   cover the launch arithmetic, the state-layout bridge and the guards.
 
 Sources are loaded standalone against fake ``vllm``/``torch_npu``/Triton
-modules; the original ``sys.modules`` snapshot is restored immediately after
-loading and again after every test.
+modules; the whole fake-module baseline is installed and restored through
+``monkeypatch`` around each test, the sources themselves load lazily on the
+first test, and nothing is touched at collection time.
 """
 
 import builtins
 import importlib.util
 import logging
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -50,55 +51,6 @@ def _stub_relative_import(name, globals=None, locals=None, fromlist=(), level=0)
     if stub is not None:
         return stub
     return builtins.__import__(name, globals, locals, fromlist, level)
-
-
-def _install_chain_plain(dotted, **attributes):
-    parts = dotted.split(".")
-    parent = None
-    for depth in range(1, len(parts) + 1):
-        name = ".".join(parts[:depth])
-        module = sys.modules.get(name)
-        if module is None:
-            module = ModuleType(name)
-            sys.modules[name] = module
-        if parent is not None:
-            setattr(parent, parts[depth - 1], module)
-        parent = module
-    for name, value in attributes.items():
-        setattr(parent, name, value)
-    return parent
-
-
-_STUB_ROOTS = (
-    "vllm",
-    "vllm_fl",
-    "torch_npu",
-    "triton",
-    "flag_gems",
-    "flaggems_vllm",
-    "einops",
-    _PACKAGE,
-)
-
-
-def _restore_modules(snapshot):
-    for name in [
-        name
-        for name in list(sys.modules)
-        if name.split(".")[0] in _STUB_ROOTS and name not in snapshot
-    ]:
-        del sys.modules[name]
-    for name, module in snapshot.items():
-        if name.split(".")[0] in _STUB_ROOTS:
-            sys.modules[name] = module
-    for name, module in list(sys.modules.items()):
-        if "." not in name or name.split(".")[0] not in _STUB_ROOTS:
-            continue
-        parent_name, _, child = name.rpartition(".")
-        parent = sys.modules.get(parent_name)
-        if parent is not None:
-            with suppress(Exception):
-                setattr(parent, child, module)
 
 
 class _FakeTriton:
@@ -178,9 +130,6 @@ def _torch_npu_stub():
     )
 
 
-_ORIGINAL_MODULES = dict(sys.modules)
-
-
 def _install_chain(monkeypatch, dotted, **leaf_attributes):
     parts = dotted.split(".")
     parent = None
@@ -200,30 +149,43 @@ def _install_chain(monkeypatch, dotted, **leaf_attributes):
     return parent
 
 
-def _install_base_stubs():
+def _install_base_stubs(monkeypatch):
+    """Install the fake vendor-module baseline through ``monkeypatch``.
+
+    Every ``sys.modules`` entry and parent-package attribute installed here
+    is undone when the test's ``monkeypatch`` tears down, so no real module
+    (an already-imported ``vllm``/``vllm_fl`` in CI, for example) keeps a
+    stub attribute after the test.
+    """
     for root in ("vllm", "vllm_fl", "torch_npu", "einops", "flag_gems"):
         module = ModuleType(root)
         module.__path__ = []
-        sys.modules[root] = module
-    _install_chain_plain(
+        monkeypatch.setitem(sys.modules, root, module)
+    _install_chain(
+        monkeypatch,
         "vllm.triton_utils",
         HAS_TRITON=False,
         triton=_FakeTriton(),
         tl=SimpleNamespace(constexpr=object()),
     )
-    _install_chain_plain("vllm.forward_context", get_forward_context=lambda: None)
-    _install_chain_plain(
+    _install_chain(
+        monkeypatch, "vllm.forward_context", get_forward_context=lambda: None
+    )
+    _install_chain(
+        monkeypatch,
         "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
         QwenGatedDeltaNetAttention=_BaseGDN,
     )
-    _install_chain_plain(
+    _install_chain(
+        monkeypatch,
         "vllm.model_executor.layers.mamba.mamba_utils",
         is_conv_state_dim_first=lambda: True,
     )
-    _install_chain_plain("vllm_fl.dispatch", CachedOp=_CachedOp)
-    _install_chain_plain("torch_npu", **_torch_npu_stub().__dict__)
-    _install_chain_plain("einops", rearrange=lambda x, *args, **kwargs: x)
-    _install_chain_plain(
+    _install_chain(monkeypatch, "vllm_fl.dispatch", CachedOp=_CachedOp)
+    _install_chain(monkeypatch, "torch_npu", **_torch_npu_stub().__dict__)
+    _install_chain(monkeypatch, "einops", rearrange=lambda x, *args, **kwargs: x)
+    _install_chain(
+        monkeypatch,
         "flag_gems.runtime.backend._ascend.fla",
         chunk_gated_delta_rule_fwd=lambda **kwargs: None,
     )
@@ -244,38 +206,48 @@ def _load_source(module_name, relative_path):
 
 _L2NORM_HOLDER = _Holder()
 _COMPAT_HOLDER = _Holder()
-_RELATIVE_STUBS[("triton_utils", 2)] = SimpleNamespace(get_vectorcore_num=lambda: 8)
-_RELATIVE_STUBS[("l2norm", 1)] = SimpleNamespace(l2norm_fwd=_L2NORM_HOLDER)
-_RELATIVE_STUBS[("utils", 1)] = SimpleNamespace(input_guard=lambda fn: fn)
-_RELATIVE_STUBS[("chunk", 1)] = SimpleNamespace(chunk_gated_delta_rule=_COMPAT_HOLDER)
 
-_install_base_stubs()
-
-ascend_triton_utils = _load_source(
-    f"{_PACKAGE}.triton_utils", f"{_ASCEND}/impl/triton_utils.py"
-)
-ascend_l2norm = _load_source(f"{_PACKAGE}.l2norm", f"{_ASCEND}/impl/fla/l2norm.py")
-ascend_compat = _load_source(f"{_PACKAGE}.compat", f"{_ASCEND}/impl/fla/compat.py")
-ascend_chunk = _load_source(f"{_PACKAGE}.chunk", f"{_ASCEND}/impl/fla/chunk.py")
-ascend_fused_moe = _load_source(f"{_PACKAGE}.fused_moe", f"{_ASCEND}/impl/fused_moe.py")
-ascend_grouped_moe = _load_source(
-    f"{_PACKAGE}.grouped_moe", f"{_ASCEND}/impl/grouped_moe.py"
-)
-ascend_gdn = _load_source(f"{_PACKAGE}.gdn", f"{_ASCEND}/impl/gdn.py")
-
-_restore_modules(_ORIGINAL_MODULES)
-_RELATIVE_STUBS.clear()
+_LOADED = False
 
 
-@pytest.fixture(autouse=True)
-def _restore_import_state():
-    saved = dict(sys.modules)
-    yield
-    _restore_modules(saved)
+def _load_under_test(monkeypatch):
+    """Load the sources under test once, at test time (never at collection).
+
+    Must run while the fake baseline from ``_install_base_stubs`` is active
+    so every ``vllm``/``torch_npu``/Triton import inside the sources is
+    answered by a stub instead of the real vendor stack.
+    """
+    global _LOADED, ascend_triton_utils, ascend_l2norm, ascend_compat
+    global ascend_chunk, ascend_fused_moe, ascend_grouped_moe, ascend_gdn
+    if _LOADED:
+        return
+    _RELATIVE_STUBS[("triton_utils", 2)] = SimpleNamespace(get_vectorcore_num=lambda: 8)
+    _RELATIVE_STUBS[("l2norm", 1)] = SimpleNamespace(l2norm_fwd=_L2NORM_HOLDER)
+    _RELATIVE_STUBS[("utils", 1)] = SimpleNamespace(input_guard=lambda fn: fn)
+    _RELATIVE_STUBS[("chunk", 1)] = SimpleNamespace(
+        chunk_gated_delta_rule=_COMPAT_HOLDER
+    )
+    ascend_triton_utils = _load_source(
+        f"{_PACKAGE}.triton_utils", f"{_ASCEND}/impl/triton_utils.py"
+    )
+    ascend_l2norm = _load_source(f"{_PACKAGE}.l2norm", f"{_ASCEND}/impl/fla/l2norm.py")
+    ascend_compat = _load_source(f"{_PACKAGE}.compat", f"{_ASCEND}/impl/fla/compat.py")
+    ascend_chunk = _load_source(f"{_PACKAGE}.chunk", f"{_ASCEND}/impl/fla/chunk.py")
+    ascend_fused_moe = _load_source(
+        f"{_PACKAGE}.fused_moe", f"{_ASCEND}/impl/fused_moe.py"
+    )
+    ascend_grouped_moe = _load_source(
+        f"{_PACKAGE}.grouped_moe", f"{_ASCEND}/impl/grouped_moe.py"
+    )
+    ascend_gdn = _load_source(f"{_PACKAGE}.gdn", f"{_ASCEND}/impl/gdn.py")
+    _RELATIVE_STUBS.clear()
+    _LOADED = True
 
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch):
+    _install_base_stubs(monkeypatch)
+    _load_under_test(monkeypatch)
     monkeypatch.setattr(ascend_triton_utils, "_NUM_AICORE", -1)
     monkeypatch.setattr(ascend_triton_utils, "_NUM_VECTORCORE", -1)
     for recorder in (
