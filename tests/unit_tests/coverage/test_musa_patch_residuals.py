@@ -404,7 +404,9 @@ def isolated_triton_backends(monkeypatch):
             del sys.modules[name]
 
 
-def test_triton_mtgpu_alias_and_musa_testing_stub(monkeypatch, isolated_triton_backends):
+def test_triton_mtgpu_alias_and_musa_testing_stub(
+    monkeypatch, isolated_triton_backends
+):
     do_bench = lambda *args, **kwargs: "bench"
     _fake_chain(monkeypatch, "triton.testing", do_bench=do_bench)
     child = _fake_chain(monkeypatch, "triton.backends.mthreads.driver")
