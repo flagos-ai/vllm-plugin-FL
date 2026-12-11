@@ -867,6 +867,8 @@ class WorkerFL(WorkerBase):
         # the other graph-capable vendors that relied on it. TXDA and Kunlunxin
         # run graphs off the accelerator stream but still need the budget, so
         # they are added to the original condition rather than replacing it.
+        # T-Head V2 can fault in the profiling capture or the subsequent real
+        # capture. Leave graph capture to compile_or_warm_up_model on this path.
         if (
             (
                 current_platform.is_cuda_alike()
@@ -874,6 +876,10 @@ class WorkerFL(WorkerBase):
                 or current_platform.device_type == "txda"
             )
             and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and not (
+                getattr(current_platform, "vendor_name", None) == "thead"
+                and self.use_v2_model_runner
+            )
         ):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
