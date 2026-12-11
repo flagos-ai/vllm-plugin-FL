@@ -145,8 +145,7 @@ def test_adjust_returns_for_missing_config_objects():
 
 
 def test_adjust_returns_when_vllm_config_is_unavailable(monkeypatch):
-    monkeypatch.delitem(sys.modules, "vllm.config", raising=False)
-    monkeypatch.delitem(sys.modules, "vllm", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm.config", None)
     model_config, compilation_config = _build_configs([1, 2, 4, 8, 16, 32])
 
     platform_config.adjust_compilation_config_for_gcu(model_config, compilation_config)

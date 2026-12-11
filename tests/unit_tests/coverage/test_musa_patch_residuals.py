@@ -138,6 +138,7 @@ def test_topk_topp_sampler_uses_pytorch_path(monkeypatch):
 def test_topk_topp_sampler_import_failure_logs(monkeypatch):
     vllm = _fake_chain(monkeypatch, "vllm")
     vllm.__path__ = []
+    monkeypatch.setitem(sys.modules, "vllm.v1.sample.ops.topk_topp_sampler", None)
 
     with _captured_logs(musa_patch.logger) as stream:
         musa_patch.patch_topk_topp_sampler()
@@ -390,6 +391,17 @@ def test_moe_topk_softmax_without_any_call_site_warns(monkeypatch):
     _fake_chain(monkeypatch, "vllm_fl.dispatch", call_op=lambda *args: None)
     vllm = _fake_chain(monkeypatch, "vllm")
     vllm.__path__ = []
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.fused_moe.router.fused_topk_router",
+        None,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router",
+        None,
+    )
 
     with _captured_logs(musa_patch.logger) as stream:
         musa_patch.patch_moe_topk_softmax_for_musa()

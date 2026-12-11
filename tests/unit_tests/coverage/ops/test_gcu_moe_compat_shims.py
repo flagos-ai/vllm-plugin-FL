@@ -318,6 +318,7 @@ def test_import_failure_logs_warning_and_keeps_state_unapplied(
     vllm = ModuleType("vllm")
     vllm.__path__ = []
     monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", None)
 
     apply = {
         "align": gcu_compat.apply_moe_align_block_size_gcu_patch,
