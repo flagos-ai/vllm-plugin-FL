@@ -14,8 +14,16 @@ matrix, scenarios, and usage.
 | vllm-plugin-FL Branch | Community vLLM Version |
 |-----------------------|------------------------|
 | `release/0.2` | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
-| `main` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
-| `0.5.0-dev` (NVIDIA CUDA adaptation) | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+| `main` | [v0.24.0](https://github.com/vllm-project/vllm/tree/v0.24.0) |
+| `0.4.0-dev` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
+| `0.5.0-dev` | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+
+The `0.5.0-dev` branch includes vLLM **0.32.0** adaptations for NVIDIA,
+Ascend, MetaX, T-Head, Iluvatar, Enflame, Moore Threads, Hygon, Kunlunxin,
+AMD, Sunrise, and Tsingmicro. See the platform matrix below for hardware and
+deployment guides. Vendor packages may use version suffixes such as
+`0.32.0+empty` or `0.32.0+flagos`; use the image and dependency versions in
+the corresponding guide rather than mixing packages across platforms.
 
 ## Supported Models and Chips
 
@@ -37,40 +45,49 @@ In theory, vllm-plugin-FL can support all models available in vLLM, as long as n
 
 ### Supported Chips
 
-| Chip Vendor | Status | Reference |
-|-------------|--------|-----------|
-| NVIDIA | Supported | [deployment guide](./docs/usage/nvidia.md) |
-| Ascend | Supported | [deployment guide](./docs/usage/ascend.md) |
-| MetaX | Supported | [deployment guide](./docs/usage/metax.md) |
-| T-Head | Supported | [deployment guide](./docs/usage/thead.md) |
-| Iluvatar | Supported | [deployment guide](./docs/usage/iluvatar.md) |
-| Enflame | Supported | [deployment guide](./docs/usage/enflame.md) |
-| Tsingmicro | Supported (eager) | [deployment guide](./docs/usage/tsingmicro.md) |
-| Moore Threads | Supported | [deployment guide](./docs/usage/musa.md) |
-| Hygon | Supported | [deployment guide](./docs/usage/hygon.md) |
-| AMD | Supported (eager) | [deployment guide](./docs/usage/amd.md) |
-| Sunrise | Supported | - |
-| ARM64 CPU | Supported | - |
+The following platform adaptations are merged into `0.5.0-dev` for vLLM
+0.32.0. Support applies to the hardware, models, execution modes, and software
+stacks documented in each guide; it does not imply that every upstream model
+or graph configuration works on every platform.
+
+| Platform | Documented hardware | vLLM 0.32.0 status | Deployment guide |
+|----------|---------------------|-------------------|------------------|
+| NVIDIA | CUDA GPUs, including A100 and H20 | Supported | [NVIDIA](./docs/usage/nvidia.md) |
+| Ascend | 910C | Supported | [Ascend](./docs/usage/ascend.md) |
+| MetaX | C550 | Supported | [MetaX](./docs/usage/metax.md) |
+| T-Head | PPU ZW810E | Supported | [T-Head](./docs/usage/thead.md) |
+| Iluvatar | CoreX BI-V150 | Supported | [Iluvatar](./docs/usage/iluvatar.md) |
+| Enflame | S60 | Supported | [Enflame](./docs/usage/enflame.md) |
+| Moore Threads | MUSA S5000 | Supported | [MUSA](./docs/usage/musa.md) |
+| Hygon | BW1000 | Supported | [Hygon](./docs/usage/hygon.md) |
+| Kunlunxin | P800 | Supported | [Kunlunxin](./docs/usage/kunlunxin.md) |
+| AMD | Radeon PRO W7900D (gfx1100) | Supported | [AMD](./docs/usage/amd.md) |
+| Sunrise | PTPU | Supported | [Sunrise](./docs/usage/sunrise.md) |
+| Tsingmicro | TX8110 / TXDA 81 | Supported; eager only | [Tsingmicro](./docs/usage/tsingmicro.md) |
+
+ARM64 CPU validation on vLLM 0.32.0 is not documented in this branch.
+
+Platform support and automated CI coverage are tracked separately. The current
+PR and nightly CI platform selection is defined in
+[the platform registry](./.github/configs/platforms.yml); merged adaptation
+support does not mean that all platforms are enabled in every CI run.
 
 ## Quick Start
 
 ### Setup
 
-For NVIDIA on `0.5.0-dev`, follow the [NVIDIA guide](./docs/usage/nvidia.md)
-for the full official vLLM 0.32 CUDA image, pinned development dependencies,
-upstream V1/V2 runners and regression commands. FlagGems remains enabled.
-For MetaX C550, follow the [MetaX guide](./docs/usage/metax.md) for the pinned
-vLLM 0.32 MetaX image, setup, and serving commands.
-The NVIDIA setup targets vLLM 0.32.
-The source installation example below targets `0.5.0-dev` and uses vLLM 0.32.0,
-matching this branch's dependency declaration. Backend validation is tracked
-separately; this example does not imply that every backend is validated on 0.32.
-For backend-specific images and version constraints, follow the deployment guides
-above. For the `main` branch's vLLM 0.28.0 setup, use the documentation on `main`.
-See also the
-[T-Head PPU guide](./docs/usage/thead.md),
-[Enflame S60 guide](./docs/usage/enflame.md), and
-[Tsingmicro TXDA guide](./docs/usage/tsingmicro.md).
+Start with the deployment guide for your platform in the matrix above. Each
+guide specifies the compatible image, driver, PyTorch, FlagGems, FlagCX, and
+vLLM package, along with the supported serving and graph settings.
+
+NVIDIA uses the full official vLLM 0.32 CUDA distribution, including its native
+extensions. Other platforms use the vendor package or `empty` build specified
+in their guide.
+
+The source installation example below targets `0.5.0-dev` and vLLM 0.32.0;
+backend-specific instructions take precedence over this general outline.
+For vLLM 0.24.0 or 0.28.0, use the documentation on `main` or `0.4.0-dev`,
+respectively.
 
 1. Install vLLM
 

@@ -27,10 +27,11 @@ ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261203
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_ASCEND_INDEX_URL
 
-# Install FlagGems-vLLM
+# Upgrade the runtime's FlagGems and install FlagGems-vLLM together.
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
+        "flag-gems==5.5.0rc2.dev20261211" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM

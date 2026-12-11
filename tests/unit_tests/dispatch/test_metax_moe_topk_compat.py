@@ -212,7 +212,8 @@ def _fl_router(monkeypatch, compat, vendor, padding, upstream, cached):
         node
         for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"_is_ascend_npu_tensor", "fused_topk"}
+        and node.name
+        in {"_is_ascend_npu_tensor", "_is_sunrise_ptpu_tensor", "fused_topk"}
     ]
     namespace = {
         "torch": torch,
