@@ -127,7 +127,6 @@ class Qwen4ExpQSAFlashAttentionImpl(TheadFlashAttentionImpl):
         output: torch.Tensor,
         output_gate: torch.Tensor,
     ) -> None:
-        # The top-level export resolves the vendor kernel (minimum tile 16).
         from vllm_fl.dispatch.backends.vendor.thead.impl.qsa_sparse import packed_sparse_attention
         from flaggems_vllm.ops.qwen4 import qsa_store_kv_cache_rows
 

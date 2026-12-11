@@ -46,14 +46,12 @@ def _ppu_qsa_sparse_attention_kernel(
     TOPK: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PAGE_TABLE_WIDTH: tl.constexpr,
-    NUM_KV_HEADS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     APPLY_GATE: tl.constexpr,
-    PACKED_COUNT: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -76,10 +74,8 @@ def _ppu_qsa_sparse_attention_kernel(
     accumulator = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
     column_offsets = tl.arange(0, BLOCK_N)
 
-    tile_limit = TOPK
-    if PACKED_COUNT:
-        count = tl.load(indices_ptr + row * stride_indices_row + TOPK * stride_indices_column)
-        tile_limit = tl.minimum(tl.maximum(count, 0), TOPK)
+    count = tl.load(indices_ptr + row * stride_indices_row + TOPK * stride_indices_column)
+    tile_limit = tl.minimum(tl.maximum(count, 0), TOPK)
     for start in tl.range(0, tile_limit, BLOCK_N):
         columns = start + column_offsets
         logical_token = tl.load(
@@ -172,10 +168,8 @@ def _ppu_qsa_sparse_attention_kernel(
         & (dim_offsets[None, :] < HEAD_DIM),
     )
 
-
-
-def launch(q, k_cache, v_cache, logical_indices, block_table, token_to_req,
-           scale, out, gate, *, packed_count=True, block_n=16, num_warps=4, num_stages=2):
+def _launch_packed(q, k_cache, v_cache, packed, block_table, token_to_req,
+                   scale, out, gate):
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = max(16, triton.next_power_of_2(group_size))
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
@@ -183,7 +177,7 @@ def launch(q, k_cache, v_cache, logical_indices, block_table, token_to_req,
         q,
         k_cache,
         v_cache,
-        logical_indices,
+        packed,
         block_table,
         token_to_req,
         gate if gate is not None else out,
@@ -199,8 +193,8 @@ def launch(q, k_cache, v_cache, logical_indices, block_table, token_to_req,
         v_cache.stride(1),
         v_cache.stride(2),
         v_cache.stride(3),
-        logical_indices.stride(0),
-        logical_indices.stride(1),
+        packed.stride(0),
+        packed.stride(1),
         block_table.stride(0),
         block_table.stride(1),
         token_to_req.stride(0),
@@ -214,19 +208,17 @@ def launch(q, k_cache, v_cache, logical_indices, block_table, token_to_req,
         k_cache.shape[0],
         block_table.shape[0],
         float(scale),
-        TOPK=logical_indices.shape[1] - int(packed_count),
-        PACKED_COUNT=packed_count,
+        TOPK=packed.shape[1] - 1,
         PAGE_SIZE=k_cache.shape[1],
         PAGE_TABLE_WIDTH=block_table.shape[1],
-        NUM_KV_HEADS=k_cache.shape[2],
         GROUP_SIZE=group_size,
         HEAD_DIM=q.shape[2],
         BLOCK_M=block_m,
-        BLOCK_N=block_n,
+        BLOCK_N=16,
         BLOCK_D=block_d,
         APPLY_GATE=gate is not None,
-        num_warps=num_warps,
-        num_stages=num_stages,
+        num_warps=2,
+        num_stages=2,
     )
     return out
 
@@ -241,9 +233,9 @@ def packed_sparse_attention(
         and k_cache.shape[2:] == (1, 256)
         and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
     ):
-        return launch(
+        return _launch_packed(
             q, k_cache, v_cache, packed, block_table, token_to_req,
-            softmax_scale, out, gate, num_warps=2,
+            softmax_scale, out, gate,
         )
     return reference_sparse_attention(
         q, k_cache, v_cache, packed, block_table, token_to_req,

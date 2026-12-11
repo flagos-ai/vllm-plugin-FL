@@ -111,10 +111,9 @@ def _paged_grouped_scores(
                             tl.store(out, tl.where(valid, score, -float("inf")), mask=cols < columns)
 
 
-def launch_scores(q, cache, table, requests, positions, lengths, ratio, *,
-                  block_n, group, num_columns=None, score_scale=None):
+def _launch_scores(q, cache, table, requests, positions, lengths, ratio, *,
+                   columns, block_n, group):
     rows = q.shape[0]
-    columns = table.shape[1] * cache.shape[1] if num_columns is None else num_columns
     scores = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
     visible = torch.empty((rows,), dtype=torch.int32, device=q.device)
     if not rows or not columns:
@@ -123,7 +122,7 @@ def launch_scores(q, cache, table, requests, positions, lengths, ratio, *,
         q, cache, table, requests, positions, lengths, visible, scores,
         *q.stride(), cache.stride(0), cache.stride(1), cache.stride(3),
         *table.stride(), scores.stride(0), rows, columns, cache.shape[0], table.shape[0],
-        math.sqrt(128) if score_scale is None else float(score_scale),
+        math.sqrt(128),
         PAGE=cache.shape[1], TABLE_WIDTH=table.shape[1], RATIO=ratio,
         BLOCK_N=block_n, GROUP=group, num_warps=4, num_stages=2,
     )
@@ -140,8 +139,9 @@ def qsa_mqa_paged(q, cache, table, requests, positions, lengths, ratio):
         and q.dtype == cache.dtype == torch.bfloat16
     ):
         columns = table.shape[1] * cache.shape[1]
-        return launch_scores(
+        return _launch_scores(
             q, cache, table, requests, positions, lengths, ratio,
+            columns=columns,
             block_n=128 if columns >= 4096 else 64,
             group=4 if rows >= 32 else 1,
         )
