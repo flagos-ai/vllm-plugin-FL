@@ -28,7 +28,6 @@ python - <<'PY'
 import flag_gems
 import torch
 import torch_gcu  # noqa: F401
-import pandas  # noqa: F401
 import vllm
 import vllm.tool_parsers.utils  # noqa: F401
 import vllm_fl
