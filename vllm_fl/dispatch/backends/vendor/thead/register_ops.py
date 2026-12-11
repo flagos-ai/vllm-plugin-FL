@@ -39,6 +39,13 @@ def register_builtins(registry) -> None:
     backend = TheadBackend()
     is_avail = backend.is_available
 
+    if backend.is_available():
+        # MLA needs a cache kernel and a prefill backend that an empty vLLM
+        # build does not provide; bind them before any model layer is built.
+        from .patches.mla_compat import install_mla_compat
+
+        install_mla_compat()
+
     impls = [
         OpImpl(
             op_name="attention_backend",
