@@ -28,18 +28,26 @@ def register_builtins(registry) -> None:
     """
     Register all thead (PPU) VENDOR operator implementations.
 
-    Only attention is vendor-specific. Shared operators are registered by
-    the FlagGems and reference backends; the FA3 wheel is loaded lazily.
+    The FA3 bridge and QSA prepare implementation load their kernels lazily.
 
     Args:
         registry: Registry to register into
     """
+    from .impl.qsa import qsa_prepare
     from .thead import TheadBackend
 
     backend = TheadBackend()
     is_avail = backend.is_available
 
     impls = [
+        OpImpl(
+            op_name="qsa_prepare",
+            impl_id="vendor.thead",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(qsa_prepare, is_avail),
+            vendor="thead",
+            priority=BackendPriority.VENDOR,
+        ),
         OpImpl(
             op_name="attention_backend",
             impl_id="vendor.thead",

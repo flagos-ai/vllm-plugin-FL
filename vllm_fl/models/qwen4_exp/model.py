@@ -243,6 +243,14 @@ class Qwen4ExpModel(upstream.Qwen4ExpModel):
 
 
 class Qwen4ExpForCausalLM(upstream.Qwen4ExpForCausalLM):
+    @classmethod
+    def get_model_state_cls(cls):
+        if current_platform.vendor_name == "thead":
+            from .model_state import Qwen4ExpModelStateFL
+
+            return Qwen4ExpModelStateFL
+        return super().get_model_state_cls()
+
     @staticmethod
     def get_legacy_model_state_cls():
         from .legacy_model_state import Qwen4ExpLegacyModelState
@@ -315,6 +323,14 @@ class Qwen4ExpProcessingInfo(upstream.Qwen4ExpProcessingInfo):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen4ExpForConditionalGeneration(upstream.Qwen4ExpForConditionalGeneration):
+    @classmethod
+    def get_model_state_cls(cls):
+        if current_platform.vendor_name == "thead":
+            from .model_state import Qwen4ExpModelStateFL
+
+            return Qwen4ExpModelStateFL
+        return super().get_model_state_cls()
+
     @staticmethod
     def get_legacy_model_state_cls():
         from .legacy_model_state import Qwen4ExpLegacyModelState

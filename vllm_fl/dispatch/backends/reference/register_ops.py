@@ -35,6 +35,10 @@ def _reference_w8a8_moe_experts(*, activation, global_num_experts, **kwargs):
     return _native_w8a8_fused_experts(**kwargs)
 
 
+def _reference_qsa_prepare(attn, projected_qk, positions, qkv, main_slots, raw, compressed):
+    return attn.prepare_unfused(projected_qk, positions, qkv, raw, compressed)
+
+
 def register_builtins(registry) -> None:
     """
     Register all PyTorch (REFERENCE) operator implementations.
@@ -63,7 +67,15 @@ def register_builtins(registry) -> None:
         "invoke_fused_moe_triton_kernel",
         "grouped_topk",
     )
-    impls = []
+    impls = [
+        OpImpl(
+            op_name="qsa_prepare",
+            impl_id="reference.unfused",
+            kind=BackendImplKind.REFERENCE,
+            fn=_reference_qsa_prepare,
+            priority=BackendPriority.REFERENCE,
+        ),
+    ]
     for op_name in op_names:
         fn = getattr(backend, op_name, None)
         if fn is None:

@@ -26,21 +26,10 @@ def apply_qsa_rope(
 
 
 class QSAIndexer(VllmQSAIndexer):
-    def forward(
-        self,
-        projected_qk: torch.Tensor,
-        positions: torch.Tensor,
-        out: torch.Tensor,
-    ) -> torch.Tensor:
-        from flaggems_vllm.ops.qwen4 import qsa_mqa_paged, qsa_store_cache_rows
-
-        metadata = self._metadata()
-        if metadata is None:
-            return out.fill_(-1)
-        raw, compressed = metadata
+    def prepare_unfused(self, projected_qk, positions, raw, compressed):
         tokens = raw.num_actual_tokens
-        if tokens == 0:
-            return out
+        from flaggems_vllm.ops.qwen4 import qsa_store_cache_rows
+
         projected_q, raw_keys = projected_qk[:tokens].split(
             (self.index_n_heads * self.index_head_dim, self.index_head_dim), dim=-1
         )
@@ -84,6 +73,32 @@ class QSAIndexer(VllmQSAIndexer):
         qsa_store_cache_rows(raw_key_cache, raw.slot_mapping, raw_keys)
         if rope_cache is not None:
             qsa_store_cache_rows(rope_cache, raw.slot_mapping, position_rows)
+
+        return q
+
+    def forward(
+        self,
+        projected_qk: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        prepared_q: torch.Tensor | None = None,
+        metadata=None,
+    ) -> torch.Tensor:
+        from vllm_fl.dispatch.backends.vendor.thead.impl.qsa_score import qsa_mqa_paged
+
+        if metadata is None:
+            metadata = self._metadata()
+        if metadata is None:
+            return out.fill_(-1)
+        raw, compressed = metadata
+        tokens = raw.num_actual_tokens
+        if tokens == 0:
+            return out
+        q = prepared_q
+        if q is None:
+            q = self.prepare_unfused(projected_qk, positions, raw, compressed)
+        key_cache = self.compressed_key_cache.kv_cache
 
         if self.skip_topk:
             return out

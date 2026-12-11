@@ -26,7 +26,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
-from vllm.models.qwen4_exp.common.qsa_cache import QSAForwardMetadata
 from vllm.models.qwen4_exp.nvidia.model import without_modelopt_fp4
 from vllm.models.qwen4_exp.nvidia.qsa import (
     Qwen4ExpQSAAttention as VllmQSAAttention,
@@ -45,6 +44,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
 from .thead_indexer import QSAIndexer
+from vllm_fl.dispatch import call_op
 from vllm_fl.dispatch.backends.vendor.thead.impl.attention import (
     TheadFlashAttentionBackend,
     TheadFlashAttentionImpl,
@@ -118,8 +118,8 @@ class Qwen4ExpQSAFlashAttentionImpl(TheadFlashAttentionImpl):
     def forward_qsa(
         self,
         query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
         cache: torch.Tensor,
         metadata: FlashAttentionMetadata,
         indices: torch.Tensor,
@@ -128,7 +128,7 @@ class Qwen4ExpQSAFlashAttentionImpl(TheadFlashAttentionImpl):
         output_gate: torch.Tensor,
     ) -> None:
         # The top-level export resolves the vendor kernel (minimum tile 16).
-        from flaggems_vllm import qsa_sparse_paged_attention
+        from vllm_fl.dispatch.backends.vendor.thead.impl.qsa_sparse import packed_sparse_attention
         from flaggems_vllm.ops.qwen4 import qsa_store_kv_cache_rows
 
         tokens = metadata.num_actual_tokens
@@ -136,19 +136,21 @@ class Qwen4ExpQSAFlashAttentionImpl(TheadFlashAttentionImpl):
         if not tokens:
             return
         k_cache, v_cache = cache.transpose(1, 2).split(self.head_size, dim=-1)
-        qsa_store_kv_cache_rows(
-            k_cache,
-            v_cache,
-            metadata.slot_mapping[:tokens],
-            key[:tokens],
-            value[:tokens],
-        )
+        if key is not None:
+            assert value is not None
+            qsa_store_kv_cache_rows(
+                k_cache,
+                v_cache,
+                metadata.slot_mapping[:tokens],
+                key[:tokens],
+                value[:tokens],
+            )
         # vLLM packs the number of selected tokens in the last column.
-        qsa_sparse_paged_attention(
+        packed_sparse_attention(
             query[:tokens],
             k_cache,
             v_cache,
-            indices[:, :-1],
+            indices,
             metadata.block_table,
             token_to_req[:tokens],
             softmax_scale=self.scale,
@@ -285,7 +287,12 @@ class Qwen4ExpQSAAttention(VllmQSAAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
-        self.use_fused_qsa_prepare = False
+        self.use_fused_qsa_prepare = (
+            self.indexer.use_fused_pre_indexer
+            and self.indexer.indexer_dtype == torch.bfloat16
+            and self.head_dim >= self.rotary_emb.rotary_dim
+            and self.head_dim & (self.head_dim - 1) == 0
+        )
         self.use_fused_qk_norm_rope_gate = False
         self.fuse_indexer_projection = vllm_config.lora_config is None
         if self.fuse_indexer_projection:
@@ -318,16 +325,24 @@ class Qwen4ExpQSAAttention(VllmQSAAttention):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
 
+    def prepare_unfused(self, projected_qk, positions, qkv, raw, compressed):
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        index_q = self.indexer.prepare_unfused(projected_qk, positions, raw, compressed)
+        return (
+            index_q,
+            q.view(-1, self.num_heads, self.head_dim),
+            k.view(-1, self.num_kv_heads, self.head_dim),
+            v.view(-1, self.num_kv_heads, self.head_dim),
+            gate,
+        )
+
     @eager_break_during_capture
     def _run_qsa(
         self,
         projected_qk: torch.Tensor,
         positions: torch.Tensor,
-        query: torch.Tensor | None,
-        key: torch.Tensor | None,
-        value: torch.Tensor | None,
+        qkv: torch.Tensor,
         output: torch.Tensor,
-        output_gate: torch.Tensor | None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -340,16 +355,28 @@ class Qwen4ExpQSAAttention(VllmQSAAttention):
             raise RuntimeError("QSA main K/V cache is not bound")
 
         num_tokens = main_metadata.num_actual_tokens
-        side_metadata = cast(
-            QSAForwardMetadata,
-            metadata[self.indexer.raw_key_cache.prefix],
-        )
-        if side_metadata.num_actual_tokens != num_tokens:
+        side_metadata = self.indexer._metadata()
+        assert side_metadata is not None
+        raw, compressed = side_metadata
+        if raw.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        if not num_tokens:
+            output.zero_()
+            return
+        if self.use_fused_qsa_prepare:
+            index_q, query, key, value, output_gate = call_op(
+                "qsa_prepare",
+                self, projected_qk, positions, qkv,
+                main_metadata.slot_mapping[:num_tokens], raw, compressed,
+            )
+        else:
+            index_q, query, key, value, output_gate = self.prepare_unfused(
+                projected_qk, positions, qkv, raw, compressed,
+            )
         selected = self.indexer(
-            projected_qk, positions, self.topk_indices_buffer[:num_tokens]
+            projected_qk, positions, self.topk_indices_buffer[:num_tokens],
+            prepared_q=index_q, metadata=side_metadata,
         )
-        assert query is not None and key is not None and value is not None
         assert output_gate is not None
         self.impl.forward_qsa(
             query,
@@ -358,7 +385,7 @@ class Qwen4ExpQSAAttention(VllmQSAAttention):
             self.kv_cache,
             main_metadata,
             selected,
-            side_metadata.token_to_req,
+            raw.token_to_req,
             output,
             output_gate,
         )
@@ -376,20 +403,8 @@ class Qwen4ExpQSAAttention(VllmQSAAttention):
         else:
             projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
-        q, k, v, gate = self._project_qkv_gate(qkv, positions)
-        query = q.view(num_tokens, self.num_heads, self.head_dim)
-        key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-        self._run_qsa(
-            projected_qk,
-            positions,
-            query,
-            key,
-            value,
-            attn_output,
-            gate,
-        )
+        self._run_qsa(projected_qk, positions, qkv, attn_output)
         flat_output = attn_output.view(num_tokens, -1)
         output, _ = self.o_proj(flat_output)
         return output

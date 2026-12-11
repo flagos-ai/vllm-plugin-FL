@@ -36,7 +36,8 @@ _RECORDED_FLAGOS_OPS: Set[Tuple[str, str]] = set()  # (op_name, impl_id)
 
 
 def _can_retry_failed_op(op_name: str) -> bool:
-    if get_policy().strict:
+    # QSA prepare mutates the compressor ring and KV cache in place.
+    if op_name == "qsa_prepare" or get_policy().strict:
         return False
     if op_name not in ("rms_norm", "rotary_embedding"):
         return True

@@ -3,16 +3,91 @@
 # Adapted from vLLM v0.32.0 for FL operator dispatch.
 """GPU-resident Qwen4Exp position-learning enhancement layers."""
 
+from copy import copy
+
 import torch
 
+from vllm.config import VllmConfig
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.qwen4_exp.nvidia import ple_layer as upstream
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLEGroupedNorm
+from vllm.platforms import current_platform
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import (
+    PleShortConvAttentionBackend,
+    PleShortConvAttentionMetadata,
+    PleShortConvAttentionMetadataBuilder,
+)
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from .ops import ple_gate
 
 
+class _AlignedPleMetadataBuilder(PleShortConvAttentionMetadataBuilder):
+    def __init__(
+        self,
+        kv_cache_spec: MambaSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._prealigned_builder: PleShortConvAttentionMetadataBuilder | None = None
+        if (
+            vllm_config.cache_config.mamba_cache_mode == "align"
+            and not self.use_spec_decode
+            and not self.use_replayssm
+        ):
+            # The base Mamba builder accepts an already sliced table in "none"
+            # mode. Keep a private config and share the original graph buffers.
+            prealigned_builder = copy(self)
+            prealigned_builder.vllm_config = copy(vllm_config)
+            prealigned_builder.vllm_config.cache_config = copy(vllm_config.cache_config)
+            prealigned_builder.vllm_config.cache_config.mamba_cache_mode = "none"
+            self._prealigned_builder = prealigned_builder
+            # The V2 Mamba state fills this slot with its per-group gather result.
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        **kwargs,
+    ) -> PleShortConvAttentionMetadata:
+        builder = self._prealigned_builder
+        if builder is not None:
+            indices = self.mamba_aligned_state_indices
+            self.mamba_aligned_state_indices = None
+            if indices is not None and indices.shape[0] == common_attn_metadata.num_reqs:
+                metadata = common_attn_metadata.replace(block_table_tensor=indices)
+                return PleShortConvAttentionMetadataBuilder.build(
+                    builder, common_prefix_len, metadata, fast_build, **kwargs
+                )
+        return super().build(
+            common_prefix_len, common_attn_metadata, fast_build, **kwargs
+        )
+
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> PleShortConvAttentionMetadata:
+        if self._prealigned_builder is not None:
+            self.mamba_aligned_state_indices = None
+        return super().build_for_cudagraph_capture(common_attn_metadata)
+
+
+class _AlignedPleBackend(PleShortConvAttentionBackend):
+    @staticmethod
+    def get_builder_cls() -> type[PleShortConvAttentionMetadataBuilder]:
+        return _AlignedPleMetadataBuilder
+
+
 class Qwen4ExpPLELayer(upstream.Qwen4ExpPLELayer):
+    def get_attn_backend(self) -> type[PleShortConvAttentionBackend]:
+        if current_platform.vendor_name == "thead":
+            return _AlignedPleBackend
+        return super().get_attn_backend()
+
     def forward(
         self,
         hidden_states: torch.Tensor,

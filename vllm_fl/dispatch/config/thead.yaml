@@ -31,6 +31,9 @@ op_backends:
     - vendor:thead
     - flagos
     - reference
+  qsa_prepare:
+    - vendor:thead
+    - reference
   rms_norm:
     - flagos
     - reference
