@@ -41,10 +41,33 @@ import vllm_fl.dispatch.backends.vendor.ascend.patch as ascend_patch
 from vllm_fl.dispatch.backends.vendor.ascend.patch import refresh_block_size
 
 
-def test_apply_ascend_patches_runs_the_full_chain(monkeypatch):
-    """The unstaged chain installs every production patch for real."""
+@pytest.fixture
+def unpatched_ascend_registry(monkeypatch):
+    from vllm.model_executor import custom_op
+
+    # vLLM keeps the shared OOT registry when coverage fixtures evict and
+    # re-import vllm_fl modules. Resetting only the flags leaves old classes
+    # registered under the same names, even if their identities changed.
+    ascend_names = {
+        "QwenGatedDeltaNetAttention",
+        "MMEncoderAttention",
+        "VocabParallelEmbedding",
+    }
+    monkeypatch.setattr(
+        custom_op,
+        "op_registry_oot",
+        {
+            name: op
+            for name, op in custom_op.op_registry_oot.items()
+            if name not in ascend_names
+        },
+    )
     monkeypatch.setitem(ascend_patch._patch_state, "complete", False)
     monkeypatch.setitem(ascend_patch._patch_state, "core_applied", False)
+
+
+def test_apply_ascend_patches_runs_the_full_chain(unpatched_ascend_registry):
+    """The unstaged chain installs every production patch for real."""
 
     ascend_patch.apply_ascend_patches()
 
@@ -97,10 +120,8 @@ def test_apply_ascend_patches_runs_the_full_chain(monkeypatch):
     )
 
 
-def test_apply_ascend_patches_is_idempotent(monkeypatch):
+def test_apply_ascend_patches_is_idempotent(unpatched_ascend_registry):
     """A completed registry short-circuits instead of re-installing."""
-    monkeypatch.setitem(ascend_patch._patch_state, "complete", False)
-    monkeypatch.setitem(ascend_patch._patch_state, "core_applied", False)
     ascend_patch.apply_ascend_patches()
     from vllm.v1.worker import mamba_utils
 
