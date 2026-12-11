@@ -134,9 +134,10 @@ variables serve different layers:
 | `VLLM_USE_V2_MODEL_RUNNER` | Optional. MUSA runs the upstream V2 runner by default, as on NVIDIA. The plugin binds the `torch.cuda` stream/event/graph/device-property APIs the V2 internals use to their `torch.musa` counterparts and takes the explicit-copy buffer path, because MUSA can pin host memory but cannot map it into the device address space. Set `0` to use the V1 `ModelRunnerFL` instead. The V2 kernel warmup needs extra temporary device memory, so keep `--gpu-memory-utilization` at or below `0.6`. |
 | `USE_FLAGTUNE` | The plugin sets `USE_FLAGTUNE=0` on MUSA so FlagGems does not fetch the FlagTune cost-model bundle; set `VLLM_FL_MUSA_FLAGTUNE=1` to opt back in. |
 
-The CI runner has a separate fixed four-card allocation: host cards `4,5,6,7`
-become logical cards `0,1,2,3`. These numbers are runner-specific, not a requirement
-to use the plugin. For a four-card deployment, supply your assigned four host IDs,
+CI inherits `MTHREADS_VISIBLE_DEVICES` from the runner. The runner must export its
+allocated host GPU IDs before Docker starts and can set `MUSA_VISIBLE_DEVICES`
+to restrict the logical devices inside the container. For a four-card deployment,
+supply your assigned four host IDs,
 set the logical mask to `0,1,2,3`, and use `--tensor-parallel-size 4` with a model
 that supports that parallelism. `USE_FLAGGEMS=1` is unnecessary here because the
 plugin enables FlagGems by default. `FLAGCX_PATH` is not required for native MCCL.
