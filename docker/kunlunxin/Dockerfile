@@ -12,54 +12,95 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d
+ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
+ARG FLAGOS_KUNLUNXIN_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-kunlunxin/simple
 
-# Latest Kunlunxin vLLM application image on the FlagOS release page.
-# https://flagos-ai.github.io/release-info/application/vllm0.24.0-kunlunxin-xre5.37.1/
-ARG KUNLUNXIN_BASE_IMAGE=harbor.baai.ac.cn/flagos-app/vllm0.24.0-kunlunxin-xre5.37.1:2.3.0-0.3.0@sha256:db1cceff13d438142abfd695500ac0820ebfe6ae13d909017a2ce073ac607b17
-FROM ${KUNLUNXIN_BASE_IMAGE} AS dependencies
+# ---------- base stage ----------
+FROM ${BUILD_BASE_IMAGE} AS base
 
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG INDEX_URL
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-c"]
+
+ARG VLLM_VERSION=0.32.0+flagos
+ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
+ARG FLAGCX_VERSION=0.14.1+xre5.37.1
+ARG FLAGOS_DAILY_INDEX_URL
+ARG FLAGOS_KUNLUNXIN_INDEX_URL
+ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
-ARG VCS_REF=unknown
 
-LABEL org.opencontainers.image.title="vllm-plugin-fl" \
-      org.opencontainers.image.source="https://github.com/flagos-ai/vllm-plugin-FL" \
-      org.opencontainers.image.revision="${VCS_REF}" \
-      io.flagos.accelerator.backend="kunlunxin" \
-      io.flagos.vllm.version="0.32.0"
-
-ENV PATH="/flagos/bin:${PATH}" \
-    GEMS_VENDOR=kunlunxin \
+ENV GEMS_VENDOR=kunlunxin \
     VLLM_PLUGINS=fl \
-    USE_FLAGGEMS=1
+    USE_FLAGGEMS=1 \
+    VLLM_FL_PREFER=flagos
 
-COPY docker/kunlunxin/install-vllm.sh docker/kunlunxin/python310_compat.py /opt/kunlunxin-build/
-RUN bash /opt/kunlunxin-build/install-vllm.sh
+# Install FlagGems-vLLM
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
+        --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
+        "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-# Register the vLLM FlagGems providers in every derived image.
-COPY .github/scripts/install_flaggems_vllm.py /opt/kunlunxin-build/install_flaggems_vllm.py
-RUN PIP_INDEX_URL="${INDEX_URL:-https://pypi.org/simple}" CI_FLAGGEMS_VLLM_VENDOR=kunlunxin \
-    python /opt/kunlunxin-build/install_flaggems_vllm.py --source-archive
+# Install vLLM and update FlagCX
+RUN PYTHONPATH=/opt/triton \
+    PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
+    pip install --no-cache-dir \
+        --index-url "${INDEX_URL}" \
+        --extra-index-url "${FLAGOS_KUNLUNXIN_INDEX_URL}" \
+        "flagcx==${FLAGCX_VERSION}" \
+        "vllm==${VLLM_VERSION}"
 
-FROM dependencies AS runtime
-RUN python -m pip install --no-cache-dir --index-url "${INDEX_URL:-https://pypi.org/simple}" \
-        "modelscope==1.35.3" \
-    && python -m pip uninstall -y vllm-plugin-fl
+# Backport typing names required by vLLM on Python 3.10
+RUN python - <<'PY'
+from pathlib import Path
+from sysconfig import get_path
 
-FROM dependencies AS base
-COPY . /opt/vllm-plugin-FL
-RUN SETUPTOOLS_SCM_PRETEND_VERSION=0.5.0.dev0 \
-        python -m pip install --no-build-isolation --no-deps /opt/vllm-plugin-FL \
-    && python -c 'from importlib.metadata import version; assert version("vllm") == "0.32.0+flagos"; import vllm.utils.import_utils'
+module = """import typing
+import typing_extensions
 
-FROM base AS ci
-RUN python -m pip install --no-cache-dir --index-url "${INDEX_URL:-https://pypi.org/simple}" \
-        pytest pytest-cov pytest-timeout pytest-json-report pytest-xdist \
-        requests openai pillow decorator pyyaml sqlalchemy pybind11
+for name in ("Never", "Required", "NotRequired", "Self", "assert_never"):
+    if not hasattr(typing, name):
+        setattr(typing, name, getattr(typing_extensions, name))
+"""
+site_packages = Path(get_path("purelib"))
+(site_packages / "zz_typing_compat.py").write_text(module, encoding="utf-8")
+(site_packages / "zz_typing_compat.pth").write_text(
+    "import zz_typing_compat\n", encoding="utf-8"
+)
+PY
 
-FROM ci AS dev
-RUN python -m pip install --no-cache-dir --index-url "${INDEX_URL:-https://pypi.org/simple}" \
-        pre-commit ruff
+WORKDIR /workspace
 
-FROM base AS release
+
+# ---------- dev stage ----------
+FROM base AS dev
+
+# Install dev/test tools
+RUN PYTHONPATH=/opt/triton \
+    PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
+    pip install --no-cache-dir \
+        --index-url "${INDEX_URL}" \
+        pytest \
+        "pytest-xdist>=3.0.0" \
+        pytest-cov \
+        pytest-timeout \
+        pytest-metadata \
+        pytest-json-report \
+        decorator \
+        modelscope==1.35.3 \
+        ruff \
+        pre-commit \
+        "cmake>=3.26" \
+        "setuptools>=77.0.3,<81.0.0" \
+        wheel \
+        scikit-build-core==0.11
+
+
+# ---------- test stage ----------
+FROM base AS test
+
+# Install vLLM-Plugin-FL wheel package for SVT
+
+# Minimal test environment - inherits vLLM and FlagGems from base
+LABEL maintainer="FlagOS Contributors" \
+      description="FlagOS vLLM-Plugin-FL environment with FlagGems"
