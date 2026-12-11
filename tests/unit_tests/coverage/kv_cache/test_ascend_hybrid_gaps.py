@@ -13,7 +13,7 @@ Numeric expectations are computed with independent arithmetic in the tests
 import math
 import sys
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -61,6 +61,26 @@ def _install_vllm_stubs():
         dtype: object = torch.float32
         tokens_per_state: int = 1
         page_size_padded: int | None = None
+
+    @dataclass
+    class FullAttentionSpec(AttentionSpec):
+        num_head_slots: int | None = None
+        kv_quant_mode: int = 0
+
+        @property
+        def num_heads(self):
+            return self.num_head_slots or self.num_kv_heads
+
+    @dataclass
+    class MLAAttentionSpec(FullAttentionSpec):
+        head_size_v: int = 0
+        cache_role: str = "sparse"
+        model_version: str | None = None
+
+    iface.FullAttentionSpec = FullAttentionSpec
+    iface.MLAAttentionSpec = MLAAttentionSpec
+    iface.SparseCacheRole = types.SimpleNamespace(INDEXER="indexer")
+    iface.KVQuantMode = types.SimpleNamespace(NONE=0)
 
     @dataclass
     class MambaSpec:
@@ -728,6 +748,101 @@ class TestAllocatePlanarLayout:
         # Planes: the attention manager K and V halves.
         assert len(planes) == 2
         assert planes[0].shape[0] == 3
+
+    def test_packed_and_planar_managers_share_scheduler_block_ids(self, monkeypatch):
+        main = _iface.FullAttentionSpec(
+            block_size=2,
+            num_kv_heads=2,
+            head_size=2,
+            head_size_v=2,
+            num_head_slots=1,
+            dtype=torch.bfloat16,
+        )
+        index = _iface.MLAAttentionSpec(
+            block_size=2,
+            num_kv_heads=1,
+            head_size=4,
+            dtype=torch.bfloat16,
+            cache_role="indexer",
+        )
+        dense = replace(main, num_head_slots=2)
+        specs = {"dense": dense, "main": main, "index": index, "alias": index}
+        groups = [
+            types.SimpleNamespace(
+                kv_cache_spec=UniformTypeKVCacheSpecs(specs), layer_names=list(specs)
+            )
+        ]
+        cfg = types.SimpleNamespace(
+            kv_cache_groups=groups,
+            kv_cache_tensors=[types.SimpleNamespace(host_resident=False)],
+        )
+        # Three disjoint slabs in a single allocation. The index pages reserve
+        # four extra elements per block; index and alias share the same rows.
+        raw = torch.arange(132, dtype=torch.bfloat16)
+        pages = {
+            "dense": raw[:48].view(2, 3, 2, 4).transpose(0, 1),
+            "main": raw[48:96].view(3, 1, 2, 8),
+            "index": raw[96:].view(3, 12)[:, :8].view(3, 1, 2, 4),
+        }
+        pages["alias"] = pages["index"]
+        monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_interface", _iface)
+        worker = types.SimpleNamespace(allocate_kv_cache=lambda *a, **kw: pages)
+        monkeypatch.setitem(sys.modules, "vllm.v1.worker.utils", worker)
+        bound, managers, planes = hybrid.allocate_ascend_kv_cache(
+            cfg, torch.device("cpu"), _Layout("LHBNC"), [2], [], False
+        )
+        assert managers is pages
+        assert bound["main"] is pages["main"]
+        assert bound["index"] is pages["index"]
+        assert bound["dense"].shape == (2, 3, 2, 2, 2)
+        assert bound["dense"].data_ptr() == raw.data_ptr()
+        assert len(planes) == 4
+
+        expected = raw.clone()
+        for start, width, stride in ((0, 8, 8), (24, 8, 8), (48, 16, 16), (96, 8, 12)):
+            expected[start : start + width] = raw[
+                start + 2 * stride : start + 2 * stride + width
+            ]
+            expected[start + 2 * stride : start + 2 * stride + width] = raw[
+                start : start + width
+            ]
+            expected[start + stride : start + stride + width] = 0
+        hybrid.copy_block_planes(planes, [(0, 2), (2, 0)])
+        hybrid.zero_block_planes(planes, [1])
+        torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+        # A packed main overlaid on planar K/V assigns the same bytes
+        # to different scheduler rows. Reject it before any block operation.
+        pages["main"] = raw[:48].view(3, 1, 2, 8)
+        cfg.kv_cache_groups = [
+            types.SimpleNamespace(kv_cache_spec=spec, layer_names=[name])
+            for name, spec in specs.items()
+        ]
+        with pytest.raises(ValueError, match="single allocated KV group"):
+            hybrid.allocate_ascend_kv_cache(
+                cfg, torch.device("cpu"), _Layout("LHBNC"), [2] * 4, [], False
+            )
+
+    def test_packed_cache_rejects_split_and_unrelated_specs(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_interface", _iface)
+        index = _iface.MLAAttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=4,
+            dtype=torch.bfloat16,
+            cache_role="indexer",
+        )
+        manager = torch.zeros((3, 1, 4, 4), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="unsplit manager blocks"):
+            hybrid._attention_kernel_view(manager, index, 2)
+        for spec in (
+            replace(index, tokens_per_state=2),
+            replace(index, cache_role="sparse"),
+            replace(index, model_version="deepseek_v4"),
+            replace(index, num_head_slots=2),
+        ):
+            with pytest.raises(NotImplementedError, match="single-slot"):
+                hybrid._attention_kernel_view(manager, spec, 4)
 
     def test_planar_mixed_attention_mamba_rejected(self):
         """The planar layout cannot host both attention and Mamba specs."""

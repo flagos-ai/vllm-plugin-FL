@@ -556,7 +556,11 @@ class PlatformFL(Platform):
             from vllm_fl.dispatch.backends.vendor.ascend.patches.ascend_glm_dsa import (
                 prepare_glm_dsa_dense_fallback,
             )
+            from vllm_fl.dispatch.backends.vendor.ascend.patches.minimax_m3 import (
+                validate_minimax_config,
+            )
 
+            validate_minimax_config(vllm_config)
             if prepare_glm_dsa_dense_fallback(model_config):
                 logger.warning_once(
                     "Ascend uses dense attention for GLM DSA because sparse MLA "
@@ -1031,6 +1035,26 @@ class PlatformFL(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        if cls.vendor_name == "ascend" and cls.dist_backend == "hccl":
+            from vllm.config import get_current_vllm_config_or_none
+
+            from vllm_fl.dispatch.backends.vendor.ascend.patches.minimax_m3 import (
+                uses_minimax_m3,
+            )
+
+            config = get_current_vllm_config_or_none()
+            if (
+                config is not None
+                and config.use_v2_model_runner
+                and uses_minimax_m3(config.model_config)
+                and config.parallel_config.enable_expert_parallel
+                and config.parallel_config.data_parallel_size > 1
+                and config.parallel_config.all2all_backend == "allgather_reducescatter"
+            ):
+                return (
+                    "vllm_fl.distributed.ascend_minimax_communicator."
+                    "AscendMiniMaxCommunicator"
+                )
         if cls.dist_backend == "flagcx":
             if cls.vendor_name == "metax" and _metax_uses_v2_runner():
                 return "vllm_fl.distributed.metax_communicator.MetaxCommunicatorFL"
