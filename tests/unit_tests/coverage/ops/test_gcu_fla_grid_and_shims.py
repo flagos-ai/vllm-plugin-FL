@@ -490,12 +490,16 @@ def test_apply_chunk_delta_h_patch_warns_on_import_failure(monkeypatch):
         SimpleNamespace(is_available=lambda: True),
         raising=False,
     )
+    ops = "vllm.third_party.flash_linear_attention.ops"
+    for name in ("chunk", "chunk_delta_h", "kda"):
+        monkeypatch.setitem(sys.modules, f"{ops}.{name}", None)
 
     with _captured_logs(chunk_delta_h.logger) as stream:
         chunk_delta_h.apply_chunk_delta_h_gcu_patch()
 
     assert "Failed to patch chunk_gated_delta_rule_fwd_h for GCU" in (stream.getvalue())
     assert chunk_delta_h._patched is False
+    assert chunk_delta_h._upstream_launcher is None
 
 
 def test_gcu_flat_grid_bounds_and_rejects(monkeypatch):

@@ -18,7 +18,7 @@ import logging
 import os
 import sys
 from collections import namedtuple
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -41,35 +41,6 @@ def _load_under_test():
     musa_patch = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(musa_patch)
     _LOADED = True
-
-
-_STUB_ROOTS = ("vllm", "vllm_fl", "torch_musa", "triton", "flag_gems", "flaggems_vllm")
-
-
-@pytest.fixture(autouse=True)
-def _restore_import_state():
-    saved_modules = {
-        name: mod
-        for name, mod in sys.modules.items()
-        if name.split(".")[0] in _STUB_ROOTS
-    }
-    yield
-    for name in [
-        name
-        for name in list(sys.modules)
-        if name.split(".")[0] in _STUB_ROOTS and name not in saved_modules
-    ]:
-        del sys.modules[name]
-    for name, module in saved_modules.items():
-        sys.modules[name] = module
-    for name, module in list(sys.modules.items()):
-        if "." not in name or name.split(".")[0] not in _STUB_ROOTS:
-            continue
-        parent_name, _, child = name.rpartition(".")
-        parent = sys.modules.get(parent_name)
-        if parent is not None:
-            with suppress(Exception):
-                setattr(parent, child, module)
 
 
 @pytest.fixture(autouse=True)
@@ -181,7 +152,7 @@ def test_cuda_get_device_properties_patch_rebinds_three_sites(monkeypatch):
 
 
 def test_cuda_get_device_properties_failure_logs(monkeypatch):
-    monkeypatch.delitem(sys.modules, "torch_musa", raising=False)
+    monkeypatch.setitem(sys.modules, "torch_musa", None)
 
     with _captured_logs(musa_patch.logger) as stream:
         musa_patch.patch_cuda_get_device_properties()
@@ -418,20 +389,31 @@ def test_moe_topk_softmax_import_failure_logs(monkeypatch):
     assert "cannot import dispatch call_op" in stream.getvalue()
 
 
-def test_triton_mtgpu_alias_and_musa_testing_stub(monkeypatch):
+@pytest.fixture
+def isolated_triton_backends(monkeypatch):
+    backends = _fake_chain(monkeypatch, "triton.backends")
+    alias = "triton.backends.mtgpu"
+    source = "triton.backends.mthreads"
+    for name in tuple(sys.modules):
+        if name in (source, alias) or name.startswith((f"{source}.", f"{alias}.")):
+            monkeypatch.delitem(sys.modules, name)
+    yield backends
+    # Drop aliases installed by the patch before monkeypatch restores the originals.
+    for name in tuple(sys.modules):
+        if name == alias or name.startswith(f"{alias}."):
+            del sys.modules[name]
+
+
+def test_triton_mtgpu_alias_and_musa_testing_stub(monkeypatch, isolated_triton_backends):
     do_bench = lambda *args, **kwargs: "bench"
     _fake_chain(monkeypatch, "triton.testing", do_bench=do_bench)
-    mthreads = ModuleType("triton.backends.mthreads")
-    monkeypatch.setitem(sys.modules, "triton.backends.mthreads", mthreads)
-    child = ModuleType("triton.backends.mthreads.driver")
-    monkeypatch.setitem(sys.modules, "triton.backends.mthreads.driver", child)
-    backends = _fake_chain(monkeypatch, "triton.backends")
-    backends.mthreads = mthreads
+    child = _fake_chain(monkeypatch, "triton.backends.mthreads.driver")
+    mthreads = isolated_triton_backends.mthreads
 
     with _captured_logs(musa_patch.logger) as stream:
         musa_patch.patch_triton_mtgpu_alias_for_musa()
 
-    assert backends.mtgpu is mthreads
+    assert isolated_triton_backends.mtgpu is mthreads
     assert sys.modules["triton.backends.mtgpu"] is mthreads
     assert sys.modules["triton.backends.mtgpu.driver"] is child
     stub = sys.modules["triton.backends.mtgpu.musa_testing"]
@@ -440,14 +422,15 @@ def test_triton_mtgpu_alias_and_musa_testing_stub(monkeypatch):
     assert "Aliased triton.backends.mtgpu" in stream.getvalue()
 
 
-def test_triton_mtgpu_alias_without_mthreads_skips_alias(monkeypatch):
-    backends = _fake_chain(monkeypatch, "triton.backends")
+def test_triton_mtgpu_alias_without_mthreads_skips_alias(
+    monkeypatch, isolated_triton_backends
+):
     _fake_chain(monkeypatch, "triton.testing", do_bench=lambda: None)
 
     with _captured_logs(musa_patch.logger, logging.DEBUG) as stream:
         musa_patch.patch_triton_mtgpu_alias_for_musa()
 
-    assert not hasattr(backends, "mtgpu")
+    assert not hasattr(isolated_triton_backends, "mtgpu")
     assert "triton.backends.mthreads not found" in stream.getvalue()
 
 
