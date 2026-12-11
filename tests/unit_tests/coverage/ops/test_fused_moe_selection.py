@@ -433,6 +433,7 @@ def _fake_moe_config(
     activation_name="SILU",
     dp_size=1,
     use_ep=False,
+    all2all_backend="allgather_reducescatter",
     use_batched_activation_format=False,
     is_lora_enabled=False,
 ):
@@ -441,6 +442,9 @@ def _fake_moe_config(
         moe_parallel_config=types.SimpleNamespace(
             dp_size=dp_size,
             use_ep=use_ep,
+            all2all_backend=all2all_backend,
+            pcp_size=1,
+            enable_eplb=False,
             use_batched_activation_format=use_batched_activation_format,
         ),
         moe_backend=moe_backend,
@@ -683,6 +687,22 @@ class TestSelectUnquantizedMoeBackendOot:
             fmu.select_unquantized_moe_backend_oot(
                 _fake_moe_config(moe_backend="flashinfer_cutlass")
             )
+
+    def test_npu_selects_packed_swiglu_for_ag_rs_ep(self, monkeypatch):
+        platform = _FakePlatform(device_type="npu")
+        platform.get_device_communicator_cls = lambda: (
+            "vllm_fl.distributed.ascend_minimax_communicator.AscendMiniMaxCommunicator"
+        )
+        monkeypatch.setattr(fmu, "current_platform", platform)
+        config = _fake_moe_config(
+            activation_name="SWIGLUOAI_UNINTERLEAVE", dp_size=2, use_ep=True
+        )
+        backend, experts = fmu.select_unquantized_moe_backend_oot(config)
+        assert backend.name == "TRITON"
+        assert experts is fmu.TritonExpertsFL
+        config.moe_parallel_config.all2all_backend = "deepep_low_latency"
+        with pytest.raises(NotImplementedError, match="all-gather/reduce-scatter"):
+            fmu.select_unquantized_moe_backend_oot(config)
 
     def test_npu_returns_fl_triton_experts(self, monkeypatch):
         """NPU with a supported config selects TRITON and TritonExpertsFL."""
@@ -1192,7 +1212,8 @@ class TestTritonExpertsFLApply:
         )
         experts.adjust_N_for_activation = staticmethod(lambda N, activation: N // 2)
 
-    def test_apply_npu_routes_to_grouped_moe_experts_op(self, monkeypatch):
+    @pytest.mark.parametrize("activation", ["SILU", "SWIGLUOAI_UNINTERLEAVE"])
+    def test_apply_npu_routes_to_grouped_moe_experts_op(self, monkeypatch, activation):
         """NPU tensors route through the grouped_moe_experts dispatch op."""
 
         class _NpuTensor:
@@ -1219,7 +1240,16 @@ class TestTritonExpertsFLApply:
             recorded["kwargs"] = kwargs
             return hidden * 2.0
 
+        def fake_resolve_op(name):
+            recorded["resolved"] = True
+            return lambda *args, **kwargs: fake_call_op(name, *args, **kwargs)
+
         monkeypatch.setattr(fmu, "call_op", fake_call_op)
+        monkeypatch.setattr(fmu, "resolve_op", fake_resolve_op)
+        experts.activation_config = types.SimpleNamespace(
+            clamp_limit=7.0, alpha=1.702, beta=1.0
+        )
+        experts._packed_swiglu = object()
         experts.apply(
             out,
             _NpuTensor(hidden),
@@ -1227,7 +1257,7 @@ class TestTritonExpertsFLApply:
             _NpuTensor(w2),
             tw,
             ti,
-            _fl_enum("SILU"),
+            _fl_enum(activation),
             self.E,
             None,
             None,
@@ -1238,8 +1268,14 @@ class TestTritonExpertsFLApply:
             False,
         )
         assert recorded["name"] == "grouped_moe_experts"
-        assert recorded["kwargs"]["activation"] == "silu"
+        assert recorded["kwargs"]["activation"] == _fl_enum(activation).value
         assert recorded["kwargs"]["apply_router_weight_on_input"] is False
+        if activation == "SWIGLUOAI_UNINTERLEAVE":
+            assert recorded["resolved"]
+            assert recorded["kwargs"]["clamp_limit"] == 7.0
+            assert recorded["kwargs"]["packed_activation"] is experts._packed_swiglu
+        else:
+            assert "packed_activation" not in recorded["kwargs"]
         # The recorded kwarg values are the doubles themselves; the output
         # copy came from the scripted dispatch result.
         torch.testing.assert_close(out, hidden * 2.0)
