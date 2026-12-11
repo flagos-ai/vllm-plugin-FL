@@ -508,36 +508,47 @@ class TestCallOpIntegration:
         # Fallback must not have been attempted
         assert call_sequence == ["failing"]
 
-    @pytest.mark.parametrize("op_name", ["rms_norm", "rotary_embedding"])
+    @pytest.mark.parametrize(
+        "vendor,op_name,kwargs",
+        [
+            ("amd", "rms_norm", {}),
+            ("amd", "rotary_embedding", {}),
+            ("metax", "w8a8_scaled_mm", {}),
+            ("metax", "w8a8_moe_experts", {"clamp_limit": 10.0}),
+        ],
+    )
     @pytest.mark.parametrize("cached", [False, True])
     @pytest.mark.parametrize("strict_override", [None, "0"])
-    def test_amd_in_place_failure_is_never_retried(
-        self, monkeypatch, op_name, cached, strict_override
+    def test_execution_failure_is_never_retried(
+        self, monkeypatch, vendor, op_name, kwargs, cached, strict_override
     ):
         monkeypatch.delenv("VLLM_FL_CONFIG", raising=False)
         monkeypatch.delenv("VLLM_FL_STRICT", raising=False)
         if strict_override is not None:
             monkeypatch.setenv("VLLM_FL_STRICT", strict_override)
         platforms = ModuleType("vllm.platforms")
-        platforms.current_platform = SimpleNamespace(vendor_name="amd")
+        platforms.current_platform = SimpleNamespace(vendor_name=vendor)
         monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
+        set_global_policy(
+            SelectionPolicy(per_op_order=((op_name, ("flagos", "reference")),))
+        )
         manager = get_default_manager()
         manager._state.initialized = True
         manager._state.init_pid = os.getpid()
         failure = RuntimeError("failure after writing the input")
 
-        def primary(value):
+        def primary(value, **options):
             value.add_(1)
             raise failure
 
-        def fallback(value):
+        def fallback(value, **options):
             value.add_(1)
             return value
 
         manager.registry.register_impl(
             OpImpl(
                 op_name=op_name,
-                impl_id="default.amd-test",
+                impl_id="default.test",
                 kind=BackendImplKind.DEFAULT,
                 fn=primary,
             )
@@ -545,7 +556,7 @@ class TestCallOpIntegration:
         manager.registry.register_impl(
             OpImpl(
                 op_name=op_name,
-                impl_id="reference.amd-test",
+                impl_id="reference.test",
                 kind=BackendImplKind.REFERENCE,
                 fn=fallback,
             )
@@ -553,9 +564,9 @@ class TestCallOpIntegration:
         value = torch.zeros(1)
         with pytest.raises(RuntimeError) as error:
             if cached:
-                CachedOp(op_name)(value)
+                CachedOp(op_name)(value, **kwargs)
             else:
-                call_op(op_name, value)
+                call_op(op_name, value, **kwargs)
 
         assert error.value is failure
         torch.testing.assert_close(value, torch.ones_like(value))

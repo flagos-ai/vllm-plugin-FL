@@ -173,6 +173,38 @@ docker exec "$CONTAINER" curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"metax-qwen36","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":128,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
+### GLM-5.3-Flash-W8A8 with MTP
+
+On eight 64 GiB C550s, install the checkout in the MACA 3.8.1.3 release
+image and mount the original MetaX W8A8 checkpoint read-only. The native
+multimodal model and one-token MTP drafter share the checkpoint directory.
+The eager smoke profile allows text or one image and a 2,048-token context.
+It uses per-token symmetric INT8 activations, per-channel INT8 weights and
+the checkpoint's BF16 exclusions. Keep the release image digest above for its
+MACA FlashMLA, FlagGems and FlagGems-vLLM APIs. The example appends two
+operator names to the existing FlagGems blacklist for this serving process:
+
+- `bmm_out` uses native `aten::bmm.out` for the mHC K=4 reduction. The
+  installed FlagGems kernel requires K≥16.
+- `mm` uses native `aten::mm`. The release's FP32 split-K kernel accumulates
+  partial products in varying order on the mHC projection, which can change
+  greedy tokens on repeated inputs.
+
+The blacklist applies to all calls of those names in the process. Revisit
+each entry when the corresponding shape passes correctness and repeatability
+checks on the selected stack.
+
+The MetaX mHC adapter applies vLLM's optional RMSNorm. For four-stream mHC
+with two to four rows, it runs the native pre-mix one row at a time so a K1
+verify step uses the same reduction order as single-token decode.
+
+The tested checkpoint revision is `6df7a9b0309e530094e29b2a6ced3e21bed6c16d`.
+[MetaX checkpoint](https://www.modelscope.cn/models/metax-tech/GLM-5.3-Flash-W8A8)
+
+```bash
+bash examples/glm53_flash_w8a8_metax.sh /models/GLM-5.3-Flash-W8A8
+```
+
 ## Validation
 
 The adaptation has CPU regression coverage for attention selection and cache
@@ -585,7 +617,8 @@ response assertion failures separately from the capture and replay evidence.
   memory limit, with the 0.32 masked-pointer and `USE_EXP2` behavior.
 - Dense FlashMLA requires the vendor scheduler-object ABI, including
   `FlashMLASchedMeta`. Older tuple-based libraries are rejected with a dependency
-  error. Sparse MLA and FP8 MLA caches are not supported by this backend.
+  error. For sparse MLA, the MACA BF16 path supports a 512-wide NoPE cache
+  and up to 64 local query heads. FP8 MLA caches remain unsupported.
 - [Runner selection](#native-v2-runner) follows the vLLM 0.32 configuration.
   FULL graphs and additional speculative/quantized configurations require
   separate hardware validation.

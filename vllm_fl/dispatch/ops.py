@@ -59,6 +59,23 @@ class VLLMFLBackendBase(ABC):
 
     # ==================== Quantization Operators ====================
 
+    def w8a8_scaled_mm(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        *,
+        bias: torch.Tensor | None,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Multiply INT8 A[M,K] and B[K,N] with an INT32 accumulator.
+
+        Apply FP32 per-row and per-output-channel scales, add optional bias[N],
+        and return [M,N] in out_dtype. Input quantization belongs to the caller.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def dynamic_per_token_quant_int8(
         self,

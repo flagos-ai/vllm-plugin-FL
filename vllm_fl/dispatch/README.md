@@ -535,6 +535,7 @@ Currently supported operators:
 | Operator | Description | FlagGems | Reference | Vendor |
 |----------|-------------|----------|-----------|--------|
 | `dynamic_per_token_quant_int8` | vLLM-compatible symmetric dynamic per-token INT8 quantization | ✓ | ✓ | - |
+| `w8a8_scaled_mm` | INT8 matrix product with per-token and per-channel scales | `scaled_mm` where INT8 is supported | - | MetaX `mm_w8a8_int8` |
 | `silu_and_mul` | SiLU activation + element-wise multiplication | ✓ | ✓ | ✓ |
 | `rms_norm` | RMS normalization | ✓ | ✓ | ✓ |
 | `rotary_embedding` | Rotary position embedding | ✓ | ✓ | ✓ |
