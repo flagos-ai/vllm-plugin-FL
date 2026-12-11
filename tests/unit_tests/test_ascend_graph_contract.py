@@ -584,6 +584,31 @@ def test_full_decode_uses_runner_native_capture(monkeypatch, enabled, use_v2):
     assert not any(vars(compilation.pass_config).values())
 
 
+@pytest.mark.parametrize(
+    "use_v2,has_cache_split", [(False, True), (False, False), (True, True)]
+)
+def test_pooling_piecewise_requires_v1_and_cache_boundary(
+    monkeypatch, use_v2, has_cache_split
+):
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    config = _config(use_v2=use_v2)
+    config.model_config.runner_type = "pooling"
+    config.model_config.attn_type = "decoder"
+    config.parallel_config.all2all_backend = "allgather_reducescatter"
+    compilation = config.compilation_config
+    compilation.cudagraph_mode = "piecewise"
+    compilation.set_splitting_ops_for_v1 = lambda **kwargs: None
+    compilation.splitting_ops_contain_attention = lambda: True
+    compilation.splitting_ops_contain_kv_cache_update = lambda: has_cache_split
+    configure = _configure(monkeypatch)
+    if use_v2 or not has_cache_split:
+        with pytest.raises(NotImplementedError, match="Runner V1|KV-cache splits"):
+            configure(config)
+    else:
+        configure(config)
+        assert (compilation.mode, compilation.cudagraph_mode) == ("vllm", "piecewise")
+
+
 def test_runtime_has_no_accelerator_import_side_effects():
     tree = ast.parse((ROOT / "compilation/graph_runtime.py").read_text())
     imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
