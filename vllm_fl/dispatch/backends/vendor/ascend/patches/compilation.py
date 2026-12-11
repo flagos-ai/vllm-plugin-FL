@@ -49,6 +49,13 @@ def _configure_ascend_compilation(vllm_config: "VllmConfig") -> None:
 
     compilation = vllm_config.compilation_config
     model_config = vllm_config.model_config
+    whisper = (
+        model_config is not None
+        and getattr(model_config, "is_encoder_decoder", False)
+        and model_config.hf_config.model_type == "whisper"
+    )
+    if whisper and vllm_config.use_v2_model_runner:
+        raise NotImplementedError("Ascend Whisper requires Runner V1")
     enforce_eager = bool(model_config is not None and model_config.enforce_eager)
     if (
         model_config is None
@@ -58,7 +65,14 @@ def _configure_ascend_compilation(vllm_config: "VllmConfig") -> None:
         compilation.mode = CompilationMode.NONE
         compilation.cudagraph_mode = CUDAGraphMode.NONE
         return
-    if compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+    whisper_piecewise = whisper and compilation.cudagraph_mode in (
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        CUDAGraphMode.PIECEWISE,
+    )
+    if (
+        not whisper_piecewise
+        and compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+    ):
         raise NotImplementedError(
             "FL basic Ascend graph support requires NONE or FULL_DECODE_ONLY"
         )
@@ -101,8 +115,23 @@ def _configure_ascend_compilation(vllm_config: "VllmConfig") -> None:
     compilation.backend = "eager"
     compilation.use_inductor = False
     compilation.use_inductor_graph_partition = False
-    compilation.splitting_ops = []
     compilation.cudagraph_num_of_warmups = 1
     compilation.pass_config.fuse_norm_quant = False
     compilation.pass_config.fuse_act_quant = False
     compilation.pass_config.fuse_attn_quant = False
+    if whisper_piecewise:
+        # Decoder cross-attention reads host-side encoder lengths each step.
+        compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        compilation.set_splitting_ops_for_v1(
+            all2all_backend=vllm_config.parallel_config.all2all_backend,
+            data_parallel_size=1,
+        )
+        if compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE or not (
+            compilation.splitting_ops_contain_attention()
+            and compilation.splitting_ops_contain_kv_cache_update()
+        ):
+            raise NotImplementedError(
+                "Ascend Whisper PIECEWISE graphs require attention and KV-cache splits"
+            )
+    else:
+        compilation.splitting_ops = []

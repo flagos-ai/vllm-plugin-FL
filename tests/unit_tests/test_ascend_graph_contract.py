@@ -584,6 +584,26 @@ def test_full_decode_uses_runner_native_capture(monkeypatch, enabled, use_v2):
     assert not any(vars(compilation.pass_config).values())
 
 
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_whisper_graph_keeps_cross_attention_outside_capture(monkeypatch, use_v2):
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    config = _config(use_v2=use_v2)
+    config.model_config.is_encoder_decoder = True
+    config.model_config.hf_config = NS(model_type="whisper")
+    config.parallel_config.all2all_backend = "allgather_reducescatter"
+    compilation = config.compilation_config
+    compilation.set_splitting_ops_for_v1 = lambda **kwargs: None
+    compilation.splitting_ops_contain_attention = lambda: True
+    compilation.splitting_ops_contain_kv_cache_update = lambda: True
+    configure = _configure(monkeypatch)
+    if use_v2:
+        with pytest.raises(NotImplementedError, match="Whisper requires Runner V1"):
+            configure(config)
+    else:
+        configure(config)
+        assert (compilation.mode, compilation.cudagraph_mode) == ("vllm", "piecewise")
+
+
 def test_runtime_has_no_accelerator_import_side_effects():
     tree = ast.parse((ROOT / "compilation/graph_runtime.py").read_text())
     imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
