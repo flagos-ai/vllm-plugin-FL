@@ -488,8 +488,11 @@ class IluvatarBackend(Backend):
 
         if use_mla:
             if use_sparse:
-                return AttentionBackendEnum.FLASHMLA_SPARSE.get_path()
-            return AttentionBackendEnum.FLASHMLA.get_path()
+                raise NotImplementedError("Sparse MLA is unsupported on Iluvatar")
+            return (
+                "vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla."
+                "IluvatarMLABackend"
+            )
 
         # flash_attn is not available on iluvatar. Use TRITON_ATTN (the vllm
         # default). The tl.make_tensor_descriptor stub and perf model patches
