@@ -30,8 +30,12 @@ class TestHookFailureIsolation:
             raise RuntimeError("dump_before exploded")
 
         monkeypatch.setattr(manager_mod, "dump_before", broken_before)
+
+        def add_fn(a, b):
+            return a + b
+
         try:
-            out = manager._call_with_hooks("op", lambda a, b: a + b, (1, 2), {})
+            out = manager._call_with_hooks("op", add_fn, (1, 2), {})
             assert out == 3  # the operator result survives the hook failure
         finally:
             io_dumper.disable_io_dump()
@@ -42,12 +46,14 @@ class TestHookFailureIsolation:
         def broken_after(*args, **kwargs):
             raise RuntimeError("dump_after exploded")
 
-        def constant_fn(*args, **kwargs):
+        monkeypatch.setattr(manager_mod, "dump_after", broken_after)
+
+        def plain_fn(*args, **kwargs):
+            assert not args and not kwargs
             return 7
 
-        monkeypatch.setattr(manager_mod, "dump_after", broken_after)
         try:
-            assert manager._call_with_hooks("op", constant_fn, (), {}) == 7
+            assert manager._call_with_hooks("op", plain_fn, (), {}) == 7
         finally:
             io_dumper.disable_io_dump()
 
@@ -70,7 +76,11 @@ class TestHookFailureIsolation:
     def test_successful_cleanup_runs_on_fn_raise(self, tmp_path, monkeypatch):
         manager, io_dumper = _manager_with_dump(tmp_path, monkeypatch)
         cleaned = []
-        monkeypatch.setattr(manager_mod, "dump_cleanup", lambda op: cleaned.append(op))
+
+        def record_cleanup(op):
+            cleaned.append(op)
+
+        monkeypatch.setattr(manager_mod, "dump_cleanup", record_cleanup)
 
         def boom(*args, **kwargs):
             raise ValueError("fn failed 2")
