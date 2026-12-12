@@ -15,14 +15,14 @@ wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
 | Component | Version |
 |---|---|
 | PyTorch / torch_gcu | `2.13.0+cpu` / `2.13.0+3.8.20261020` |
-| FlagTree | `0.7.0+enflame` |
+| FlagTree | `0.7.1+enflame3.6` |
 | FlashAttention | `2.7.2+torch.2.13.0.gcu.3.8.20261103` |
-| FlagGems | `5.5.0.dev0` (includes the gcu300 `clone` registration) |
-| FlagGems-vllm | `0.3.0.dev1` |
-| vLLM | `0.32.0` |
-| TOPS runtime / topsaten / ECCL | `1.5.20260929` / `3.8.20261118` / `3.5.4.8` |
-| Validated container base | `artifact.enflame.cn/enflame_docker_images/ubuntu/test_2404_vllm:1.4.1` |
-| Base image digest | `sha256:c74d1ac2d2bb2064aec4f45fc468df82960fcac531097db54ccf1de496bd30d9` |
+| FlagGems | `5.4.0` |
+| FlagGems-vllm | `0.3.0.dev20261129` |
+| vLLM | `0.32.0+flagos` |
+| TOPS runtime | `1.9.29` (`flagos-runtime-enflame-tops1.9.29:2.3.0`) |
+| Validated CI image | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-enflame-dev` |
+| CI image digest | `sha256:8baf0ab5a5ba7c0d183e7353b6070dc93fa8eb3363b9edcc521aec5706dba24f` |
 
 Set the shared S60 environment for both modes:
 
