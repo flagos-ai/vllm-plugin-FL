@@ -45,20 +45,16 @@ class TestVendorBackendClass:
 
     @pytest.mark.platforms("hygon")
     def test_hygon_patch_entry_point(self):
-        # hygon's public surface is the patch entry, not a backend class:
-        # three assertions, matching the sibling vendors' contract strength.
         from vllm_fl.dispatch.backends.vendor.hygon.patch import (
             apply_hygon_patches,
         )
 
-        # 1. The entry point exists and is callable (a bare hasattr cannot
-        #    tell a function from a stale module attribute).
         assert callable(apply_hygon_patches)
-        # 2. The package does not (yet) export a backend class, and the
-        #    vendor directory ships no register_ops.py — that absence is why
-        #    the vendor:hygon token in hygon.yaml matches no impl. If
-        #    either appears, this fails and forces a revisit of the yaml's
-        #    dispatch order (see test_hygon_dispatch_config.py).
+        # The startup patch is cached once per process.
+        assert apply_hygon_patches.cache_parameters()["maxsize"] == 1
+
+        # Adding a backend class or register_ops.py would change the dispatch
+        # contract asserted in test_hygon_dispatch_config.py.
         import vllm_fl.dispatch.backends.vendor.hygon as hygon_pkg
 
         assert not hasattr(hygon_pkg, "HygonBackend")
@@ -67,16 +63,6 @@ class TestVendorBackendClass:
         assert not os.path.isfile(
             os.path.join(os.path.dirname(hygon_pkg.__file__ or ""), "register_ops.py")
         )
-        # 3. The patch entry is the process-level entry the startup hook
-        #    routes to: same object reachable through the documented name
-        #    whether imported directly or read off the module.
-        import vllm_fl.dispatch.backends.vendor.hygon.patch as hygon_patch
-
-        assert apply_hygon_patches is hygon_patch.apply_hygon_patches
-        # lru_cache(maxsize=1) wraps it: the once-per-process semantics are
-        # part of the contract (the retry-on-failure docstring relies on
-        # the cache not caching exceptions).
-        assert hasattr(apply_hygon_patches, "cache_clear")
 
     @pytest.mark.platforms("thead")
     def test_thead_backend_export(self):
