@@ -4,7 +4,7 @@
 import subprocess
 import sys
 from importlib import metadata
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,24 +21,35 @@ class TestVersionResolution:
 
     def test_pkg_version_fallback_chain(self, monkeypatch):
         # metadata fails AND _version module fails → sentinel
-        monkeypatch.setattr(
-            metadata,
-            "version",
-            lambda name: (_ for _ in ()).throw(metadata.PackageNotFoundError(name)),
+        # The chain is exercised on a fresh top-level copy of the source:
+        # on CI hosts the real ``vllm_fl`` package is importable from
+        # site-packages, so a spec-less fake parent in sys.modules cannot
+        # reliably block ``from . import _version`` there (the wheel
+        # metadata and the on-disk _version.py both win). A module loaded
+        # under a private top-level name has ``__package__ = ''``, which
+        # makes the relative import itself raise ImportError — the
+        # "no known parent package" branch — deterministically on every
+        # host, while the raising metadata stand-in forces the first
+        # branch to fail too.
+        import importlib.util
+        from pathlib import Path
+
+        source = Path(ver.__file__)
+        spec = importlib.util.spec_from_file_location(
+            "_fl_version_chain_under_test", source
         )
-        fake_pkg = ModuleType("vllm_fl")
-        fake_pkg.__path__ = []
-        monkeypatch.setitem(sys.modules, "vllm_fl", fake_pkg)
-        # On installed hosts sys.modules already carries the real
-        # ``vllm_fl._version`` (the wheel's setuptools-scm file);
-        # ``from . import _version`` consults that entry BEFORE the faked
-        # parent's empty __path__, so the import would succeed and return
-        # the built version instead of the sentinel. A None entry makes
-        # the submodule import fail (Python treats None in sys.modules as
-        # a halted import) without evicting the real module: monkeypatch
-        # restores the original entry on teardown.
-        monkeypatch.setitem(sys.modules, "vllm_fl._version", None)
-        assert ver._pkg_version() == "0.0.0+unknown"
+        fresh = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, fresh)
+        spec.loader.exec_module(fresh)
+
+        class _RaisingMetadata:
+            @staticmethod
+            def version(name):
+                raise metadata.PackageNotFoundError(name)
+
+        monkeypatch.setattr(fresh, "metadata", _RaisingMetadata)
+        assert fresh.__package__ == ""
+        assert fresh._pkg_version() == "0.0.0+unknown"
 
     def test_git_version_is_string(self):
         assert isinstance(ver.git_version, str)

@@ -64,29 +64,21 @@ class TestInstallPackedScheme:
 
         calls["original"] = _Config._get_scheme_from_parts
         ct_module.CompressedTensorsConfig = _Config
-        # Install the fake unconditionally under the leaf name. On hosts
-        # with the real vllm wheel, sys.modules already holds the real
-        # package (with ``__path__``); a conditional install would leave it
-        # in place, production would patch the real class, and this test's
-        # local ``_Config`` would never see the patch. monkeypatch restores
-        # the real entry on teardown, so the lane's installed state is
-        # untouched afterwards.
-        leaf = (
-            "vllm.model_executor.layers.quantization.compressed_tensors"
-            ".compressed_tensors"
-        )
-        monkeypatch.setitem(sys.modules, leaf, ct_module)
-        # ``from X.Y import Z`` resolves through the already-imported
-        # parent's attribute when the parent is in sys.modules (real-vllm
-        # hosts), bypassing the leaf entry above. Point the parent's
-        # ``compressed_tensors`` attribute at the fake as well so the
-        # production import inside install_packed_w8a8_scheme_scheme()
-        # lands on it either way; monkeypatch restores both on teardown.
-        parent = sys.modules.get(
-            "vllm.model_executor.layers.quantization.compressed_tensors"
-        )
-        if parent is not None:
-            monkeypatch.setattr(parent, "compressed_tensors", ct_module)
+        # The production installer resolves the module through
+        # ``from vllm.model_executor.layers.quantization.compressed_tensors
+        # import compressed_tensors`` — a from-import that walks the parent
+        # package chain in sys.modules. On real-vllm hosts the real parent
+        # (and its cached attribute) would win, so the fake is installed
+        # unconditionally at both entries: the parent becomes a stub package
+        # whose only attribute is the fake ct module, and the ct module name
+        # itself is bound to the fake. Hosts without vllm behave identically.
+        ct_parent = "vllm.model_executor.layers.quantization.compressed_tensors"
+        ct_name = ct_parent + ".compressed_tensors"
+        parent_stub = ModuleType(ct_parent)
+        parent_stub.__path__ = []
+        parent_stub.compressed_tensors = ct_module
+        monkeypatch.setitem(sys.modules, ct_parent, parent_stub)
+        monkeypatch.setitem(sys.modules, ct_name, ct_module)
         return ct_module, _Config
 
     def test_install_patches_scheme_selector(self, monkeypatch):
@@ -140,13 +132,11 @@ class TestCreateWeightsGuard:
 
         # Drive the guard through the class without full vLLM config objects:
         # the guard runs before super().create_weights.
-        from vllm_fl.quantization.w8a8.packed import (  # noqa: E402
-            CompressedTensorsPackedW8A8Int8,
-        )
+        scheme = packed.CompressedTensorsPackedW8A8Int8
 
         with pytest.raises(ValueError, match="divisible by 4"):
-            CompressedTensorsPackedW8A8Int8.create_weights(
-                object.__new__(CompressedTensorsPackedW8A8Int8),
+            scheme.create_weights(
+                object.__new__(scheme),
                 "layer",
                 [4, 2],
                 6,  # input_size_per_partition not divisible by 4

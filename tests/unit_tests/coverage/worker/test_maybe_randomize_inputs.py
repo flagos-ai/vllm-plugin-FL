@@ -64,14 +64,11 @@ class TestMaybeRandomizeInputs:
     def test_randomize_ids_overwrites_and_restores(self, monkeypatch):
         monkeypatch.setenv("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "1")
         runner, ids, _ = self._runner()
+        # An invalid token proves the buffer was overwritten even if the RNG
+        # legitimately returns only zeros.
+        ids.fill_(-1)
         with MR.ModelRunnerFL.maybe_randomize_inputs(runner, ids, None):
-            after = ids.clone()
-            # The randint draw may legally contain zeros (low=0), including
-            # on vendor backends whose RNG is coarse-grained, so the
-            # in-block contract is only "some draw happened and values stay
-            # inside [0, vocab)". The load-bearing guarantee is the exit
-            # restoration below.
-            assert after.min() >= 0 and after.max() < 64
+            assert ids.min() >= 0 and ids.max() < 64
         assert (ids == 0).all()  # zeroed on exit
 
     def test_randomize_embeds_overwrites_and_restores(self, monkeypatch):

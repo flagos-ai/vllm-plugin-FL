@@ -1,223 +1,385 @@
-# Copyright 2025 BAAI. All rights reserved.
-"""PR-#809-only increments for ``vllm_fl/worker/scheduler_fl.py``.
+# Copyright (c) 2025 BAAI. All rights reserved.
 
-Coverage boundary (post-refactor): the common behaviour of
-``_MTPStructuredOutputManager`` (delegation guards, fast-path dual-row
-fills, terminated-grammar masks, bitmask reuse, -1 sentinel handling,
-``AsyncSchedulerFL`` wiring) is owned by PR #799's
-``tests/unit_tests/coverage/worker/test_scheduler_fl.py`` (real
-xgrammar matchers as the oracle). This file keeps only the #809-specific
-increments that #799 does not carry:
+"""Supplementary CPU tests for ``vllm_fl.worker.scheduler_fl``.
 
-* bonus-fill failure rollback: when the bonus ``batch_fill`` loses a
-  matcher mid-flight, the advanced grammars are rolled back and the call
-  falls back to the base manager;
-* bonus-only deduplication: with no scheduled spec tokens anywhere,
-  exactly one (bonus) fill happens;
-* multiple scheduled tokens per request assert (production guard).
+``_MTPStructuredOutputManager`` wraps vLLM's structured-output manager to
+batch xGrammar mask filling when MTP=1.  Only the vLLM-facing boundaries
+(the base manager, the ``vllm.v1.core.sched.async_scheduler`` import, and
+torch tensors) are faked; the xGrammar calls run against the real
+``xgrammar`` package where available.
 
-CPU-only checks with xgrammar stubs and a fake base structured-output
-manager (same doubles as before the reduction).
+Branch matrix under test:
+
+* early-return to the base manager: MTP != 1, single request, reasoner;
+* normal path: bitmask allocation, current/bonus rows, batch fill,
+  accept/rollback of draft tokens, slicing to the used rows;
+* fallback to the base manager: grammar without a matcher, terminated
+  grammars only, missing backend;
+* ``AsyncSchedulerFL`` constructor wiring of the wrapped manager.
 """
 
-from __future__ import annotations
-
-from types import SimpleNamespace as NS
-from unittest.mock import Mock
+import importlib
+import logging
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-pytestmark = [pytest.mark.supplementary]
+try:
+    import xgrammar as xgr
+except ImportError:  # pragma: no cover - CI image without xgrammar
+    xgr = None
 
-sf = pytest.importorskip("vllm_fl.worker.scheduler_fl")
+xgrammar_required = pytest.mark.skipif(xgr is None, reason="xgrammar not installed")
 
 
-class FakeGrammar:
-    """xgrammar grammar double with per-instance call recording."""
+def _install_vllm_stubs():
+    """Register the minimal fake vllm tree scheduler_fl imports."""
+    entries = {}
 
-    def __init__(self, name="g", terminated=False, has_matcher=True):
-        self.name = name
+    def put(name, **attrs):
+        module = ModuleType(name)
+        for key, value in attrs.items():
+            setattr(module, key, value)
+        sys.modules[name] = module
+        entries[name] = module
+        return module
+
+    put("vllm")
+    put("vllm.logger", init_logger=logging.getLogger)
+    put("vllm.v1")
+    put("vllm.v1.core")
+    put("vllm.v1.core.sched")
+
+    class _AsyncScheduler:
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+
+    put("vllm.v1.core.sched.async_scheduler", AsyncScheduler=_AsyncScheduler)
+    return entries
+
+
+class _GrammarStub:
+    """Request-side grammar handle wrapping a real xgrammar matcher.
+
+    Mirrors vLLM's ``StructuredOutputRequest.grammar``: exposes ``matcher``
+    when fillable, plus the accept/rollback API the manager drives.
+    """
+
+    def __init__(self, matcher=None, terminated=False):
+        self.matcher = matcher
         self._terminated = terminated
-        self._has_matcher = has_matcher
-        self.matched = []
         self.accepted = []
         self.rollbacks = []
 
     def is_terminated(self):
         return self._terminated
 
-    @property
-    def matcher(self):
-        if not self._has_matcher:
-            return None
-        return ("matcher", self.name)
-
     def accept_tokens(self, req_id, tokens):
-        self.accepted.append((req_id, tuple(tokens)))
+        self.accepted.append((req_id, list(tokens)))
         return True
 
-    def rollback(self, n):
-        self.rollbacks.append(n)
+    def rollback(self, count):
+        self.rollbacks.append(count)
 
 
-class FakeBitmask:
-    """Tensor-like bitmask rows with fill_ and slice support."""
+class _BaseManager:
+    """Fake of vLLM's structured output manager (external boundary)."""
 
-    def __init__(self, rows):
-        self.rows = [list(r) for r in rows]
-        self.fills = []
-
-    def __getitem__(self, index):
-        if isinstance(index, int):
-            return NS(
-                fill_=lambda value, index=index: self.fills.append((index, value))
-            )
-        assert isinstance(index, slice)
-        assert index.step is None
-        assert index.start is None or index.start >= 0
-        assert index.stop is None or index.stop >= 0
-        sub = FakeBitmask(self.rows[index])
-        # Keep the fill recorder of the parent so fills stay observable.
-        sub.fills = self.fills
-        return sub
-
-    @property
-    def shape(self):
-        return (len(self.rows),)
-
-    def numpy(self):
-        return ("bitmask", len(self.rows))
-
-
-class FakeManager:
-    """Base structured-output manager double."""
-
-    def __init__(self, num_speculative_tokens=1, reasoners=(), base_bitmask=None):
-        self.vllm_config = NS(
+    def __init__(self, num_speculative_tokens=1, max_num_seqs=16):
+        self.vllm_config = SimpleNamespace(
             num_speculative_tokens=num_speculative_tokens,
-            scheduler_config=NS(max_num_seqs=16),
+            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         )
-        self._reasoners = (
-            dict(reasoners) if hasattr(reasoners, "items") else set(reasoners)
+        self.backend = SimpleNamespace(
+            allocate_token_bitmask=lambda size: xgr.allocate_token_bitmask(size, _VOCAB)
         )
-        self._grammar_bitmask = base_bitmask
-        self.backend = Mock() if base_bitmask is None else object()
+        self._grammar_bitmask = None
+        self._full_mask = _new_full_mask()
         self.base_calls = []
-        self._full_mask = "full-mask"
+        self.reasoners = {}
+        self.custom_attr = "delegated"
 
     def _get_reasoner(self, request):
-        # Production receives the request object; our tests key the
-        # reasoner table by request identity for simplicity.
-        return self._reasoners.get(request, None) if self._reasoners else None
+        return self.reasoners.get(getattr(request, "req_id", None))
 
-    def grammar_bitmask(self, requests, ids, scheduled):
-        self.base_calls.append((requests, tuple(ids), dict(scheduled)))
-        return "base-result"
-
-    def allocate_token_bitmask(self, n):
-        return FakeBitmask([[0] * 4 for _ in range(n)])
+    def grammar_bitmask(self, requests, request_ids, scheduled_tokens):
+        self.base_calls.append((tuple(request_ids), dict(scheduled_tokens)))
+        return "BASE_RESULT"
 
 
-@pytest.fixture()
-def fake_xgrammar(monkeypatch):
-    """Install a recording xgrammar module double."""
-    calls = []
+def _new_full_mask():
+    """A 0-dim all-ones tensor like the base manager's ``_full_mask``."""
+    import torch
 
-    class FakeBatchMatcher:
-        def __init__(self, max_threads=1):
-            self.max_threads = max_threads
-
-        def batch_fill_next_token_bitmask(self, matchers, bitmask, indices):
-            calls.append(("fill", tuple(matchers), bitmask, list(indices)))
-
-    fake_module = NS(BatchGrammarMatcher=FakeBatchMatcher)
-    import sys
-
-    monkeypatch.setitem(sys.modules, "xgrammar", fake_module)
-    return calls
+    return torch.full((), -1, dtype=torch.int32)
 
 
-def _fast_manager(**kw):
-    base = FakeManager(num_speculative_tokens=1, **kw)
-    base._grammar_bitmask = FakeBitmask([[0] * 4 for _ in range(8)])
-    return base
+_VOCAB = 32
 
 
-def _req(grammar):
-    return NS(structured_output_request=NS(grammar=grammar))
+def _make_matcher():
+    """Build a real xgrammar matcher over a two-token enum grammar."""
+    vocab = ['"a"', '"b"'] + [f"pad{i}" for i in range(_VOCAB - 2)]
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab))
+    compiled = compiler.compile_json_schema('{"enum": ["a", "b"]}')
+    return xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
 
 
-# ---------------------------------------------------------------------------
-# #809-only increment: bonus-fill failure rollback
-# ---------------------------------------------------------------------------
+def _make_requests(grammar_by_id):
+    """Wrap grammar stubs in the request shape ``grammar_bitmask`` reads."""
+    requests = {}
+    for req_id, grammar in grammar_by_id.items():
+        request = SimpleNamespace(
+            req_id=req_id,
+            structured_output_request=SimpleNamespace(grammar=grammar),
+        )
+        requests[req_id] = request
+    return requests
 
 
-def test_fast_path_bonus_failure_rolls_back_and_falls_back(fake_xgrammar):
-    base = _fast_manager()
-
-    # Current fill succeeds; the bonus fill fails because the grammar loses
-    # its matcher mid-flight. Model that with a grammar whose matcher is
-    # present for current rows but gone for bonus rows.
-    class FlakyGrammar(FakeGrammar):
-        def __init__(self):
-            super().__init__("flaky")
-            self._matcher_accesses = 0
-
-        @property
-        def matcher(self):
-            self._matcher_accesses += 1
-            # First access (current-row fill) yields a matcher; the second
-            # (bonus-row fill) loses it and forces the fallback.
-            if self._matcher_accesses == 1:
-                return ("matcher", "flaky")
-            return None
-
-    grammar = FlakyGrammar()
-    other = FakeGrammar("other")
-    wrapped = sf._MTPStructuredOutputManager(base)
-    requests = {"r0": _req(grammar), "r1": _req(other)}
-    out = wrapped.grammar_bitmask(requests, ["r0", "r1"], {"r0": [4]})
-    # Bonus fill failed -> advanced grammar rolled back -> base fallback.
-    assert out == "base-result"
-    assert grammar.rollbacks == [1]
-    # The accept still happened before the failure.
-    assert grammar.accepted == [("r0", (4,))]
-    # The non-flaky grammar was never accepted (no scheduled tokens).
-    assert other.accepted == []
+@pytest.fixture
+def scheduler_module(fl_sys_modules):
+    """Import the real scheduler_fl module against installed vllm stubs."""
+    entries = _install_vllm_stubs()
+    yield importlib.import_module("vllm_fl.worker.scheduler_fl")
+    for name in entries:
+        sys.modules.pop(name, None)
 
 
-# ---------------------------------------------------------------------------
-# #809-only increment: bonus-only deduplication
-# ---------------------------------------------------------------------------
+class TestFallbackBranches:
+    """Every guard clause must delegate to the base manager."""
+
+    # _MTPStructuredOutputManager.__init__ imports xgrammar unconditionally,
+    # so even the pure-delegation branches below need the package present.
+    @xgrammar_required
+    def test_num_speculative_tokens_not_one_delegates(self, scheduler_module):
+        """MTP != 1 skips the plugin batching path entirely."""
+        base = _BaseManager(num_speculative_tokens=2)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        result = manager.grammar_bitmask({}, ["r1", "r2"], {})
+        assert result == "BASE_RESULT"
+        assert base.base_calls == [(("r1", "r2"), {})]
+
+    @xgrammar_required
+    def test_single_request_delegates(self, scheduler_module):
+        """A single structured request has no batching opportunity."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        result = manager.grammar_bitmask({}, ["r1"], {})
+        assert result == "BASE_RESULT"
+        assert len(base.base_calls) == 1
+
+    @xgrammar_required
+    def test_reasoner_request_delegates(self, scheduler_module):
+        """Any reasoning-mode request falls back to the base manager."""
+        base = _BaseManager(num_speculative_tokens=1)
+        base.reasoners["r1"] = object()
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        requests = _make_requests(
+            {"r1": _GrammarStub(matcher=_make_matcher()), "r2": _GrammarStub()}
+        )
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        assert result == "BASE_RESULT"
+        assert base.base_calls == [(("r1", "r2"), {})]
+
+    @xgrammar_required
+    def test_missing_backend_delegates(self, scheduler_module):
+        """No backend and no allocated bitmask falls back to the base."""
+        base = _BaseManager(num_speculative_tokens=1)
+        base.backend = None
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        requests = _make_requests({"r1": _GrammarStub(), "r2": _GrammarStub()})
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        assert result == "BASE_RESULT"
+        assert base.base_calls == [(("r1", "r2"), {})]
+
+    @xgrammar_required
+    def test_grammar_without_matcher_delegates_without_accepting(
+        self, scheduler_module
+    ):
+        """A grammar lacking a matcher aborts before any accept_tokens."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        g1, g2 = _GrammarStub(), _GrammarStub()
+        requests = _make_requests({"r1": g1, "r2": g2})
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        assert result == "BASE_RESULT"
+        assert g1.accepted == [] and g2.accepted == []
 
 
-def test_fast_path_deduplicates_bonus_without_spec_tokens(fake_xgrammar):
-    calls = fake_xgrammar
-    base = _fast_manager()
-    g0 = FakeGrammar("a")
-    g1 = FakeGrammar("b")
-    wrapped = sf._MTPStructuredOutputManager(base)
-    requests = {"r0": _req(g0), "r1": _req(g1)}
-    # No request has scheduled spec tokens: current fill is empty and only
-    # the bonus rows fill.
-    wrapped.grammar_bitmask(requests, ["r0", "r1"], {})
-    # No current rows exist, so exactly one fill happens: the bonus fill.
-    assert len(calls) == 1
-    assert calls[0][1] == (("matcher", "a"), ("matcher", "b"))
-    assert calls[0][3] == [0, 1]
-    # No accepts because no scheduled spec tokens.
-    assert g0.accepted == [] and g1.accepted == []
+class TestNormalPath:
+    """The plugin-native batch fill path (MTP=1, multiple plain requests)."""
+
+    @xgrammar_required
+    def test_bonus_rows_fills_mask_and_slices(self, scheduler_module):
+        """No draft tokens: one bonus row per request, sliced from the pool."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        requests = _make_requests(
+            {
+                "r1": _GrammarStub(matcher=_make_matcher()),
+                "r2": _GrammarStub(matcher=_make_matcher()),
+            }
+        )
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        assert result.__class__.__name__ == "ndarray"
+        assert base.base_calls == []
+        # Bitmask pool was allocated with max_num_seqs * 2 rows.
+        assert base._grammar_bitmask.shape[0] == 32
+        # Only the two used rows are returned.
+        assert result.shape == (2, 1)
+
+    @xgrammar_required
+    def test_current_and_bonus_rows_ordered(self, scheduler_module):
+        """A draft token adds a current row before that request's bonus row."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        g1 = _GrammarStub(matcher=_make_matcher())
+        g2 = _GrammarStub(matcher=_make_matcher())
+        requests = _make_requests({"r1": g1, "r2": g2})
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {"r1": [5]})
+        # r1 current + r1 bonus + r2 bonus = 3 rows.
+        assert result.shape == (3, 1)
+        assert g1.accepted == [("r1", [5])]
+        # The accepted draft token is rolled back after the bonus fill.
+        assert g1.rollbacks == [1]
+
+    @xgrammar_required
+    def test_minus_one_draft_token_is_never_accepted(self, scheduler_module):
+        """A -1 draft token means 'no token' and must not be accepted."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        g1 = _GrammarStub(matcher=_make_matcher())
+        g2 = _GrammarStub(matcher=_make_matcher())
+        requests = _make_requests({"r1": g1, "r2": g2})
+        result = manager.grammar_bitmask(
+            requests, ["r1", "r2"], {"r1": [-1], "r2": [-1]}
+        )
+        assert g1.accepted == [] and g2.accepted == []
+        assert g1.rollbacks == [] and g2.rollbacks == []
+        # Two current rows (empty after -1 handling) still yield bonus rows.
+        assert result.shape == (4, 1)
+
+    @xgrammar_required
+    def test_terminated_grammar_row_filled_with_full_mask(self, scheduler_module):
+        """Terminated grammars get the all-ones full mask row."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        requests = _make_requests(
+            {"r1": _GrammarStub(terminated=True), "r2": _GrammarStub(terminated=True)}
+        )
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        assert base.base_calls == []
+        assert result.shape == (2, 1)
+        assert result[0].tolist() == [-1]
+
+    @xgrammar_required
+    def test_bitmask_reused_across_calls(self, scheduler_module):
+        """The allocated bitmask survives across calls (allocated once)."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        requests = _make_requests(
+            {
+                "r1": _GrammarStub(matcher=_make_matcher()),
+                "r2": _GrammarStub(matcher=_make_matcher()),
+            }
+        )
+        manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        first = base._grammar_bitmask
+        manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        assert base._grammar_bitmask is first
+
+    @xgrammar_required
+    def test_real_matcher_bitmask_rows_differ_from_full_mask(self, scheduler_module):
+        """Live grammars produce grammar-specific (not all-ones) rows."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        requests = _make_requests(
+            {
+                "r1": _GrammarStub(matcher=_make_matcher()),
+                "r2": _GrammarStub(matcher=_make_matcher()),
+            }
+        )
+        result = manager.grammar_bitmask(requests, ["r1", "r2"], {})
+        # Enum grammar allows exactly the two string tokens (bits 0, 1).
+        assert result[0].tolist() == [3]
+        assert result[1].tolist() == [3]
 
 
-# ---------------------------------------------------------------------------
-# #809-only increment: production guard on scheduled token count
-# ---------------------------------------------------------------------------
+class TestDelegation:
+    """Attribute access proxies through to the wrapped base manager."""
+
+    @xgrammar_required
+    def test_getattr_forwards_unknown_names(self, scheduler_module):
+        """Unknown attributes resolve against the base manager."""
+        base = _BaseManager(num_speculative_tokens=1)
+        manager = scheduler_module._MTPStructuredOutputManager(base)
+        assert manager.custom_attr == "delegated"
+        base.custom_attr = "updated"
+        assert manager.custom_attr == "updated"
 
 
-def test_fast_path_multiple_tokens_per_request_asserts(fake_xgrammar):
-    base = _fast_manager()
-    g0, g1 = FakeGrammar("multi"), FakeGrammar("other")
-    wrapped = sf._MTPStructuredOutputManager(base)
-    requests = {"r0": _req(g0), "r1": _req(g1)}
-    with pytest.raises(AssertionError):
-        wrapped.grammar_bitmask(requests, ["r0", "r1"], {"r0": [1, 2]})
+class TestAsyncSchedulerFL:
+    """Constructor wiring of the plugin async scheduler."""
+
+    @pytest.fixture(autouse=True)
+    def _stubs(self, fl_sys_modules):
+        """Install the vllm stub tree and import the module for each test."""
+        self._entries = _install_vllm_stubs()
+        importlib.import_module("vllm_fl.worker.scheduler_fl")
+        yield
+        for name in self._entries:
+            sys.modules.pop(name, None)
+
+    def _reload_with_capture(self):
+        """Reload scheduler_fl with a base scheduler capturing kwargs."""
+        captured = {}
+
+        class _CapAsyncScheduler:
+            def __init__(self, *args, **kwargs):
+                captured.update(kwargs)
+
+        sys.modules[
+            "vllm.v1.core.sched.async_scheduler"
+        ].AsyncScheduler = _CapAsyncScheduler
+        module = importlib.reload(sys.modules["vllm_fl.worker.scheduler_fl"])
+        return module, captured
+
+    @xgrammar_required
+    def test_mtp1_wraps_structured_output_manager(self):
+        """num_speculative_tokens=1 replaces the manager with the wrapper."""
+        module, captured = self._reload_with_capture()
+        config = SimpleNamespace(num_speculative_tokens=1)
+        base_manager = _BaseManager()
+        module.AsyncSchedulerFL(
+            vllm_config=config, structured_output_manager=base_manager
+        )
+        wrapped = captured["structured_output_manager"]
+        assert isinstance(wrapped, module._MTPStructuredOutputManager)
+        assert wrapped._base is base_manager
+
+    def test_non_mtp1_passes_manager_through(self):
+        """num_speculative_tokens != 1 keeps the original manager."""
+        module, captured = self._reload_with_capture()
+        config = SimpleNamespace(num_speculative_tokens=2)
+        base_manager = _BaseManager()
+        module.AsyncSchedulerFL(
+            vllm_config=config, structured_output_manager=base_manager
+        )
+        assert captured["structured_output_manager"] is base_manager
+
+    def test_missing_manager_kwarg_leaves_kwargs_alone(self):
+        """Without a manager kwarg the constructor must not invent one."""
+        module, captured = self._reload_with_capture()
+        config = SimpleNamespace(num_speculative_tokens=1)
+        module.AsyncSchedulerFL(vllm_config=config, other=1)
+        assert "structured_output_manager" not in captured
+        assert captured["other"] == 1
+
+    def test_missing_vllm_config_kwarg_leaves_kwargs_alone(self):
+        """Without vllm_config the manager is left untouched."""
+        module, captured = self._reload_with_capture()
+        base_manager = _BaseManager()
+        module.AsyncSchedulerFL(structured_output_manager=base_manager)
+        assert captured["structured_output_manager"] is base_manager

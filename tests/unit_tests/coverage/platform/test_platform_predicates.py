@@ -396,16 +396,6 @@ class TestGetDeviceUuid:
 
 
 class TestGetDeviceCapability:
-    def _stub(self, monkeypatch, device_type, torch_device_fn=None):
-        if torch_device_fn is None:
-            # The production fall-through reaches torch.cuda lazy init on
-            # CPU-only hosts; keep the torch boundary explicit.
-            torch_device_fn = SimpleNamespace(
-                get_device_capability=lambda device_id: (9, 0)
-            )
-        stub = SimpleNamespace(device_type=device_type, torch_device_fn=torch_device_fn)
-        return stub
-
     @staticmethod
     def _production_gdc(device_type=None, torch_device_fn=None):
         """Load get_device_capability fresh from the production source.
