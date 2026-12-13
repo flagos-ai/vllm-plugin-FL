@@ -28,19 +28,28 @@ _STUB_ROOTS = ("vllm", "vllm_fl", "flag_gems", "torch_npu")
 
 _MISSING = object()
 _GCU_MODULE = "vllm_fl.dispatch.backends.vendor.gcu"
+_FLAGGEMS_IMPL_MODULE = "vllm_fl.dispatch.backends.flaggems.impl"
+
+
+def _is_module_link(name, root):
+    return name == root or name.startswith(f"{root}.") or root.startswith(f"{name}.")
 
 
 def _is_gcu_module_link(name):
-    return (
-        name == _GCU_MODULE
-        or name.startswith(f"{_GCU_MODULE}.")
-        or _GCU_MODULE.startswith(f"{name}.")
-    )
+    return _is_module_link(name, _GCU_MODULE)
+
+
+def _is_flaggems_impl_link(name):
+    return _is_module_link(name, _FLAGGEMS_IMPL_MODULE)
+
+
+def _is_link_managed(name):
+    return _is_gcu_module_link(name) or _is_flaggems_impl_link(name)
 
 
 def _evict_module(name):
     module = sys.modules.pop(name, None)
-    if not _is_gcu_module_link(name):
+    if not _is_link_managed(name):
         return
     parent_name, _, leaf = name.rpartition(".")
     parent = sys.modules.get(parent_name)
@@ -52,11 +61,16 @@ def _evict_module(name):
         del vars(parent)[leaf]
 
 
-def _restore_gcu_module_links():
+def _restore_module_links():
     # Dotted lookups and from-imports must see the same production module after
     # a test has replaced a package or restored its children independently.
+    # Mirrored packages: gcu (tests swap the whole vendor tree) and the
+    # flaggems impl family (supplementary tests evict a sibling, re-import it
+    # under stubs, and restore only the sys.modules entry — leaving the parent
+    # package attribute bound to the stub-loaded copy would make
+    # ``import pkg.mod as m`` disagree with ``from pkg.mod import name``).
     for name, module in list(sys.modules.items()):
-        if not _is_gcu_module_link(name):
+        if not _is_link_managed(name):
             continue
         if getattr(module, "__spec__", None) is None:
             continue
@@ -174,7 +188,7 @@ def fl_sys_modules():
             if n.split(".")[0] == "vllm_fl" and n not in saved
         ]:
             _evict_module(name)
-        _restore_gcu_module_links()
+        _restore_module_links()
 
 
 @pytest.fixture
@@ -264,7 +278,7 @@ def _defuse_stubs_after_file():
             and name not in before
         ):
             _evict_module(name)
-    _restore_gcu_module_links()
+    _restore_module_links()
 
 
 def pytest_configure(config):
