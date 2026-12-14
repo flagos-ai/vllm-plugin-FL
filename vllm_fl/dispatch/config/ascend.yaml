@@ -55,7 +55,7 @@ op_backends:
 
 # Baseline exclusions originated with FlagGems 3b406c36 / FlagTree ascend3.5.
 # The v2 empty-buffer exclusions below also cover the FlagGems 5.4 image.
-# ATen exclusions use implementation function names, not torch schema names.
+# Use an overload-qualified ATen key when only one overload must stay native.
 # Vendor-auto-excluded ops (to_copy, copy_, cat, exponential_) need no duplicate
 # entry here. Performance preferences belong in op_backends above.
 flagos_blacklist:
@@ -65,8 +65,8 @@ flagos_blacklist:
   - not_equal_scalar_
   - not_equal_
   # The canonical tensor ne_ misreads stride-2 views (17/561 wrong values
-  # on FlagGems 5.4). Preserve native in-place tensor comparisons.
-  - ne_
+  # on FlagGems 5.4). A bare ne_ also excludes ne_.Scalar with FlagGems #11492.
+  - ne_.Tensor
   # qwen-vllm_for_ascend (3b406c36) wraps argmax twice with LibEntry,
   # failing sampler warmup with "Invalid Runtime Function". Use torch_npu.
   - argmax
