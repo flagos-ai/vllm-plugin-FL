@@ -56,10 +56,6 @@ def make_provider(function=None, shared_heuristics=None):
                 self.required, self.limit, self.name = required, limit, name
 
         heuristics.OutOfResources = OutOfResources
-    if not hasattr(heuristics, "PTXASError"):
-        from triton.runtime.errors import PTXASError
-
-        heuristics.PTXASError = PTXASError
     registrations = []
 
     class GCUInductorPatcher:
@@ -499,9 +495,14 @@ def test_gcu_internal_i64_enabled_with_i32_argument_signature():
 def test_gcu_bf16_linker_failure_skips_only_unsupported_candidate(
     part, symbol, context
 ):
-    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    from torch._inductor.runtime.triton_heuristics import (
+        CachingAutotuner,
+        NoTritonConfigsError,
+        OutOfResources,
+    )
 
     _, heuristics, _, _, _ = make_provider()
+    heuristics.OutOfResources = OutOfResources
     inductor._install_gcu_resource_errors(heuristics)
     autotuner = heuristics.CachingAutotuner("gcu")
     failure = Exception(
@@ -514,14 +515,15 @@ def test_gcu_bf16_linker_failure_skips_only_unsupported_candidate(
     autotuner.configs = [first, failure, last]
     CachingAutotuner._precompile_worker(autotuner)
     assert autotuner.compile_results == [first, last]
-    with pytest.raises(heuristics.PTXASError) as caught:
+    with pytest.raises(OutOfResources, match="GCU linker relocation") as caught:
         autotuner._precompile_config(failure)
     assert caught.value.__cause__ is failure
-    assert str(failure) in str(caught.value)
-    autotuner.compile_results = []
-    autotuner.configs = [failure]
-    with pytest.raises(Exception, match="No valid triton configs"):
-        CachingAutotuner._precompile_worker(autotuner)
+    for configs in ([failure], [failure, Exception(str(failure))]):
+        autotuner.compile_results = []
+        autotuner.configs = configs
+        with pytest.raises(NoTritonConfigsError, match="GCU linker relocation"):
+            CachingAutotuner._precompile_worker(autotuner)
+        assert autotuner.compile_results == []
 
 
 @pytest.mark.parametrize("device", ["gcu", "cpu", "cuda"])
@@ -545,7 +547,7 @@ def test_gcu_linker_adapter_preserves_unrelated_failures(device, variant):
         message = message.replace("; recompile with -fPIC", "")
     failure = RuntimeError(message) if variant == "runtime" else Exception(message)
     if device == "gcu" and variant in ("exact", "context", "other_symbol"):
-        with pytest.raises(heuristics.PTXASError) as caught:
+        with pytest.raises(heuristics.OutOfResources) as caught:
             heuristics.CachingAutotuner(device)._precompile_config(failure)
         assert caught.value.__cause__ is failure
         return

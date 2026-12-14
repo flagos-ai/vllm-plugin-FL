@@ -57,22 +57,6 @@ def _install_gcu_resource_errors(heuristics) -> None:
         )
         return
 
-    compiler_error = getattr(heuristics, "PTXASError", None)
-    try:
-        compiler_parameters = tuple(inspect.signature(compiler_error).parameters)
-    except (TypeError, ValueError):
-        logger.warning("Skipping GCU resource-error adapter: unknown PTXASError ABI")
-        return
-    if (
-        not isinstance(compiler_error, type)
-        or not issubclass(compiler_error, Exception)
-        or compiler_parameters != ("error_message",)
-    ):
-        logger.warning(
-            "Skipping GCU resource-error adapter: Unknown Triton PTXASError ABI"
-        )
-        return
-
     @wraps(original)
     def precompile_gcu_config(self, cfg):
         try:
@@ -94,7 +78,10 @@ def _install_gcu_resource_errors(heuristics) -> None:
             )
             if linker_failure is not None:
                 logger.warning("Rejecting GCU autotune candidate %s: %s", cfg, error)
-                raise compiler_error(str(error)) from error
+                # TorchGCU's parallel worker only skips OutOfResources.
+                raise resource_error(
+                    "unknown", "unknown", "GCU linker relocation"
+                ) from error
             raise
 
     setattr(precompile_gcu_config, _RESOURCE_ERROR_MARKER, True)
