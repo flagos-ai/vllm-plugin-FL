@@ -602,9 +602,13 @@ def test_silu_and_mul_flaggems_fallback_on_npu(dtype, layout):
 
 @pytest.mark.parametrize("scalar", [False, True])
 def test_default_ascend_ne_inplace_preserves_strided_values(scalar):
-    cpu, npu = _inputs(torch.float32, "strided")
+    # Check the untouched odd columns too. A flat write into this stride-2
+    # view can corrupt values that are invisible through the view itself.
+    expected = torch.linspace(-1.75, 2.25, 17 * 66).reshape(17, 66)
+    npu_storage = expected.to("npu")
+    cpu, npu = expected[:, ::2], npu_storage[:, ::2]
     other = 0.25 if scalar else cpu.flip(-1).contiguous()
-    expected = cpu.clone().ne_(other)
+    cpu.ne_(other)
     npu_other = other if scalar else other.to("npu")
     storage = npu.data_ptr()
     with _enable("ne_.Scalar" if scalar else "ne_.Tensor", native=not scalar):
@@ -613,4 +617,4 @@ def test_default_ascend_ne_inplace_preserves_strided_values(scalar):
         assert not {"not_equal_scalar_", "not_equal_"} & registered
         actual = npu.ne_(npu_other)
         assert actual is npu and actual.data_ptr() == storage
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(npu_storage.cpu(), expected, rtol=0, atol=0)

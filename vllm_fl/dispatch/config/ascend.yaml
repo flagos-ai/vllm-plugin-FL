@@ -64,8 +64,8 @@ flagos_blacklist:
   # the canonical scalar inequality kernel remains enabled.
   - not_equal_scalar_
   - not_equal_
-  # The canonical tensor ne_ misreads stride-2 views (17/561 wrong values
-  # on FlagGems 5.4). A bare ne_ also excludes ne_.Scalar with FlagGems #11492.
+  # Tensor ne_ misreads stride-2 views on 5.4 and still overwrites adjacent
+  # elements on f0a14dd1. After FlagGems #11492, bare ne_ also excludes ne_.Scalar.
   - ne_.Tensor
   # qwen-vllm_for_ascend (3b406c36) wraps argmax twice with LibEntry,
   # failing sampler warmup with "Invalid Runtime Function". Use torch_npu.
