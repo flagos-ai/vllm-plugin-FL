@@ -32,7 +32,11 @@ export PYTHONPATH="$PLUGIN:$GEMS/src:/opt/flagtree${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES=0 GEMS_VENDOR=iluvatar VLLM_PLUGINS=fl USE_FLAGGEMS=1
 export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_DISABLE_COMPILE_CACHE=1
 
-python3 -m vllm.entrypoints.cli.main serve "$MODEL"   --served-model-name minicpm --host 127.0.0.1 --port 9031   --tensor-parallel-size 1 --dtype bfloat16 --max-model-len 131072   --gpu-memory-utilization 0.85 --no-enable-prefix-caching   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+python3 -m vllm.entrypoints.cli.main serve "$MODEL" \
+  --served-model-name minicpm --host 127.0.0.1 --port 9031 \
+  --tensor-parallel-size 1 --dtype bfloat16 --max-model-len 131072 \
+  --gpu-memory-utilization 0.85 --no-enable-prefix-caching \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
 The MiniCPM5 optimization is restricted to supported BF16 source checkpoints,
