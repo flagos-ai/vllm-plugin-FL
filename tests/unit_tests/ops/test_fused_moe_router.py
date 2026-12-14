@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -325,3 +326,29 @@ def test_fused_topk_padded_zeroes_weights_without_native_op(monkeypatch):
     torch.testing.assert_close(weights[:2], torch.ones((2, 2)))
     torch.testing.assert_close(weights[2:], torch.zeros((2, 2)))
     torch.testing.assert_close(ids, torch.full((4, 2), 2, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("scoring_func", [0, 1])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_reference_grouped_topk_preserves_routing_weights(scoring_func, renormalize):
+    from vllm_fl.dispatch.backends.reference.register_ops import register_builtins
+    from vllm_fl.dispatch.registry import OpRegistry
+
+    registry = OpRegistry()
+    register_builtins(registry)
+    implementation = registry.get_implementation("grouped_topk", "reference.torch")
+    assert implementation is not None
+
+    scores = torch.tensor([[0.55, 0.25, 0.15, 0.05]])
+    inputs = scores.logit() if scoring_func == 1 else scores
+    bias = torch.tensor([0.0, 0.0, 0.5, 0.3])
+    weights, ids = implementation.fn(
+        inputs, 2, 1, 2, renormalize, 2.826, bias, scoring_func,
+    )
+    order = ids.argsort(dim=-1)
+    expected = torch.tensor([[0.15, 0.05]])
+    if renormalize:
+        expected = expected / expected.sum(dim=-1, keepdim=True)
+
+    torch.testing.assert_close(ids.gather(1, order), torch.tensor([[2, 3]], dtype=torch.int32))
+    torch.testing.assert_close(weights.gather(1, order), expected * 2.826)
