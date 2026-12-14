@@ -1261,8 +1261,15 @@ class WorkerFL(WorkerBase):
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
         if self.use_v2_model_runner:
-            # V2: Run full execute_model + sample_tokens to JIT compile triton kernels.
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            if self.vllm_config.kernel_config.enable_jit_warmup:
+                # V2: Run full execute_model + sample_tokens to JIT compile
+                # triton kernels. Gated the way upstream gates it: enforce_eager
+                # (and -cc.mode=none) clear this flag because runtime JIT is
+                # then expected, and a vendor compiler that cannot lower one of
+                # vllm's own warmup kernels would otherwise fail startup.
+                warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
         elif get_pp_group().is_last_rank:
             # V1: Warm up sampler and preallocate memory buffer for logits and other
             # sampling related tensors of max possible shape to avoid memory
