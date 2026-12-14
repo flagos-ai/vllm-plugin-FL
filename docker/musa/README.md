@@ -17,6 +17,18 @@ carry the expected vendor stack. The resulting dev, CI, and release images
 work without mounting a source checkout. The v0.20.2 image that wrapped Moore
 Threads' own registry image directly is kept as `Dockerfile.v0.20.2`.
 
+## Attention backend
+
+When FL dispatch selects `vendor:musa` for dense attention, automatic selection
+and `--attention-backend FLASH_ATTN` try the optional `vllm-musa` FlashAttention
+backend. Its variable-length kernel must be available and its validator must
+accept the request, including any explicit KV block size. Otherwise FL keeps
+Triton. Use `--attention-backend TRITON_ATTN` to skip the probe. MLA, sparse
+attention and other dispatch providers keep their existing behavior.
+
+Keep `VLLM_PLUGINS=fl` when both plugins are installed. The FL dispatch log
+shows the selected class. No additional dependency is required for Triton.
+
 ## Build and push
 
 From the repository root:

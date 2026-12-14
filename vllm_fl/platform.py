@@ -515,9 +515,15 @@ class PlatformFL(Platform):
             if override:
                 return override
 
-        backend_path = call_op(
-            "attention_backend", use_mla=use_mla, use_sparse=use_sparse
-        )
+        from vllm_fl.dispatch.ops import attention_selector
+
+        token = attention_selector.set((selected_backend, attn_selector_config))
+        try:
+            backend_path = call_op(
+                "attention_backend", use_mla=use_mla, use_sparse=use_sparse
+            )
+        finally:
+            attention_selector.reset(token)
 
         logger.info_once(
             "Using attention backend via dispatch (use_mla=%s, use_sparse=%s): %s",
