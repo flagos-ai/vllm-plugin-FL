@@ -392,11 +392,19 @@ class PlatformFL(Platform):
         # HybridAttentionMambaModelConfig.verify_and_update_config
         # for models with both attention and mamba,
         # and doesn't need to be reinitialized here
+        # VL sub-configs (e.g. Qwen3-VL/SAGE-MM text_config via with_hf_config)
+        # have empty architectures; use_mla resolution walks architectures[0]
+        # and raises IndexError. Such sub-configs are never MLA — leave
+        # block_size unchanged.
+        try:
+            _use_mla = model_config is not None and model_config.use_mla
+        except IndexError:
+            _use_mla = False
         if (
-            model_config is not None
-            and model_config.use_mla
+            _use_mla
             and cache_config.block_size is not None
-        ) and cache_config.block_size % 64 != 0:
+            and cache_config.block_size % 64 != 0
+        ):
             cache_config.block_size = 64
             logger.info("Forcing kv cache block size to 64 for FlagOSMLA backend.")
 
