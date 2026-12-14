@@ -144,6 +144,32 @@ _CUDA_TO_MUSA_FOR_V2 = {
 }
 
 
+def _distinct_cuda_alias(name: str, impl):
+    """Keep ``torch.cuda.<name>`` a distinct object from its accelerator alias.
+
+    torch >= 2.12 registers ``torch.accelerator.synchronize`` and
+    ``torch.cuda.synchronize`` (likewise ``current_stream``) in one Dynamo
+    handler table keyed by the function object and asserts that no function is
+    registered twice (``torch/_dynamo/variables/torch.py``).  The MUSA
+    accelerator patch already points ``torch.accelerator.synchronize`` at
+    ``torch_musa.synchronize``, so binding that same object to
+    ``torch.cuda.synchronize`` aborts every ``torch.compile`` with
+    ``Handler already registered``.  Return a thin per-name wrapper in that
+    case so both names stay callable and distinct (issue #857).
+
+    Remove this together with ``_install_v2_runner_compat``.
+    """
+    accelerator = getattr(torch, "accelerator", None)
+    if accelerator is None or getattr(accelerator, name, None) is not impl:
+        return impl
+
+    def _vendor_alias(*args, **kwargs):
+        return impl(*args, **kwargs)
+
+    _vendor_alias.__name__ = getattr(impl, "__name__", name)
+    return _vendor_alias
+
+
 def _install_v2_runner_compat() -> None:
     """Adapt the upstream V2 runner internals to torch_musa.
 
@@ -175,7 +201,7 @@ def _install_v2_runner_compat() -> None:
     for cuda_name, musa_name in _CUDA_TO_MUSA_FOR_V2.items():
         impl = getattr(musa, musa_name, None)
         if impl is not None:
-            setattr(torch.cuda, cuda_name, impl)
+            setattr(torch.cuda, cuda_name, _distinct_cuda_alias(cuda_name, impl))
 
     from vllm.v1.worker.gpu import buffer_utils
 
