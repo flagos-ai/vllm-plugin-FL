@@ -281,7 +281,7 @@ def test_default_mm_profile_still_executes_encoder_and_lm():
     runner.encoder_cache = {}
     runner.max_num_tokens = 4
 
-    def dummy_run(tokens, *, is_profile):
+    def dummy_run(tokens, *, is_profile, randomize_inputs=False):
         assert tokens == 4 and is_profile
         assert list(runner.encoder_cache.values()) == encoded
         return torch.zeros((4, 4)), torch.zeros((4, 4))

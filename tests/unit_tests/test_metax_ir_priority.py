@@ -68,7 +68,7 @@ def test_metax_ir_defaults_only_select_registered_implementations(
         namespace,
     )
     priorities = namespace[function.name](
-        SimpleNamespace(vendor_name="metax"),
+        SimpleNamespace(vendor_name="metax", device_type="cuda"),
         SimpleNamespace(
             compilation_config=SimpleNamespace(
                 backend="inductor" if inductor else "eager", mode=1 if inductor else 0

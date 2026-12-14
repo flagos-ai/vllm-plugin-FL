@@ -13,6 +13,8 @@ from typing import ClassVar
 import numpy as np
 import torch
 
+from .scratch import lookup_scratch
+
 # GCU: use Enflame-native flash_attn_varlen_func for best performance,
 # plus PyTorch native reshape_and_cache_flash (upstream triton kernel has
 # GCU compatibility issues — see reshape_and_cache.py for details).
@@ -60,6 +62,34 @@ from vllm_fl.dispatch.backends.vendor.gcu.impl.reshape_and_cache import (
 )
 
 logger = init_logger(__name__)
+
+# Persistent scratch buffer for the de-aliased value cache.
+#
+# vLLM 0.32 stores K and V in one packed cache ([B, H, N, 2*head_size]), so the
+# value view shares its storage with the key view.  Enflame FA3 varlen hangs
+# when both sides alias, so decode copies the value cache into a contiguous
+# temporary.  Allocating that temporary inside the CUDA-graph capture region
+# puts it into vLLM's shared graph memory pool and corrupts later graphs, so it
+# is allocated before capture and kept alive for the process.
+# Same ownership rule as reshape_and_cache: default stream and graph
+# capture/replay share a buffer; other eager streams are isolated.
+_DEALIAS_SCRATCH: dict[tuple, torch.Tensor] = {}
+
+
+def _dealiased_value_cache(value_cache: torch.Tensor) -> torch.Tensor:
+    key, target = lookup_scratch(_DEALIAS_SCRATCH, "value", value_cache)
+    if target is None:
+        if torch.gcu.is_current_stream_capturing():
+            raise RuntimeError(
+                "Enflame value-cache scratch must be allocated before CUDA "
+                "graph capture"
+            )
+        target = torch.empty(
+            value_cache.shape, dtype=value_cache.dtype, device=value_cache.device
+        )
+        _DEALIAS_SCRATCH[key] = target
+    target.copy_(value_cache)
+    return target
 
 
 class AttentionGCUBackend(AttentionBackend):
@@ -555,6 +585,15 @@ class AttentionGCUImpl(AttentionImpl):
             )
 
         if not attn_metadata.use_cascade:
+            # FA3 hangs when K and V share the packed-cache storage; breaking
+            # the alias on the value side is enough and only decode pays it.
+            if (
+                attn_metadata.max_query_len == 1
+                and key_cache.untyped_storage().data_ptr()
+                == value_cache.untyped_storage().data_ptr()
+            ):
+                value_cache = _dealiased_value_cache(value_cache)
+
             cu_seqlens_q = attn_metadata.query_start_loc
             seqused_k = attn_metadata.seq_lens
             max_seqlen_q = attn_metadata.max_query_len

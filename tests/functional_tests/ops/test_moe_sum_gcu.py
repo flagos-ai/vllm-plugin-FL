@@ -227,7 +227,14 @@ def _check_moe_sum_gcu(
             for _, module in calls
         )
     else:
-        assert {module for _, module in calls} == {"flaggems_vllm.ops.moe_sum"}
+        assert all(
+            module
+            in {
+                "flaggems_vllm.ops.moe_sum",
+                "flaggems_vllm.runtime.backend._enflame.ops.moe_sum",
+            }
+            for _, module in calls
+        )
 
 
 @pytest.mark.parametrize(

@@ -97,10 +97,16 @@ platforms:
   hygon:
     enabled: false
     trigger_paths:
+      - .github/configs/hygon.yml
+      - .github/scripts/hygon/
+      - docker/hygon/
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
       - tests/platforms/hygon.yaml
     exempt_from_global:
+      - .github/configs/hygon.yml
+      - .github/scripts/hygon/
+      - docker/hygon/
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
   metax:
@@ -125,10 +131,16 @@ platforms:
     # setup.sh uses image-provided vLLM 0.32 and installs the plugin checkout.
     enabled: false
     trigger_paths:
+      - .github/configs/enflame.yml
+      - .github/scripts/enflame/
+      - docker/enflame/
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
       - tests/platforms/enflame.yaml
     exempt_from_global:
+      - .github/configs/enflame.yml
+      - .github/scripts/enflame/
+      - docker/enflame/
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
   kunlunxin:
@@ -164,9 +176,11 @@ platforms:
   iluvatar:
     enabled: false
     trigger_paths:
+      - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/
       - tests/platforms/iluvatar.yaml
     exempt_from_global:
+      - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/

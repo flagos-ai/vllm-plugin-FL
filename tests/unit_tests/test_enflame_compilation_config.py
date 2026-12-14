@@ -14,6 +14,8 @@ def simulate_platform(monkeypatch, vendor):
     monkeypatch.setattr(
         PlatformFL, "device_type", "gcu" if vendor in {"enflame", "gcu"} else "cuda"
     )
+    if vendor in {"enflame", "gcu"}:
+        monkeypatch.setenv("VLLM_FL_GCU_FORCE_ARCH", "gcu300")
 
 
 def config_for_platform(backend="inductor", mode=CompilationMode.VLLM_COMPILE):

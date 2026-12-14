@@ -331,7 +331,15 @@ def source_provider(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "installed_version",
-    ["5.4.0", "5.4.0+g6fe7709e7717", "5.5.0.dev0", "5.5.0.dev0+g2bcfe265"],
+    [
+        "5.4.0",
+        "5.4.0+g6fe7709e7717",
+        "5.5.0.dev0",
+        "5.5.0.dev0+g2bcfe265",
+        "5.5.0.dev1",
+        "5.5.0rc1",
+        "5.5.0",
+    ],
 )
 def test_patch_accepts_supported_public_version(
     tmp_path, monkeypatch, installed_version
@@ -344,9 +352,6 @@ def test_patch_accepts_supported_public_version(
 @pytest.mark.parametrize(
     "installed_version",
     [
-        "5.5.0",
-        "5.5.0.dev1",
-        "5.5.0rc1",
         "5.4.0rc1",
         "5.4.0.dev1",
         "5.4.0.post1",
@@ -404,7 +409,7 @@ def test_patch_rejects_generic_kernel_replacement(tmp_path, monkeypatch):
 def test_unsupported_provider_fails_before_mutation(tmp_path, monkeypatch, change):
     module = source_provider(tmp_path, monkeypatch)
     if change == "version":
-        monkeypatch.setattr(index_fill, "version", lambda name: "5.5.0")
+        monkeypatch.setattr(index_fill, "version", lambda name: "5.4.0rc1")
     elif change == "signature":
         module._index_fill_contiguous_launch = lambda unexpected: None
     elif change == "keyword_only":
