@@ -434,3 +434,39 @@ class TestRegisterModelVendors:
             "GlmMoeDsaForCausalLM",
             "vllm_fl.models.glm_moe_dsa:GlmMoeDsaForCausalLM",
         ) in registered
+
+    def test_thead_installs_fp8_adapters(self, monkeypatch):
+        self._common_stubs(monkeypatch)
+        import vllm_fl.utils as utils
+
+        class _FakeDeviceInfo:
+            @property
+            def vendor_name(self):
+                return "thead"
+
+        monkeypatch.setattr(utils, "DeviceInfo", _FakeDeviceInfo)
+        calls = []
+        _install(
+            monkeypatch,
+            "vllm_fl.quantization.fp8",
+            install_thead_fp8_adapters=lambda: calls.append(1) or True,
+        )
+        fl.register_model()
+        assert calls == [1]
+
+    def test_thead_fp8_adapter_failure_does_not_block_startup(self, monkeypatch):
+        self._common_stubs(monkeypatch)
+        import vllm_fl.utils as utils
+
+        class _FakeDeviceInfo:
+            @property
+            def vendor_name(self):
+                return "thead"
+
+        monkeypatch.setattr(utils, "DeviceInfo", _FakeDeviceInfo)
+
+        def _boom():
+            raise RuntimeError("adapter unavailable")
+
+        _install(monkeypatch, "vllm_fl.quantization.fp8", install_thead_fp8_adapters=_boom)
+        fl.register_model()  # no raise
