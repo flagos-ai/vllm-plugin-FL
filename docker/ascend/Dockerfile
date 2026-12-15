@@ -31,7 +31,7 @@ ARG FLAGOS_ASCEND_INDEX_URL
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
-        "flag-gems==5.5.0rc2.dev20261211" \
+        "flag-gems==5.6.0.dev20261214" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM
