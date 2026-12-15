@@ -20,6 +20,7 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
 import yaml
 
 from vllm_fl.dispatch.config import utils as config_utils
@@ -143,6 +144,29 @@ class TestGetPerOpOrder:
 
 class TestBlackWhitelists:
     """Blacklist/whitelist coercion branches."""
+
+    @pytest.mark.parametrize(
+        "version, excluded",
+        [
+            ("5.4.0", "ne_"),
+            ("5.5.0rc2.dev20261210", "ne_"),
+            ("5.5.0rc2.dev20261211", "ne_.Tensor"),
+            ("5.5.0", "ne_.Tensor"),
+            ("unknown", "ne_"),
+        ],
+    )
+    def test_ascend_ne_exclusion(self, monkeypatch, version, excluded):
+        monkeypatch.setattr(config_utils, "get_platform_name", lambda: "ascend")
+        monkeypatch.setattr(config_utils, "version", lambda name: version)
+        blacklist = get_flagos_blacklist()
+        assert set(blacklist) & {"ne_", "ne_.Tensor", "ne_.Scalar"} == {excluded}
+        assert {"not_equal_scalar_", "not_equal_"} <= set(blacklist)
+
+    def test_ascend_explicit_blacklist_preserves_schema(self, monkeypatch):
+        monkeypatch.setattr(config_utils, "get_platform_name", lambda: "ascend")
+        monkeypatch.setattr(config_utils, "version", lambda name: "5.4.0")
+        config = {"flagos_blacklist": ["ne_.Tensor"]}
+        assert get_flagos_blacklist(config) == ["ne_.Tensor"]
 
     def test_flagos_blacklist_coerces_to_strings(self):
         """Non-string entries are stringified."""
