@@ -15,6 +15,7 @@
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
 ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
 ARG FLAGOS_ASCEND_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-ascend/simple
+ARG FLAGOS_HOSTED_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
 
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
@@ -26,6 +27,15 @@ ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261203
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_ASCEND_INDEX_URL
+ARG FLAGOS_HOSTED_INDEX_URL
+ARG FLAGTREE_VERSION=0.7.2+ascend3.5
+
+# Replace the preinstalled /opt/flagtree to fix the PYTHONPATH shadowing
+RUN rm -rf /opt/flagtree/* && \
+    PYTHONPATH=/opt/triton pip install --no-cache-dir --no-deps \
+        --target /opt/flagtree \
+        --extra-index-url "${FLAGOS_HOSTED_INDEX_URL}" \
+        "flagtree==${FLAGTREE_VERSION}"
 
 # Upgrade the runtime's FlagGems and install FlagGems-vLLM together.
 RUN PYTHONPATH=/opt/triton \
