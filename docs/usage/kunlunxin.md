@@ -31,8 +31,8 @@ with Python 3.12. It installs FlagGems-vLLM and `vllm==0.32.0+flagos` and uses
 FlagCX from the Runtime. The plugin still requires the legacy `xtorch_ops` API
 for Kunlunxin attention, as tracked in
 [build-infra #2180](https://github.com/flagos-ai/build-infra/issues/2180).
-CI installs the plugin from the checkout, rebuilds its native extension and
-checks that it can be imported.
+CI installs the pinned P800 FlagGems-vLLM provider for Runner V2 and the
+Python-only plugin from the checkout.
 
 ## Start a service
 
@@ -86,9 +86,9 @@ FlagCX TP4 and the default Runner V2 in eager mode. Installing the plugin
 with the command above left the preinstalled package versions unchanged.
 The chat request returned HTTP 200 with Paris as the answer.
 
-Run the [P800 device check](../../.github/scripts/kunlunxin/check.sh) first.
-The CI setup script installs the checkout and checks the vLLM version, plugin
-selection, and availability of four P800 cards.
+Run the [P800 device check](../../.github/scripts/kunlunxin/check.sh) first to
+verify that four P800 cards are available. CI runs this check before installing
+the checkout and verifying the Kunlunxin platform and FlagTree selection.
 
 The Kunlunxin CI matrix runs offline inference and OpenAI-compatible serving
 for Qwen3.6-27B and Qwen3.6-35B-A3B with BF16 and FlagCX TP4 in both eager
