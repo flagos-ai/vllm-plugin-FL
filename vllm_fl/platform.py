@@ -399,6 +399,10 @@ class PlatformFL(Platform):
         try:
             _use_mla = model_config is not None and model_config.use_mla
         except IndexError:
+            logger.debug(
+                "use_mla raised IndexError (likely VL sub-config with empty "
+                "architectures); treating as non-MLA."
+            )
             _use_mla = False
         if (
             _use_mla
