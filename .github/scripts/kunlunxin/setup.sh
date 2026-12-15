@@ -6,13 +6,6 @@ set -euo pipefail
 : "${GEMS_VENDOR:?GEMS_VENDOR is not set}"
 : "${VLLM_PLUGINS:?VLLM_PLUGINS is not set}"
 
-if [[ -n "${FLAGCX_PATH:-}" && -d "$FLAGCX_PATH/build/lib" ]]; then
-  export LD_LIBRARY_PATH="$FLAGCX_PATH/build/lib:/opt/kunlun/lib:${LD_LIBRARY_PATH:-}"
-  if [[ -n "${GITHUB_ENV:-}" ]]; then
-    printf 'FLAGCX_PATH=%s\nLD_LIBRARY_PATH=%s\n' "$FLAGCX_PATH" "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-  fi
-fi
-
 git config --global --add safe.directory "$PWD"
 
 # The published CI image lacks the P800 sampling and grammar ops for Runner V2.

@@ -77,7 +77,13 @@ curl --fail --silent --show-error http://127.0.0.1:8000/v1/chat/completions \
 The [Kunlunxin dispatch configuration](../../vllm_fl/dispatch/config/kunlunxin.yaml)
 defines operator routing. The launch above uses the [P800 CI profile](../../tests/platforms/kunlunxin.yaml).
 Tensor parallelism uses the FlagCX package installed in the application image.
-Set `FLAGCX_PATH` only when supplying a FlagCX source build.
+To use a FlagCX source build, set its path inside the container before sourcing
+`setup.sh` and starting the service.
+
+```sh
+export FLAGCX_PATH=/path/to/FlagCX
+export LD_LIBRARY_PATH="$FLAGCX_PATH/build/lib:/opt/kunlun/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
 
 ## Validation
 
