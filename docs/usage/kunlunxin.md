@@ -94,7 +94,7 @@ The chat request returned HTTP 200 with Paris as the answer.
 
 Run the [P800 device check](../../.github/scripts/kunlunxin/check.sh) first to
 verify that four P800 cards are available. CI runs this check before installing
-the checkout and verifying the Kunlunxin platform and FlagTree selection.
+the checkout.
 
 The Kunlunxin CI matrix runs offline inference and OpenAI-compatible serving
 for Qwen3.6-27B and Qwen3.6-35B-A3B with BF16 and FlagCX TP4 in both eager
