@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# This Runtime digest provides Python 3.10 and the legacy xtorch_ops backend.
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d
-ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
-ARG FLAGOS_KUNLUNXIN_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-kunlunxin/simple
 
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
@@ -25,8 +24,8 @@ SHELL ["/bin/bash", "-c"]
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
 ARG FLAGCX_VERSION=0.14.1+xre5.37.1
-ARG FLAGOS_DAILY_INDEX_URL
-ARG FLAGOS_KUNLUNXIN_INDEX_URL
+ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
+ARG FLAGOS_KUNLUNXIN_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-kunlunxin/simple
 ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
 
@@ -37,11 +36,13 @@ ENV GEMS_VENDOR=kunlunxin \
 
 # Install FlagGems-vLLM
 RUN PYTHONPATH=/opt/triton \
+    PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
     pip install --no-cache-dir \
+        --index-url "${INDEX_URL}" \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-# Install vLLM and update FlagCX
+# Install vLLM and the FlagCX version required for P800 tensor parallelism
 RUN PYTHONPATH=/opt/triton \
     PIP_EXTRA_INDEX_URL="${EXTRA_INDEX_URL:-}" \
     pip install --no-cache-dir \
@@ -99,8 +100,5 @@ RUN PYTHONPATH=/opt/triton \
 # ---------- test stage ----------
 FROM base AS test
 
-# Install vLLM-Plugin-FL wheel package for SVT
-
-# Minimal test environment - inherits vLLM and FlagGems from base
 LABEL maintainer="FlagOS Contributors" \
       description="FlagOS vLLM-Plugin-FL environment with FlagGems"
