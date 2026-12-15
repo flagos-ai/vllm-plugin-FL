@@ -315,6 +315,27 @@ version alone is not source-revision evidence. CI also reuses pytest-xdist >=3
 and installs it only if missing or too old. The checked-out plugin is always
 installed with `--no-deps --no-build-isolation -e .`.
 
+For the MiniCPM W8A8/K8V4 optimizations, this plugin revision also requires
+FlagGems kernels from commit `51157f2ba80171f162a0b55ddf6288084e409d21`
+([FlagGems #11029](https://github.com/flagos-ai/FlagGems/pull/11029)). The published
+image predates these kernels. Iluvatar CI setup therefore installs the exact
+SHA256-verified archive in
+[`requirements/iluvatar-optimizations.txt`](../../requirements/iluvatar-optimizations.txt)
+with `--no-deps --no-build-isolation`; it keeps the image's FlagGems-vllm,
+vLLM, Torch, and FlagTree/Triton. For a development container using these
+optimizations, run the same setup from the repository root:
+
+```bash
+bash .github/scripts/iluvatar/setup.sh
+```
+
+This replaces FlagGems only. The `5.5.0.dev0+g51157f2` package version is supplied
+explicitly because the archive has no Git metadata; the source URL and SHA256 in
+`flag-gems`'s `direct_url.json` identify the installed source. This is an additional
+dependency installation, separate from the plugin-only image check above. A
+future image update must include the paired kernels before that overlay can be
+removed.
+
 The image must already supply the CoreX runtime, vLLM, FlagTree/Triton,
 FlagGems, FlagGems-vllm, build tools, and test dependencies. Image metadata alone
 does not prove that these are present: run steps 4–6 in a newly created container

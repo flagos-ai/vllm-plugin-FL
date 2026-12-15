@@ -7,15 +7,23 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm.v1.worker.gpu_model_runner import AsyncGPUModelRunnerOutput
-
 from vllm_fl.worker.step_prep import _make_async_output_init
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("with_nan_counts", [False, True])
 @pytest.mark.parametrize("keyword_call", [False, True])
-def test_async_output_can_be_consumed(with_nan_counts, keyword_call):
+def test_async_output_can_be_consumed(with_nan_counts, keyword_call, backend):
+    # This hook uses CUDA streams on NVIDIA and the CUDA-shaped Iluvatar/MetaX
+    # runtimes. A generic gpu marker also selects NPU/MUSA/GCU accelerators.
+    if backend not in {"nvidia", "tianshu", "metax"}:
+        pytest.skip("Requires a supported CUDA stream runtime")
+    if not torch.cuda.is_available():
+        pytest.skip("Requires an available CUDA stream runtime")
+
+    # Other vendors need not provide the upstream CUDA runner at collection.
+    from vllm.v1.worker.gpu_model_runner import AsyncGPUModelRunnerOutput
+
     original = AsyncGPUModelRunnerOutput.__init__
     if "num_nans" not in inspect.signature(original).parameters:
         pytest.skip("upstream does not expose NaN tracking")
