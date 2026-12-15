@@ -343,12 +343,21 @@ def test_reference_grouped_topk_preserves_routing_weights(scoring_func, renormal
     inputs = scores.logit() if scoring_func == 1 else scores
     bias = torch.tensor([0.0, 0.0, 0.5, 0.3])
     weights, ids = implementation.fn(
-        inputs, 2, 1, 2, renormalize, 2.826, bias, scoring_func,
+        inputs,
+        2,
+        1,
+        2,
+        renormalize,
+        2.826,
+        bias,
+        scoring_func,
     )
     order = ids.argsort(dim=-1)
     expected = torch.tensor([[0.15, 0.05]])
     if renormalize:
         expected = expected / expected.sum(dim=-1, keepdim=True)
 
-    torch.testing.assert_close(ids.gather(1, order), torch.tensor([[2, 3]], dtype=torch.int32))
+    torch.testing.assert_close(
+        ids.gather(1, order), torch.tensor([[2, 3]], dtype=torch.int32)
+    )
     torch.testing.assert_close(weights.gather(1, order), expected * 2.826)
