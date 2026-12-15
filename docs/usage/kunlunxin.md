@@ -1,6 +1,6 @@
 # Kunlunxin P800 on `0.5.0-dev`
 
-## Runtime requirements
+## Published CI image requirements
 
 | Component | Requirement |
 |-----------|-------------|
@@ -15,25 +15,24 @@
 | FlagGems-vLLM | `0.3.0.dev20261129` in the image recipe. CI installs the pinned Kunlunxin provider from the checkout. |
 | FlagCX | `0.14.1+xre5.37.1` for tensor-parallel inference |
 
-The prebuilt runtime includes the versions in the table and the dependencies
-needed to install the plugin from your checkout. The image's Python is in
-`/flagos/bin`. Its base is the
-[FlagOS Runtime 2.3.0](https://flagos-ai.github.io/release-info/zh-cn/runtime/kunlunxin-xre5.37.1/)
-manifest
-`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d`.
+The published CI image includes the stack above and the dependencies needed to
+install the plugin from your checkout. Its Python is in `/flagos/bin`.
 
 ## Pull the runtime image
 
 ```sh
-KUNLUNXIN_IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev@sha256:60f5c9d4f5d43c9e4d961bbf85473fedc901f4a514c9bb2c53aa213f835a0fb5
+KUNLUNXIN_IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev
 docker pull "$KUNLUNXIN_IMAGE"
 ```
 
 Build the CI image with `bash docker/build.sh --platform kunlunxin --target ci`.
-The recipe installs the vendor's `vllm==0.32.0+flagos` wheel and provides a Python
-3.10 typing compatibility hook. CI installs the plugin from the checkout,
-rebuilds its native extension and checks that it can be imported. The Runtime's
-Bash profile selects FlagTree for execution.
+The recipe follows the [FlagOS Runtime 2.3.0 tag](https://flagos-ai.github.io/release-info/zh-cn/runtime/kunlunxin-xre5.37.1/)
+with Python 3.12. It installs FlagGems-vLLM and `vllm==0.32.0+flagos` and uses
+FlagCX from the Runtime. The plugin still requires the legacy `xtorch_ops` API
+for Kunlunxin attention, as tracked in
+[build-infra #2180](https://github.com/flagos-ai/build-infra/issues/2180).
+CI installs the plugin from the checkout, rebuilds its native extension and
+checks that it can be imported.
 
 ## Start a service
 
@@ -82,7 +81,7 @@ Set `FLAGCX_PATH` only when supplying a FlagCX source build.
 
 ## Validation
 
-A clean container from the published digest served Qwen3.6-35B-A3B with BF16,
+The published Python 3.10 CI image served Qwen3.6-35B-A3B with BF16,
 FlagCX TP4 and the default Runner V2 in eager mode. Installing the plugin
 with the command above left the preinstalled package versions unchanged.
 The chat request returned HTTP 200 with Paris as the answer.
