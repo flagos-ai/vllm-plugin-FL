@@ -148,6 +148,24 @@ def _flagcx_backend_enabled() -> bool:
         return bool(os.environ.get("FLAGCX_PATH"))
 
 
+def _validate_musa_full_decode_backends(attention_backends) -> None:
+    # Dispatch can fall back to Triton even when FLASH_ATTN was requested.
+    # Triton produced invalid tokens under full decode replay on MUSA.
+    expected = (
+        "vllm_musa.v1.attention.backends.flash_attn",
+        "MUSAFlashAttentionBackend",
+    )
+    resolved = {
+        backend.full_cls_name() for group in attention_backends for backend in group
+    }
+    if resolved != {expected}:
+        raise ValueError(
+            "FULL_DECODE_ONLY on MUSA requires MUSAFlashAttentionBackend for "
+            f"all attention groups, got {sorted(resolved)}. Unset "
+            "VLLM_FL_ALLOW_FULL_CUDAGRAPH to restore the default graph policy."
+        )
+
+
 def _configure_musa_tp_piecewise_graph(
     compilation_config,
     *,
@@ -416,6 +434,10 @@ class PlatformFL(Platform):
         if (
             cls.device_type == "musa"
             and compilation_config.cudagraph_mode.has_full_cudagraphs()
+            and not (
+                compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                and os.getenv("VLLM_FL_ALLOW_FULL_CUDAGRAPH") == "1"
+            )
         ):
             logger.info(
                 "%s: Downgrading cudagraph_mode from %s to PIECEWISE because "
