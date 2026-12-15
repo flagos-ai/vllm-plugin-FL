@@ -13,6 +13,8 @@
 # limitations under the License.
 
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0
+ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
+ARG FLAGOS_KUNLUNXIN_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-kunlunxin/simple
 
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
@@ -22,8 +24,8 @@ SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
-ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
-ARG FLAGOS_KUNLUNXIN_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-kunlunxin/simple
+ARG FLAGOS_DAILY_INDEX_URL
+ARG FLAGOS_KUNLUNXIN_INDEX_URL
 ARG INDEX_URL=https://pypi.org/simple
 ARG EXTRA_INDEX_URL
 ARG PIP_INDEX_URL=${INDEX_URL}
