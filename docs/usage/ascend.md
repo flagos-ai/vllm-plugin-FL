@@ -161,6 +161,66 @@ and the accepted FL wheel `0.5.0.dev0+ascend032v2graphg4`. The tested
 
 The standalone eager run exited 0 on both ranks.
 
+## Validate FlagGems on Runtime 2.3.0
+
+Use this combination to check the Ascend operator policy on one 910C.
+The development image includes vLLM `0.32.0+flagos`, CANN `9.0.0`,
+FlagTree `0.7.0+ascend3.5` and FlagGems-vLLM `0.3.0.dev20261203`.
+It ships with FlagGems `6145ad566`. The steps below replace only FlagGems
+with [`f0a14dd1`](https://github.com/flagos-ai/FlagGems/commit/f0a14dd1ad83c3ecc69d6ac49ae85b6b7545763c),
+which includes the [empty-index fix](https://github.com/flagos-ai/FlagGems/pull/11748).
+
+Download the pinned source archive on a machine with GitHub access.
+For an offline 910C host, copy the archive to your home directory on that host.
+
+```bash
+FLAGGEMS_COMMIT=f0a14dd1ad83c3ecc69d6ac49ae85b6b7545763c
+curl -fsSL "https://api.github.com/repos/flagos-ai/FlagGems/tarball/$FLAGGEMS_COMMIT" \
+  -o "$HOME/FlagGems-910c.tar.gz"
+```
+
+From the plugin checkout on the 910C host, select an idle NPU and start
+a temporary container.
+
+```bash
+IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl@sha256:edd02333e40268d303c5f6281f5a64912c19ae25fb83b29c5a6d8d250c3ff06d
+NPU_ID=0
+docker run --rm -it --privileged --ipc=host \
+  -e ASCEND_RT_VISIBLE_DEVICES="$NPU_ID" \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v /usr/local/dcmi:/usr/local/dcmi:ro \
+  -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+  -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+  --mount "type=bind,src=$HOME/FlagGems-910c.tar.gz,dst=/tmp/FlagGems.tar.gz,readonly" \
+  -v "$PWD:/work" -w /work "$IMAGE" bash
+```
+
+Inside the container, check the source revision before installing it.
+The archive has no Git tags, so the build uses a local version label.
+Keep the image's existing dependencies, including the Triton supplied by FlagTree.
+
+```bash
+set -eu
+FLAGGEMS_COMMIT=f0a14dd1ad83c3ecc69d6ac49ae85b6b7545763c
+archive=/tmp/FlagGems.tar.gz
+test "$(gzip -dc "$archive" | git get-tar-commit-id)" = "$FLAGGEMS_COMMIT"
+SETUPTOOLS_SCM_PRETEND_VERSION="5.5.0rc2.dev20261214+g${FLAGGEMS_COMMIT:0:9}" \
+  python -m pip install --no-index --no-build-isolation --no-deps --force-reinstall "$archive"
+python -m pip install --no-index --no-build-isolation --no-deps -e .
+
+export VLLM_PLUGINS=fl USE_FLAGGEMS=1 VLLM_USE_V2_MODEL_RUNNER=1
+export TRITON_ALL_BLOCKS_PARALLEL=1
+python -m pytest -q tests/unit_tests/dispatch/test_ascend_flaggems_reenabled.py \
+  -k 'ne_inplace or index_select or biased_vision_linear'
+```
+
+Expect five passing cases. The [Ascend policy](../../vllm_fl/dispatch/config/ascend.yaml)
+keeps `ne_.Tensor` native because the pinned kernel can overwrite adjacent
+elements in a strided view. The scalar overload stays enabled. A bare
+`ne_` exclusion would disable both. FlagGems also handles `index_select`,
+including empty indices. Keep `TRITON_ALL_BLOCKS_PARALLEL=1` for the BF16
+vision projection check with this policy.
+
 ## Historical vLLM 0.28.0 recipe
 
 This guide starts an OpenAI-compatible vLLM inference service on Huawei
