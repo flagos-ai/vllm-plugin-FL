@@ -1045,7 +1045,8 @@ class TestTritonExpertsFLWorkspace:
 
         monkeypatch.setattr(base_cls, "__init__", _fake_init)
         monkeypatch.setattr(base_cls, "workspace_shapes", _fake_workspace_shapes)
-        moe_config = types.SimpleNamespace(max_num_tokens=max_num_tokens)
+        moe_config = _fake_moe_config()
+        moe_config.max_num_tokens = max_num_tokens
         experts = fmu.TritonExpertsFL(moe_config, None)
         return experts, captured
 
@@ -1142,7 +1143,7 @@ class TestTritonExpertsFLApply:
             block_shape=None,
             per_act_token_quant=False,
         )
-        experts = fmu.TritonExpertsFL(types.SimpleNamespace(), quant_config)
+        experts = fmu.TritonExpertsFL(_fake_moe_config(), quant_config)
         experts._lora_context = None
         experts.activation_config = types.SimpleNamespace(clamp_limit=None)
         experts._hash_indices_table = None

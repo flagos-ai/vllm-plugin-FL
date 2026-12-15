@@ -12,7 +12,6 @@ import torch
 from ..impl.minimax_m3_attention import ATTENTION_CALLS
 
 _lock = Lock()
-_installed = False
 _QK = "fused_minimax_m3_qknorm_rope_kv_insert"
 
 
@@ -72,16 +71,16 @@ def install_minimax_m3(config):
     if not config.use_v2_model_runner:
         raise ValueError("Ascend MiniMax M3 requires the V2 model runner")
 
-    global _installed
     with _lock:
-        if _installed:
-            return
         from vllm.models.minimax_m3.common import indexer, sparse_attention
         from vllm.models.minimax_m3.nvidia import model
 
         from ..impl.minimax_m3_qk import fused_minimax_m3_qknorm_rope_kv_insert
         from vllm_fl.dispatch import resolve_op
         from vllm_fl.models import minimax_m3 as adapter
+
+        if model.MiniMaxM3SparseAttention is adapter.AscendMiniMaxSparseAttention:
+            return
 
         upstream = signature(getattr(model.ops, _QK)).parameters.values()
         provider = signature(fused_minimax_m3_qknorm_rope_kv_insert).parameters.values()
@@ -122,4 +121,3 @@ def install_minimax_m3(config):
             ]
         )
         _apply_replacements(replacements)
-        _installed = True

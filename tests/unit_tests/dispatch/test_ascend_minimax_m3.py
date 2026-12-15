@@ -55,7 +55,6 @@ def test_install_preflights_bundle_and_dispatches_once(monkeypatch):
     ):
         for name in names:
             monkeypatch.setattr(owner, name, getattr(owner, name))
-    monkeypatch.setattr(patch, "_installed", False)
     resolves, calls = [], []
 
     def resolve(name):
@@ -74,11 +73,13 @@ def test_install_preflights_bundle_and_dispatches_once(monkeypatch):
     assert resolves == []
     cfg.model_config.hf_text_config.model_type = "minimax_m3_text"
     original_ops = model.ops
+    original_attention = model.MiniMaxM3SparseAttention
     with monkeypatch.context() as mp:
         mp.setattr(sparse_attention, "minimax_m3_sparse_attn", lambda: None)
         with pytest.raises(TypeError):
             patch.install_minimax_m3(cfg)
-        assert model.ops is original_ops and not patch._installed
+        assert model.ops is original_ops
+        assert model.MiniMaxM3SparseAttention is original_attention
     resolves.clear()
     patch.install_minimax_m3(cfg)
     patch.install_minimax_m3(cfg)
