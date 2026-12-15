@@ -55,6 +55,7 @@ container_options: >-
   --env USE_FLAGGEMS=1
   --env GEMS_VENDOR=ascend
   --env VLLM_USE_V2_MODEL_RUNNER=1
+  --env TRITON_ALL_BLOCKS_PARALLEL=1
   --device /dev/davinci0
   --device /dev/davinci1
   --device /dev/davinci2
