@@ -28,6 +28,41 @@ class TestFindVendorBackendDir:
 
 
 class TestRegisterVendorBackends:
+    def test_hygon_checks_optional_operators_at_dispatch(self, monkeypatch):
+        from vllm_fl.dispatch.backends.vendor.hygon import patch, register_ops
+        from vllm_fl.dispatch.backends.vendor.hygon.hygon import HygonBackend
+        from vllm_fl.dispatch.registry import OpRegistry
+
+        monkeypatch.setattr(HygonBackend, "is_available", lambda self: True)
+        monkeypatch.setattr(patch, "apply_hygon_patches", lambda: None)
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "0")
+        lookup = MagicMock(return_value=None)
+        monkeypatch.setattr(register_ops, "get_vendor_operator", lookup)
+        registry = OpRegistry()
+        register_ops.register_builtins(registry)
+        lookup.assert_not_called()
+
+        def available(name):
+            return registry.get_implementation(name, "vendor.hygon").is_available()
+
+        assert available("attention_backend")
+        assert not available("moe_sum")
+        lookup.assert_not_called()
+        assert not available("rotary_embedding")
+        lookup.assert_called_once_with("lightop.op", "rotary_embedding_fuse")
+
+        lookup.return_value = object
+        assert available("rotary_embedding")
+        assert not available("moe_sum")
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+        assert available("moe_sum")
+        lookup.assert_called_with("aiter.ops.triton.fused_moe", "triton_moe_sum")
+        lookup.side_effect = (
+            lambda module, name: None if name == "gelu_tanh_and_mul" else object
+        )
+        assert not available("gelu_and_mul")
+        assert available("silu_and_mul")
+
     def test_registers_only_current_vendor_backend(self):
         registry = MagicMock()
         module = MagicMock()
@@ -77,6 +112,7 @@ def test_reference_registration_keeps_implemented_fallbacks(monkeypatch):
         "apply_rotary_emb",
         "attention_backend",
         "invoke_fused_moe_triton_kernel",
+        "fused_moe_wna16",
         "moe_align_block_size",
         "moe_sum",
         "topk_softmax",

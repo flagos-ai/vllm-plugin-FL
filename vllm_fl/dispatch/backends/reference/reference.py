@@ -42,6 +42,69 @@ class ReferenceBackend(Backend):
 
     # ==================== Operator Implementations ====================
 
+    def fused_moe_wna16(
+        self,
+        A,
+        B,
+        C,
+        B_scale,
+        B_zp,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight,
+        top_k,
+        config,
+        compute_type,
+        use_int8_w8a16,
+        use_int4_w4a16,
+        block_shape,
+    ):
+        """Multiply routed activations by packed symmetric INT4 expert weights.
+
+        Args:
+            A: Input activations shaped [tokens, K].
+            B: Packed expert weights shaped [experts, N, K // 2].
+            C: Output buffer for routed products.
+            B_scale: Per-expert, per-group weight scales.
+            B_zp: Optional packed zero points. Symmetric INT4 requires None.
+            topk_weights: Optional weights for each token-to-expert route.
+            sorted_token_ids: Route indices sorted and padded by expert.
+            expert_ids: Expert index for each block.
+            num_tokens_post_padded: Number of routes after padding.
+            mul_routed_weight: Whether to multiply by the routing weights.
+            top_k: Number of routes per input row.
+            config: Kernel configuration containing BLOCK_SIZE_M.
+            compute_type: Compute dtype supplied by the dispatcher.
+            use_int8_w8a16: Whether weights use INT8 packing.
+            use_int4_w4a16: Whether weights use INT4 packing.
+            block_shape: Weight quantization block shape, including the K group size.
+
+        Returns:
+            None. The operator writes the routed products into the output buffer.
+        """
+        from .impl.quantization import fused_moe_wna16_torch
+
+        return fused_moe_wna16_torch(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type,
+            use_int8_w8a16,
+            use_int4_w4a16,
+            block_shape,
+        )
+
     def dynamic_per_token_quant_int8(
         self,
         x: torch.Tensor,

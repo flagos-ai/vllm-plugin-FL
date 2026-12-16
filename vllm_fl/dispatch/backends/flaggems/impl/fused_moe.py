@@ -10,6 +10,7 @@ from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 
 import vllm_fl.envs as fl_envs
+from vllm_fl.dispatch.capabilities import get_flaggems_operator
 
 
 def moe_align_block_size_flaggems(
@@ -20,41 +21,37 @@ def moe_align_block_size_flaggems(
     pad_sorted_ids: bool = False,
     ignore_invalid_experts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import moe_align_block_size_triton
-    else:
-        from flag_gems import moe_align_block_size_triton
+    """Group invalid routes under one trailing expert and exclude its blocks."""
+    moe_align_block_size = get_flaggems_operator("moe_align_block_size")
 
-    max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+    count = topk_ids.numel()
+    if count == 0:
+        empty = topk_ids.new_empty(0, dtype=torch.int32)
+        return empty, empty, empty.new_zeros(1)
+
+    valid = (topk_ids >= 0) & (topk_ids < num_experts)
+    if ignore_invalid_experts and expert_map is not None:
+        valid &= expert_map[topk_ids.clamp(0, num_experts - 1).long()] >= 0
+    routed = torch.where(valid, topk_ids, num_experts).contiguous()
+    sorted_ids, experts, padded = moe_align_block_size(
+        routed, block_size, num_experts + 1, pad_sorted_ids=pad_sorted_ids
+    )
+    discarded = (~valid).sum(dtype=torch.int32)
+    padded = padded - round_up(discarded, block_size)
+
+    max_num_tokens_padded = count + num_experts * (block_size - 1)
     if pad_sorted_ids:
         max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
-    if topk_ids.numel() < num_experts:
-        max_num_tokens_padded = min(
-            topk_ids.numel() * block_size, max_num_tokens_padded
-        )
-    sorted_ids = torch.empty(
-        (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device
-    )
-    max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
-    expert_ids = torch.empty(
-        (max_num_m_blocks,), dtype=torch.int32, device=topk_ids.device
-    )
-    num_tokens_post_pad = torch.empty((1), dtype=torch.int32, device=topk_ids.device)
-    # TODO(lms): ignore_invalid_experts not effective now
-    # moe_align_block_size has optimize version to filtered out
-    # all invalid experts directly when counting the number of experts
-    moe_align_block_size_triton(
-        topk_ids,
-        num_experts,
-        block_size,
-        sorted_ids,
-        expert_ids,
-        num_tokens_post_pad,
-    )
+    if count < num_experts:
+        max_num_tokens_padded = min(count * block_size, max_num_tokens_padded)
+    sorted_ids = sorted_ids[:max_num_tokens_padded]
+    positions = torch.arange(max_num_tokens_padded, device=topk_ids.device)
+    sorted_ids = torch.where(positions < padded, sorted_ids, count)
+    experts = experts[: triton.cdiv(max_num_tokens_padded, block_size)]
+    active = (experts >= 0) & (experts < num_experts)
     if expert_map is not None:
-        expert_ids = expert_map[expert_ids]
-
-    return sorted_ids, expert_ids, num_tokens_post_pad
+        experts = expert_map[experts.clamp(0, num_experts - 1).long()]
+    return sorted_ids, torch.where(active, experts, -1), padded
 
 
 def topk_softmax_flaggems(
@@ -107,10 +104,9 @@ def invoke_fused_moe_triton_kernel_flaggems(
     block_shape=None,
     B_bias=None,
 ):
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        from flaggems_vllm import invoke_fused_moe_triton_kernel
-    else:
-        from flag_gems import invoke_fused_moe_triton_kernel
+    invoke_fused_moe_triton_kernel = get_flaggems_operator(
+        "invoke_fused_moe_triton_kernel"
+    )
 
     invoke_fused_moe_triton_kernel(
         A,
@@ -164,9 +160,19 @@ def grouped_topk_flaggems(
 
 
 def moe_sum_flaggems(inp, out):
+    if out.numel() == 0:
+        return
     if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
         from flaggems_vllm import moe_sum
-    else:
-        from flag_gems import moe_sum
 
-    moe_sum(inp, out)
+        # FlagGems-vLLM handles arbitrary hidden strides in both loads and stores.
+        return moe_sum(inp, out)
+
+    from flag_gems import moe_sum
+
+    if inp.stride(-1) == 1 and out.stride(-1) == 1:
+        return moe_sum(inp, out)
+    target = out if out.is_contiguous() else out.new_empty(out.shape)
+    moe_sum(inp.contiguous(), target)
+    if target is not out:
+        out.copy_(target)
