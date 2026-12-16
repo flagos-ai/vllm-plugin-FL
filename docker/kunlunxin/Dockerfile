@@ -24,6 +24,7 @@ SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
+ARG FLAGCX_VERSION=0.14.1+xre5.37.1
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_KUNLUNXIN_INDEX_URL
 ARG INDEX_URL=https://pypi.org/simple
@@ -35,6 +36,11 @@ ENV GEMS_VENDOR=kunlunxin \
     VLLM_PLUGINS=fl \
     USE_FLAGGEMS=1 \
     VLLM_FL_PREFER=flagos
+
+# Install the Python 3.10 Kunlunxin FlagCX bindings missing from Runtime 2.2.0.
+RUN pip install --no-cache-dir --no-deps \
+        --index-url "${FLAGOS_KUNLUNXIN_INDEX_URL}" \
+        "flagcx==${FLAGCX_VERSION}"
 
 # Install FlagGems-vLLM
 RUN PYTHONPATH=/opt/triton \
