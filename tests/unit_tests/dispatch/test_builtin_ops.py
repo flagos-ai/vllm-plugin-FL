@@ -58,8 +58,9 @@ class TestRegisterVendorBackends:
         module.register_builtins.assert_called_once_with(registry)
 
 
-def test_reference_registration_keeps_implemented_fallbacks():
+def test_reference_registration_keeps_implemented_fallbacks(monkeypatch):
     """A missing optional method must not drop every reference fallback."""
+    from vllm_fl.dispatch.backends.reference.reference import ReferenceBackend
     from vllm_fl.dispatch.backends.reference.register_ops import (
         register_builtins as register_reference,
     )
@@ -76,8 +77,6 @@ def test_reference_registration_keeps_implemented_fallbacks():
         "apply_rotary_emb",
         "attention_backend",
         "invoke_fused_moe_triton_kernel",
-    }
-    missing = {
         "moe_align_block_size",
         "moe_sum",
         "topk_softmax",
@@ -85,5 +84,10 @@ def test_reference_registration_keeps_implemented_fallbacks():
     }
     for op_name in implemented:
         assert registry.get_implementation(op_name, "reference.torch") is not None
-    for op_name in missing:
-        assert registry.get_implementation(op_name, "reference.torch") is None
+
+    monkeypatch.delattr(ReferenceBackend, "invoke_fused_moe_triton_kernel")
+    partial = OpRegistry()
+    register_reference(partial)
+    for op_name in implemented:
+        impl = partial.get_implementation(op_name, "reference.torch")
+        assert (impl is None) == (op_name == "invoke_fused_moe_triton_kernel")

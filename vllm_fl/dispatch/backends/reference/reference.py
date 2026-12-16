@@ -10,8 +10,6 @@ and serve as fallback implementations.
 
 from __future__ import annotations
 
-from typing import Optional, Union
-
 import torch
 
 from vllm_fl.dispatch.backends.base import Backend
@@ -25,7 +23,7 @@ class ReferenceBackend(Backend):
     implementations that are always available as fallbacks.
     """
 
-    _available: Optional[bool] = None
+    _available: bool | None = None
 
     @property
     def name(self) -> str:
@@ -35,7 +33,7 @@ class ReferenceBackend(Backend):
         """Check if PyTorch is available."""
         if ReferenceBackend._available is None:
             try:
-                import torch
+                import torch  # noqa: F401
 
                 ReferenceBackend._available = True
             except ImportError:
@@ -91,8 +89,8 @@ class ReferenceBackend(Backend):
         self,
         obj,
         x: torch.Tensor,
-        residual: Optional[torch.Tensor] = None,
-    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         RMS normalization.
 
@@ -202,11 +200,10 @@ class ReferenceBackend(Backend):
         block_shape=None,
         B_bias=None,
     ):
-        from vllm.model_executor.layers.fused_moe.fused_moe import (
-            invoke_fused_moe_triton_kernel,
-        )
+        """Keep the dispatch signature and evaluate routed products in PyTorch."""
+        from .impl.fused_moe import fused_moe_torch
 
-        invoke_fused_moe_triton_kernel(
+        fused_moe_torch(
             A,
             B,
             C,
@@ -227,4 +224,124 @@ class ReferenceBackend(Backend):
             per_channel_quant,
             block_shape=block_shape,
             B_bias=B_bias,
+        )
+
+    def moe_align_block_size(
+        self,
+        topk_ids,
+        block_size,
+        num_experts,
+        expert_map=None,
+        pad_sorted_ids=False,
+        ignore_invalid_experts=False,
+    ):
+        """
+        Group routed tokens into padded blocks for each expert.
+
+        Args:
+            topk_ids: Selected expert indices per token.
+            block_size: Number of routes per block.
+            num_experts: Total number of experts.
+            expert_map: Optional mapping from global to local expert indices.
+            pad_sorted_ids: Whether to round the output capacity up to a whole block.
+            ignore_invalid_experts: Whether to exclude nonlocal experts before alignment.
+
+        Returns:
+            Sorted token IDs, expert IDs per block and padded token count.
+        """
+        from .impl.fused_moe import moe_align_block_size_torch
+
+        return moe_align_block_size_torch(
+            topk_ids,
+            block_size,
+            num_experts,
+            expert_map,
+            pad_sorted_ids,
+            ignore_invalid_experts,
+        )
+
+    def moe_sum(self, inp, out):
+        """
+        Sum the expert contributions for each token.
+
+        Args:
+            inp: Expert outputs shaped [tokens, top_k, hidden_size].
+            out: Destination tensor shaped [tokens, hidden_size].
+
+        Returns:
+            None. The reduction is written into out.
+        """
+        from .impl.fused_moe import moe_sum_torch
+
+        return moe_sum_torch(inp, out)
+
+    def topk_softmax(
+        self,
+        weights,
+        indices,
+        token_expert_indices,
+        logits,
+        renormalize=False,
+    ):
+        """
+        Select the highest-probability experts for each token.
+
+        Args:
+            weights: Output buffer for selected probabilities.
+            indices: Output buffer for selected expert indices.
+            token_expert_indices: Output buffer for flattened route indices.
+            logits: Unnormalized router scores.
+            renormalize: Whether to normalize the selected weights to sum to one.
+
+        Returns:
+            Top-k weights and expert indices, also written to the supplied buffers.
+        """
+        from .impl.fused_moe import topk_softmax_torch
+
+        return topk_softmax_torch(
+            weights,
+            indices,
+            token_expert_indices,
+            logits,
+            renormalize,
+        )
+
+    def grouped_topk(
+        self,
+        scores,
+        n_group,
+        topk_group,
+        topk,
+        renormalize,
+        routed_scaling_factor,
+        bias,
+        scoring_func=0,
+    ):
+        """
+        Select experts from the highest-scoring expert groups.
+
+        Args:
+            scores: Router scores for each expert.
+            n_group: Number of expert groups.
+            topk_group: Number of groups to select.
+            topk: Number of experts to select.
+            renormalize: Whether to normalize the selected weights to sum to one.
+            routed_scaling_factor: Multiplier applied to the selected weights.
+            bias: Optional correction bias for expert selection.
+            scoring_func: Zero for precomputed scores, nonzero for sigmoid logits.
+
+        Returns:
+            Selected expert weights and indices.
+        """
+        from .impl.fused_moe import grouped_topk_torch
+
+        return grouped_topk_torch(
+            scores,
+            n_group,
+            topk_group,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            bias,
+            scoring_func,
         )
