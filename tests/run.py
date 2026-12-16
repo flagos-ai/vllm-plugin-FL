@@ -60,7 +60,6 @@ from tests.utils.platform_config import PlatformConfig
 from tests.utils.report import TestReport, TestResult
 
 _MODEL_E2E_TASKS = ("inference", "serving", "adaptation_gate")
-_ILUVATAR_UNIT_WORKER_CAP = 8
 
 # ---------------------------------------------------------------------------
 # Test case descriptor
@@ -444,19 +443,16 @@ class TestRunner:
         return cases
 
     def _discover_unit_tests(self) -> list[TestCase]:
-        """Build unit test cases without exhausting shared GPU contexts.
-
-        Iluvatar workers can all touch the default GPU, even in CPU tests.
-        Keep headroom below the observed 15-context limit on BI-V150.
-        """
+        """Build unit test case from platform config."""
         unit_filter = self.config.get_unit_filter()
         test_path = "tests/unit_tests/"
 
         # Use explicit CPU count so the log shows the exact parallelism level.
         # os.cpu_count() can return None on exotic systems; fallback to 1.
-        max_workers = (
-            _ILUVATAR_UNIT_WORKER_CAP if self.config.platform == "iluvatar" else 16
-        )
+        # Cap at 16: unit tests are short and pure-CPU; beyond 16 workers the
+        # per-process import overhead (torch, vllm_fl) outweighs the parallelism
+        # benefit and can cause memory pressure on large CI machines.
+        max_workers = 8 if self.config.platform == "iluvatar" else 16
         cpu_workers = min(os.cpu_count() or 1, max_workers)
         # Single-GPU tests share inherited device visibility on MetaX.
         serialize_gpu_tests = self.config.platform == "metax"
@@ -509,7 +505,7 @@ class TestRunner:
             serial_args.extend(["-k", " or ".join(unit_filter.include)])
 
         print(
-            f"[run] Unit tests parallel: {cpu_workers} workers (no device pinning); "
+            f"[run] Unit tests parallel: {cpu_workers} workers (CPU-only, no device pinning); "
             f"{'gpu, ' if serialize_gpu_tests else ''}multi_gpu and serial-marked tests run serially afterwards"
         )
 

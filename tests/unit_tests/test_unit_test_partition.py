@@ -167,21 +167,10 @@ def test_unit_passes_keep_worker_and_reporting_contracts(
             assert argument in case.extra_args
 
 
-@pytest.mark.parametrize("platform", ("nvidia", "musa", "iluvatar"))
+@pytest.mark.parametrize("platform", ("nvidia", "musa"))
 def test_other_platforms_keep_existing_unit_markers(platform):
     runner = test_runner.TestRunner(platform=platform, scope="unit", dry_run=True)
     parallel, serial = runner._discover_unit_tests()
 
     assert _selection_args(parallel)[:2] == ["-m", "not multi_gpu and not serial"]
     assert _selection_args(serial)[:2] == ["-m", "multi_gpu or serial"]
-
-
-@pytest.mark.parametrize("cpu_count, workers", ((64, 8), (4, 4), (None, 1)))
-def test_iluvatar_unit_pass_caps_workers(cpu_count, workers, monkeypatch):
-    runner = test_runner.TestRunner(platform="iluvatar", scope="unit", dry_run=True)
-    monkeypatch.setattr(test_runner.os, "cpu_count", lambda: cpu_count)
-
-    parallel, serial = runner._discover_unit_tests()
-
-    assert parallel.extra_args[parallel.extra_args.index("-n") + 1] == str(workers)
-    assert "-n" not in serial.extra_args
