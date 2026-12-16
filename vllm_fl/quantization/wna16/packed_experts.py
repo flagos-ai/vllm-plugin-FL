@@ -1,4 +1,4 @@
-"""Load and execute rank-local packed GPTQ experts."""
+"""Load and execute rank-local packed GPTQ and AWQ experts."""
 
 from functools import partial
 
@@ -22,6 +22,8 @@ def _apply_grouped(
     w2,
     scales13,
     scales2,
+    zeros13,
+    zeros2,
     *,
     bits,
     project,
@@ -60,7 +62,7 @@ def _apply_grouped(
             w13,
             gate_up,
             B_scale=scales13,
-            B_zp=None,
+            B_zp=zeros13,
             mul_routed_weight=False,
             top_k=topk,
             **options,
@@ -72,7 +74,7 @@ def _apply_grouped(
             w2,
             down,
             B_scale=scales2,
-            B_zp=None,
+            B_zp=zeros2,
             mul_routed_weight=True,
             top_k=1,
             **options,
@@ -84,13 +86,14 @@ def _apply_grouped(
 class PackedWNA16Experts(FusedMoEMethodBase):
     """Load rank-local WNA16 experts and execute the selected weight layout."""
 
-    def __init__(self, moe, *, bits: int, execute):
+    def __init__(self, moe, *, bits: int, execute, awq_method=None):
         super().__init__(moe)
         self.bits = bits
         self.execute = execute
+        self.awq_method = awq_method
 
     @classmethod
-    def select(cls, layer, bits):
+    def select(cls, layer, bits, awq_method=None):
         if not cls.supports_layer(layer):
             return None
         gemm = resolve_op("fused_moe_wna16")
@@ -102,7 +105,7 @@ class PackedWNA16Experts(FusedMoEMethodBase):
             silu_and_mul=resolve_op("silu_and_mul"),
             moe_sum=resolve_op("moe_sum"),
         )
-        return cls(layer.moe_config, bits=bits, execute=execute)
+        return cls(layer.moe_config, bits=bits, execute=execute, awq_method=awq_method)
 
     @classmethod
     def supports_layer(cls, layer):
@@ -127,6 +130,15 @@ class PackedWNA16Experts(FusedMoEMethodBase):
         params_dtype,
         **attrs,
     ):
+        if self.awq_method is not None:
+            return self.awq_method.create_weights(
+                layer,
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                params_dtype,
+                **attrs,
+            )
         i, h = intermediate_size_per_partition, hidden_size
         tp = self.moe.tp_size
         if (
@@ -176,11 +188,15 @@ class PackedWNA16Experts(FusedMoEMethodBase):
                 layer.register_parameter(f"{prefix}_{field}", param)
 
     def process_weights_after_loading(self, layer):
+        if self.awq_method is not None:
+            return self.awq_method.process_weights_after_loading(layer)
         if len(self.loaded) != 256 * 3 * 4:
             raise ValueError("Incomplete expert checkpoint")
         self.loaded.clear()
 
     def get_fused_moe_quant_config(self, layer):
+        if self.awq_method is not None:
+            return self.awq_method.get_fused_moe_quant_config(layer)
         return None
 
     def apply(
@@ -194,6 +210,8 @@ class PackedWNA16Experts(FusedMoEMethodBase):
             layer.w2_qweight,
             layer.w13_scales,
             layer.w2_scales,
+            layer.w13_qzeros if self.awq_method is not None else None,
+            layer.w2_qzeros if self.awq_method is not None else None,
         )
 
 
@@ -304,6 +322,8 @@ class PackedWNA16ActOrderExperts(PackedWNA16Experts):
                 layer.packed2,
                 layer.scale13,
                 layer.scale2,
+                None,
+                None,
             )
             torch.sum(
                 expert_output.view(len(tokens), topk, -1), dim=1, out=output[rows]

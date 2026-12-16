@@ -92,6 +92,8 @@ def add_oot_quant_kernel() -> None:
         current_platform.is_out_of_tree()
         and getattr(current_platform, "vendor_name", None) == "hygon"
     ):
+        from .wna16.awq import install_awq_selector
         from .wna16.gptq import register_gptq_formats
 
         register_gptq_formats(_POSSIBLE_KERNELS)
+        install_awq_selector()
