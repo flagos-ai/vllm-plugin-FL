@@ -85,8 +85,8 @@ def test_registers_flaggems_kernels_for_cuda(mla_patch):
 
 
 def test_native_kernels_are_never_shadowed(mla_patch):
-    mla_patch.torch._C._dispatch_has_kernel_for_dispatch_key = (
-        lambda qualified, key: True
+    mla_patch.torch._C._dispatch_has_kernel_for_dispatch_key = lambda qualified, key: (
+        True
     )
 
     assert mla_patch.module.register_mla_cache_ops() is True

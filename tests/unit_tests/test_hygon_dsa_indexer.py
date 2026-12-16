@@ -130,9 +130,10 @@ def test_every_indexer_kernel_is_rebound(dsa_patch):
     ):
         assert getattr(dsa_patch["custom_ops"], name) is kernels[name]
     assert dsa_patch["sai"].fp8_fp4_mqa_logits is kernels["fp8_fp4_mqa_logits"]
-    assert dsa_patch["sai"].fp8_fp4_paged_mqa_logits is not kernels[
-        "fp8_fp4_paged_mqa_logits"
-    ]
+    assert (
+        dsa_patch["sai"].fp8_fp4_paged_mqa_logits
+        is not kernels["fp8_fp4_paged_mqa_logits"]
+    )
 
 
 def test_paged_adapter_uses_the_hcu_paged_kernel(dsa_patch):
