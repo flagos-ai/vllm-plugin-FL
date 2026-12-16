@@ -26,10 +26,12 @@ docker pull "$KUNLUNXIN_IMAGE"
 ```
 
 Build the CI image with `bash docker/build.sh --platform kunlunxin --target ci`.
-The recipe follows the [FlagOS Runtime 2.3.0 tag](https://flagos-ai.github.io/release-info/zh-cn/runtime/kunlunxin-xre5.37.1/)
-with Python 3.12. It installs FlagGems-vLLM and `vllm==0.32.0+flagos` and uses
-FlagCX from the Runtime. The plugin still requires the legacy `xtorch_ops` API
-for Kunlunxin attention, as tracked in
+The recipe uses the FlagOS Runtime 2.2.0 base image
+(`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.2.0`)
+with Python 3.10. It installs `flagcx==0.14.1+xre5.37.1` from the Kunlunxin
+index because the Runtime does not ship the Python 3.10 `flagcx` package, then
+installs FlagGems-vLLM and `vllm==0.32.0+flagos`. The plugin still requires the
+legacy `xtorch_ops` API for Kunlunxin attention, as tracked in
 [build-infra #2180](https://github.com/flagos-ai/build-infra/issues/2180).
 CI installs the pinned P800 FlagGems-vLLM provider for Runner V2 and the
 Python-only plugin from the checkout.
