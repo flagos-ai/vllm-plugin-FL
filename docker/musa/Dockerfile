@@ -25,7 +25,9 @@ SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261203
-ARG FLAGGEMS_VERSION=5.5.0rc1.post20261216
+# Do not name this FLAGGEMS_VERSION: the Runtime BASH_ENV hook auto-installs
+# that env var from the vendor/daily indexes before each RUN command runs.
+ARG FLAGGEMS_PIN=5.5.0rc1.post20261216
 ARG TORCHADA_VERSION=0.1.54
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_MUSA_INDEX_URL
@@ -36,7 +38,7 @@ RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir --no-deps \
         --extra-index-url "${FLAGOS_230_INDEX_URL}" \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
-        "flag_gems==${FLAGGEMS_VERSION}" \
+        "flag_gems==${FLAGGEMS_PIN}" \
         "torchada==${TORCHADA_VERSION}"
 
 # Install FlagGems-vLLM
