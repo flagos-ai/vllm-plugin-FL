@@ -11,7 +11,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -199,6 +201,54 @@ def test_functional_experts_calls_flaggems_with_exact_w8a8_contract(monkeypatch)
         arguments["output"],
         torch.full_like(arguments["output"], 3),
     )
+
+
+@pytest.mark.parametrize(
+    ("enabled", "vendor", "expected"),
+    [("0", "hygon", "flag_gems"), ("1", "nvidia", "public"), ("1", "hygon", "generic")],
+)
+def test_w8a8_experts_select_backend(monkeypatch, enabled, vendor, expected):
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", enabled)
+    for module, label in [
+        ("flag_gems", "flag_gems"),
+        ("flaggems_vllm", "public"),
+        ("flaggems_vllm.ops.fused_moe", "generic"),
+    ]:
+        backend = SimpleNamespace(
+            vendor_name=vendor, fused_experts_impl=Mock(return_value=label)
+        )
+        monkeypatch.setitem(sys.modules, module, backend)
+    assert moe_experts._flaggems_fused_experts_impl() == expected
+
+
+@pytest.mark.gpu
+def test_w8a8_experts_apply_channel_scales(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    pytest.importorskip("flaggems_vllm")
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", "1")
+    tokens, experts, hidden, intermediate, top_k = 128, 256, 2048, 256, 8
+    x = torch.ones((tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(tokens * top_k, device=x.device, dtype=torch.int32)
+    # Unit projections and normalized router weights give SiLU(1) per channel.
+    actual = moe_experts._flaggems_fused_experts_impl(
+        hidden_states=x,
+        w1=torch.ones(
+            (experts, 2 * intermediate, hidden), device=x.device, dtype=torch.int8
+        ),
+        w2=torch.ones(
+            (experts, hidden, intermediate), device=x.device, dtype=torch.int8
+        ),
+        topk_weights=torch.full((tokens, top_k), 1 / top_k, device=x.device),
+        topk_ids=(ids % experts).view(tokens, top_k),
+        use_int8_w8a8=True,
+        per_channel_quant=True,
+        w1_scale=torch.full(
+            (experts, 2 * intermediate, 1), 1 / hidden, device=x.device
+        ),
+        w2_scale=torch.full((experts, hidden, 1), 1 / intermediate, device=x.device),
+    )
+    torch.testing.assert_close(actual, torch.nn.functional.silu(x), rtol=0.02, atol=0)
 
 
 def test_functional_experts_rejects_prequantized_input(monkeypatch):

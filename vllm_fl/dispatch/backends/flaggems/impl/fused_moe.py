@@ -13,6 +13,22 @@ import vllm_fl.envs as fl_envs
 from vllm_fl.dispatch.capabilities import get_flaggems_operator
 
 
+def w8a8_fused_experts_flaggems(**kwargs) -> torch.Tensor:
+    """Resolve FlagGems lazily after the platform runtime is initialized."""
+    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
+        import flaggems_vllm as fused_ops
+
+        if fused_ops.vendor_name == "hygon":
+            # The specialized gate/up kernel can skip the W8A8 scales.
+            from flaggems_vllm.ops.fused_moe import fused_experts_impl
+
+            return fused_experts_impl(**kwargs)
+    else:
+        import flag_gems as fused_ops
+
+    return fused_ops.fused_experts_impl(**kwargs)
+
+
 def moe_align_block_size_flaggems(
     topk_ids: torch.Tensor,
     block_size: int,

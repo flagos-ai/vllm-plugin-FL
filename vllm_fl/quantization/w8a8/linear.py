@@ -22,7 +22,9 @@ from vllm.model_executor.kernels.linear import (
     Int8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils import replace_parameter
+from vllm.platforms import current_platform
 
+from vllm_fl import envs as fl_envs
 from vllm_fl.dispatch import CachedOp
 from vllm_fl.utils import (
     is_oot_enabled,
@@ -99,7 +101,13 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from flag_gems import scaled_mm
+        if (
+            fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM
+            and getattr(current_platform, "vendor_name", None) == "hygon"
+        ):
+            from flaggems_vllm.ops.triton_scaled_mm import triton_scaled_mm as scaled_mm
+        else:
+            from flag_gems import scaled_mm
 
         weight, weight_scale, _, _, _ = self._get_layer_params(layer)
         original_shape = x.shape
