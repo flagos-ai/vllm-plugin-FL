@@ -36,6 +36,7 @@ def moe_align_block_size_flaggems(
     sorted_ids, experts, padded = moe_align_block_size(
         routed, block_size, num_experts + 1, pad_sorted_ids=pad_sorted_ids
     )
+    all_ids, all_padded = sorted_ids, padded
     discarded = (~valid).sum(dtype=torch.int32)
     padded = padded - round_up(discarded, block_size)
 
@@ -47,11 +48,19 @@ def moe_align_block_size_flaggems(
     sorted_ids = sorted_ids[:max_num_tokens_padded]
     positions = torch.arange(max_num_tokens_padded, device=topk_ids.device)
     sorted_ids = torch.where(positions < padded, sorted_ids, count)
-    experts = experts[: triton.cdiv(max_num_tokens_padded, block_size)]
     active = (experts >= 0) & (experts < num_experts)
     if expert_map is not None:
         experts = expert_map[experts.clamp(0, num_experts - 1).long()]
-    return sorted_ids, torch.where(active, experts, -1), padded
+    experts = torch.where(active, experts, -1)
+    # Keep the trailing -1 blocks for both FlagGems projections. Other
+    # consumers still see the filtered alignment and its original capacity.
+    public_experts = experts[: triton.cdiv(max_num_tokens_padded, block_size)]
+    if not torch.compiler.is_compiling():
+        routes = (all_ids, experts, all_padded)
+        sorted_ids._fl_gemm_routes = routes
+        public_experts._fl_gemm_routes = routes
+        padded._fl_gemm_routes = routes
+    return sorted_ids, public_experts, padded
 
 
 def topk_softmax_flaggems(
@@ -82,6 +91,48 @@ def topk_softmax_flaggems(
     return topk_weights, topk_indices
 
 
+def _gemm_routes(
+    sorted_ids: torch.Tensor,
+    experts: torch.Tensor,
+    padded: torch.Tensor,
+    count: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Append -1 blocks so FlagGems writes zero for each omitted output row."""
+    # Reuse the unfiltered layout only for a matching alignment triple.
+    if not torch.compiler.is_compiling():
+        routes = getattr(sorted_ids, "_fl_gemm_routes", None)
+        if (
+            routes is not None
+            and getattr(experts, "_fl_gemm_routes", None) is routes
+            and getattr(padded, "_fl_gemm_routes", None) is routes
+        ):
+            return routes
+
+    # Compiled, copied or externally aligned tensors have only the live prefix.
+    device = sorted_ids.device
+    slots = torch.arange(sorted_ids.numel(), device=device)
+    valid = (slots < padded) & (sorted_ids >= 0) & (sorted_ids < count)
+    live = torch.where(valid, sorted_ids, count)
+    missing = sorted_ids.new_ones(count + 1)
+    missing.scatter_(0, live.long(), 0)
+
+    # Keep capacity static for graph replay. Compact the tail so even the
+    # small-batch launch (at most one block per route) covers every row.
+    ranks = missing[:-1].cumsum(0)
+    capacity = sorted_ids.numel() + round_up(count, block_size)
+    tokens = sorted_ids.new_full((capacity + 1,), count)
+    tokens[: live.numel()] = live
+    dest = torch.where(missing[:-1].bool(), padded + ranks - 1, capacity)
+    tokens.scatter_(0, dest, torch.arange(count, device=device, dtype=sorted_ids.dtype))
+
+    blocks = experts.new_full((triton.cdiv(capacity, block_size),), -1)
+    starts = torch.arange(experts.numel(), device=device) * block_size
+    blocks[: experts.numel()] = torch.where(starts < padded, experts, -1)
+    total = padded + round_up(ranks[-1:].to(padded.dtype), block_size)
+    return tokens[:-1], blocks, total
+
+
 def invoke_fused_moe_triton_kernel_flaggems(
     A,
     B,
@@ -107,6 +158,15 @@ def invoke_fused_moe_triton_kernel_flaggems(
     invoke_fused_moe_triton_kernel = get_flaggems_operator(
         "invoke_fused_moe_triton_kernel"
     )
+
+    if sorted_token_ids is not None and A.shape[0]:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = _gemm_routes(
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            A.shape[0] * top_k,
+            config["BLOCK_SIZE_M"],
+        )
 
     invoke_fused_moe_triton_kernel(
         A,
