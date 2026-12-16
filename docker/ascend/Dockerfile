@@ -41,7 +41,7 @@ RUN rm -rf /opt/flagtree/* && \
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
-        "flag-gems==5.6.0.dev20261214" \
+        "flag-gems==5.6.0.dev20261216" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM
