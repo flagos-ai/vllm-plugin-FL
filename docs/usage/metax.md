@@ -97,6 +97,10 @@ Check `mx-smi` and select idle cards before starting. The host needs Docker,
 checkpoints. The examples use `Qwen3.5-4B` and `Qwen3.6-35B-A3B` directly under
 that directory.
 
+FlagGems can detect MetaX automatically on the C550. The examples set
+`GEMS_VENDOR=metax` explicitly so the backend is also known to compatibility
+hooks that run before FlagGems initializes.
+
 ```bash
 export MODEL_ROOT=/data/models
 export CONTAINER=metax-vllm032

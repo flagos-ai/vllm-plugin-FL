@@ -9,6 +9,9 @@ unavailable-view error paths, the MetaX backend detection, and the
 optional-op exclusion list.
 """
 
+import sys
+import types
+
 import pytest
 import torch
 
@@ -91,9 +94,6 @@ class TestUnavailableViews:
 
     def test_accelerator_view_non_amd_raises(self, monkeypatch):
         """On a non-AMD vendor the dispatcher falls to the unavailable stub."""
-        import sys
-        import types
-
         # Stub vllm.platforms so the fallback probe resolves a plain vendor.
         vllm_mod = types.ModuleType("vllm")
         vllm_mod.__path__ = []
@@ -115,17 +115,25 @@ class TestMetaxDetection:
         monkeypatch.setenv("GEMS_VENDOR", "METAX")
         assert _is_metax_backend() is True
 
-    def test_env_var_unset_and_no_mcoplib(self, monkeypatch):
-        """Without the env var and without mcoplib the probe is False."""
+    def test_no_metax_signals(self, monkeypatch):
+        """The early probe works before FlagGems initializes its device."""
         monkeypatch.delenv("GEMS_VENDOR", raising=False)
-        monkeypatch.setitem(__import__("sys").modules, "vllm.platforms", None)
+        monkeypatch.setitem(sys.modules, "vllm.platforms", None)
+        monkeypatch.setitem(sys.modules, "flag_gems.runtime", None)
+        monkeypatch.setitem(sys.modules, "mcoplib", None)
+        assert _is_metax_backend() is False
+
+    def test_explicit_vendor_precedes_cached_device(self, monkeypatch):
+        monkeypatch.setenv("GEMS_VENDOR", "amd")
+        monkeypatch.setitem(sys.modules, "vllm.platforms", None)
+        monkeypatch.setitem(sys.modules, "mcoplib", None)
+        runtime = types.ModuleType("flag_gems.runtime")
+        runtime.device = types.SimpleNamespace(vendor_name="metax")
+        monkeypatch.setitem(sys.modules, "flag_gems.runtime", runtime)
         assert _is_metax_backend() is False
 
     def test_resolved_platform_hook_wins(self, monkeypatch):
         """An already-resolved vllm.platforms._current_platform is consulted."""
-        import sys
-        import types
-
         monkeypatch.delenv("GEMS_VENDOR", raising=False)
 
         class FakePlatform:
