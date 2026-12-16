@@ -23,6 +23,7 @@ def _apply_grouped(
     scales13,
     scales2,
     *,
+    bits,
     project,
     align,
     silu_and_mul,
@@ -30,6 +31,7 @@ def _apply_grouped(
 ):
     topk = topk_ids.shape[1]
     block_shape = [0, 128]
+    config_dtype = "int4_w4a16" if bits == 4 else "int8_w8a16"
     output = torch.empty_like(x)
     # Bound the intermediate activations by the number of routed tokens.
     chunk = 16384 // topk
@@ -38,7 +40,7 @@ def _apply_grouped(
         tokens = x[rows].contiguous()
         ids = topk_ids[rows].contiguous()
         config = try_get_optimal_moe_config(
-            w13.shape, w2.shape, topk, "int4_w4a16", len(tokens), block_shape
+            w13.shape, w2.shape, topk, config_dtype, len(tokens), block_shape
         )
         sorted_ids, experts, count = align(ids, config["BLOCK_SIZE_M"], w13.size(0))
         options = dict(
@@ -48,8 +50,8 @@ def _apply_grouped(
             num_tokens_post_padded=count,
             config=config,
             compute_type=tl.bfloat16 if x.dtype == torch.bfloat16 else tl.float16,
-            use_int8_w8a16=False,
-            use_int4_w4a16=True,
+            use_int8_w8a16=bits == 8,
+            use_int4_w4a16=bits == 4,
             block_shape=block_shape,
         )
         gate_up = x.new_empty((len(tokens), topk, w13.shape[1]))
@@ -82,24 +84,25 @@ def _apply_grouped(
 class PackedWNA16Experts(FusedMoEMethodBase):
     """Load rank-local WNA16 experts and execute the selected weight layout."""
 
-    def __init__(self, moe, *, execute):
+    def __init__(self, moe, *, bits: int, execute):
         super().__init__(moe)
-        self.bits = 4
+        self.bits = bits
         self.execute = execute
 
     @classmethod
-    def select(cls, layer):
+    def select(cls, layer, bits):
         if not cls.supports_layer(layer):
             return None
         gemm = resolve_op("fused_moe_wna16")
         execute = partial(
             _apply_grouped,
+            bits=bits,
             project=gemm,
             align=resolve_op("moe_align_block_size"),
             silu_and_mul=resolve_op("silu_and_mul"),
             moe_sum=resolve_op("moe_sum"),
         )
-        return cls(layer.moe_config, execute=execute)
+        return cls(layer.moe_config, bits=bits, execute=execute)
 
     @classmethod
     def supports_layer(cls, layer):
@@ -147,7 +150,9 @@ class PackedWNA16Experts(FusedMoEMethodBase):
                 or key in self.loaded
             ):
                 raise ValueError(f"Unexpected expert tensor {key}")
-            tensor = local_tensor(value, field, shard_id, self.moe.tp_rank, tp)
+            tensor = local_tensor(
+                value, field, shard_id, self.moe.tp_rank, tp, self.bits
+            )
             if tensor is not None:
                 dest = param.data[expert_id]
                 if shard_id != "w2":
@@ -158,7 +163,7 @@ class PackedWNA16Experts(FusedMoEMethodBase):
 
         for prefix, n, width in (("w13", 2 * i, h), ("w2", h, i)):
             for field, shape, dtype in (
-                ("qweight", (num_experts, n, width // 2), torch.uint8),
+                ("qweight", (num_experts, n, width * self.bits // 8), torch.uint8),
                 ("scales", (num_experts, n, width // 128), params_dtype),
                 ("g_idx", (0,), torch.int32),
                 ("qzeros", (0,), torch.int32),
@@ -223,8 +228,8 @@ class PackedWNA16ActOrderExperts(PackedWNA16Experts):
         with torch.inference_mode(False):
             for name, shape, dtype in (
                 ("order", (e, h), torch.int32),
-                ("packed13", (e, 2 * i, h // 2), torch.uint8),
-                ("packed2", (e, h, i // 2), torch.uint8),
+                ("packed13", (e, 2 * i, h * self.bits // 8), torch.uint8),
+                ("packed2", (e, h, i * self.bits // 8), torch.uint8),
                 ("scale13", (e, 2 * i, h // 128), params_dtype),
                 ("scale2", (e, h, i // 128), params_dtype),
             ):
@@ -249,7 +254,9 @@ class PackedWNA16ActOrderExperts(PackedWNA16Experts):
                 )
             expert[shard_id][field] = value
             if all(len(branch) == 4 for branch in expert.values()):
-                packed = prepare_expert(expert, self.moe.tp_rank, tp, self.dtype)
+                packed = prepare_expert(
+                    expert, self.moe.tp_rank, tp, self.dtype, self.bits
+                )
                 banks = (
                     layer.order,
                     layer.packed13,

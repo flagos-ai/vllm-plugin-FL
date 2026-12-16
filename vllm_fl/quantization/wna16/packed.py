@@ -11,7 +11,8 @@ def supports_grouped_shard(intermediate_size, tp_size):
     )
 
 
-def sorted_channels(projection):
+def sorted_channels(projection, bits=4):
+    per_word = 32 // bits
     groups = projection["g_idx"]
     q = projection["qweight"]
     scales = projection["scales"]
@@ -22,11 +23,11 @@ def sorted_channels(projection):
         or groups.dtype != torch.int32
         or k % 128
         or q.dtype != torch.int32
-        or q.shape != (k // 8, n)
+        or q.shape != (k // per_word, n)
         or scales.shape != (k // 128, n)
         or zeros.dtype != torch.int32
-        or zeros.shape != (k // 128, n // 8)
-        or not (zeros == 0x77777777).all()
+        or zeros.shape != (k // 128, n // per_word)
+        or not (zeros == (0x77777777 if bits == 4 else 0x7F7F7F7F)).all()
     ):
         raise ValueError("Expected symmetric AutoGPTQ group-128 projection")
     order = groups.argsort(stable=True)
@@ -35,20 +36,22 @@ def sorted_channels(projection):
     return order
 
 
-def pack_projection(projection, inputs, outputs):
+def pack_projection(projection, inputs, outputs, bits=4):
     """Convert input-packed GPTQ words to output-major bytes."""
     words = projection["qweight"].index_select(1, outputs)
+    if bits == 8:
+        return words.T.contiguous().view(torch.uint8).index_select(1, inputs)
     codes = (words[inputs // 8] >> ((inputs % 8) * 4)[:, None]) & 15
     return (codes[::2] | (codes[1::2] << 4)).T.to(torch.uint8).contiguous()
 
 
-def prepare_expert(expert, rank, tp, dtype):
+def prepare_expert(expert, rank, tp, dtype, bits=4):
     """Keep gate/up outputs aligned with the sorted input groups of down."""
     gate, up, down = (expert[name] for name in ("w1", "w3", "w2"))
-    order = sorted_channels(gate)
-    if not torch.equal(order, sorted_channels(up)):
+    order = sorted_channels(gate, bits)
+    if not torch.equal(order, sorted_channels(up, bits)):
         raise ValueError("Fused gate/up requires matching expert input groups")
-    intermediate_order = sorted_channels(down)
+    intermediate_order = sorted_channels(down, bits)
     intermediate = len(intermediate_order)
     if not 0 <= rank < tp or not supports_grouped_shard(intermediate, tp):
         raise ValueError("TP shard must contain complete sorted down groups")
@@ -56,9 +59,11 @@ def prepare_expert(expert, rank, tp, dtype):
     start = rank * width
     selected = intermediate_order[start : start + width]
     outputs = torch.arange(len(order), device=order.device)
-    w13 = torch.cat([pack_projection(branch, order, selected) for branch in (gate, up)])
+    w13 = torch.cat(
+        [pack_projection(branch, order, selected, bits) for branch in (gate, up)]
+    )
     s13 = torch.cat([branch["scales"][:, selected].T for branch in (gate, up)])
-    w2 = pack_projection(down, selected, outputs)
+    w2 = pack_projection(down, selected, outputs, bits)
     s2 = down["scales"][start // 128 : (start + width) // 128].T
     return (
         order.to(torch.int32),
@@ -69,14 +74,15 @@ def prepare_expert(expert, rank, tp, dtype):
     )
 
 
-def local_tensor(value, field, shard, rank, tp):
+def local_tensor(value, field, shard, rank, tp, bits=4):
     """Slice contiguous GPTQ groups on the projection's TP partition axis."""
+    per_word = 32 // bits
     down = shard == "w2"
     k, n = (512, 2048) if down else (2048, 512)
     shapes = {
         "g_idx": (k,),
-        "qzeros": (k // 128, n // 8),
-        "qweight": (k // 8, n),
+        "qzeros": (k // 128, n // per_word),
+        "qweight": (k // per_word, n),
         "scales": (k // 128, n),
     }
     if (
@@ -93,7 +99,7 @@ def local_tensor(value, field, shard, rank, tp):
             raise ValueError("Noncanonical group index in no-act-order weights")
         return None
     if field == "qzeros":
-        if not torch.all(value == 0x77777777):
+        if not torch.all(value == (0x77777777 if bits == 4 else 0x7F7F7F7F)):
             raise ValueError("Expected symmetric GPTQ zero point")
         return None
     axis = 0 if down else 1

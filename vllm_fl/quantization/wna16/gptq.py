@@ -7,6 +7,9 @@ import torch
 
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
+    MPLinearKernel,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.utils.gptq_utils import (
@@ -14,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.gptq_utils import (
 )
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.scalar_type import scalar_types
+from vllm.triton_utils import tl, triton
 
 from .kernel.w4a16_gemm import fl_triton_w4a16_gemm
 from .linear import FLWNA16LinearKernel
@@ -120,6 +124,142 @@ class FLGPTQInt4ActOrderKernel(_SortedGroupKernel):
         return y if bias is None else y + bias
 
 
+@triton.jit
+def _gptq_int8_gemm(
+    x,
+    words,
+    scales,
+    groups,
+    out,
+    m,
+    n: tl.constexpr,
+    k: tl.constexpr,
+    stride_m,
+    stride_k,
+    ordered: tl.constexpr,
+    bm: tl.constexpr,
+    bn: tl.constexpr,
+    bk: tl.constexpr,
+):
+    rows = tl.program_id(0) * bm + tl.arange(0, bm)
+    cols = tl.program_id(1) * bn + tl.arange(0, bn)
+    acc = tl.full((bm, bn), 0, tl.float32)
+    for tile in range(k // bk):
+        channels = tile * bk + tl.arange(0, bk)
+        a = tl.load(
+            x + rows[:, None] * stride_m + channels[None, :] * stride_k,
+            rows[:, None] < m,
+            other=0,
+        )
+        packed = tl.load(
+            words + (channels[:, None] // 4) * n + cols[None, :],
+            cols[None, :] < n,
+            other=0,
+        )
+        codes = ((packed >> (8 * (channels[:, None] % 4))) & 255) - 128
+        if ordered:
+            group = tl.load(groups + channels)
+            scale = tl.load(
+                scales + group[:, None] * n + cols[None, :], cols[None, :] < n, other=0
+            )
+        else:
+            scale = tl.load(scales + (tile * bk // 128) * n + cols, cols < n, other=0)[
+                None, :
+            ]
+        weight = (codes.to(tl.float32) * scale).to(a.dtype)
+        acc += tl.dot(a, weight)
+    tl.store(
+        out + rows[:, None] * n + cols[None, :],
+        acc,
+        (rows[:, None] < m) & (cols[None, :] < n),
+    )
+
+
+class FLGPTQInt8Kernel(MPLinearKernel):
+    """Consume GPTQ K-packed bytes and rank-local channels in checkpoint order."""
+
+    @classmethod
+    def get_min_capability(cls):
+        return 0
+
+    @classmethod
+    def can_implement(cls, config):
+        if (
+            config.weight_type != scalar_types.uint8b128
+            or config.zero_points
+            or config.group_size != 128
+            or config.partition_weight_shape[0] % 128
+            or config.partition_weight_shape[1] % 4
+            or config.act_type not in (torch.bfloat16, torch.float16)
+            or config.out_type not in (None, config.act_type)
+            or not _supports_gptq_linear()
+        ):
+            return False, "requires symmetric group-128 GPTQ INT8 on a supported device"
+        context = get_current_vllm_config_or_none()
+        quant = context.quant_config if context is not None else None
+        if (
+            not isinstance(quant, AutoGPTQConfig)
+            or quant.full_config.get("checkpoint_format") != "gptq"
+        ):
+            return False, "requires AutoGPTQ v1 packed weights"
+        return True, None
+
+    def process_weights_after_loading(self, layer):
+        words, scales, zeros, groups = self._get_weight_params(layer)
+        k, n = self.config.partition_weight_shape
+        full_k = self.config.full_weight_shape[0]
+        count = (full_k if self.config.has_g_idx else k) // 128
+        if (
+            words.shape != (k // 4, n)
+            or words.dtype != torch.int32
+            or scales.shape != (count, n)
+            or scales.dtype != self.config.act_type
+            or not words.is_contiguous()
+            or not scales.is_contiguous()
+            or zeros.shape != (count, n // 4)
+            or not torch.all(zeros == 0x7F7F7F7F)
+            or groups.shape != (k,)
+            or groups.dtype != torch.int32
+        ):
+            raise ValueError("Expected symmetric K-packed INT8 GPTQ v1 weights")
+        if self.config.has_g_idx:
+            counts = groups.cpu().long()
+            if (
+                counts.min() < 0
+                or counts.max() >= count
+                or counts.bincount(minlength=count).max() > 128
+            ):
+                raise ValueError("Invalid GPTQ group indices for replicated scales")
+        else:
+            expected = torch.arange(k, device=groups.device) // 128
+            if not torch.equal(groups - groups[0], expected):
+                raise ValueError("Expected contiguous GPTQ groups for local scales")
+
+    def apply_weights(self, layer, x, bias=None):
+        words, scales, _, groups = self._get_weight_params(layer)
+        k, n = self.config.partition_weight_shape
+        a = x.reshape(-1, k)
+        out = x.new_empty((a.shape[0], n))
+        if a.shape[0]:
+            _gptq_int8_gemm[(triton.cdiv(a.shape[0], 16), triton.cdiv(n, 64))](
+                a,
+                words,
+                scales,
+                groups,
+                out,
+                a.shape[0],
+                n,
+                k,
+                *a.stride(),
+                self.config.has_g_idx,
+                16,
+                64,
+                32,
+            )
+        result = out.view(*x.shape[:-1], n)
+        return result if bias is None else result + bias
+
+
 logger = init_logger(__name__)
 
 
@@ -135,7 +275,11 @@ def _install_gptq_moe_selector() -> None:
             return original(config, layer, prefix)
 
         canonical_gptq = (
-            config.weight_bits == 4
+            config.weight_bits in (4, 8)
+            and (
+                config.weight_bits == 4
+                or config.full_config.get("checkpoint_format") == "gptq"
+            )
             and config.is_sym
             and config.group_size == 128
             and get_dynamic_override(config, prefix) is None
@@ -150,7 +294,7 @@ def _install_gptq_moe_selector() -> None:
             experts_cls = (
                 PackedWNA16ActOrderExperts if config.desc_act else PackedWNA16Experts
             )
-            experts = experts_cls.select(layer)
+            experts = experts_cls.select(layer, config.weight_bits)
             if experts is not None:
                 logger.info_once(
                     "Using %s for GPTQ INT%d MoE.",
@@ -166,6 +310,7 @@ def _install_gptq_moe_selector() -> None:
 
 def register_gptq_formats(registry):
     candidates = registry.setdefault(PlatformEnum.OOT, [])
-    if FLGPTQInt4ActOrderKernel not in candidates:
-        candidates.insert(0, FLGPTQInt4ActOrderKernel)
+    for kernel in (FLGPTQInt4ActOrderKernel, FLGPTQInt8Kernel):
+        if kernel not in candidates:
+            candidates.insert(0, kernel)
     _install_gptq_moe_selector()
