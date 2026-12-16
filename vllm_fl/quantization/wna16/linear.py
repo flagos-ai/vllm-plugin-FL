@@ -7,7 +7,6 @@ from __future__ import annotations
 import torch
 
 from vllm.model_executor.kernels.linear import MPLinearKernel, MPLinearLayerConfig
-from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
 from vllm.scalar_type import scalar_types
 
@@ -34,6 +33,9 @@ class FLWNA16LinearKernel(MPLinearKernel):
                 f"Quant type {config.weight_type} is unsupported; "
                 f"supported: {cls.SUPPORTED_QUANT_TYPES}",
             )
+
+        if config.zero_points != (config.weight_type == scalar_types.uint4):
+            return False, "FLWNA16 requires explicit zero points only for uint4"
 
         if config.act_type not in (torch.float16, torch.bfloat16):
             return False, "FLWNA16 requires FP16 or BF16 activations"
@@ -78,35 +80,53 @@ class FLWNA16LinearKernel(MPLinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        def repack_weight(parameter: BasevLLMParameter) -> BasevLLMParameter:
+        def transform_weight(parameter: BasevLLMParameter) -> BasevLLMParameter:
             # Restore canonical checkpoint layout [N, K // 8].
             permute_param_layout_(parameter, input_dim=1, output_dim=0, packed_dim=1)
 
             parameter.data = repack_uint4_kpacked_to_npacked(parameter.data)
             return parameter
 
-        def transpose_scale(parameter: BasevLLMParameter) -> BasevLLMParameter:
-            # Checkpoint: [N, K // G]
-            # Kernel:     [K // G, N]
-            permute_param_layout_(parameter, input_dim=1, output_dim=0)
-            parameter.data = parameter.data.transpose(-2, -1).contiguous()
+        def transform_scale(parameter: BasevLLMParameter) -> BasevLLMParameter:
+            permute_param_layout_(parameter, input_dim=0, output_dim=1)
+            parameter.data = parameter.data.contiguous()
             return parameter
 
-        self._transform_param(layer, self.w_q_name, repack_weight)
-        self._transform_param(layer, self.w_s_name, transpose_scale)
-
-        if self.w_zp_name is not None:
-            zero_point = getattr(layer, self.w_zp_name, None)
-
-            if zero_point is not None:
-                replace_parameter(
-                    layer,
-                    self.w_zp_name,
-                    torch.nn.Parameter(
-                        zero_point.data.transpose(-2, -1).contiguous(),
-                        requires_grad=False,
-                    ),
+        def transform_zero_point(parameter: BasevLLMParameter) -> BasevLLMParameter:
+            # Both checkpoint layouts pack N. Equal axis sizes cannot identify N.
+            output_dim = getattr(parameter, "output_dim", None)
+            if (
+                parameter.ndim != 2
+                or parameter.dtype != torch.int32
+                or output_dim not in (0, 1)
+                or getattr(parameter, "input_dim", None) not in (None, 1 - output_dim)
+                or getattr(parameter, "packed_dim", None) != output_dim
+                or getattr(parameter, "packed_factor", None) != 8
+            ):
+                raise ValueError(
+                    "Expected 2D int32 zero points packed 8 per output word"
                 )
+
+            permute_param_layout_(parameter, input_dim=0, output_dim=1, packed_dim=1)
+            k, n = self.config.partition_weight_shape
+            groups = 1 if self.config.group_size == -1 else k // self.config.group_size
+            if parameter.shape != (groups, n // 8):
+                raise ValueError(
+                    f"Expected zero points of shape {(groups, n // 8)}, got {parameter.shape}"
+                )
+            parameter.data = parameter.data.contiguous()
+            return parameter
+
+        if self.config.zero_points:
+            if self.w_zp_name is None or getattr(layer, self.w_zp_name, None) is None:
+                raise ValueError("Asymmetric W4A16 requires packed zero points")
+            self._transform_param(layer, self.w_zp_name, transform_zero_point)
+        elif self.w_zp_name is not None:
+            # Symmetric GPTQ checkpoints can still register a qzeros placeholder.
+            layer.register_parameter(self.w_zp_name, None)
+
+        self._transform_param(layer, self.w_q_name, transform_weight)
+        self._transform_param(layer, self.w_s_name, transform_scale)
 
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
