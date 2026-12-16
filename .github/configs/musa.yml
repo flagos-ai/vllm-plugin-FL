@@ -21,7 +21,7 @@ platform: musa
 ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev@sha256:92f375677d3f3c88f5a130e88006b2af6f47be2ec04abaece73828637580a3f0
 
 runner_labels:
-  - flagcicd-musa-dood-vllm032
+  - mt-cicd-vllm-plugin
 
 container_volumes:
   - /data:/data:ro
