@@ -62,6 +62,10 @@ flagos_blacklist:
   - ones
   - arange
   - cat
+  - sum_dim
+  # Wide-vocabulary top-k/top-p sampling needs both ATen sort variants.
+  - sort
+  - sort_stable
   - slice
   - stack
   # First-use FlagGems linear autotuning can corrupt dynamic prefill on BW1100.
