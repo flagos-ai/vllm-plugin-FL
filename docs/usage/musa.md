@@ -12,37 +12,42 @@ runtime baseline is:
 
 | Component | Version |
 |---|---|
+| Prebuilt image | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev` |
+| Base image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0` |
 | Python | 3.10 |
-| PyTorch / TorchMUSA | 2.9.1 (`torch.version.musa` = `50200`) / 2.9.1 |
+| PyTorch / TorchMUSA | 2.9.1+musa5.2.0 (`torch.version.musa` = `50200`) / 2.9.1 |
+| TorchAda | `0.1.54` |
 | MUSA SDK | 5.2.0 |
-| vLLM | 0.32.0 `empty` build |
-| FlagGems | `5.4.0` |
+| vLLM | `0.32.0+flagos` |
+| FlagGems | `5.5.0rc1.post20261216` |
+| FlagGems-vllm | `0.3.0.dev20261203` |
 | FlagTree | `0.7.0+mthreads3.6` (also provides Triton 3.6.0) |
 
 The [CI configuration](../../.github/configs/musa.yml) pins the adapted image:
 
 ```text
-harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-musa-ci
+harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev
 ```
 
-The image is published to the `plugin` project. It contains the vendor runtime,
-the vLLM 0.32.0 empty wheel, the shared `flaggems-vllm` provider preinstalled at
-the pinned commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19`, and the test
-tooling; only the plugin itself is installed from the checkout at job time by
-[`.github/scripts/musa/setup.sh`](../../.github/scripts/musa/setup.sh). The
-0.32.0 adaptation was additionally validated on the FlagOS 2.3 runtime image
-`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0`
-with the plugin installed editable (see below).
+The image is published to the `flagos-dev` project and built with
+`./docker/build.sh --platform musa --target dev` (or `--target ci`, which maps to
+the same `dev` stage) on the FlagOS 2.3 runtime base
+(`flagos-runtime-mthreads-musa5.2.0:2.3.0`). It contains the vendor runtime, the
+`vllm==0.32.0+flagos` wheel, the test tooling, and pinned Python packages:
+`flag_gems==5.5.0rc1.post20261216` from the `flagos-pypi-230` index with
+`torchada==0.1.54`, and `flaggems-vllm==0.3.0.dev20261203` from
+`flagos-pypi-daily`. Only the plugin itself is installed from the checkout at job
+time by [`.github/scripts/musa/setup.sh`](../../.github/scripts/musa/setup.sh)
+(`pip install --no-build-isolation --no-deps -e .`).
 
-The image provides the vendor runtime and an ordinary empty vLLM wheel. Preserve
+The pinned FlagGems 5.5.0rc1 build carries the complete int64 index-offset fix
+(FlagGems #4153) and runtime-device-aware `pin_memory` handling; earlier 5.4.0
+and 5.5.0 daily builds failed on MUSA with the 35B-A3B index kernel illegal
+memory access and the `pin_memory` "MUSA is not an accelerator" error.
+
+The image provides the vendor runtime and the `vLLM 0.32.0+flagos` wheel. Preserve
 its Torch, TorchMUSA and SDK packages when installing the plugin. Generic PyPI
 Torch, CUDA wheels or a standalone Triton are not substitutes for this MUSA stack.
-
-One dependency is pinned on top of vLLM's requirement list: `websockets==16.0`.
-The 17.x releases require Python 3.11 and fail at import on this 3.10 stack
-(`logging.LoggerAdapter[Any]` is not subscriptable), which aborts uvicorn's
-websocket protocol import before the server binds. The CI image installs that pin
-and asserts the version at build time.
 
 ## Required dependencies and issue handling
 
@@ -75,10 +80,9 @@ directory:
 
 ```bash
 set -euo pipefail
-# Validated runtime. The CI image adds the same vLLM 0.32.0 empty wheel:
-#   harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-musa-ci
-# Installing the plugin editable from the checkout below works on either image.
-IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
+# Validated image (FlagOS Runtime 2.3.0 base + vLLM 0.32.0+flagos +
+# FlagGems 5.5.0rc1.post20261216).
+IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev
 MODEL_DIR="$HOME/models/Qwen3-0.6B"
 SOURCE_DIR="$PWD/vllm-plugin-FL"
 PHYSICAL_DEVICE=0  # Replace with the host card allocated to your job.
@@ -154,16 +158,11 @@ PYTHON=/flagos/bin/python
 unset SETUPTOOLS_SCM_PRETEND_VERSION SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_PLUGIN_FL
 env -u VLLM_VENDOR "$PYTHON" -m pip install \
   --no-deps --no-build-isolation -e .
-"$PYTHON" .github/scripts/install_flaggems_vllm.py
 ```
 
-The last command is a **verification**: the image ships the shared FlagGems-vllm
-provider preinstalled from the repository's pinned upstream commit
-`b5c2c2249319277ccda4d41aa0f65164bd9b2a19`; the script skips installation when
-that exact source is already installed and otherwise installs it, then checks
-that the existing runtime package versions remain unchanged.
-This provider is separate from the corrected FlagGems wheel already in the image.
-Do not install generic PyPI Torch/CUDA packages or replace the image's dependencies.
+The image ships the `flaggems-vllm` provider (`0.3.0.dev20261203`) and the pinned
+FlagGems wheel; installing the plugin does not replace them. Do not install
+generic PyPI Torch/CUDA packages or replace the image's dependencies.
 
 Check the runtime before loading the model:
 
@@ -177,9 +176,10 @@ import vllm_fl
 from vllm.platforms import current_platform
 
 expected = {
-    "vllm": "0.32.0",
-    "flag-gems": "5.4.0",
+    "vllm": "0.32.0+flagos",
+    "flag-gems": "5.5.0rc1.post20261216",
     "flagtree": "0.7.0+mthreads3.6",
+    "flaggems-vllm": "0.3.0.dev20261203",
 }
 for package, wanted in expected.items():
     assert version(package).startswith(wanted), (package, version(package))
@@ -192,8 +192,9 @@ print("MUSA runtime ready:", vllm_fl.__file__)
 PY
 ```
 
-The [CI setup script](../../.github/scripts/musa/setup.sh) additionally installs
-test-reporting plugins. Running that script is not required for this deployment.
+The [CI setup script](../../.github/scripts/musa/setup.sh) only installs the
+checked-out plugin; its test-reporting plugins are already in the `dev` image.
+Running that script is not required for this deployment.
 
 ## Start the server and send a request
 
@@ -293,11 +294,13 @@ they do not establish a latency or throughput guarantee.
 
 ## CI coverage
 
-The `v0.32.0-musa-ci` image referenced by the CI configuration is built with
-`./docker/build.sh --platform musa --target ci` on the FlagOS 2.3 runtime
-(`flagos-runtime-mthreads-musa5.2.0:2.3.0`) and pushed to the `plugin` project.
-The 0.32.0 adaptation was verified on that runtime with the plugin installed
-editable, using
+The `v0.32.0-musa-dev` image referenced by the CI configuration is built with
+`./docker/build.sh --platform musa --target dev` (or `--target ci`) on the
+FlagOS 2.3 runtime (`flagos-runtime-mthreads-musa5.2.0:2.3.0`) and pushed to the
+`flagos-dev` project. It pins `vllm==0.32.0+flagos`,
+`flag_gems==5.5.0rc1.post20261216`, `flaggems-vllm==0.3.0.dev20261203`, and
+`torchada==0.1.54`. The 0.32.0 adaptation was verified on that runtime with the
+plugin installed editable, using
 `tools/adaptation-gate-cases/run_serve_graph.sh` / `run_serve_eager.sh` followed
 by `run_test.sh` for Qwen3.6-27B and Qwen3.6-35B-A3B in both eager and graph
 modes. On this runtime the four gate groups finish with `GATE_TEST_RC=0`
@@ -340,8 +343,10 @@ not here.
   own card; the compatibility fallback handles both `auto` and `musa` device
   strings.
 - The CI platform configuration lowers `gpu_memory_utilization` to 0.6 for the
-  V2 warmup, and `.github/scripts/musa/setup.sh` asserts the pinned dependency
-  tuple (vLLM 0.32, FlagGems 5.4, FlagTree 0.7, Triton 3.6, torch 2.9).
+  V2 warmup, and `.github/scripts/musa/setup.sh` only installs the checked-out
+  plugin; the dependency tuple (vLLM 0.32.0+flagos, FlagGems
+  5.5.0rc1.post20261216, FlagTree 0.7, Triton 3.6, torch 2.9) is fixed by the
+  image build.
 - MLA support lives entirely in the vendor package:
   `PlatformFL.get_mla_prefill_backend_cls` returns `MUSA_SDPA_MLA`, and
   `_C_cache_ops::concat_and_cache_mla` is registered for `PrivateUse1`,
