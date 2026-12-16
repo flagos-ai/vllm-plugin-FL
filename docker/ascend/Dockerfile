@@ -14,6 +14,7 @@
 
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
 ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
+ARG FLAGOS_230_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-230/simple
 ARG FLAGOS_ASCEND_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-ascend/simple
 ARG FLAGOS_HOSTED_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
 
@@ -37,11 +38,13 @@ RUN rm -rf /opt/flagtree/* && \
         --extra-index-url "${FLAGOS_HOSTED_INDEX_URL}" \
         "flagtree==${FLAGTREE_VERSION}"
 
-# Upgrade the runtime's FlagGems and install FlagGems-vLLM together.
+# Upgrade the runtime's FlagGems (RC 2.3.0) and install FlagGems-vLLM together.
+ARG FLAGOS_230_INDEX_URL
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
+        --extra-index-url "${FLAGOS_230_INDEX_URL}" \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
-        "flag-gems==5.6.0.dev20261216" \
+        "flag-gems==5.5.0rc1.post20261216" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
 # Install vLLM
