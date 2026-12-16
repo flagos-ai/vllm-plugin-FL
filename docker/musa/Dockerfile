@@ -15,6 +15,7 @@
 ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
 ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
 ARG FLAGOS_MUSA_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-mthreads/simple
+ARG FLAGOS_230_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-230/simple
 
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
@@ -24,14 +25,16 @@ SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261203
-ARG FLAGGEMS_VERSION=5.5.0.dev20261206
+ARG FLAGGEMS_VERSION=5.5.0rc1.post20261216
 ARG TORCHADA_VERSION=0.1.54
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_MUSA_INDEX_URL
+ARG FLAGOS_230_INDEX_URL
 
 # Install FlagGems and TorchAda
 RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir --no-deps \
+        --extra-index-url "${FLAGOS_230_INDEX_URL}" \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flag_gems==${FLAGGEMS_VERSION}" \
         "torchada==${TORCHADA_VERSION}"
