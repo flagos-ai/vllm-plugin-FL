@@ -52,6 +52,7 @@ class _TopkIds:
     def __init__(self, device, count=12):
         self.device = SimpleNamespace(type=device)
         self.values = torch.arange(count, device="cpu", dtype=torch.int32)
+        self.dtype = self.values.dtype
 
     def numel(self):
         return self.values.numel()
@@ -81,6 +82,7 @@ def _cpu_allocations(adapter, topk_ids, cuda_alias_available=False):
     adapter.torch = SimpleNamespace(
         empty=empty,
         int32=torch.int32,
+        int64=torch.int64,
         cuda=SimpleNamespace(is_available=lambda: cuda_alias_available),
     )
     return buffers

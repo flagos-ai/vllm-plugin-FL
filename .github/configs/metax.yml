@@ -18,12 +18,12 @@
 platform: metax
 
 # Docker image for this hardware.
-ci_image: harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-metax-ci@sha256:734c6f7d620e2ca3be4fa382a9e2cd6e1d345a310e2e502f11317b5521b886ae
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-dev@sha256:86bd361c4d9f27423f73abff6e7bf2c4cd7c73bbbce45d56d6126a7fe4e3e47f
 
 # Runner labels for this hardware.
 # Keep this aligned with the MetaX C550 runner label.
 runner_labels:
-  - metax-c550-124
+  - flagcicd-metax-dood-vllm032
 
 # Container volumes (hardware-specific paths).
 container_volumes:
@@ -36,5 +36,9 @@ container_options: >-
   --shm-size=64g
   --device /dev/dri:/dev/dri:rwm
   --device /dev/mxcd:/dev/mxcd:rwm
+  --group-add video
+  --env CUDA_VISIBLE_DEVICES
+  --env MACA_VISIBLE_DEVICES
   --env GEMS_VENDOR=metax
   --env VLLM_PLUGINS=fl
+  --env VLLM_USE_V2_MODEL_RUNNER=1

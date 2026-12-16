@@ -74,7 +74,7 @@ global_trigger_paths:
 
 platforms:
   nvidia:
-    enabled: false
+    enabled: true
     trigger_paths:
       - vllm_fl/dispatch/config/nvidia.yaml
       - vllm_fl/dispatch/config/nvidia_hopper.yaml
@@ -87,7 +87,7 @@ platforms:
   # MUSA-only validation: the other backends keep their configs but are
   # disabled until this Runtime 2.3.0 image passes the four test scopes.
   ascend:
-    enabled: false
+    enabled: true
     trigger_paths:
       - vllm_fl/dispatch/config/ascend.yaml
       - tests/platforms/ascend.yaml
@@ -109,7 +109,7 @@ platforms:
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
   metax:
-    enabled: false
+    enabled: true
     trigger_paths:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
@@ -118,7 +118,7 @@ platforms:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
   musa:
-    enabled: false
+    enabled: true
     trigger_paths:
       - .github/configs/musa.yml
       - .github/scripts/musa/
@@ -134,16 +134,22 @@ platforms:
       - vllm_fl/dispatch/backends/vendor/musa/
   enflame:
     # setup.sh uses image-provided vLLM 0.32 and installs the plugin checkout.
-    enabled: false
+    enabled: true
     trigger_paths:
+      - .github/configs/enflame.yml
+      - .github/scripts/enflame/
+      - docker/enflame/
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
       - tests/platforms/enflame.yaml
     exempt_from_global:
+      - .github/configs/enflame.yml
+      - .github/scripts/enflame/
+      - docker/enflame/
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
   kunlunxin:
-    enabled: false
+    enabled: true
     trigger_paths:
       - .github/configs/kunlunxin.yml
       - .github/scripts/kunlunxin/
@@ -158,7 +164,7 @@ platforms:
       - vllm_fl/dispatch/config/kunlunxin.yaml
       - vllm_fl/dispatch/backends/vendor/kunlunxin/
   thead:
-    enabled: false
+    enabled: true
     trigger_paths:
       - .github/configs/thead.yml
       - .github/scripts/thead/
@@ -173,11 +179,13 @@ platforms:
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
   iluvatar:
-    enabled: false
+    enabled: true
     trigger_paths:
+      - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/
       - tests/platforms/iluvatar.yaml
     exempt_from_global:
+      - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/

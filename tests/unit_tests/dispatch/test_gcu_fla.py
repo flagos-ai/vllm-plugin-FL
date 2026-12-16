@@ -33,6 +33,7 @@ class _CaptureKernel:
 @pytest.mark.parametrize("use_exp2", [False, True])
 def test_chunk_wrapper_preserves_kda_exp2_option(monkeypatch, use_exp2):
     kernel = _CaptureKernel()
+    monkeypatch.setattr(chunk_delta_h, "_upstream_launcher", None)
     monkeypatch.setattr(
         chunk_delta_h, "chunk_gated_delta_rule_fwd_kernel_h_blockdim64_gcu", kernel
     )
@@ -141,3 +142,11 @@ def test_gcu_output_grid_dimensions_do_not_specialize():
         parameter = next(param for param in kernel.params if param.name == name)
         assert parameter.do_not_specialize
         assert not parameter.is_constexpr
+
+
+def test_fla_grid_bounded_and_rejects_overflow():
+    from vllm_fl.dispatch.backends.vendor.gcu.impl.fla_grid import gcu_flat_grid
+
+    assert gcu_flat_grid(255 * 65535) == (65535, 255)
+    with pytest.raises(ValueError, match="exceeds GCU grid capacity"):
+        gcu_flat_grid(255 * 65535 + 1)
