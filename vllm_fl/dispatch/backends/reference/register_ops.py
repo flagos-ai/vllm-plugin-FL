@@ -24,7 +24,9 @@ def _bind_is_available(fn, is_available_fn):
     return wrapper
 
 
-def _reference_w8a8_moe_experts(*, activation, global_num_experts, **kwargs):
+def _reference_w8a8_moe_experts(
+    *, activation, global_num_experts, output=None, **kwargs
+):
     """Use the independent PyTorch W8A8 path when policy requests reference."""
     if activation != "silu":
         raise NotImplementedError("Reference W8A8 MoE supports SwiGLU only")

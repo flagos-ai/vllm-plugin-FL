@@ -20,6 +20,7 @@ kernel_launch_configs:
     32: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [2]}
     64: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [1, 2]}
   moe:
+    reuse_output: true
     key: 288,256,int8_w8a8,0,0
     tokens:
       1: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}

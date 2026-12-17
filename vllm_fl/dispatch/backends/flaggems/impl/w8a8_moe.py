@@ -5,6 +5,12 @@
 import inspect
 from functools import cache
 
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 
 def _flaggems_fused_experts_impl(**kwargs):
     """Resolve FlagGems lazily after the platform runtime is initialized."""
@@ -23,6 +29,11 @@ def _clamped_experts():
     return fused_experts_impl
 
 
+@cache
+def _supports_output(experts):
+    return "output" in inspect.signature(experts).parameters
+
+
 def w8a8_moe_experts(
     *,
     hidden_states,
@@ -39,6 +50,7 @@ def w8a8_moe_experts(
     activation,
     global_num_experts,
     clamp_limit,
+    output=None,
 ):
     if activation != "silu":
         raise NotImplementedError("FlagGems W8A8 MoE supports SwiGLU only")
@@ -53,6 +65,21 @@ def w8a8_moe_experts(
         activation_params = dict(
             gemm1_alpha=1.0, gemm1_beta=0.0, gemm1_clamp_limit=clamp_limit
         )
+    if (
+        output is not None
+        and output.is_contiguous()
+        and not torch._C._overlaps(output, hidden_states)
+    ):
+        provider = experts
+        if provider is _flaggems_fused_experts_impl:
+            from flaggems_vllm import fused_experts_impl
+
+            provider = fused_experts_impl
+        if _supports_output(provider):
+            activation_params["output"] = output
+            logger.info_once(
+                "FGV W8A8 experts write directly to the caller output buffer."
+            )
     return experts(
         hidden_states=hidden_states,
         w1=w1,

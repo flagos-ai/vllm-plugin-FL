@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from functools import cached_property
+
 import torch
 import torch.nn.functional as F
 
@@ -25,6 +27,13 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     fused_experts as _vllm_fused_experts,
 )
+
+
+def _reuse_experts_output():
+    from vllm_fl.dispatch.config import get_effective_config
+
+    config = get_effective_config().get("kernel_launch_configs", {}).get("moe") or {}
+    return bool(config.get("reuse_output", False))
 
 
 def _dynamic_int8_qdq(value: torch.Tensor) -> torch.Tensor:
@@ -354,6 +363,12 @@ class FlagGemsW8A8Experts(TritonExperts):
     def expects_unquantized_inputs(self) -> bool:
         return True
 
+    @cached_property
+    def _reuse_output_enabled(self) -> bool:
+        # Deployment options are fixed before graph capture, like the other
+        # model launch choices. Do not parse the YAML for every eager layer.
+        return _reuse_experts_output()
+
     def apply(
         self,
         output: torch.Tensor,
@@ -431,8 +446,10 @@ class FlagGemsW8A8Experts(TritonExperts):
             activation=activation.value,
             global_num_experts=global_num_experts,
             clamp_limit=self.activation_config.clamp_limit,
+            **({"output": output} if self._reuse_output_enabled else {}),
         )
-        output.copy_(result)
+        if result is not output:
+            output.copy_(result)
 
 
 __all__ = [
