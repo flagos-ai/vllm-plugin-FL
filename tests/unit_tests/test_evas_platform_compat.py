@@ -207,3 +207,40 @@ def test_lpu_event_mirrors_when_base_record_silently_succeeds(
     end.record(stream)
     assert ev.elapsed_time(end) == 2.5
     assert ("synchronize",) in calls
+
+
+def test_lpu_torch_compile_direct_call_with_kwargs_returns_model():
+    def fn(x):
+        return x + 1
+
+    assert pc._lpu_torch_compile(fn) is fn
+    assert pc._lpu_torch_compile(fn, backend="eager") is fn
+    assert pc._lpu_torch_compile(fn, backend="eager")(3) == 4
+    assert (
+        pc._lpu_torch_compile(
+            fn,
+            fullgraph=True,
+            dynamic=False,
+            backend="eager",
+            mode="default",
+            options={"max_autotune": False},
+            disable=True,
+        )
+        is fn
+    )
+    assert pc._lpu_torch_compile(model=fn, mode="reduce-overhead") is fn
+
+
+def test_lpu_torch_compile_decorator_factory_forms_return_identity():
+    def fn(x):
+        return x + 1
+
+    assert pc._lpu_torch_compile()(fn) is fn
+    assert pc._lpu_torch_compile(backend="eager")(fn) is fn
+    assert pc._lpu_torch_compile(mode="default", dynamic=True)(fn)(3) == 4
+
+    @pc._lpu_torch_compile(backend="eager")
+    def decorated(x):
+        return x + 2
+
+    assert decorated(3) == 5

@@ -362,10 +362,30 @@ def _platform_cuda_stream() -> None:
 # ---- torch.compile ----
 
 
-def _lpu_torch_compile(*args, **kwargs):
-    if len(args) == 1 and callable(args[0]) and not kwargs:
-        return args[0]
-    return lambda fn: fn
+def _lpu_torch_compile(
+    model=None,
+    *,
+    fullgraph=False,
+    dynamic=None,
+    backend="inductor",
+    mode=None,
+    options=None,
+    disable=False,
+):
+    """Eager LPU stand-in for ``torch.compile``.
+
+    Mirror the upstream call contract: a callable model passed directly
+    (with or without compiler options) is returned unchanged, while calling
+    without a model returns the identity decorator.  Failing to check for a
+    model before handling kwargs used to send the direct-call form into the
+    decorator branch, so ``torch.compile(fn, backend="eager")(x)`` returned
+    ``fn`` instead of calling it.
+    """
+    if model is None:
+        return lambda fn: fn
+    if not callable(model):
+        raise TypeError("torch.compile expects a callable model")
+    return model
 
 
 _lpu_torch_compile._lpu_compile_patch = True
