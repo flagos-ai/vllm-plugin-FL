@@ -16,7 +16,7 @@ runtime baseline is:
 | Base image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0` |
 | Python | 3.10 |
 | PyTorch / TorchMUSA | 2.9.1+musa5.2.0 (`torch.version.musa` = `50200`) / 2.9.1 |
-| TorchAda | `0.1.54` |
+| TorchAda | `0.1.117` (from the base Runtime image) |
 | MUSA SDK | 5.2.0 |
 | vLLM | `0.32.0+flagos` |
 | FlagGems | `5.5.0rc1.post20261216` |
@@ -34,10 +34,14 @@ The image is published to the `flagos-dev` project and built with
 the same `dev` stage) on the FlagOS 2.3 runtime base
 (`flagos-runtime-mthreads-musa5.2.0:2.3.0`). It contains the vendor runtime, the
 `vllm==0.32.0+flagos` wheel, the test tooling, and pinned Python packages:
-`flag_gems==5.5.0rc1.post20261216` from the `flagos-pypi-230` index with
-`torchada==0.1.54`, and `flaggems-vllm==0.3.0.dev20261203` from
-`flagos-pypi-daily`. Only the plugin itself is installed from the checkout at job
-time by [`.github/scripts/musa/setup.sh`](../../.github/scripts/musa/setup.sh)
+`flag_gems==5.5.0rc1.post20261216` from the `flagos-pypi-230` index, and
+`flaggems-vllm==0.3.0.dev20261203` from `flagos-pypi-daily`. TorchAda stays at
+the `0.1.117` vendored in the Runtime base image; do not downgrade it to
+`0.1.54`, whose `torch.device` wrapper is not re-registered with
+`torch.fx.graph` codegen and makes FX graphs with device constants fail with
+`NameError: name 'device' is not defined`. Only the plugin itself is installed
+from the checkout at job time by
+[`.github/scripts/musa/setup.sh`](../../.github/scripts/musa/setup.sh)
 (`pip install --no-build-isolation --no-deps -e .`).
 
 The pinned FlagGems 5.5.0rc1 build carries the complete int64 index-offset fix
@@ -298,9 +302,9 @@ The `v0.32.0-musa-dev` image referenced by the CI configuration is built with
 `./docker/build.sh --platform musa --target dev` (or `--target ci`) on the
 FlagOS 2.3 runtime (`flagos-runtime-mthreads-musa5.2.0:2.3.0`) and pushed to the
 `flagos-dev` project. It pins `vllm==0.32.0+flagos`,
-`flag_gems==5.5.0rc1.post20261216`, `flaggems-vllm==0.3.0.dev20261203`, and
-`torchada==0.1.54`. The 0.32.0 adaptation was verified on that runtime with the
-plugin installed editable, using
+`flag_gems==5.5.0rc1.post20261216`, and `flaggems-vllm==0.3.0.dev20261203`; it
+keeps the Runtime base image's TorchAda `0.1.117`. The 0.32.0 adaptation was
+verified on that runtime with the plugin installed editable, using
 `tools/adaptation-gate-cases/run_serve_graph.sh` / `run_serve_eager.sh` followed
 by `run_test.sh` for Qwen3.6-27B and Qwen3.6-35B-A3B in both eager and graph
 modes. On this runtime the four gate groups finish with `GATE_TEST_RC=0`
