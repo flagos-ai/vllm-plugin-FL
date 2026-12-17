@@ -26,6 +26,19 @@ def _tp8_staged_mode():
     return mode
 
 
+def _query_partition_threshold(choice, staged_enabled, capacity):
+    if choice is None or choice is False:
+        return None
+    if not isinstance(choice, dict) or set(choice) != {"min_tokens"}:
+        raise ValueError("sparse_mla.query_cp requires only min_tokens")
+    minimum = choice["min_tokens"]
+    if type(minimum) is not int or not 1 <= minimum <= capacity:
+        raise ValueError("Invalid sparse_mla.query_cp.min_tokens")
+    if not staged_enabled:
+        raise ValueError("MLA query CP requires the qualified C550 TP8 staged scope")
+    return minimum
+
+
 def _tp8_staged_scope(config, num_heads, kv_cache_dtype):
     text = config.model_config.hf_text_config
     parallel = config.parallel_config
@@ -140,6 +153,26 @@ class MacaSparseMLAImpl(FlashMLASparseImpl):
             # Reserve before memory profiling and graph capture. The manager
             # owns capacity, ubatch/lane isolation and stable scratch addresses.
             current_workspace_manager().get_simultaneous(*self.workspace_specs)
+        self._tp8_query_partition = None
+        self._tp8_query_partition_min = _query_partition_threshold(
+            get_effective_config().get("sparse_mla", {}).get("query_cp"),
+            self._tp8_staged_enabled,
+            config.scheduler_config.max_num_batched_tokens,
+        )
+        if self._tp8_query_partition_min is not None:
+            from vllm.distributed import get_tp_group
+
+            from vllm_fl.worker.mla_query_partition import MLAQueryPartition
+
+            self._tp8_query_partition = MLAQueryPartition(
+                current_workspace_manager(), get_tp_group(), self._tp8_max_tokens
+            )
+            self._tp8_query_partition.warmup_collectives()
+            torch.cuda.synchronize()
+            logger.info_once(
+                "MetaX MLA-only query CP: TP8 weights, real SDK64 heads, min_tokens=%d",
+                self._tp8_query_partition_min,
+            )
         logger.info_once(
             "MetaX GLM5Next TP8 sparse MLA: %s (text_model_type=%s, local_heads=%d)",
             "staged head-padding path" if self._tp8_staged_enabled else "SDK path",
@@ -219,6 +252,16 @@ class MacaSparseMLAImpl(FlashMLASparseImpl):
             and q.shape[0] <= self._tp8_max_tokens
             and topk_indices.shape[-1] == 2176
         ):
+            partition = getattr(self, "_tp8_query_partition", None)
+            if partition is not None and q.shape[0] >= self._tp8_query_partition_min:
+                return partition.run(
+                    q[:, :8],
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    topk_length,
+                    self._sdk_sparse_mla,
+                    out,
+                )
             logger.info_once(
                 "Using TP8 staged sparse MLA (%d heads -> 8 effective heads).",
                 q.shape[1],

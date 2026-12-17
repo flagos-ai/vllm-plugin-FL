@@ -537,6 +537,11 @@ cache formats and context-parallel layouts retain the SDK path. To compare or
 restore the SDK, copy the full platform configuration and set this value to
 `sdk` through `VLLM_FL_CONFIG`; that variable replaces the complete file.
 
+The graph example selects `sparse_mla.query_cp: {min_tokens: 256}` for
+full-head SDK execution on large queries. Small batches use staged MLA.
+Keep the eight-head workspace and transport under the vLLM workspace manager.
+The SDK profile omits query partitioning and uses `tp8_head_padding: sdk`.
+
 For GLM5Next on C550, retain `kda_wy: {num_warps: 4, num_stages: 1}` under
 `kernel_launch_configs` in custom platform configurations to select the
 qualified native WY launch. This selects upstream
