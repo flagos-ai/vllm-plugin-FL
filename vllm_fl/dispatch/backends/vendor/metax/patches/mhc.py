@@ -90,6 +90,7 @@ class MacaMHCPreOp(MHCPreOp):
         super().__init__(*args, **kwargs)
         choice = _mhc_choice("mhc_pre")
         self._fgv_pre_enabled = choice is not None
+        self._fgv_fixed_projection = False
         if choice is not None:
             from vllm_fl.dispatch.backends.vendor.metax.kernel_tuning import (
                 configure_mhc_pre_tuning,
@@ -97,6 +98,10 @@ class MacaMHCPreOp(MHCPreOp):
 
             self._projection = resolve_op("mhc_fp32_projection")
             self._from_projection = resolve_op("mhc_pre_from_projection")
+            routes = get_effective_config().get("op_backends", {})
+            if "mhc_pre" in routes:
+                self._pre = resolve_op("mhc_pre")
+                self._fgv_fixed_projection = True
             configure_mhc_pre_tuning(choice)
 
     def forward_oot(
@@ -130,6 +135,34 @@ class MacaMHCPreOp(MHCPreOp):
         if qualified:
             def normalize(value):
                 return _apply_mhc_norm(value, norm_weight, norm_eps)
+
+            if (
+                # Use one reduction tree for decode, prefill and partial
+                # chunks. Keep only the public FGV API's size limit.
+                residual.shape[0] <= 131071
+                and fn.is_contiguous()
+                and hc_scale.is_contiguous()
+                and hc_base.is_contiguous()
+                and hc_scale.shape == (3,)
+                and hc_base.shape == (24,)
+                and getattr(self, "_fgv_fixed_projection", False)
+            ):
+                logger.info_once(
+                    "MetaX GLM5Next mHC uses FGV fixed-order FP32 projection."
+                )
+                post, comb, value = self._pre(
+                    residual,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    fp32_projection=True,
+                )
+                return post, comb, normalize(value)
 
             # Retain vLLM's FP32 projection and the existing native mm provider.
             # FGV consumes its result without converting projection weights.

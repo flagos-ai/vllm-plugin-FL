@@ -217,6 +217,7 @@ def register_builtins(registry) -> None:
         add_default(op_name, getattr(module, function_name, None))
     for name, api, options in (
         ("mhc_post", "mhc_post", set()),
+        ("mhc_pre", "mhc_pre", {"fp32_projection"}),
         ("mhc_pre_from_projection", "mhc_pre_from_projection", set()),
     ):
         fn = getattr(flaggems_vllm, api, None)

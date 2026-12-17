@@ -28,6 +28,7 @@ kernel_launch_configs:
 op_backends:
   staged_sparse_mla_fwd: ['vendor:metax']
   mhc_post: [flagos]
+  mhc_pre: [flagos]
   mhc_pre_from_projection: [flagos]
   mhc_fp32_projection: [reference]
   attention_backend: ['vendor:metax']

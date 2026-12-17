@@ -209,7 +209,10 @@ bash examples/glm53_flash_w8a8_metax.sh /models/GLM-5.3-Flash-W8A8
 
 The original example above retains the eager smoke configuration. For text
 serving with native K1 verification, use the graph example on eight C550s
-with the matching FlagGems and FlagGems-vLLM providers. Check provider availability before switching from the smoke profile.
+with the matching FlagGems and FlagGems-vLLM providers. The graph profile
+requires the physical-page indexer, staged BF16 sparse MLA, fixed FP32 mHC
+projection and clamped W8A8 expert APIs. Check these capabilities before
+switching from the release smoke profile.
 
 ```bash
 bash examples/glm53_flash_w8a8_metax_graph.sh /models/GLM-5.3-Flash-W8A8 --language-model-only

@@ -129,6 +129,23 @@ class VLLMFLBackendBase(ABC):
         """Mix the residual streams using FP32 coefficients."""
         raise NotImplementedError
 
+    def mhc_pre(
+        self,
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        *,
+        fp32_projection,
+    ):
+        """Return post weights, combination matrix and the mixed layer input."""
+        raise NotImplementedError
+
     def mhc_fp32_projection(self, rows, weight):
         """Project flattened residuals with FP32 weights."""
         raise NotImplementedError
