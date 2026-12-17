@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 prefer: flagos
 strict: false
+kernel_launch_configs:
+  kda_recurrent:
+    8: {BV: 16, num_warps: 1, num_stages: 1, query_lengths: [2]}
+    32: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [2]}
+    64: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [1, 2]}
 op_backends:
   attention_backend: ['vendor:metax']
   w8a8_scaled_mm: ['vendor:metax']

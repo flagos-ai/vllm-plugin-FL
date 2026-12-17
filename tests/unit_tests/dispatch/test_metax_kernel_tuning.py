@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FlagOS Contributors
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+@pytest.fixture
+def tuning(monkeypatch):
+    from vllm_fl.dispatch.backends.vendor.metax import kernel_tuning as module
+
+    calls = []
+
+    def original(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "launched"
+
+    kda = SimpleNamespace(run=original)
+    tables = {}
+    moe = SimpleNamespace(
+        get_embedded_moe_configs=lambda: (tables, {}),
+        _get_device_name=SimpleNamespace(cache_clear=lambda: None),
+    )
+    modules = {
+        "vllm.models.glm5next.nvidia.ops.third_party.kda.fused_recurrent": SimpleNamespace(
+            fused_recurrent_gated_delta_rule_fwd_kernel=kda
+        ),
+        "flaggems_vllm.ops.fused_moe": moe,
+    }
+    config = {
+        "kda_recurrent": {
+            64: {"BV": 64, "num_warps": 4, "num_stages": 1, "query_lengths": [1, 2]}
+        },
+    }
+    monkeypatch.setattr(
+        module, "get_effective_config", lambda: {"kernel_launch_configs": config}
+    )
+    monkeypatch.setattr(
+        module, "importlib", SimpleNamespace(import_module=modules.__getitem__)
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "MetaX C550")
+    return SimpleNamespace(
+        module=module,
+        kda=kda,
+        tables=tables,
+        config=config,
+        calls=calls,
+        original=original,
+        modules=modules,
+    )
+
+
+def test_selected_kda_grid(tuning):
+    tuning.module.configure_kernel_tuning()
+    args = dict(
+        N=64,
+        T=128,
+        H=8,
+        HV=8,
+        K=128,
+        V=128,
+        BK=128,
+        IS_KDA=True,
+        COMPUTE_GATE=True,
+        q=SimpleNamespace(dtype=torch.bfloat16),
+        BV=8,
+        num_warps=1,
+        num_stages=3,
+        grid=(512, 16, 1),
+    )
+    assert tuning.kda.run(**args) == "launched"
+    selected = tuning.calls[-1][1]
+    assert (
+        selected["BV"],
+        selected["num_warps"],
+        selected["num_stages"],
+        selected["grid"],
+    ) == (64, 4, 1, (512, 2, 1))
+    assert args["BV"] == 8
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"IS_KDA": False},
+        {"T": 192},
+        {"N": 63},
+        {"BK": 64, "grid": (512, 16, 2)},
+        {"q": SimpleNamespace(dtype=torch.float32)},
+    ],
+)
+def test_unqualified_kda_inputs_use_original_launch(tuning, change):
+    tuning.module.configure_kernel_tuning()
+    args = dict(
+        N=64,
+        T=128,
+        H=8,
+        HV=8,
+        K=128,
+        V=128,
+        BK=128,
+        IS_KDA=True,
+        COMPUTE_GATE=True,
+        q=SimpleNamespace(dtype=torch.bfloat16),
+        BV=8,
+        grid=(512, 16, 1),
+    )
+    args.update(change)
+    tuning.kda.run(**args)
+    assert tuning.calls[-1][1] == args
+
+
+def test_positional_kernel_arguments_keep_original_launch(tuning):
+    tuning.module.configure_kernel_tuning()
+    query = SimpleNamespace(dtype=torch.bfloat16)
+    kwargs = dict(
+        N=64,
+        T=128,
+        H=8,
+        HV=8,
+        K=128,
+        V=128,
+        BK=128,
+        IS_KDA=True,
+        COMPUTE_GATE=True,
+        BV=8,
+        grid=(512, 16, 1),
+    )
+    tuning.kda.run(query, **kwargs)
+    assert tuning.calls[-1] == ((query,), kwargs)

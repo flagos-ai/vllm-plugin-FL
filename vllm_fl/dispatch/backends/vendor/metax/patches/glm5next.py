@@ -25,3 +25,7 @@ def configure_glm5next(vllm_config):
         from .indexer import install
 
         install()
+
+    from .. import kernel_tuning
+
+    kernel_tuning.configure_kernel_tuning()
