@@ -185,9 +185,7 @@ def test_static_scaled_fp8_quant_matches_reference_with_padding():
     scale = torch.tensor([0.5], dtype=torch.float32)
     fp8_min, fp8_max, _ = fl_fp8._fp8_constants()
     expected = (
-        (x.float() * scale.reciprocal())
-        .clamp(fp8_min, fp8_max)
-        .to(torch.float8_e4m3fn)
+        (x.float() * scale.reciprocal()).clamp(fp8_min, fp8_max).to(torch.float8_e4m3fn)
     )
 
     result = torch.zeros((4, 4), dtype=torch.float8_e4m3fn)

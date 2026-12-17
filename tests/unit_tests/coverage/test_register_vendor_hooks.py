@@ -468,5 +468,7 @@ class TestRegisterModelVendors:
         def _boom():
             raise RuntimeError("adapter unavailable")
 
-        _install(monkeypatch, "vllm_fl.quantization.fp8", install_thead_fp8_adapters=_boom)
+        _install(
+            monkeypatch, "vllm_fl.quantization.fp8", install_thead_fp8_adapters=_boom
+        )
         fl.register_model()  # no raise
