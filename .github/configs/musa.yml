@@ -18,7 +18,7 @@
 platform: musa
 
 # FlagOS 2.3 runtime base (flagos-runtime-mthreads-musa5.2.0:2.3.0) + vLLM 0.32.0 + FlagGems 5.5.0rc1.post20261216.
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev
+ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev@sha256:e7e83a59cefae1dc986201d4f0bcbe40250e941c2f68e4c98012851405707061
 
 runner_labels:
   - mt-cicd-vllm-plugin
