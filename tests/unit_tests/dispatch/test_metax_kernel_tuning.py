@@ -33,6 +33,7 @@ def tuning(monkeypatch):
         "kda_recurrent": {
             64: {"BV": 64, "num_warps": 4, "num_stages": 1, "query_lengths": [1, 2]}
         },
+        "moe": {"key": "288,256,int8_w8a8,0,0", "tokens": {128: {"BLOCK_SIZE_M": 16}}},
     }
     monkeypatch.setattr(
         module, "get_effective_config", lambda: {"kernel_launch_configs": config}
@@ -52,7 +53,7 @@ def tuning(monkeypatch):
     )
 
 
-def test_selected_kda_grid(tuning):
+def test_selected_kda_grid_and_moe_stage_configs(tuning):
     tuning.module.configure_kernel_tuning()
     args = dict(
         N=64,
@@ -79,6 +80,9 @@ def test_selected_kda_grid(tuning):
         selected["grid"],
     ) == (64, 4, 1, (512, 2, 1))
     assert args["BV"] == 8
+    stages = tuning.tables["MetaX_C550"]["288,256,int8_w8a8,0,0"][128]
+    stages["gemm1"]["BLOCK_SIZE_M"] = 32
+    assert stages["gemm2"]["BLOCK_SIZE_M"] == 16
 
 
 @pytest.mark.parametrize(
@@ -130,3 +134,24 @@ def test_positional_kernel_arguments_keep_original_launch(tuning):
     )
     tuning.kda.run(query, **kwargs)
     assert tuning.calls[-1] == ((query,), kwargs)
+
+
+def test_installation_failure_rolls_back_kernel_parameters(tuning):
+    del tuning.modules["flaggems_vllm.ops.fused_moe"]
+    with pytest.raises(KeyError):
+        tuning.module.configure_kernel_tuning()
+    assert tuning.kda.run is tuning.original
+
+
+def test_invalid_moe_entry_leaves_no_device_table(tuning):
+    tuning.config["moe"]["tokens"][128] = None
+    with pytest.raises(ValueError, match="must be dictionaries"):
+        tuning.module.configure_kernel_tuning()
+    assert tuning.tables == {}
+    assert tuning.kda.run is tuning.original
+
+
+def test_moe_non_c550_keeps_library_scheduling(tuning, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "other device")
+    tuning.module.configure_kernel_tuning()
+    assert tuning.tables == {}

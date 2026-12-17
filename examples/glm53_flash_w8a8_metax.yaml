@@ -7,6 +7,13 @@ kernel_launch_configs:
     8: {BV: 16, num_warps: 1, num_stages: 1, query_lengths: [2]}
     32: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [2]}
     64: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [1, 2]}
+  moe:
+    key: 288,256,int8_w8a8,0,0
+    tokens:
+      1: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      64: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      128: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      2048: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 128, BLOCK_SIZE_K: 64, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
 op_backends:
   attention_backend: ['vendor:metax']
   w8a8_scaled_mm: ['vendor:metax']

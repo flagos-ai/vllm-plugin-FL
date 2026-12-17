@@ -11,6 +11,7 @@ export GEMS_VENDOR=metax
 export VLLM_PLUGINS=fl
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 export VLLM_USE_BREAKABLE_CUDAGRAPH=0
+export FLAG_GEMS_W8A8_QUANT_FUSION=${FLAG_GEMS_W8A8_QUANT_FUSION:-quant_oai}
 # FG bmm.out cannot handle K=4. Native mm keeps the FP32 mHC reduction stable.
 # Native index_select and index_copy_ preserve strided and mixed KDA state.
 # FGV paged_mqa_logits handles physical pages without the generic FP8 dot.

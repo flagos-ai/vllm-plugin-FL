@@ -19,6 +19,7 @@ def configure_kernel_tuning():
     if not config:
         return
     kda_configs = config.get("kda_recurrent", {})
+    moe_config = config.get("moe")
     choices = {int(n): deepcopy(v) for n, v in kda_configs.items()}
     for choice in choices.values():
         bv = int(choice["BV"])
@@ -63,5 +64,30 @@ def configure_kernel_tuning():
                 launch._fl_metax_launch_policy = True
                 rollback.callback(setattr, kernel, "run", original)
                 kernel.run = launch
+
+        if moe_config and "C550" in torch.cuda.get_device_name():
+            module = importlib.import_module("flaggems_vllm.ops.fused_moe")
+            tables, _ = module.get_embedded_moe_configs()
+            name = torch.cuda.get_device_name().replace(" ", "_")
+            key = str(moe_config["key"])
+            entries = {}
+            for tokens, values in moe_config["tokens"].items():
+                if not isinstance(values, dict):
+                    raise ValueError("MoE launch entries must be dictionaries")
+                selected = deepcopy(values)
+                entries[int(tokens)] = {
+                    "gemm1": selected.copy(),
+                    "gemm2": selected.copy(),
+                }
+            if name not in tables:
+                rollback.callback(tables.pop, name, None)
+            device_table = tables.setdefault(name, {})
+            previous = device_table.get(key)
+            if previous is None:
+                rollback.callback(device_table.pop, key, None)
+            else:
+                rollback.callback(device_table.__setitem__, key, previous)
+            device_table[key] = entries
+            module._get_device_name.cache_clear()
 
         rollback.pop_all()
