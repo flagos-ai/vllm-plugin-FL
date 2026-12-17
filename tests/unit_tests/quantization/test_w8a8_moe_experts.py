@@ -226,7 +226,7 @@ def test_non_npu_small_batch_calls_flaggems_with_exact_w8a8_contract(monkeypatch
     assert calls[0]["use_int8_w8a8"] is True
     assert calls[0]["per_channel_quant"] is True
     assert calls[0]["activation"] == MoEActivation.SILU.value
-    assert calls[0]["inplace"] is False
+    assert "inplace" not in calls[0]
     assert torch.equal(
         arguments["output"],
         torch.full_like(arguments["output"], 3),
