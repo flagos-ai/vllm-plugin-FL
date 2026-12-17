@@ -852,6 +852,8 @@ def validate_csv_outputs(
     ) and all(len(operator_ids) == 1 for operator_ids in compile_ids_by_kernel.values())
     staged_ids_by_family: dict[str, set[str]] = defaultdict(set)
     for row in operator_rows:
+        if row["operator_name"].startswith("aten::"):
+            continue
         family = staged_kernel_family_name(row["kernel_name"])
         if family is not None:
             staged_ids_by_family[family].add(row["operator_id"])

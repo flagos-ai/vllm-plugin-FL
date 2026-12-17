@@ -257,15 +257,16 @@ def operator_descriptor(
             ("communication_kernel", callable_name),
         )
 
-    staged_family = staged_kernel_family_name(kernel_name)
-    if staged_family is not None:
-        return (
-            source_operator,
-            _operator_kind(source_operator, kernel_name),
-            ("staged_kernel_family", staged_family),
-        )
-
     operator_kind = _operator_kind(source_operator, kernel_name)
+    if operator_kind != "aten":
+        staged_family = staged_kernel_family_name(kernel_name)
+        if staged_family is not None:
+            return (
+                source_operator,
+                operator_kind,
+                ("staged_kernel_family", staged_family),
+            )
+
     if operator_kind in {"aten", "runtime_operator"}:
         identity = ("operator", operator_kind, source_operator)
     elif operator_kind == "triton_compiled":

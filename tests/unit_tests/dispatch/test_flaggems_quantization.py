@@ -89,14 +89,21 @@ def test_flaggems_quantization_registers_ordered_fallbacks(monkeypatch):
 
     register_ops.register_builtins(Registry())
 
-    assert [impl.impl_id for impl in registered] == [
+    quant_impls = [
+        impl for impl in registered if impl.op_name == "dynamic_per_token_quant_int8"
+    ]
+    assert [impl.impl_id for impl in quant_impls] == [
         "default.flagos",
         "default.flagos_triton",
     ]
-    assert [impl.priority for impl in registered] == [
+    assert [impl.priority for impl in quant_impls] == [
         BackendPriority.DEFAULT + 10,
         BackendPriority.DEFAULT,
     ]
+    paged_impls = [
+        impl for impl in registered if impl.op_name == "paged_cross_attention"
+    ]
+    assert [impl.impl_id for impl in paged_impls] == ["default.flagos"]
 
 
 @pytest.mark.gpu

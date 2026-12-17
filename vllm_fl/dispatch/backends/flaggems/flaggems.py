@@ -186,6 +186,33 @@ class FlagGemsBackend(Backend):
 
         return AttentionBackendEnum.TRITON_ATTN.get_path()
 
+    def paged_cross_attention(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        q_req_idx: torch.Tensor | None,
+        max_seq_len: int,
+        softmax_scale: float | None = None,
+        out: torch.Tensor | None = None,
+        decode_only: bool = False,
+    ) -> torch.Tensor:
+        """Run non-causal encoder-decoder attention over a paged KV cache."""
+        from flaggems_vllm import paged_cross_attention
+
+        return paged_cross_attention(
+            q,
+            kv_cache,
+            block_table,
+            seq_lens,
+            q_req_idx,
+            max_seq_len,
+            softmax_scale=softmax_scale,
+            out=out,
+            decode_only=decode_only,
+        )
+
     def moe_align_block_size(
         self,
         topk_ids: torch.Tensor,

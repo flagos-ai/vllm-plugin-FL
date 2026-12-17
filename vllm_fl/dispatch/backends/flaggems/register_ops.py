@@ -30,6 +30,14 @@ def _bind_is_available(fn, is_available_fn):
     return wrapper
 
 
+def _paged_cross_attention_available() -> bool:
+    try:
+        from flaggems_vllm import paged_cross_attention
+    except (ImportError, AttributeError):
+        return False
+    return callable(paged_cross_attention)
+
+
 def register_builtins(registry) -> None:
     """
     Register all FlagGems (DEFAULT) operator implementations.
@@ -174,4 +182,20 @@ def register_builtins(registry) -> None:
     ]
 
     filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
-    registry.register_many(filtered)
+    # Paged cross-attention is an explicit FLASH_ATTN specialization selected
+    # by the MUSA platform hook, not a general ATen FlagGems replacement.
+    # Keep it available when USE_FLAGGEMS=0 or an ATen allowlist is active.
+    specialized = [
+        OpImpl(
+            op_name="paged_cross_attention",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(
+                backend.paged_cross_attention,
+                _paged_cross_attention_available,
+            ),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
+    ]
+    registry.register_many(filtered + specialized)

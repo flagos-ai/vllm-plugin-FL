@@ -1,21 +1,37 @@
 # MUSA deployment
 
-vLLM-Plugin-FL supports vLLM **0.28.0** on Moore Threads MUSA with the V1 model
-runner, native MCCL communication and piecewise MUSA graph capture.
+vLLM-Plugin-FL supports vLLM **0.28.0** on Moore Threads MUSA with native MCCL
+communication and piecewise MUSA graph capture. Two TorchMUSA runtimes are
+supported; the installed Torch version selects the matching graph wrapper and
+compiler adapter automatically.
 
 ## Runtime requirements
 
 Use Linux with the MUSA driver and container runtime installed. The supported
 runtime baseline is:
 
-| Component | Version |
-|---|---|
-| Python | 3.10 |
-| PyTorch / TorchMUSA | 2.9.0 |
-| MUSA SDK | 4.3.5 |
-| vLLM | 0.28.0 `empty` build |
-| FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` |
-| FlagTree | `0.7.0+mthreads3.6.git69148faf.profilefix1` |
+| Component | TorchMUSA 2.9 stack | TorchMUSA 2.11 stack |
+|---|---|---|
+| Python | 3.10 | 3.10 |
+| PyTorch / TorchMUSA | 2.9.0 | 2.11.0.post2+musa5.2.0 |
+| MUSA SDK | 4.3.5 | 5.2.0 |
+| vLLM | 0.28.0 `empty` build | 0.28.0 vendor image |
+| Model runner | V1 | V2 (upstream default; matches the vendor image and the reference baselines) |
+| Graph wrapper | FL MUSA wrapper | vLLM `CUDAGraphWrapper` |
+| Compiler adapter | FX/eager | Inductor (Triton 3.2) |
+| FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` | vendor image pin |
+| FlagTree | `0.7.0+mthreads3.6.git69148faf.profilefix1` | vendor image pin |
+
+The two stacks are not interchangeable: keep the Torch, TorchMUSA, MUSA SDK and
+FlagTree packages that ship with the image you deploy. On the 2.11 stack Inductor
+generates MUSA code and the upstream graph wrapper replays it; on the 2.9 stack
+the plugin keeps Dynamo tracing and piecewise splitting while running the FL
+MUSA wrapper, because Inductor code generation is not usable there.
+
+On the 2.11 stack the plugin preserves the vendor V2 Model Runner,
+`FULL_DECODE_ONLY` graph mode, Inductor compile backend and the vendor
+`FLASH_ATTN` block size when the selected backend supports it. The legacy 2.9
+stack keeps its `ModelRunnerFL` and compatibility graph defaults.
 
 The default [CI configuration](../../.github/configs/musa.yml) pins this image:
 
@@ -204,10 +220,27 @@ non-empty `choices[0].message.content`. Stop the server with Ctrl-C, then `exit`
 the container shell; `--rm` removes this container. If port 8000 is occupied,
 change the host side of `--publish` and the two curl URLs together.
 
-MUSA selects the V1 runner and MCCL communication. The default compiler adapter
-is FX/eager: Dynamo tracing, piecewise splitting and native graph replay remain
-enabled. This setting is different from `--enforce-eager`, which disables graph
-execution. Explicit Inductor selection remains experimental for this stack.
+For single-card Whisper large-v3 serving with explicit `FLASH_ATTN` selection,
+see [`examples/whisper_large_v3_serve.sh`](../../examples/whisper_large_v3_serve.sh).
+When the MUSA `FLASH_ATTN` path handles encoder-decoder cross-attention with
+the standard paged KV layout, the plugin uses FlagGems-vllm paged
+cross-attention; other attention shapes keep the original vLLM path. This
+specialization requires a FlagGems-vllm build that exports
+`paged_cross_attention`; if the operator is unavailable, the plugin retains the
+original vLLM attention path.
+
+The Whisper example defaults to `USE_FLAGGEMS=0`, so only the paged
+cross-attention specialization is active. For operator-coverage runs, set
+`USE_FLAGGEMS=1` and an explicit `VLLM_FL_FLAGOS_WHITELIST` (for example, the
+model-specific whitelist used by your validation profile); enabling every
+FlagGems ATen operator is not recommended for Whisper because the generic
+dispatch overhead outweighs the kernel savings.
+
+MUSA always uses MCCL communication. On TorchMUSA 2.9 the adapter is FX/eager:
+Dynamo tracing, piecewise splitting and native graph replay remain enabled. On
+TorchMUSA 2.11 the adapter is Inductor, matching the vendor vLLM 0.28 image.
+Neither setting is the same as `--enforce-eager`, which disables graph execution
+altogether; graph capture stays enabled on both stacks.
 
 Compiled inference with gradients disabled uses MUSA-specific RMSNorm, SiLU and
 rotary operator boundaries. Their fake metadata and mutation schemas keep

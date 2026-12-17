@@ -155,7 +155,7 @@ def _is_hybrid_kv_model(vllm_config: VllmConfig) -> bool:
     return any(layer_type != "full_attention" for layer_type in layer_types)
 
 
-def _initialize_fl_runtime(rank: int) -> None:
+def _initialize_fl_runtime(rank: int, vllm_config: VllmConfig) -> None:
     """Install FL dispatch hooks before model/operator construction."""
     from vllm_fl.ops.custom_ops import register_oot_ops
 
@@ -168,6 +168,19 @@ def _initialize_fl_runtime(rank: int) -> None:
         return
 
     import flag_gems
+
+    if current_platform.device_type == "musa":
+        try:
+            from vllm_fl.patches.musa_whisper_coverage import (
+                maybe_apply_musa_whisper_coverage_patch,
+            )
+
+            maybe_apply_musa_whisper_coverage_patch(vllm_config)
+        except Exception as exc:
+            logger.warning(
+                "Failed to install MUSA Whisper coverage call-site patch: %s",
+                exc,
+            )
 
     whitelist, blacklist = get_flag_gems_whitelist_blacklist()
     should_record = rank == 0
@@ -186,8 +199,28 @@ def _initialize_fl_runtime(rank: int) -> None:
         logger.info("[FlagGems] Enable all ops")
         flag_gems.enable(**common)
 
-
 _NATIVE_RUNNER_IO_METHODS = ("execute_model", "sample_tokens", "pool")
+
+
+def _torch_profiler_activities() -> list[str]:
+    """Device activities for ``torch.profiler`` on this platform.
+
+    ``CUDA`` is only valid when the vendor runtime really is CUDA.  MUSA and
+    other PrivateUse1 accelerators use ``ProfilerActivity.PrivateUse1``;
+    asking for ``CUDA`` there does not enable the vendor profiler backend and
+    leaves every downstream operator inventory without device activity.
+    """
+
+    from vllm.platforms import current_platform
+
+    device_type = getattr(current_platform, "device_type", "")
+    if device_type == "musa":
+        return ["CPU", "PrivateUse1"]
+    if device_type == "xpu":
+        return ["CPU", "XPU"]
+    if device_type == "cpu":
+        return ["CPU"]
+    return ["CPU", "CUDA"]
 
 
 def _install_native_runner_io_methods(model_runner: Any) -> None:
@@ -241,7 +274,7 @@ class NvidiaWorkerFL(NativeGPUWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._fl_io_dump_initialized = False
-        _initialize_fl_runtime(self.rank)
+        _initialize_fl_runtime(self.rank, self.vllm_config)
 
     def _ensure_io_dump_initialized(self) -> None:
         """Enable IO dumping on the first execution after model loading."""
@@ -386,7 +419,7 @@ class WorkerFL(WorkerBase):
         if _is_hybrid_kv_model(vllm_config):
             os.environ.setdefault("USE_RESHAPE_AND_CACHE_FLASH", "1")
 
-        _initialize_fl_runtime(self.rank)
+        _initialize_fl_runtime(self.rank, self.vllm_config)
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -690,7 +723,7 @@ class WorkerFL(WorkerBase):
         )
 
         # Construct the model runner
-        if self.use_v2_model_runner:
+        if getattr(self, "use_v2_model_runner", False):
             from vllm.v1.worker.gpu.model_runner import (
                 GPUModelRunner as GPUModelRunnerV2,
             )
@@ -1532,7 +1565,7 @@ class WorkerFL(WorkerBase):
                         self.profiler_config,
                         worker_name=trace_name,
                         local_rank=self.local_rank,
-                        activities=["CPU", "CUDA"],
+                        activities=_torch_profiler_activities(),
                     )
                     logger.debug(
                         "Starting torch profiler with trace name: %s", trace_name
