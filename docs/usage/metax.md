@@ -227,7 +227,12 @@ fit in cache. Cache pages remain replicated.
 The example uses a complete YAML configuration. A caller-supplied
 `VLLM_FL_CONFIG` replaces that file. The shell appends process-local ATen
 exclusions to `VLLM_FL_FLAGOS_BLACKLIST_APPEND`. An explicit whitelist takes
-precedence. The example lists each exclusion and its scope.
+precedence. Keep the existing `mm` and `bmm_out` guards above. For the C550
+profile, `index_select` and `index_copy_` use native strided and mixed-state
+semantics. The generic FP8 paged dot path is excluded in favor of the FGV
+physical-page API. Native `linear`, `full`, `fill_scalar_`, `slice` and
+`transpose` avoid small GEMM, autotuning and view overhead. Keep `copy_`
+enabled. Remove a guard only after checking its affected shapes and replay.
 
 ## Validation
 
