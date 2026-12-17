@@ -141,7 +141,15 @@ def test_w8a8_linear_policy_disable_falls_back_to_native_candidate(monkeypatch):
     assert "disabled by policy" in reason
 
 
-def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
+@pytest.mark.parametrize(
+    "vendor,enabled",
+    [("hygon", True), ("hygon", False), ("nvidia", True), ("nvidia", False)],
+)
+def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(
+    monkeypatch, vendor, enabled
+):
+    monkeypatch.setattr(linear, "current_platform", SimpleNamespace(vendor_name=vendor))
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", str(int(enabled)))
     calls = []
     x = torch.ones((2, 4), dtype=torch.bfloat16)
     x_q = torch.ones((2, 4), dtype=torch.int8)
@@ -155,14 +163,23 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
         "_dynamic_per_token_quant_int8",
         lambda value: (x_q, x_scale),
     )
-    flag_gems = ModuleType("flag_gems")
+    package = (
+        "flaggems_vllm.ops.triton_scaled_mm"
+        if enabled and vendor == "hygon"
+        else "flag_gems"
+    )
+    flag_gems = ModuleType(package)
 
     def fake_scaled_mm(*args, **kwargs):
         calls.append((args, kwargs))
         return expected
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    setattr(
+        flag_gems,
+        "triton_scaled_mm" if package != "flag_gems" else "scaled_mm",
+        fake_scaled_mm,
+    )
+    monkeypatch.setitem(sys.modules, package, flag_gems)
 
     kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
     kernel.layer_param_names = [
@@ -198,6 +215,7 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
 def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     monkeypatch,
 ):
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", "0")
     checkpoint_weight = torch.tensor(
         [
             [12, -7, 3, 9],

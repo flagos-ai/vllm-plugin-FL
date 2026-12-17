@@ -27,17 +27,9 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     fused_experts as _vllm_fused_experts,
 )
 
-import vllm_fl.envs as fl_envs
-
-
-def _flaggems_fused_experts_impl(**kwargs) -> torch.Tensor:
-    """Resolve FlagGems lazily after the platform runtime is initialized."""
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        import flaggems_vllm as fused_ops
-    else:
-        import flag_gems as fused_ops
-
-    return fused_ops.fused_experts_impl(**kwargs)
+from vllm_fl.dispatch.backends.flaggems.impl.fused_moe import (
+    w8a8_fused_experts_flaggems as _flaggems_fused_experts_impl,
+)
 
 
 def _validate_w8a8_contract(

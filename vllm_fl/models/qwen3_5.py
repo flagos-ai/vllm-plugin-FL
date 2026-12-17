@@ -66,8 +66,20 @@ def _load_weights(self, weights):
     return loader.load_weights(weights, mapper=_WEIGHTS_MAPPER)
 
 
+def _text_mrope_positions(self, input_tokens, mm_features):
+    import torch
+
+    if mm_features:
+        raise ValueError("Expected text-only Qwen inputs")
+    positions = torch.arange(len(input_tokens), dtype=torch.long, device="cpu")
+    return positions.expand(3, -1).contiguous(), 0
+
+
 def _patch_upstream_base() -> None:
     base = _upstream.Qwen3_5ForCausalLMBase
+    if not hasattr(base, "get_mrope_input_positions"):
+        base.get_mrope_input_positions = _text_mrope_positions
+        base.supports_mrope = True
 
     # vLLM's is_hybrid() is intentionally attribute based, so adding this
     # marker at runtime is equivalent to inheriting the IsHybrid protocol.

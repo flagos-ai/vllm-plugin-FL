@@ -6,16 +6,14 @@ Reference normalization operator implementations using PyTorch.
 
 from __future__ import annotations
 
-from typing import Optional, Union
-
 import torch
 
 
 def rms_norm_torch(
     obj,
     x: torch.Tensor,
-    residual: Optional[torch.Tensor] = None,
-) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     RMS normalization using PyTorch.
 
@@ -31,13 +29,15 @@ def rms_norm_torch(
     weight = obj.weight
     epsilon = obj.variance_epsilon
 
+    input_dtype = x.dtype
+    x = x.float()
     if residual is not None:
-        x = x + residual
-        residual = x
+        x = x + residual.float()
+        residual = x.to(input_dtype)
 
     variance = x.pow(2).mean(-1, keepdim=True)
     x = x * torch.rsqrt(variance + epsilon)
-    output = weight * x
+    output = (weight.float() * x).to(input_dtype)
 
     if residual is not None:
         return output, residual
