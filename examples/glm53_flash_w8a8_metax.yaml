@@ -7,6 +7,15 @@ sparse_mla:
   skip_nope_query_copy: true
 kda_metadata: {reuse_precomputed_chunks: true}
 kernel_launch_configs:
+  paged_indexer:
+    page_size: 32
+    max_pool_len: 4352
+    num_warps: 4
+    num_stages: 1
+    tiles:
+      8: 32
+      32: {tile: 128, num_warps: 2}
+      128: {tile: 256, num_warps: 2}
   indexer_mqa: {BLOCK_M: 64, BLOCK_N: 64, HEAD_BLOCK: 2, num_warps: 4, num_stages: 1}
   kda_wy: {num_warps: 4, num_stages: 1}
   rejection_insert: {num_warps: 1}

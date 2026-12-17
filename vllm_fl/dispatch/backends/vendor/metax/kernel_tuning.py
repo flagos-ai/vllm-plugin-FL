@@ -97,6 +97,105 @@ def configure_indexer_mqa(vllm_config):
     return True
 
 
+def configure_paged_indexer(vllm_config):
+    """Select measured page-32 key tiles before the first paged-MQA launch."""
+    choice = _launch_choice(
+        vllm_config, "paged_indexer", index_n_heads=32, index_head_dim=128
+    )
+    if not choice:
+        return False
+    page, capacity = int(choice["page_size"]), int(choice["max_pool_len"])
+    warps, stages = int(choice["num_warps"]), int(choice["num_stages"])
+    if any(
+        isinstance(tile, dict) and set(tile) - {"tile", "num_warps"}
+        for tile in choice["tiles"].values()
+    ):
+        raise ValueError("Unsupported C550 paged-MQA row-bucket fields")
+    buckets = tuple(
+        sorted(
+            (
+                int(n),
+                int(tile["tile"] if isinstance(tile, dict) else tile),
+                int(tile.get("num_warps", warps) if isinstance(tile, dict) else warps),
+            )
+            for n, tile in choice["tiles"].items()
+        )
+    )
+    if (
+        page != 32
+        or capacity != 4352
+        or (warps, stages) != (4, 1)
+        or not buckets
+        or any(
+            n < 1
+            or tile not in (32, 64, 128, 256, 512, 1024)
+            or bucket_warps not in (2, 4)
+            for n, tile, bucket_warps in buckets
+        )
+    ):
+        raise ValueError("Unsupported C550 page-32 paged-MQA schedule")
+    selected = (page, capacity, warps, stages, buckets)
+    module = importlib.import_module("flaggems_vllm.ops.paged_mqa")
+    kernel = module._paged_mqa_logits_kernel
+    needs_kv_major = any(w == 2 for _, _, w in buckets)
+    if needs_kv_major and not (
+        "KV_MAJOR" in kernel.arg_names
+        and getattr(
+            getattr(module, "paged_mqa_logits", None),
+            "supports_kv_major_schedule",
+            False,
+        )
+    ):
+        raise RuntimeError("Two-warp paged MQA requires the FGV KV-major schedule")
+    fields = (
+        "num_heads",
+        "head_dim",
+        "NATIVE_FP8",
+        "block_size",
+        "max_model_len",
+        "total_rows",
+    )
+    if not all(name in kernel.arg_names for name in fields):
+        raise RuntimeError(
+            "The installed FGV paged-MQA launch contract is incompatible"
+        )
+    previous = getattr(kernel, "_fl_metax_paged_indexer", None)
+    if previous == selected:
+        return True
+    if previous is not None or getattr(kernel, "device_caches", {}):
+        raise RuntimeError("Configure paged MQA before the first launch")
+    positions = tuple(kernel.arg_names.index(name) for name in fields)
+    original = kernel.run
+
+    @wraps(original)
+    def launch(*args, **kwargs):
+        heads, dim, native_fp8, block, maximum, rows = (
+            kwargs[name] if name in kwargs else args[pos]
+            for name, pos in zip(fields, positions)
+        )
+        if (heads, dim, native_fp8, block, maximum) == (32, 128, False, page, capacity):
+            _, tile, bucket_warps = next(
+                (v for v in buckets if rows <= v[0]), buckets[-1]
+            )
+            if rows > buckets[-1][0]:
+                bucket_warps = warps
+            if bucket_warps == 2 and not kwargs.get("KV_MAJOR", False):
+                raise RuntimeError("The two-warp schedule requires KV-major scores")
+            kwargs.update(
+                BLOCK_KV=tile,
+                NUM_BLOCKS=tile // page,
+                num_warps=bucket_warps,
+                num_stages=stages,
+                grid=(triton.cdiv(maximum, tile), rows),
+            )
+        return original(*args, **kwargs)
+
+    kernel.run = launch
+    kernel._fl_metax_paged_indexer = selected
+    logger.info_once("MetaX GLM page-32 paged-MQA row buckets: %s", selected)
+    return True
+
+
 def configure_mhc_post_tuning(choice):
     """Select an existing FGV post tile before its first public API call."""
     _configure_mhc_tuning(choice, "mhc_post", "mhc_post_kernel_hc_mult_4", "post")
