@@ -1,5 +1,6 @@
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -96,19 +97,47 @@ def test_lpu_block_fp8_selects_evas_experts(lpu_policy):
     assert experts_cls is EvasFP8BlockExperts
 
 
-def test_non_block_fp8_delegates_to_native_selector(lpu_policy):
-    backend, experts_cls = fp8_scheme.select_fp8_moe_backend(_make_config(), None, None)
+@pytest.fixture
+def native_selector(monkeypatch):
+    from vllm_fl.dispatch.backends.vendor.evas.patches import _patch_utils
+
+    calls = []
+    outcome = {"error": None}
+
+    def delegate(
+        config, weight_key=None, activation_key=None, allow_vllm_cutlass=False
+    ):
+        calls.append((config, weight_key, activation_key, allow_vllm_cutlass))
+        if outcome["error"] is not None:
+            raise outcome["error"]
+        return fp8_oracle.Fp8MoeBackend.NONE, None
+
+    mark = _patch_utils.undo_mark()
+    try:
+        monkeypatch.setattr(fp8_oracle, "select_fp8_moe_backend", delegate)
+        monkeypatch.setattr(fp8_scheme, "select_fp8_moe_backend", delegate)
+        assert install_evas_fp8_block_moe_selector()
+        yield fp8_scheme.select_fp8_moe_backend, outcome, calls
+    finally:
+        _patch_utils.undo_to(mark)
+
+
+def test_non_block_fp8_delegates_to_native_selector(native_selector):
+    selector, _, calls = native_selector
+    config = _make_config()
+    backend, experts_cls = selector(config, None, None)
     assert backend is fp8_oracle.Fp8MoeBackend.NONE
     assert experts_cls is None
+    assert calls == [(config, None, None, False)]
 
 
-def test_explicit_moe_backend_delegates(lpu_policy):
-    with pytest.raises(ValueError):
-        fp8_scheme.select_fp8_moe_backend(
-            _make_config(moe_backend="triton"),
-            kFp8Static128BlockSym,
-            kFp8Dynamic128Sym,
-        )
+def test_explicit_moe_backend_delegates(native_selector):
+    selector, outcome, calls = native_selector
+    outcome["error"] = ValueError("native selector rejected")
+    config = _make_config(moe_backend="triton")
+    with pytest.raises(ValueError, match="native selector rejected"):
+        selector(config, kFp8Static128BlockSym, kFp8Dynamic128Sym)
+    assert calls == [(config, kFp8Static128BlockSym, kFp8Dynamic128Sym, False)]
 
 
 def test_lora_is_rejected(lpu_policy):
@@ -333,10 +362,11 @@ def test_evas_default_policy_keeps_fused_moe_enabled(monkeypatch):
     monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST", raising=False)
     monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", raising=False)
 
-    assert use_flaggems_op("fused_moe") is True
-    assert use_flaggems_op("embedding") is True
-    assert use_flaggems_op("constant_pad_nd") is False
-    assert use_flaggems_op("chunk_gated_delta_rule_fwd") is False
+    with patch("vllm.platforms.current_platform", SimpleNamespace(vendor_name="evas")):
+        assert use_flaggems_op("fused_moe") is True
+        assert use_flaggems_op("embedding") is True
+        assert use_flaggems_op("constant_pad_nd") is False
+        assert use_flaggems_op("chunk_gated_delta_rule_fwd") is False
 
 
 @pytest.fixture

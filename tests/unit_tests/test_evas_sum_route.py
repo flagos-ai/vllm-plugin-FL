@@ -20,6 +20,8 @@ exact counts, and an untouched float path.
 """
 
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -67,10 +69,11 @@ def test_evas_default_policy_keeps_all_sum_overloads_enabled(monkeypatch):
     monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST", raising=False)
     monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", raising=False)
 
-    whitelist, blacklist = get_flag_gems_whitelist_blacklist()
-    assert whitelist is None
-    assert blacklist == _yaml_blacklist()
-    assert all(use_flaggems_op(op) for op in _SUM_OPS)
+    with patch("vllm.platforms.current_platform", SimpleNamespace(vendor_name="evas")):
+        whitelist, blacklist = get_flag_gems_whitelist_blacklist()
+        assert whitelist is None
+        assert blacklist == _yaml_blacklist()
+        assert all(use_flaggems_op(op) for op in _SUM_OPS)
 
 
 def _bad_fraction(got: torch.Tensor, ref: torch.Tensor) -> float:
