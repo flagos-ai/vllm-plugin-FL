@@ -1,0 +1,363 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+"""CPU probes for the all-or-nothing LPU patch group installer.
+
+A missing entry point aborts before any consumer is rebound, and a failure
+inside the group restores the bindings installed so far while leaving
+``_applied`` unset.
+"""
+
+import sys
+import types
+
+import pytest
+
+import vllm_fl.dispatch.backends.vendor.evas.patches as patches
+from vllm_fl.dispatch.backends.vendor.evas.patches import _patch_utils, platform_compat
+
+
+@pytest.fixture
+def lpu_platform(monkeypatch):
+    import vllm.platforms as vllm_platforms
+
+    monkeypatch.setattr(
+        vllm_platforms,
+        "current_platform",
+        types.SimpleNamespace(device_type="lpu"),
+    )
+
+
+@pytest.fixture
+def reset_group(monkeypatch):
+    monkeypatch.setattr(patches, "_applied", False)
+    monkeypatch.setattr(patches, "PATCH_ERRORS", {})
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+
+
+@pytest.fixture
+def skip_platform_compat(monkeypatch):
+    monkeypatch.setattr(platform_compat, "patch_platform_compat", lambda: None)
+
+
+def _install_fake_patch_modules(monkeypatch):
+    consumer = types.ModuleType("vllm._probe_consumer")
+    old = lambda: "old"  # noqa: E731 - probe identity only
+    new = lambda: "new"  # noqa: E731 - probe identity only
+    consumer.probe_fn = old
+    monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+
+    ok = types.ModuleType(patches.__name__ + ".fakepatch_ok")
+
+    def patch_ok():
+        _patch_utils.rebind({"probe_fn": (old, new)})
+
+    ok.patch_ok = patch_ok
+    monkeypatch.setitem(sys.modules, ok.__name__, ok)
+
+    fail = types.ModuleType(patches.__name__ + ".fakepatch_fail")
+
+    def patch_fail():
+        raise RuntimeError("boom")
+
+    fail.patch_fail = patch_fail
+    monkeypatch.setitem(sys.modules, fail.__name__, fail)
+    return consumer, old, new
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+def test_group_rolls_back_when_a_patch_fails(monkeypatch, lpu_platform, reset_group):
+    consumer, old, new = _install_fake_patch_modules(monkeypatch)
+    monkeypatch.setattr(
+        patches,
+        "_PATCH_MODULES",
+        (("fakepatch_ok", "patch_ok"), ("fakepatch_fail", "patch_fail")),
+    )
+    with pytest.raises(RuntimeError, match="aborted at fakepatch_fail"):
+        patches.apply_evas_patches()
+    # The binding installed by the first patch is restored and the group is
+    # not marked applied, so a retry after the cause is fixed starts clean.
+    assert consumer.probe_fn is old
+    assert patches._applied is False
+    assert "fakepatch_fail" in patches.PATCH_ERRORS
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+def test_preflight_aborts_before_any_binding(monkeypatch, lpu_platform, reset_group):
+    consumer, old, _ = _install_fake_patch_modules(monkeypatch)
+    monkeypatch.setattr(
+        patches,
+        "_PATCH_MODULES",
+        (("fakepatch_ok", "patch_ok"), ("no_such_patch_module", "patch_x")),
+    )
+    with pytest.raises(RuntimeError, match="preflight failed"):
+        patches.apply_evas_patches()
+    assert consumer.probe_fn is old
+    assert patches._applied is False
+    assert "no_such_patch_module" in patches.PATCH_ERRORS
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+def test_retry_after_rollback_reapplies_latch_guarded_patches(
+    monkeypatch, lpu_platform, reset_group
+):
+    # A patch module's entry latch (`_PATCHED`) must be rolled back with the
+    # bindings; otherwise the retry the "starts clean" contract promises would
+    # hit `if _PATCHED: return` and silently leave the patch unapplied.
+    consumer = types.ModuleType("vllm._probe_guarded_consumer")
+    old = lambda: "old"  # noqa: E731 - probe identity only
+    new = lambda: "new"  # noqa: E731 - probe identity only
+    consumer.probe_fn = old
+    monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+
+    ok = types.ModuleType(patches.__name__ + ".fakepatch_guarded")
+    ok._PATCHED = False
+
+    def patch_guarded():
+        if ok._PATCHED:
+            return
+        _patch_utils.rebind({"probe_fn": (old, new)})
+        ok._PATCHED = True
+
+    ok.patch_guarded = patch_guarded
+    monkeypatch.setitem(sys.modules, ok.__name__, ok)
+
+    fail = types.ModuleType(patches.__name__ + ".fakepatch_boom")
+
+    def patch_boom():
+        raise RuntimeError("boom")
+
+    fail.patch_boom = patch_boom
+    monkeypatch.setitem(sys.modules, fail.__name__, fail)
+
+    monkeypatch.setattr(
+        patches,
+        "_PATCH_MODULES",
+        (("fakepatch_guarded", "patch_guarded"), ("fakepatch_boom", "patch_boom")),
+    )
+    with pytest.raises(RuntimeError, match="aborted at fakepatch_boom"):
+        patches.apply_evas_patches()
+    assert consumer.probe_fn is old
+    assert ok._PATCHED is False
+
+    monkeypatch.setattr(
+        patches, "_PATCH_MODULES", (("fakepatch_guarded", "patch_guarded"),)
+    )
+    patches.apply_evas_patches()
+    assert consumer.probe_fn is new
+    assert ok._PATCHED is True
+    assert patches._applied is True
+
+
+def test_undo_removes_marker_attributes_that_did_not_exist():
+    # Patch-installed markers on a source module must disappear on rollback;
+    # restoring them to None would leave a stale attribute behind.
+    module = types.SimpleNamespace()
+    mark = _patch_utils.undo_mark()
+    _patch_utils.record_binding(module, "_lpu_probe_patched")
+    module._lpu_probe_patched = True
+    _patch_utils.undo_to(mark)
+    assert not hasattr(module, "_lpu_probe_patched")
+    assert len(_patch_utils._UNDO_LOG) == mark
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+@pytest.mark.parametrize("has_oot", [False, True], ids=["missing", "existing"])
+def test_group_restores_actual_fp8_oot_entry_and_retries(
+    monkeypatch, reset_group, has_oot
+):
+    from vllm.model_executor.kernels import linear
+    from vllm.platforms import PlatformEnum, current_platform
+
+    monkeypatch.setattr(current_platform, "device_type", "lpu")
+
+    from vllm_fl.dispatch.backends.vendor.evas.impl.fp8_block_linear import (
+        EvasFp8BlockScaledMMLinearKernel,
+    )
+    from vllm_fl.dispatch.backends.vendor.evas.patches import fp8_block_kernel
+
+    table = linear._POSSIBLE_FP8_BLOCK_KERNELS
+    oot = PlatformEnum.OOT
+    previous = list(table[PlatformEnum.CUDA])
+    monkeypatch.setitem(table, oot, previous)
+    if not has_oot:
+        del table[oot]
+    monkeypatch.setattr(fp8_block_kernel, "_PATCHED", False)
+
+    fail = types.ModuleType(patches.__name__ + ".fakepatch_fail")
+
+    def patch_fail():
+        assert table[oot] == [EvasFp8BlockScaledMMLinearKernel]
+        raise ValueError("injected late failure")
+
+    fail.patch_fail = patch_fail
+    monkeypatch.setitem(sys.modules, fail.__name__, fail)
+    fp8_entry = ("fp8_block_kernel", "patch_fp8_block_kernel")
+    monkeypatch.setattr(
+        patches, "_PATCH_MODULES", (fp8_entry, ("fakepatch_fail", "patch_fail"))
+    )
+    with pytest.raises(RuntimeError, match="aborted at fakepatch_fail") as error:
+        patches.apply_evas_patches()
+    assert isinstance(error.value.__cause__, ValueError)
+    if has_oot:
+        assert table[oot] is previous
+    else:
+        assert oot not in table
+    assert not fp8_block_kernel._PATCHED
+    assert not patches._applied
+
+    monkeypatch.setattr(patches, "_PATCH_MODULES", (fp8_entry,))
+    patches.apply_evas_patches()
+    assert table[oot] == [EvasFp8BlockScaledMMLinearKernel]
+    assert fp8_block_kernel._PATCHED
+    assert patches._applied
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+def test_group_restores_fp8_moe_bindings_and_retries(monkeypatch, reset_group):
+    from vllm.platforms import current_platform
+
+    from vllm_fl.dispatch.backends.vendor.evas.impl.moe import moe
+
+    oracle = moe.import_module(moe._ORACLE_MODULE)
+    scheme = moe.import_module(moe._SCHEME_MODULE)
+    original_oracle = oracle.select_fp8_moe_backend
+    original_scheme = scheme.select_fp8_moe_backend
+    original_init = scheme.Fp8MoEMethod._init_moe_kernel
+    monkeypatch.setattr(current_platform, "device_type", "lpu")
+
+    fail = types.ModuleType(patches.__name__ + ".fakepatch_fail")
+    injected = ValueError("injected late failure")
+
+    def assert_installed():
+        selector = oracle.select_fp8_moe_backend
+        assert selector is not original_oracle
+        assert getattr(selector, moe._ADAPTER_MARKER)
+        assert scheme.select_fp8_moe_backend is selector
+        assert scheme.Fp8MoEMethod._init_moe_kernel.__wrapped__ is original_init
+
+    def patch_fail():
+        assert_installed()
+        raise injected
+
+    fail.patch_fail = patch_fail
+    monkeypatch.setitem(sys.modules, fail.__name__, fail)
+    entry = ("fp8_block_moe", "patch_fp8_block_moe_selector")
+    monkeypatch.setattr(
+        patches, "_PATCH_MODULES", (entry, ("fakepatch_fail", "patch_fail"))
+    )
+    mark = _patch_utils.undo_mark()
+    try:
+        with pytest.raises(RuntimeError, match="aborted at fakepatch_fail") as error:
+            patches.apply_evas_patches()
+        assert error.value.__cause__ is injected
+        assert oracle.select_fp8_moe_backend is original_oracle
+        assert scheme.select_fp8_moe_backend is original_scheme
+        assert scheme.Fp8MoEMethod._init_moe_kernel is original_init
+        assert patches._applied is False
+        assert patches.PATCH_ERRORS["fakepatch_fail"] is injected
+        assert len(_patch_utils._UNDO_LOG) == mark
+
+        monkeypatch.setattr(patches, "_PATCH_MODULES", (entry,))
+        patches.apply_evas_patches()
+        assert patches._applied is True
+        assert_installed()
+
+        selector = oracle.select_fp8_moe_backend
+        init = scheme.Fp8MoEMethod._init_moe_kernel
+        installed_mark = _patch_utils.undo_mark()
+        assert moe.install_evas_fp8_block_moe_selector()
+        assert (
+            oracle.select_fp8_moe_backend is scheme.select_fp8_moe_backend is selector
+        )
+        assert scheme.Fp8MoEMethod._init_moe_kernel is init
+        assert _patch_utils.undo_mark() == installed_mark
+
+        with monkeypatch.context() as mp:
+            mp.delattr(scheme, "select_fp8_moe_backend")
+            assert moe.install_evas_fp8_block_moe_selector()
+            assert scheme.select_fp8_moe_backend is selector
+            _patch_utils.undo_to(installed_mark)
+            assert not hasattr(scheme, "select_fp8_moe_backend")
+    finally:
+        _patch_utils.undo_to(mark)
+
+
+@pytest.mark.parametrize("preflight", [False, True], ids=["late", "preflight"])
+def test_register_model_restores_front_loaded_shim_and_retries(
+    monkeypatch, lpu_platform, reset_group, preflight
+):
+    import vllm_fl
+    from vllm_fl import utils
+    from vllm_fl.dispatch.backends.vendor.evas.patches import uva_compat
+
+    monkeypatch.setattr(platform_compat, "_STEP_ORDER", ("scatter", "torch_compile"))
+    monkeypatch.setattr(platform_compat, "_PATCHED", False)
+    steps = {"preexisting"}
+    monkeypatch.setattr(platform_compat, "_STEP_DONE", steps)
+
+    class BaseTensor:
+        def scatter_(self, *args):
+            pass
+
+        index_fill_ = index_copy_ = scatter_
+
+    class Tensor(BaseTensor):
+        pass
+
+    def original_compile(fn):
+        return object()
+
+    torch_stub = types.SimpleNamespace(Tensor=Tensor, compile=original_compile)
+    monkeypatch.setattr(platform_compat, "torch", torch_stub)
+    monkeypatch.setattr(
+        utils, "DeviceInfo", lambda: types.SimpleNamespace(vendor_name="evas")
+    )
+    for name in (
+        "_register_flagcx_connector",
+        "register_quant_linear",
+        "register_router",
+        "_register_gdn_packed_decode_patch",
+    ):
+        monkeypatch.setattr(vllm_fl, name, lambda: None)
+    monkeypatch.setattr(uva_compat, "apply_uva_compat", lambda: None)
+
+    fail = types.ModuleType(patches.__name__ + ".fakepatch_fail")
+
+    def check_shim_is_live():
+        assert torch_stub.compile is not original_compile
+        assert Tensor.scatter_ is not BaseTensor.scatter_
+
+    def resolve_missing(name):
+        if name == "patch_fail":
+            check_shim_is_live()
+        raise AttributeError(name)
+
+    def patch_fail():
+        check_shim_is_live()
+        raise ValueError("injected late failure")
+
+    if preflight:
+        fail.__getattr__ = resolve_missing
+    else:
+        fail.patch_fail = patch_fail
+    monkeypatch.setitem(sys.modules, fail.__name__, fail)
+    monkeypatch.setattr(patches, "_PATCH_MODULES", (("fakepatch_fail", "patch_fail"),))
+    message = "preflight failed" if preflight else "aborted at fakepatch_fail"
+    with pytest.raises(RuntimeError, match=message) as error:
+        vllm_fl.register_model()
+    assert isinstance(
+        error.value.__cause__, AttributeError if preflight else ValueError
+    )
+    assert torch_stub.compile is original_compile
+    assert not {"scatter_", "index_fill_", "index_copy_"}.intersection(vars(Tensor))
+    assert platform_compat._STEP_DONE is steps
+    assert steps == {"preexisting"}
+    assert not platform_compat._PATCHED
+    assert not patches._applied
+
+    monkeypatch.setattr(patches, "_PATCH_MODULES", ())
+    vllm_fl.register_model()
+    assert torch_stub.compile is not original_compile
+    assert Tensor.scatter_ is not BaseTensor.scatter_
+    assert {"preexisting", "scatter", "torch_compile"} == platform_compat._STEP_DONE
+    assert platform_compat._PATCHED
+    assert patches._applied

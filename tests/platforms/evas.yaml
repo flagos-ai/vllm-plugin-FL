@@ -1,0 +1,111 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+platform: evas
+vendor: evas
+
+device_types:
+  e100:
+    # Two dies of 24 GiB each, exposed as one device by ENABLE_DOUBLE_DIE.
+    memory_gb: 48
+    tags: [evas, lpu, bf16, fp16, fp32]
+
+# Default numerical tolerance for result comparison.
+tolerance:
+  inference:
+    default:
+      rtol: 1e-3
+      atol: 1e-3
+    bfloat16:
+      rtol: 1e-2
+      atol: 1e-2
+
+device_overrides:
+  e100:
+    cases:
+      - qwen3_6/27b_fp8_tp1_eager
+    llm:
+      # The checkpoint's native window does not fit; every LPU case sets this
+      # explicitly. Leaving it to the default reserves KV cache for the full
+      # context and fails engine init.
+      max_model_len: 4096
+      # Also sizes the init-time profiling forward, so it stays small.
+      max_num_seqs: 8
+      # 0.80 of 48 GiB leaves the 29 GB of weights plus the KV budget. Lower
+      # values produce a negative KV budget; higher ones leave the driver no
+      # contiguous block for the weights.
+      gpu_memory_utilization: 0.80
+      block_size: 128
+    serve:
+      served_model_name: "qwen"
+      # Weight load plus Triton compilation is minutes, not seconds.
+      startup_retries: 900
+      max_tokens: 64
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
+
+unsupported_features: []
+
+env_defaults:
+  VLLM_PLUGINS: "fl"
+  VLLM_TARGET_DEVICE: "empty"
+  GEMS_VENDOR: "evas"
+  USE_FLAGGEMS: "1"
+  ENABLE_DOUBLE_DIE: "1"
+  # The card mask is inherited from the caller (EV_SET_DEVICES); do not pin it
+  # here, or a job would silently address cards it was not given.
+
+# Two LPU jobs sharing a card set corrupt each other and usually hang rather
+# than fail, so co-scheduled cases would produce unrelated errors.
+e2e_serial: true
+
+e100:
+  name: "e100"
+  tests:
+    e2e:
+      pr:
+        inference:
+          qwen3_6:
+            - 27b_fp8_tp1_eager
+      nightly:
+        inference:
+          qwen3_6:
+            - 27b_fp8_tp1_eager
+    timeouts:
+      e2e:
+        # The FP8 linear path runs a W8A16 dequantising GEMM until the LPU fp8
+        # kernel is selected, which costs seconds per token on the full 27B
+        # stack. These budgets cover a cold Triton cache.
+        inference: 3600
+    functional:
+      include: "*"
+      exclude: []
+      # graph.py gained its lpu branch, so test_graph_capture.py no longer
+      # fails at import. On LPU it runs 4 passed / 5 platform-gated skips: the
+      # capture-flow cases self-report "not supported on lpu" and the PTPU
+      # class skips at class level, so no device capture is attempted.
+    unit:
+      include: "*"
+      exclude: []
+      # graph.py gained its lpu branch (torch.lpu.LPUGraph selection, capture
+      # stream hook, pinned-module release); the three files excluded until
+      # then collect and run green, including test_graph.py (17 passed, 8
+      # platform-gated skips). Graph capture itself stays off: the evas backend
+      # still reports no static-graph support.
+    benchmark:
+      pr:
+        enabled: false
+      nightly:
+        enabled: false

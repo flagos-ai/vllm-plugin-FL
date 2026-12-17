@@ -25,6 +25,22 @@ def _initialize_fl_runtime(rank: int) -> None:
         # live bindings before any router/model caches a callable.
         ensure_patches()
 
+    if getattr(current_platform, "vendor_name", "") == "evas":
+        # The evas Triton cat/tril launcher only accepts dense, zero-offset
+        # bases; densify those arguments before the op table is bound below.
+        from vllm_fl.dispatch.backends.vendor.evas.patches.evas_triton_guard import (
+            install_evas_triton_dense_guard,
+        )
+
+        install_evas_triton_dense_guard()
+        # FlagGems promotes boolean sum to an int64 store that the EVAS
+        # compiler rejects; accumulate in int32 before the op table binds.
+        from vllm_fl.dispatch.backends.vendor.evas.patches.sum_dtype_guard import (
+            install_evas_sum_dtype_guard,
+        )
+
+        install_evas_sum_dtype_guard()
+
     # CustomOp caches its selected forward method in __init__, so the
     # multimodal attention patch must run before model construction.
     patch_mm_encoder_attention()

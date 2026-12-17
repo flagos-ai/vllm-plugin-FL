@@ -59,6 +59,7 @@ from vllm_fl.dispatch import CachedOp, call_op, resolve_op
 from vllm_fl.ops.fused_moe.activation import apply_moe_activation
 from vllm_fl.utils import get_oot_blacklist, use_flaggems
 
+
 _moe_align_block_size = CachedOp("moe_align_block_size")
 _invoke_fused_moe_triton_kernel = CachedOp("invoke_fused_moe_triton_kernel")
 _moe_sum = CachedOp("moe_sum")
@@ -297,6 +298,23 @@ def select_unquantized_moe_backend_oot(
         if moe_config.moe_backend not in ("auto", "triton"):
             raise NotImplementedError("Unsupported explicit Ascend MoE backend")
         return UnquantizedMoeBackend.TRITON, TritonExpertsFL
+
+    if getattr(current_platform, "vendor_name", None) == "evas":
+        from vllm_fl.dispatch.backends.vendor.evas.impl.moe.moe_experts import (
+            EvasUnquantizedExperts,
+        )
+
+        from vllm_fl.utils import is_oot_enabled
+
+        if not is_oot_enabled() or "fused_moe" in (get_oot_blacklist() or []):
+            raise RuntimeError("EVAS unquantized MoE requires fused_moe OOT support")
+        if moe_config.moe_backend not in ("auto", "triton"):
+            raise ValueError("Unsupported explicit EVAS unquantized MoE backend")
+        if moe_config.is_lora_enabled:
+            raise NotImplementedError("EVAS unquantized MoE does not support LoRA")
+        if moe_config.moe_parallel_config.use_batched_activation_format:
+            raise ValueError("EVAS unquantized MoE requires standard activations")
+        return UnquantizedMoeBackend.TRITON, EvasUnquantizedExperts
 
     # Accelerator OOT platforms use the FL Triton experts when FlagGems is
     # enabled. CPU must continue into the v0.28 architecture-aware oracle.

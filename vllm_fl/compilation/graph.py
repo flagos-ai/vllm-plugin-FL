@@ -260,7 +260,7 @@ def weak_ref_tensors(value: Any) -> Any:
 
 
 def _graph_capture_stream() -> Any:
-    if current_platform.device_type in ("musa", "npu", "gcu", "ptpu", "txda"):
+    if current_platform.device_type in ("musa", "npu", "gcu", "ptpu", "txda", "lpu"):
         # Native accelerator contexts do not update vLLM's CUDA stream cache.
         # Read the active accelerator side stream directly during capture.
         return current_platform.torch_device_fn.current_stream()
@@ -281,6 +281,8 @@ class Graph:
         graph = torch.ptpu.PTPUGraph
     elif current_platform.device_type == "txda":
         graph = torch.txda.TXDAGraph
+    elif current_platform.device_type == "lpu":
+        graph = torch.lpu.LPUGraph
     else:
         raise NotImplementedError("not support graph")
 
@@ -347,6 +349,16 @@ class GraphWrapper:
         """Clear captured graphs from all GraphWrapper instances."""
         for instance in list(cls._all_instances):
             instance.clear_graphs()
+        if current_platform.device_type == "lpu":
+            # The EVAS launcher keeps graph-captured modules pinned; release
+            # them with the graphs. The hook only exists in flagtree builds
+            # that implement module pinning, so probe for it.
+            with suppress(Exception):
+                from triton.backends.evas import launcher as _evas_launcher
+
+                unpin = getattr(_evas_launcher, "unpin_graph_modules", None)
+                if unpin is not None:
+                    unpin()
 
     def __init__(
         self,
