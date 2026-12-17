@@ -34,19 +34,25 @@ tolerance:
 device_overrides:
   e100:
     cases:
-      - qwen3_6/27b_fp8_tp1_eager
+      - qwen3_6/27b_tp4_eager
+      - qwen3_6/27b_tp4_graph
+      - qwen3_6/35b_a3b_tp4_eager
+      - qwen3_6/35b_a3b_tp4_graph
     llm:
-      # The checkpoint's native window does not fit; every LPU case sets this
-      # explicitly. Leaving it to the default reserves KV cache for the full
-      # context and fails engine init.
+      # Upstream cases target an 8192 CUDA window; every LPU case sets a small
+      # explicit window so weights plus KV fit the 48 GiB card.
       max_model_len: 4096
-      # Also sizes the init-time profiling forward, so it stays small.
+      # Also sizes the init-time profiling forward, so keep it small.
+      max_num_batched_tokens: 512
       max_num_seqs: 8
-      # 0.80 of 48 GiB leaves the 29 GB of weights plus the KV budget. Lower
-      # values produce a negative KV budget; higher ones leave the driver no
-      # contiguous block for the weights.
+      # 0.80 of 48 GiB leaves room for the BF16 weights sharded across TP4
+      # plus the profiled KV pool; the CUDA cases use 0.95.
       gpu_memory_utilization: 0.80
       block_size: 128
+      # LPU deltas against the CUDA baseline: prefix caching is unvalidated
+      # across the GDN recurrent state, and FlashInfer autotune is CUDA-only.
+      enable_prefix_caching: false
+      enable_flashinfer_autotune: false
     serve:
       served_model_name: "qwen"
       # Weight load plus Triton compilation is minutes, not seconds.
@@ -78,16 +84,21 @@ e100:
       pr:
         inference:
           qwen3_6:
-            - 27b_fp8_tp1_eager
+            - 27b_tp4_eager
+            - 27b_tp4_graph
+            - 35b_a3b_tp4_eager
+            - 35b_a3b_tp4_graph
       nightly:
         inference:
           qwen3_6:
-            - 27b_fp8_tp1_eager
+            - 27b_tp4_eager
+            - 27b_tp4_graph
+            - 35b_a3b_tp4_eager
+            - 35b_a3b_tp4_graph
     timeouts:
       e2e:
-        # The FP8 linear path runs a W8A16 dequantising GEMM until the LPU fp8
-        # kernel is selected, which costs seconds per token on the full 27B
-        # stack. These budgets cover a cold Triton cache.
+        # Four serial TP4 BF16 cases with cold Triton caches; the budget
+        # covers model load, profiling and inference for the full matrix.
         inference: 3600
     functional:
       include: "*"
