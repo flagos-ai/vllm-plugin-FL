@@ -165,6 +165,10 @@ class VLLMFLBackendBase(ABC):
         """Apply the pre-mix epilogue to a caller-provided FP32 projection."""
         raise NotImplementedError
 
+    def mhc_rms_norm(self, value, weight, eps, *, cast_before_weight):
+        """Apply the optional pre-mix RMS normalization."""
+        raise NotImplementedError
+
     def w8a8_scaled_mm(
         self,
         a: torch.Tensor,

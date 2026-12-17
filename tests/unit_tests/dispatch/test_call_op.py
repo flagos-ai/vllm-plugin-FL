@@ -524,6 +524,7 @@ class TestCallOpIntegration:
             ("metax", "mhc_post", {}),
             ("metax", "mhc_pre", {}),
             ("metax", "mhc_pre_from_projection", {}),
+            ("metax", "mhc_rms_norm", {}),
             ("metax", "mhc_fp32_projection", {}),
         ],
     )

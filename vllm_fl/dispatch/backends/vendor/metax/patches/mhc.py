@@ -91,6 +91,7 @@ class MacaMHCPreOp(MHCPreOp):
         choice = _mhc_choice("mhc_pre")
         self._fgv_pre_enabled = choice is not None
         self._fgv_fixed_projection = False
+        self._fgv_norm = None
         if choice is not None:
             from vllm_fl.dispatch.backends.vendor.metax.kernel_tuning import (
                 configure_mhc_pre_tuning,
@@ -102,6 +103,8 @@ class MacaMHCPreOp(MHCPreOp):
             if "mhc_pre" in routes:
                 self._pre = resolve_op("mhc_pre")
                 self._fgv_fixed_projection = True
+            if "mhc_rms_norm" in routes:
+                self._fgv_norm = resolve_op("mhc_rms_norm")
             configure_mhc_pre_tuning(choice)
 
     def forward_oot(
@@ -133,7 +136,19 @@ class MacaMHCPreOp(MHCPreOp):
             and n_splits == 1
         )
         if qualified:
+            norm = getattr(self, "_fgv_norm", None)
+            use_fused_norm = (
+                norm is not None
+                and norm_weight is not None
+                and norm_weight.shape == (4096,)
+                and norm_weight.device == residual.device
+                and norm_weight.dtype == torch.bfloat16
+                and norm_weight.is_contiguous()
+            )
+
             def normalize(value):
+                if use_fused_norm:
+                    return norm(value, norm_weight, norm_eps, cast_before_weight=True)
                 return _apply_mhc_norm(value, norm_weight, norm_eps)
 
             if (
