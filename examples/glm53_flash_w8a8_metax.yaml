@@ -37,7 +37,7 @@ op_backends:
   attention_backend: ['vendor:metax']
   w8a8_scaled_mm: ['vendor:metax']
   prepare_w8a8_linear_weight: ['vendor:metax', reference]
-  w8a8_moe_experts: [flagos]
+  w8a8_moe_experts: ['vendor:metax']
   fp8_fp4_mqa_logits: [flagos]
   paged_mqa_logits: [flagos]
   indexer_topk_prefill: [flagos]
@@ -51,3 +51,4 @@ op_backends:
 # ATen exemptions are appended by this profile's launch example.
 flagos_blacklist: [w8a8_scaled_mm, masked_fill, masked_fill_]
 oot_blacklist: [masked_fill, masked_fill_]
+moe_sdk: {gemm1: triton, gemm2: mctlass, max_tokens: 128, min_tokens: 16}

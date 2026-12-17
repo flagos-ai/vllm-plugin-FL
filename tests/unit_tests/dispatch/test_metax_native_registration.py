@@ -35,6 +35,13 @@ def registration(monkeypatch):
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
     monkeypatch.setitem(sys.modules, "flaggems_vllm", ModuleType("flaggems_vllm"))
+    monkeypatch.setitem(
+        sys.modules,
+        f"{package.__name__}.impl.w8a8_moe_sdk",
+        SimpleNamespace(
+            available=lambda hw: False, w8a8_moe_experts=lambda **kwargs: None
+        ),
+    )
 
     class Backend:
         available = True

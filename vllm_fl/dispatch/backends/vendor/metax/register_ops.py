@@ -189,6 +189,23 @@ def register_builtins(registry) -> None:
                 priority=BackendPriority.VENDOR,
             )
         )
+    from .impl.w8a8_moe_sdk import (
+        available as sdk_moe_available,
+        w8a8_moe_experts as sdk_moe_experts,
+    )
+
+    impls.append(
+        OpImpl(
+            op_name="w8a8_moe_experts",
+            impl_id="vendor.metax.sdk",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(
+                sdk_moe_experts, functools.partial(sdk_moe_available, is_avail)
+            ),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        )
+    )
     try:
         fgv = importlib.import_module("flaggems_vllm")
     except ModuleNotFoundError as error:
