@@ -178,9 +178,13 @@ def get_per_op_order(config: dict | None = None) -> dict[str, list[str]] | None:
 
 
 def _flaggems_supports_schema_exclusions() -> bool:
-    # FlagGems #11492 added ATen schema matching to the exclusion filter.
+    # FlagGems #11492 added ATen schema matching to the exclusion filter
+    # (included in 5.5.0rc1.post20261211+ release wheels and 5.5.0rc2.dev20261211+).
     try:
-        return Version(version("flag-gems")) >= Version("5.5.0rc2.dev20261211")
+        installed = Version(version("flag-gems"))
+        return installed >= Version("5.5.0rc2.dev20261211") or (
+            Version("5.5.0rc1.post20261211") <= installed < Version("5.5.0rc2.dev0")
+        )
     except (PackageNotFoundError, InvalidVersion):
         # A bare name keeps the unsafe tensor kernel native on both registrars.
         return False
