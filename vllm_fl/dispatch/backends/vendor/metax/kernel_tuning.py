@@ -20,6 +20,11 @@ def configure_kernel_tuning():
         return
     kda_configs = config.get("kda_recurrent", {})
     moe_config = config.get("moe")
+    rejection_config = config.get("rejection_insert")
+    if rejection_config and int(rejection_config["num_warps"]) != 1:
+        raise ValueError(
+            "C550 rejection insertion requires one warp for the in-place counter"
+        )
     choices = {int(n): deepcopy(v) for n, v in kda_configs.items()}
     for choice in choices.values():
         bv = int(choice["BV"])
@@ -28,6 +33,26 @@ def configure_kernel_tuning():
         if int(choice["num_warps"]) not in (1, 2, 4, 8):
             raise ValueError("Unsupported KDA warp count")
     with ExitStack() as rollback:
+        if rejection_config and "C550" in torch.cuda.get_device_name():
+            module = importlib.import_module(
+                "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils"
+            )
+            kernel = module._insert_resampled_kernel
+            original_insert = kernel.run
+            if not getattr(original_insert, "_fl_metax_rejection_insert", False):
+
+                @wraps(original_insert)
+                def insert(*args, **kwargs):
+                    # A scalar accepted count is read, then incremented in
+                    # place. C550's replicated loads can observe the store
+                    # in another warp; one warp keeps the read uniform.
+                    kwargs["num_warps"] = 1
+                    return original_insert(*args, **kwargs)
+
+                insert._fl_metax_rejection_insert = True
+                rollback.callback(setattr, kernel, "run", original_insert)
+                kernel.run = insert
+
         if kda_configs:
             module = importlib.import_module(
                 "vllm.models.glm5next.nvidia.ops.third_party.kda.fused_recurrent"

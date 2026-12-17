@@ -85,6 +85,38 @@ def test_selected_kda_grid_and_moe_stage_configs(tuning):
     assert stages["gemm2"]["BLOCK_SIZE_M"] == 16
 
 
+def test_rejection_insert_uses_one_warp_without_changing_arguments(tuning):
+    kernel = SimpleNamespace(run=tuning.original)
+    tuning.modules["vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils"] = (
+        SimpleNamespace(_insert_resampled_kernel=kernel)
+    )
+    tuning.config["rejection_insert"] = {"num_warps": 1}
+    tuning.module.configure_kernel_tuning()
+    first = kernel.run
+    token = object()
+    kwargs = dict(num_warps=4, PADDED_RESAMPLE_NUM_BLOCKS=256, grid=(64,))
+    assert kernel.run(token, **kwargs) == "launched"
+    assert tuning.calls[-1] == (
+        (token,),
+        dict(num_warps=1, PADDED_RESAMPLE_NUM_BLOCKS=256, grid=(64,)),
+    )
+    assert kwargs["num_warps"] == 4
+    tuning.module.configure_kernel_tuning()
+    assert kernel.run is first
+
+
+def test_rejection_insert_rolls_back_on_later_registration_failure(tuning):
+    kernel = SimpleNamespace(run=tuning.original)
+    tuning.modules["vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils"] = (
+        SimpleNamespace(_insert_resampled_kernel=kernel)
+    )
+    tuning.config["rejection_insert"] = {"num_warps": 1}
+    del tuning.modules["flaggems_vllm.ops.fused_moe"]
+    with pytest.raises(KeyError):
+        tuning.module.configure_kernel_tuning()
+    assert kernel.run is tuning.original
+
+
 @pytest.mark.parametrize(
     "change",
     [
