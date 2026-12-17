@@ -530,12 +530,22 @@ with with_allowed_vendors("vendor_a"):
 
 ## Supported Operators
 
+For GLM5Next on C550, retain `kda_wy: {num_warps: 4, num_stages: 1}` under
+`kernel_launch_configs` in custom platform configurations to select the
+qualified native WY launch. This selects upstream
+autotuner candidates before the first launch and preserves the native equations.
+Omitting this entry or setting it to `null` leaves the native candidate set;
+other configured schedules are rejected on C550. Other devices are unchanged.
+
 Currently supported operators:
 
 | Operator | Description | FlagGems | Reference | Vendor |
 |----------|-------------|----------|-----------|--------|
 | `dynamic_per_token_quant_int8` | vLLM-compatible symmetric dynamic per-token INT8 quantization | ✓ | ✓ | - |
 | `w8a8_scaled_mm` | INT8 matrix product with per-token and per-channel scales | `scaled_mm` where INT8 is supported | - | MetaX `mm_w8a8_int8` |
+| `fp8_fp4_mqa_logits` | Weighted sparse-indexer logits over bounded key rows | FGV FP8/FP4 | - | - |
+| `fp8_fp4_paged_mqa_logits` | Sparse-indexer logits over quantized physical pages | FGV graph API | - | MetaX FGV `paged_mqa_logits` |
+| `indexer_topk_prefill` / `indexer_topk_decode` | Write top-k indices into caller-owned output with row bounds | FGV per-row TopK | - | - |
 | `silu_and_mul` | SiLU activation + element-wise multiplication | ✓ | ✓ | ✓ |
 | `rms_norm` | RMS normalization | ✓ | ✓ | ✓ |
 | `rotary_embedding` | Rotary position embedding | ✓ | ✓ | ✓ |

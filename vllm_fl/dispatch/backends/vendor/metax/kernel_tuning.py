@@ -10,8 +10,11 @@ from functools import wraps
 import torch
 import triton
 
+from vllm.logger import init_logger
 
 from vllm_fl.dispatch.config import get_effective_config
+
+logger = init_logger(__name__)
 
 
 def configure_kernel_tuning():
@@ -21,6 +24,7 @@ def configure_kernel_tuning():
     kda_configs = config.get("kda_recurrent", {})
     moe_config = config.get("moe")
     rejection_config = config.get("rejection_insert")
+    wy_config = config.get("kda_wy")
     if rejection_config and int(rejection_config["num_warps"]) != 1:
         raise ValueError(
             "C550 rejection insertion requires one warp for the in-place counter"
@@ -33,6 +37,31 @@ def configure_kernel_tuning():
         if int(choice["num_warps"]) not in (1, 2, 4, 8):
             raise ValueError("Unsupported KDA warp count")
     with ExitStack() as rollback:
+        if wy_config and "C550" in torch.cuda.get_device_name():
+            selected = (int(wy_config["num_warps"]), int(wy_config["num_stages"]))
+            if selected != (4, 1):
+                raise ValueError(
+                    "C550 KDA WY requires the validated four-warp single-stage launch"
+                )
+            module = importlib.import_module(
+                "vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"
+            )
+            tuner = module.recompute_w_u_fwd_kernel
+            while not hasattr(tuner, "configs"):
+                tuner = tuner.fn
+            previous = getattr(tuner, "_fl_metax_wy_config", None)
+            if previous != selected:
+                if previous is not None or tuner.cache:
+                    raise RuntimeError("Configure KDA WY before its first launch")
+                rollback.callback(setattr, tuner, "configs", tuner.configs)
+                rollback.callback(tuner.__dict__.pop, "_fl_metax_wy_config", None)
+                # Preserve upstream equations, buffers and launch machinery.
+                # Several multi-stage C550 candidates fail numerical validation.
+                tuner.configs = [triton.Config({}, num_warps=4, num_stages=1)]
+                tuner._fl_metax_wy_config = selected
+                logger.info_once(
+                    "MetaX C550 KDA WY selects the native four-warp single-stage kernel."
+                )
         if rejection_config and "C550" in torch.cuda.get_device_name():
             module = importlib.import_module(
                 "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils"

@@ -85,6 +85,80 @@ def test_selected_kda_grid_and_moe_stage_configs(tuning):
     assert stages["gemm2"]["BLOCK_SIZE_M"] == 16
 
 
+def test_wy_native_tuner_selection_is_idempotent(tuning):
+    tuner = SimpleNamespace(configs=[object()], cache={})
+    tuning.modules["vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"] = (
+        SimpleNamespace(recompute_w_u_fwd_kernel=SimpleNamespace(fn=tuner))
+    )
+    tuning.config["kda_wy"] = {"num_warps": 4, "num_stages": 1}
+    tuning.module.configure_kernel_tuning()
+    chosen = tuner.configs
+    assert len(chosen) == 1
+    assert (chosen[0].num_warps, chosen[0].num_stages) == (4, 1)
+    tuning.module.configure_kernel_tuning()
+    assert tuner.configs is chosen
+
+
+def test_wy_late_selection_is_rejected(tuning):
+    tuner = SimpleNamespace(configs=[object()], cache={"already-launched": object()})
+    tuning.modules["vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"] = (
+        SimpleNamespace(recompute_w_u_fwd_kernel=SimpleNamespace(fn=tuner))
+    )
+    tuning.config["kda_wy"] = {"num_warps": 4, "num_stages": 1}
+    original = tuner.configs
+    with pytest.raises(RuntimeError, match="before its first launch"):
+        tuning.module.configure_kernel_tuning()
+    assert tuner.configs is original
+
+
+@pytest.mark.parametrize("choice", [None, {}])
+def test_wy_unconfigured_keeps_native_candidates(tuning, choice):
+    original = [object()]
+    tuner = SimpleNamespace(configs=original, cache={})
+    tuning.modules["vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"] = (
+        SimpleNamespace(recompute_w_u_fwd_kernel=SimpleNamespace(fn=tuner))
+    )
+    tuning.config["kda_wy"] = choice
+    tuning.module.configure_kernel_tuning()
+    assert tuner.configs is original
+    assert not hasattr(tuner, "_fl_metax_wy_config")
+
+
+def test_wy_non_c550_keeps_native_candidates(tuning, monkeypatch):
+    original = [object()]
+    tuner = SimpleNamespace(configs=original, cache={})
+    tuning.modules["vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"] = (
+        SimpleNamespace(recompute_w_u_fwd_kernel=SimpleNamespace(fn=tuner))
+    )
+    tuning.config["kda_wy"] = {"num_warps": 4, "num_stages": 1}
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "other device")
+    tuning.module.configure_kernel_tuning()
+    assert tuner.configs is original
+    assert not hasattr(tuner, "_fl_metax_wy_config")
+
+
+def test_wy_unqualified_parameters_are_rejected(tuning):
+    tuning.config["kda_wy"] = {"num_warps": 4, "num_stages": 4}
+    with pytest.raises(ValueError, match="validated four-warp single-stage"):
+        tuning.module.configure_kernel_tuning()
+    assert tuning.kda.run is tuning.original
+    assert tuning.tables == {}
+
+
+def test_wy_selection_rolls_back(tuning):
+    original = [object()]
+    tuner = SimpleNamespace(configs=original, cache={})
+    tuning.modules["vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"] = (
+        SimpleNamespace(recompute_w_u_fwd_kernel=SimpleNamespace(fn=tuner))
+    )
+    tuning.config["kda_wy"] = {"num_warps": 4, "num_stages": 1}
+    del tuning.modules["flaggems_vllm.ops.fused_moe"]
+    with pytest.raises(KeyError):
+        tuning.module.configure_kernel_tuning()
+    assert tuner.configs is original
+    assert not hasattr(tuner, "_fl_metax_wy_config")
+
+
 def test_rejection_insert_uses_one_warp_without_changing_arguments(tuning):
     kernel = SimpleNamespace(run=tuning.original)
     tuning.modules["vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils"] = (

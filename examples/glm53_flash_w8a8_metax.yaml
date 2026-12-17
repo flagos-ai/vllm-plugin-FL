@@ -3,6 +3,7 @@
 prefer: flagos
 strict: false
 kernel_launch_configs:
+  kda_wy: {num_warps: 4, num_stages: 1}
   rejection_insert: {num_warps: 1}
   kda_recurrent:
     8: {BV: 16, num_warps: 1, num_stages: 1, query_lengths: [2]}
