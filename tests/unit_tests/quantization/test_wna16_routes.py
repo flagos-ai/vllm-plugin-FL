@@ -557,3 +557,29 @@ def test_hygon_aiter_alignment_replay(has_map, ignore_invalid):
         assert routes == expected
         assert (sorted_ids[length:] == ids.numel()).all()
         assert (experts[length // block :] == -1).all()
+
+
+def test_hygon_replay_tuning_waits_for_producer(monkeypatch):
+    from types import SimpleNamespace
+
+    libentry = pytest.importorskip("flag_gems.utils.libentry")
+    from vllm_fl.dispatch.backends.vendor.hygon.patch import (
+        _patch_flaggems_replay_tuning,
+    )
+
+    calls = []
+    stream = SimpleNamespace(synchronize=lambda: calls.append("sync"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+
+    def bench(self, operand, *, config):
+        calls.append("bench")
+        return operand, config
+
+    monkeypatch.setattr(libentry.LibTuner, "_bench", bench)
+    _patch_flaggems_replay_tuning()
+    _patch_flaggems_replay_tuning()
+    tuner = object.__new__(libentry.LibTuner)
+    for mode in ("replay", "event"):
+        tuner.benchmark_protocol = SimpleNamespace(resolved_mode=mode)
+        assert tuner._bench("operand", config="candidate") == ("operand", "candidate")
+    assert calls == ["sync", "bench", "bench"]

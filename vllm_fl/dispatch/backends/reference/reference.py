@@ -42,6 +42,76 @@ class ReferenceBackend(Backend):
 
     # ==================== Operator Implementations ====================
 
+    def per_token_group_quant_fp8(self, x, group_size, eps=1e-10, *, use_ue8m0=False):
+        """Return FP8 values and a scale per token and quantization group."""
+        from .impl.indexer import per_token_group_quant_fp8
+
+        return per_token_group_quant_fp8(x, group_size, eps, use_ue8m0)
+
+    def indexer_k_quant_and_cache(self, k, kv_cache, slot_mapping, quant_block_size, scale_fmt):
+        """Write quantized indexer keys and their scales to the mapped cache slots."""
+        from .impl.indexer import indexer_k_quant_and_cache
+
+        return indexer_k_quant_and_cache(k, kv_cache, slot_mapping, quant_block_size, scale_fmt)
+
+    def cp_gather_indexer_k_quant_cache(self, cache, output, scales, block_table, cu_seq_lens):
+        """Gather cached indexer keys and scales in request order."""
+        from .impl.indexer import cp_gather_indexer_k_quant_cache
+
+        return cp_gather_indexer_k_quant_cache(cache, output, scales, block_table, cu_seq_lens)
+
+    def fp8_fp4_mqa_logits(self, q, kv, weights, starts, ends, clean_logits=True):
+        """Compute FP8 indexer scores over the key range for each prefill row."""
+        from .impl.indexer import fp8_fp4_mqa_logits
+
+        return fp8_fp4_mqa_logits(q, kv, weights, starts, ends, clean_logits)
+
+    def fp8_fp4_paged_mqa_logits(
+        self, q, cache, weights, context_lens, block_tables, schedule_metadata, max_model_len, clean_logits=False
+    ):
+        """Compute FP8 indexer scores from the paged key cache for decode."""
+        from .impl.indexer import fp8_fp4_paged_mqa_logits
+
+        return fp8_fp4_paged_mqa_logits(
+            q, cache, weights, context_lens, block_tables, schedule_metadata, max_model_len, clean_logits
+        )
+
+    def top_k_per_row_prefill(self, logits, starts, ends, indices, num_rows, stride0, stride1, top_k):
+        """Write request-local top-k indices for each prefill row."""
+        from .impl.mla_ops import top_k_per_row_prefill
+
+        return top_k_per_row_prefill(logits, starts, ends, indices, num_rows, stride0, stride1, top_k)
+
+    def top_k_per_row_decode(self, logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k):
+        """Write top-k indices within the causal length of each decode row."""
+        from .impl.mla_ops import top_k_per_row_decode
+
+        return top_k_per_row_decode(logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k)
+
+    def concat_mla_q(self, nope, rope, output):
+        """Write the concatenated non-rotary and rotary query components to output."""
+        from .impl.mla_ops import concat_mla_q
+
+        return concat_mla_q(nope, rope, output)
+
+    def concat_and_cache_mla(self, kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale):
+        """Write the latent KV and rotary key components to the mapped cache slots."""
+        from .impl.mla_ops import concat_and_cache_mla
+
+        return concat_and_cache_mla(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale)
+
+    def flash_mla_sparse_fwd(self, q, kv, indices, sm_scale, d_v=512, attn_sink=None, topk_length=None):
+        """Return sparse attention output, row maxima and log-sum-exp values."""
+        from .impl.mla_ops import flash_mla_sparse_fwd
+
+        return flash_mla_sparse_fwd(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
+
+    def compute_global_topk_indices_and_lens(self, topk_indices, token_to_req_indices, block_table, block_size):
+        """Map request-local indices to cache slots and count valid entries per row."""
+        from .impl.mla_ops import compute_global_topk_indices_and_lens
+
+        return compute_global_topk_indices_and_lens(topk_indices, token_to_req_indices, block_table, block_size)
+
     def fused_moe_wna16(
         self,
         A,

@@ -1440,3 +1440,34 @@ def test_private_vision_attention_eager_and_replay(
     out.fill_(torch.nan)
     graph.replay()
     torch.testing.assert_close(out, ref(1), atol=tol, rtol=tol)
+
+
+@pytest.mark.gpu
+def test_portable_mhc_post_preserves_mix_layout_and_optional_norm(monkeypatch):
+    from vllm_fl.dispatch.backends.flaggems.impl import mhc
+
+    tokens, streams, hidden = 2, 4, 128
+    residual = torch.randn(tokens, streams, hidden, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn_like(residual[:, 0].contiguous())
+    post = torch.rand(tokens, streams, 1, device=x.device)
+    mix = torch.rand(tokens, streams, streams, device=x.device).transpose(1, 2)
+    assert not mix.is_contiguous()
+    expected = _mhc_post_reference(x, residual, post, mix)
+    actual = mhc._post(pytest.fail, x, residual, post, mix)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
+
+    seen = []
+
+    def pre(r, *args):
+        seen.append((r, args))
+        return tuple(args[:3])
+
+    monkeypatch.setattr(mhc, "get_flaggems_vllm_operator", lambda name: pre)
+    args = (x, residual, post, mix, x, x, x, 1e-6, 1e-6, 1e-6, 1.0, 5)
+    output = mhc._fused(pytest.fail, *args)
+    assert seen[0][0] is output[0] and seen[0][1][-2:] == (None, 0.0)
+    torch.testing.assert_close(output[0], actual, rtol=0, atol=0)
+    for invalid in (x[0, :1], torch.empty(hidden, device="cpu")):
+        with pytest.raises(ValueError, match="norm weight"):
+            mhc._fused(pytest.fail, *args, norm_weight=invalid)
+    assert len(seen) == 1

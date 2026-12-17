@@ -33,12 +33,16 @@ def moe_align_block_size_flaggems(
     if ignore_invalid_experts and expert_map is not None:
         valid &= expert_map[topk_ids.clamp(0, num_experts - 1).long()] >= 0
     routed = torch.where(valid, topk_ids, num_experts).contiguous()
-    sorted_ids, experts, padded = moe_align_block_size(
+    sorted_ids, experts, _ = moe_align_block_size(
         routed, block_size, num_experts + 1, pad_sorted_ids=pad_sorted_ids
     )
-    all_ids, all_padded = sorted_ids, padded
-    discarded = (~valid).sum(dtype=torch.int32)
-    padded = padded - round_up(discarded, block_size)
+    # Count initialized route blocks, including the trailing discard expert
+    # only for GEMM, which must write zeros for skipped routes.
+    all_ids = sorted_ids
+    populated = sorted_ids[::block_size] < count
+    all_padded = populated.sum(dtype=torch.int32).view(1) * block_size
+    active = (experts >= 0) & (experts < num_experts)
+    padded = (active & populated).sum(dtype=torch.int32).view(1) * block_size
 
     max_num_tokens_padded = count + num_experts * (block_size - 1)
     if pad_sorted_ids:
@@ -48,7 +52,6 @@ def moe_align_block_size_flaggems(
     sorted_ids = sorted_ids[:max_num_tokens_padded]
     positions = torch.arange(max_num_tokens_padded, device=topk_ids.device)
     sorted_ids = torch.where(positions < padded, sorted_ids, count)
-    active = (experts >= 0) & (experts < num_experts)
     if expert_map is not None:
         experts = expert_map[experts.clamp(0, num_experts - 1).long()]
     experts = torch.where(active, experts, -1)

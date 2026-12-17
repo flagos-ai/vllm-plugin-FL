@@ -7331,6 +7331,14 @@ class ModelRunnerFL(
                 EagleProposer | DFlashProposer | DraftModelProposer | Gemma4Proposer,
             )
             self.drafter.initialize_attn_backend(kv_cache_config, kernel_block_sizes)
+            # The proposer can restrict multi-step drafting to known metadata.
+            # Include metadata explicitly supported by active plugin backends.
+            if self.drafter.allowed_attn_types is not None:
+                for group in self.drafter.draft_attn_groups:
+                    metadata_type = getattr(group.backend, "draft_metadata_type", None)
+                    if (metadata_type is not None
+                            and metadata_type not in self.drafter.allowed_attn_types):
+                        self.drafter.allowed_attn_types += (metadata_type,)
 
     def _check_and_update_cudagraph_mode(
         self,

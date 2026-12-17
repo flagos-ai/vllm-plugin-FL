@@ -64,8 +64,8 @@ def hy4_shared_registry_isolation(request, monkeypatch):
     # These host-side contracts select NVIDIA providers. Keep their platform
     # metadata and policy profile consistent with the CUDA registry below.
     # Public operator implementations still come from the installed libraries.
-    monkeypatch.setattr(
-        platforms,
+    monkeypatch.setitem(
+        platforms.__dict__,
         "current_platform",
         SimpleNamespace(
             vendor_name="nvidia",
