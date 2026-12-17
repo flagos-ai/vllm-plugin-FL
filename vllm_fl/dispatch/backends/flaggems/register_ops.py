@@ -220,6 +220,7 @@ def register_builtins(registry) -> None:
         ("mhc_pre", "mhc_pre", {"fp32_projection"}),
         ("mhc_pre_from_projection", "mhc_pre_from_projection", set()),
         ("mhc_rms_norm", "mhc_rms_norm", {"cast_before_weight"}),
+        ("rms_norm_sigmoid_gate", "gate_sigmoid_mul", {"rms_weight", "rms_eps"}),
     ):
         fn = getattr(flaggems_vllm, api, None)
         if not callable(fn) or (

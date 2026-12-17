@@ -211,6 +211,17 @@ class VLLMFLBackendBase(ABC):
 
     # ==================== Activation Operators ====================
 
+    def rms_norm_sigmoid_gate(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        *,
+        rms_weight: torch.Tensor,
+        rms_eps: float,
+    ) -> torch.Tensor:
+        """Weight FP32 RMS-normalized rows, then apply sigmoid(gate) and cast to x.dtype."""
+        raise NotImplementedError
+
     @abstractmethod
     def silu_and_mul(self, x: torch.Tensor) -> torch.Tensor:
         """

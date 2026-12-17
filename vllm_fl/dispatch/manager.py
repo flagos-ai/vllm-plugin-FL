@@ -52,6 +52,7 @@ def _can_retry_failed_op(op_name: str) -> bool:
         "mhc_pre_from_projection",
         "mhc_rms_norm",
         "mhc_fp32_projection",
+        "rms_norm_sigmoid_gate",
         "prepare_w8a8_linear_weight",
     ):
         # These operators may have launched work or modified caller-owned buffers.

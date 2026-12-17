@@ -526,6 +526,7 @@ class TestCallOpIntegration:
             ("metax", "mhc_pre_from_projection", {}),
             ("metax", "mhc_rms_norm", {}),
             ("metax", "mhc_fp32_projection", {}),
+            ("metax", "rms_norm_sigmoid_gate", {}),
             ("metax", "prepare_w8a8_linear_weight", {}),
         ],
     )
