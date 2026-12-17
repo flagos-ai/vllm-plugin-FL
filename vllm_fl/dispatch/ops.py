@@ -222,6 +222,12 @@ class VLLMFLBackendBase(ABC):
         """Weight FP32 RMS-normalized rows, then apply sigmoid(gate) and cast to x.dtype."""
         raise NotImplementedError
 
+    def silu_and_mul_with_clamp(
+        self, gate: torch.Tensor, up: torch.Tensor, limit: float
+    ) -> torch.Tensor:
+        """Clamp split projections and preserve sigmoid and SiLU intermediate rounding."""
+        raise NotImplementedError
+
     @abstractmethod
     def silu_and_mul(self, x: torch.Tensor) -> torch.Tensor:
         """

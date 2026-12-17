@@ -67,6 +67,30 @@ def _kda_class(base, op):
     return MacaKDAGate
 
 
+def _swiglu_class(base, op):
+    class MacaClampedSiLU(base):
+        def forward_oot(self, x):
+            if (
+                self.alpha == 1.0
+                and self.beta == 0.0
+                and self.swiglu_limit == 10.0
+                and not torch.is_grad_enabled()
+                and x.ndim == 2
+                and x.shape[0] > 0
+                and x.numel() <= 2**31 - 1
+                and x.shape[1] in (512, 3072)
+                and x.device.type == "cuda"
+                and x.dtype == torch.bfloat16
+                and x.is_contiguous()
+            ):
+                gate, up = x.chunk(2, dim=-1)
+                return op(gate, up, self.swiglu_limit)
+            return super().forward_oot(x)
+
+    MacaClampedSiLU._metax_gate_base = base
+    return MacaClampedSiLU
+
+
 def install_glm5next_gates(config):
     text = getattr(getattr(config, "model_config", None), "hf_text_config", None)
     tp = getattr(config, "parallel_config", None)
@@ -80,13 +104,14 @@ def install_glm5next_gates(config):
         return False
 
     from vllm.model_executor.custom_op import op_registry_oot
-    from vllm.models.glm5next.common import kda
+    from vllm.models.glm5next.common import kda, model
 
     # FusedRMSNormGated is not globally unique in vLLM. Avoid replacing
     # unrelated FLA and vision operators through the class-name registry.
     changes = []
     for module, key, name, factory in (
         (kda, "FusedRMSNormGated", "rms_norm_sigmoid_gate", _kda_class),
+        (model, "SiluAndMulWithClamp", "silu_and_mul_with_clamp", _swiglu_class),
     ):
         base = getattr(module, key)
         if hasattr(base, "_metax_gate_base") or key in op_registry_oot:

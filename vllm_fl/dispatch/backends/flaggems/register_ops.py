@@ -221,12 +221,15 @@ def register_builtins(registry) -> None:
         ("mhc_pre_from_projection", "mhc_pre_from_projection", set()),
         ("mhc_rms_norm", "mhc_rms_norm", {"cast_before_weight"}),
         ("rms_norm_sigmoid_gate", "gate_sigmoid_mul", {"rms_weight", "rms_eps"}),
+        ("silu_and_mul_with_clamp", "silu_and_mul_with_clamp", {"round_intermediates"}),
     ):
         fn = getattr(flaggems_vllm, api, None)
         if not callable(fn) or (
             options and not options.issubset(inspect.signature(fn).parameters)
         ):
             continue
+        if name == "silu_and_mul_with_clamp":
+            fn = functools.partial(fn, round_intermediates=True)
         add_default(name, fn)
     add_default("w8a8_scaled_mm", getattr(flag_gems, "scaled_mm", None))
     # Existing allowlists may select the complete layer instead of its inner op.
