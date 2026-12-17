@@ -8,6 +8,7 @@ sparse_mla:
   skip_nope_query_copy: true
 kda_metadata: {reuse_precomputed_chunks: true}
 kernel_launch_configs:
+  mhc_projection: {min_rows: 256, BLOCK_M: 64, num_warps: 4, num_stages: 1}
   paged_indexer:
     page_size: 32
     max_pool_len: 4352

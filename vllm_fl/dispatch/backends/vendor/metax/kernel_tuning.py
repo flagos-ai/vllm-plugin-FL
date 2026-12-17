@@ -196,6 +196,57 @@ def configure_paged_indexer(vllm_config):
     return True
 
 
+def configure_mhc_projection(vllm_config):
+    """Tile rows of the existing fixed-tree FP32 projection on C550."""
+    choice = _launch_choice(vllm_config, "mhc_projection", hidden_size=4096)
+    if not choice:
+        return False
+    selected = tuple(
+        int(choice[k]) for k in ("min_rows", "BLOCK_M", "num_warps", "num_stages")
+    )
+    if selected != (256, 64, 4, 1):
+        raise ValueError("Unsupported C550 fixed-tree mHC projection schedule")
+    kernel = importlib.import_module("flaggems_vllm.ops.mhc.mhc_pre")._hc4_fp32_partials
+    fields = ("rows", "BLOCK_M", "SPLITS", "X", "W")
+    if not all(k in kernel.arg_names for k in fields):
+        raise RuntimeError("Installed FGV fixed-tree projection launch is incompatible")
+    previous = getattr(kernel, "_fl_metax_mhc_projection", None)
+    if previous == selected:
+        return True
+    if previous is not None or getattr(kernel, "device_caches", {}):
+        raise RuntimeError("Configure mHC projection before the first launch")
+    positions = {k: kernel.arg_names.index(k) for k in fields}
+    original = kernel.run
+
+    @wraps(original)
+    def launch(*args, **kwargs):
+        values = {
+            k: kwargs[k] if k in kwargs else args[i] for k, i in positions.items()
+        }
+        if (
+            values["rows"] >= selected[0]
+            and values["SPLITS"] == 64
+            and getattr(values["X"], "dtype", None) == torch.bfloat16
+            and getattr(values["W"], "dtype", None) == torch.float32
+        ):
+            args = list(args)
+            if "BLOCK_M" in kwargs:
+                kwargs["BLOCK_M"] = selected[1]
+            else:
+                args[positions["BLOCK_M"]] = selected[1]
+            kwargs.update(
+                grid=(triton.cdiv(values["rows"], selected[1]), 64),
+                num_warps=selected[2],
+                num_stages=selected[3],
+            )
+        return original(*args, **kwargs)
+
+    kernel.run = launch
+    kernel._fl_metax_mhc_projection = selected
+    logger.info_once("MetaX mHC fixed-tree projection launch: %s", selected)
+    return True
+
+
 def configure_mhc_post_tuning(choice):
     """Select an existing FGV post tile before its first public API call."""
     _configure_mhc_tuning(choice, "mhc_post", "mhc_post_kernel_hc_mult_4", "post")
