@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""CPU graph-boundary checks and real accelerator capture/replay regression."""
+"""CPU graph-boundary checks; real replay tests live in functional_tests."""
 
 import importlib.util
 import logging
@@ -287,49 +287,3 @@ def test_backend_requires_public_int8_api(monkeypatch, available, api, expected)
     monkeypatch.setitem(sys.modules, "flaggems_vllm", package)
     assert registration._supports_w8a8_linear(lambda: available) is expected
     sys.modules.pop("_w8a8_registration_test", None)
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("tokens", [1, 17])
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_w8a8_accelerator_compile_capture_and_changed_input_replay(
-    tokens, with_bias, device
-):
-    # This test intentionally uses real dispatch and real FlagGems-vLLM kernels.
-    from vllm_fl.quantization.w8a8 import linear
-
-    if device.type != "cuda":
-        pytest.skip("This regression exercises CUDA-compatible graph APIs")
-    x = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16)
-    weight = torch.randint(-127, 128, (128, 64), device=device, dtype=torch.int8)
-    scale = torch.rand(64, device=device, dtype=torch.float32) * 0.01
-    bias = torch.randn(64, device=device, dtype=x.dtype) if with_bias else None
-    fn = torch.compile(
-        linear._w8a8_linear_op, backend="eager", fullgraph=True, dynamic=True
-    )
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            fn(x, weight, scale, bias)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        output = fn(x, weight, scale, bias)
-    for _ in range(2):
-        x.normal_()
-        # Independent FP32 per-token quantization and INT32 accumulation.
-        fp32 = x.float().cpu()
-        absmax = fp32.abs().amax(dim=1, keepdim=True)
-        q = (fp32 * (127.0 / absmax)).round().clamp(-128, 127).to(torch.int32)
-        expected = (
-            (q @ weight.cpu().to(torch.int32)).float() * (absmax / 127.0) * scale.cpu()
-        )
-        expected = expected.to(x.dtype)
-        if bias is not None:
-            expected = expected + bias.cpu()
-        expected = expected.to(device)
-        output.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(output, expected)
