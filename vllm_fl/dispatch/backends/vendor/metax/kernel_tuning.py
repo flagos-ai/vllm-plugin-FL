@@ -255,6 +255,78 @@ def configure_mhc_post_tuning(choice):
 def configure_mhc_pre_tuning(choice):
     """Select the existing FGV epilogue tile without changing the projection."""
     _configure_mhc_tuning(choice, "mhc_pre", "mhc_pre_mm_fuse_kernel", "pre")
+    tiled = choice.get("tiled")
+    if not tiled:
+        return
+    selected = tuple(
+        int(tiled[k])
+        for k in ("min_rows", "TOKEN_TILE", "BLOCK_H", "num_warps", "num_stages")
+    )
+    if selected != (256, 4, 512, 4, 1):
+        raise ValueError("Unsupported C550 tiled mHC pre schedule")
+    module = importlib.import_module("flaggems_vllm.ops.mhc.mhc_pre")
+    source = module.mhc_pre_mm_fuse_kernel
+    target = module.mhc_pre_mm_fuse_tiled_kernel.fn
+    previous = getattr(source, "_fl_metax_pre_tiled", None)
+    if previous == selected:
+        return
+    fields = (
+        "num_tokens",
+        "num_tokens_bucket",
+        "hidden_size",
+        "hc_hidden_size",
+        "residual_ptr",
+        "gemm_out_ptr",
+    )
+    names = source.fn.arg_names
+    if target.arg_names != names + ["TOKEN_TILE"] or not all(
+        k in names for k in fields
+    ):
+        raise RuntimeError("Installed FGV tiled mHC pre launch is incompatible")
+    if previous is not None or source.cache or getattr(target, "device_caches", {}):
+        raise RuntimeError("Configure tiled mHC pre before the first launch")
+    positions = {k: names.index(k) for k in fields}
+    block_position = names.index("BLOCK_H")
+    bucket_position = names.index("num_tokens_bucket")
+    original = source.run
+
+    @wraps(original)
+    def launch(*args, **kwargs):
+        values = {
+            k: kwargs[k] if k in kwargs else args[i] for k, i in positions.items()
+        }
+        if (
+            values["num_tokens"] >= selected[0]
+            and values["hidden_size"] == 4096
+            and values["hc_hidden_size"] == 16384
+            and getattr(values["residual_ptr"], "dtype", None) == torch.bfloat16
+            and getattr(values["gemm_out_ptr"], "dtype", None) == torch.float32
+        ):
+            args = list(args)
+            # This hint is unused by the tiled body; its schedule is fixed.
+            # The separate num_tokens argument remains the real row bound.
+            if len(args) > bucket_position:
+                args[bucket_position] = 0
+                kwargs.pop("num_tokens_bucket", None)
+            else:
+                kwargs["num_tokens_bucket"] = 0
+            if len(args) > block_position:
+                args[block_position] = selected[2]
+                kwargs.pop("BLOCK_H", None)
+            else:
+                kwargs["BLOCK_H"] = selected[2]
+            kwargs.update(
+                TOKEN_TILE=selected[1],
+                grid=(triton.cdiv(values["num_tokens"], selected[1]),),
+                num_warps=selected[3],
+                num_stages=selected[4],
+            )
+            return target.run(*args, **kwargs)
+        return original(*args, **kwargs)
+
+    source.run = launch
+    source._fl_metax_pre_tiled = selected
+    logger.info_once("MetaX mHC pre token tile: %s", selected)
 
 
 def _configure_mhc_tuning(choice, module_name, kernel_name, label):
