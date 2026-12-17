@@ -91,8 +91,9 @@ def fused_experts_impl(
 
     # Note: for use_int8_w8a16 or use_int4_w4a16, the activations are
     # quantized prior to calling fused_experts.
+    # vLLM 0.24 handles OCP MX quantization through dedicated experts.
     quant_dtype = _get_config_quant_dtype(
-        use_fp8_w8a8=use_fp8_w8a8, use_int8_w8a8=use_int8_w8a8, ocp_mx_scheme=None
+        use_fp8_w8a8=use_fp8_w8a8, use_int8_w8a8=use_int8_w8a8
     )
 
     get_config_func = functools.partial(

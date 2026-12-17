@@ -31,15 +31,11 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
-    from .reference import ReferenceBackend
-
-    backend = ReferenceBackend()
-    is_avail = backend.is_available
-
     # ReferenceBackend implements only part of the dispatch surface on some
     # vLLM 0.24 builds. One absent optional MoE helper must not prevent all
     # available PyTorch fallbacks from registering.
     op_names = (
+        "fused_moe_wna16",
         "dynamic_per_token_quant_int8",
         "silu_and_mul",
         "silu_and_mul_with_clamp",
@@ -54,6 +50,14 @@ def register_builtins(registry) -> None:
         "invoke_fused_moe_triton_kernel",
         "grouped_topk",
     )
+    register_reference_ops(registry, op_names)
+
+
+def register_reference_ops(registry, op_names):
+    from .reference import ReferenceBackend
+
+    backend = ReferenceBackend()
+    is_avail = backend.is_available
     impls = []
     for op_name in op_names:
         fn = getattr(backend, op_name, None)

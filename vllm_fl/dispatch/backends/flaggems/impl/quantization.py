@@ -101,3 +101,43 @@ def dynamic_per_token_quant_int8_flaggems_triton(
             BLOCK_SIZE=block_size,
         )
     return output, scale
+
+
+def fused_moe_wna16_flaggems(
+    A,
+    B,
+    C,
+    B_scale,
+    B_zp,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    mul_routed_weight,
+    top_k,
+    config,
+    compute_type,
+    use_int8_w8a16,
+    use_int4_w4a16,
+    block_shape,
+):
+    from vllm_fl.quantization.wna16.moe_experts import flaggems_fused_moe_wna16
+
+    return flaggems_fused_moe_wna16(
+        A,
+        B,
+        C,
+        B_scale,
+        B_zp,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight,
+        top_k,
+        config,
+        compute_type,
+        use_int8_w8a16,
+        use_int4_w4a16,
+        block_shape,
+    )

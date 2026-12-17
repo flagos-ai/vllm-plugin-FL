@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 
-
 # torch.float4_e2m1fn_x2 exists only in CUDA builds of PyTorch 2.7+.
 # vllm.ir.tolerances references it at module level, so we inject a sentinel
 # before any vllm.ir import can happen.
@@ -316,6 +315,13 @@ def register_model():
 
     _register_gdn_packed_decode_patch()
 
+    if getattr(current_platform, "vendor_name", "").lower() == "hygon":
+        from vllm_fl.dispatch.backends.vendor.hygon.patch import (
+            apply_hygon_model_construction_patches,
+        )
+
+        apply_hygon_model_construction_patches()
+
     # Register GLM-5 (GlmMoeDsa) — config not yet upstream
     try:
         from vllm.transformers_utils.config import _CONFIG_REGISTRY
@@ -326,5 +332,9 @@ def register_model():
 
         # from vllm_fl.patches.glm_moe_dsa import apply_model_patches as glm5_model
         # glm5_model()
+
+        from vllm_fl.patches.glm_5_2 import register_glm_5_2
+
+        register_glm_5_2()
     except Exception as e:
         logger.error(f"Register GlmMoeDsa model error: {str(e)}")

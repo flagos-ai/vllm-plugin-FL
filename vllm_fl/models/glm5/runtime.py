@@ -258,6 +258,10 @@ def _portable_binding(name):
         "silu_and_mul_with_clamp": (SiluAndMulWithClamp, "silu_and_mul_with_clamp"),
     }[name]
     op = _load_flaggems_op(api, api)
+    if op is not None and name in ("mhc_post", "mhc_fused_post_pre"):
+        from vllm_fl.dispatch.backends.flaggems.impl.mhc import bind_mhc_post
+
+        op = bind_mhc_post(name, op)
     if op is None:
         flag = None
     elif name == "silu_and_mul_with_clamp":

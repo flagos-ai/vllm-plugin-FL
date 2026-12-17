@@ -591,7 +591,11 @@ def _rotary_class(monkeypatch, device_type, calls):
         "current_platform": NS(device_type=device_type),
         "_rotary_embedding": rotary,
     }
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), "rotary", "exec"), namespace)
+    helper = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "apply_rotary_embedding"
+    )
+    exec(compile(ast.Module(body=[helper, cls], type_ignores=[]), "rotary", "exec"), namespace)
     return namespace[cls.name]
 
 
