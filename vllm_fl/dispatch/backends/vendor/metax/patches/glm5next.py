@@ -38,5 +38,6 @@ def configure_glm5next(vllm_config):
     kernel_tuning.configure_indexer_mqa(vllm_config)
     kernel_tuning.configure_paged_indexer(vllm_config)
     kernel_tuning.configure_mhc_projection(vllm_config)
+    kernel_tuning.configure_scaled_int8_quant(vllm_config)
     install_kda_metadata_reuse(vllm_config)
     install_glm5next_gates(vllm_config)

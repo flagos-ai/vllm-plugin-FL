@@ -9,6 +9,7 @@ from functools import wraps
 
 import torch
 import triton
+from triton.runtime.autotuner import Autotuner
 
 from vllm.logger import init_logger
 
@@ -244,6 +245,39 @@ def configure_mhc_projection(vllm_config):
     kernel.run = launch
     kernel._fl_metax_mhc_projection = selected
     logger.info_once("MetaX mHC fixed-tree projection launch: %s", selected)
+    return True
+
+
+def configure_scaled_int8_quant(vllm_config):
+    """Use one existing C550 quant plan instead of searching each row count."""
+    choice = _launch_choice(vllm_config, "scaled_int8_quant", hidden_size=4096)
+    if not choice or not choice.get("enabled", False):
+        return False
+    selected = (int(choice["num_warps"]), int(choice["num_stages"]))
+    if selected != (4, 1):
+        raise ValueError("Unsupported C550 scaled-INT8 quantization plan")
+    module = importlib.import_module("flaggems_vllm.ops.scaled_int8_quant")
+    tuner = module._dynamic_int8_quant_kernel_single_pass
+    while not isinstance(tuner, Autotuner):
+        tuner = getattr(tuner, "fn", None)
+        if tuner is None:
+            raise RuntimeError("Installed FGV quantization has no compatible tuner")
+    previous = getattr(tuner, "_fl_metax_scaled_int8", None)
+    if previous == selected:
+        return True
+    if not {"hidden_size", "num_tokens", "ROW_BLOCK"}.issubset(tuner.arg_names):
+        raise RuntimeError("Installed FGV quantization launch is incompatible")
+    jit = tuner.fn
+    while hasattr(jit, "fn") and hasattr(jit.fn, "run"):
+        jit = jit.fn
+    if previous is not None or tuner.cache or getattr(jit, "device_caches", {}):
+        raise RuntimeError("Configure quantization before the first launch")
+    configs = [c for c in tuner.configs if (c.num_warps, c.num_stages) == selected]
+    if len(configs) != 1:
+        raise RuntimeError("Installed FGV lacks the validated quantization plan")
+    tuner.configs = configs
+    tuner._fl_metax_scaled_int8 = selected
+    logger.info_once("MetaX GLM scaled-INT8 quantization fixed plan: %s", selected)
     return True
 
 
