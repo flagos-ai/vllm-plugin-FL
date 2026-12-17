@@ -107,6 +107,24 @@ class VLLMFLBackendBase(ABC):
         """Gather physical FP8 pages and scales into caller-owned output buffers."""
         raise NotImplementedError
 
+    def staged_sparse_mla_fwd(
+        self,
+        q,
+        kv,
+        indices,
+        scale,
+        topk_length,
+        out,
+        maximum,
+        lse,
+        scores,
+        probs,
+        factor,
+        partial,
+    ):
+        """Write BF16 attention and FP32 statistics using caller-managed scratch."""
+        raise NotImplementedError
+
     def w8a8_scaled_mm(
         self,
         a: torch.Tensor,

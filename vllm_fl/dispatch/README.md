@@ -530,6 +530,13 @@ with with_allowed_vendors("vendor_a"):
 
 ## Supported Operators
 
+On MetaX C550, `sparse_mla.tp8_head_padding: staged` selects the GLM5Next
+TP8/PP1 BF16 NoPE schedule for eight local heads. The existing attention backend
+owns its scratch through vLLM's workspace manager; other models, head counts,
+cache formats and context-parallel layouts retain the SDK path. To compare or
+restore the SDK, copy the full platform configuration and set this value to
+`sdk` through `VLLM_FL_CONFIG`; that variable replaces the complete file.
+
 For GLM5Next on C550, retain `kda_wy: {num_warps: 4, num_stages: 1}` under
 `kernel_launch_configs` in custom platform configurations to select the
 qualified native WY launch. This selects upstream

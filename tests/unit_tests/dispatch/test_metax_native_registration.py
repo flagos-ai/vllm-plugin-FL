@@ -34,6 +34,8 @@ def registration(monkeypatch):
         module.__path__ = []
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", ModuleType("flaggems_vllm"))
+
     class Backend:
         available = True
 

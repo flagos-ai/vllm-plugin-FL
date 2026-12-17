@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 
-from vllm_fl.dispatch.types import OpImpl, BackendImplKind, BackendPriority
+from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
 
 
 def _native_ops_available(hardware_available, *qualified_names: str) -> bool:
@@ -167,4 +168,22 @@ def register_builtins(registry) -> None:
                 priority=BackendPriority.VENDOR,
             )
         )
+    try:
+        fgv = importlib.import_module("flaggems_vllm")
+    except ModuleNotFoundError as error:
+        if error.name != "flaggems_vllm":
+            raise
+    else:
+        staged = getattr(fgv, "staged_sparse_mla_fwd", None)
+        if callable(staged) and "partial" in inspect.signature(staged).parameters:
+            impls.append(
+                OpImpl(
+                    op_name="staged_sparse_mla_fwd",
+                    impl_id="vendor.metax",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(staged, is_avail),
+                    vendor="metax",
+                    priority=BackendPriority.VENDOR,
+                )
+            )
     registry.register_many(impls)
