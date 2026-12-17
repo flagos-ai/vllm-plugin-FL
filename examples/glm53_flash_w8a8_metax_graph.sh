@@ -12,7 +12,8 @@ export VLLM_PLUGINS=fl
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 export VLLM_USE_BREAKABLE_CUDAGRAPH=0
 # FG bmm.out cannot handle K=4. Native mm keeps the FP32 mHC reduction stable.
-export VLLM_FL_FLAGOS_BLACKLIST_APPEND="${VLLM_FL_FLAGOS_BLACKLIST_APPEND:+${VLLM_FL_FLAGOS_BLACKLIST_APPEND},}bmm_out,mm"
+# Native index_select and index_copy_ preserve strided and mixed KDA state.
+export VLLM_FL_FLAGOS_BLACKLIST_APPEND="${VLLM_FL_FLAGOS_BLACKLIST_APPEND:+${VLLM_FL_FLAGOS_BLACKLIST_APPEND},}bmm_out,mm,index_select,index_copy_"
 
 exec vllm serve "$model_dir" \
     --served-model-name glm53 --host 127.0.0.1 --port 18853 \
