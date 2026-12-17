@@ -185,3 +185,7 @@ def register_builtins(registry) -> None:
 
     filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
     registry.register_many(filtered)
+
+    from .impl.qwen3_8_flash_next import register_qwen38_operators
+
+    register_qwen38_operators(registry, allow=use_flaggems_op)

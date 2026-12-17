@@ -11,7 +11,7 @@ from __future__ import annotations
 import functools
 import importlib
 
-from vllm_fl.dispatch.types import OpImpl, BackendImplKind, BackendPriority
+from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
 
 
 def _native_ops_available(hardware_available, *qualified_names: str) -> bool:
@@ -151,3 +151,7 @@ def register_builtins(registry) -> None:
     ]
 
     registry.register_many(impls)
+
+    from .impl.qwen3_8_flash_next import register_qwen38_operators
+
+    register_qwen38_operators(registry, is_platform_available=is_avail)

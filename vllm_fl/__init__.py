@@ -415,6 +415,19 @@ def register_model():
 
         install_worker_cleanup()
 
+    if vendor_name == "metax":
+        from vllm.model_executor.models import ModelRegistry
+
+        module = "vllm_fl.models.qwen4_exp.metax.gpu.model"
+        for architecture in (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen3_8FlashNextForCausalLM",
+            "Qwen3_8FlashNextForConditionalGeneration",
+        ):
+            cls = architecture.replace("Qwen4Exp", "Qwen3_8FlashNext")
+            ModelRegistry.register_model(architecture, f"{module}:{cls}")
+
     if vendor_name != "nvidia":
         # NVIDIA's native vLLM 0.32 already preserves packed GDN beta precision.
         _register_gdn_packed_decode_patch()
