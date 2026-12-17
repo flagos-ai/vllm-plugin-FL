@@ -194,9 +194,20 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("provider", ["reference", "metax"])
 def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     monkeypatch,
+    provider,
 ):
+    if provider == "reference":
+        from vllm_fl.dispatch.backends.reference.register_ops import (
+            _prepare_w8a8_linear_weight as prepare,
+        )
+    else:
+        from vllm_fl.dispatch.backends.vendor.metax.impl.w8a8_linear import (
+            prepare_w8a8_linear_weight as prepare,
+        )
+    monkeypatch.setattr(linear, "_prepare_w8a8_linear_weight", prepare)
     checkpoint_weight = torch.tensor(
         [
             [12, -7, 3, 9],
@@ -245,7 +256,7 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     kernel.process_weights_after_loading(layer)
 
     assert layer.weight.shape == (4, 3)
-    assert layer.weight.stride() == (3, 1)
+    assert layer.weight.stride() == ((3, 1) if provider == "reference" else (1, 4))
     assert torch.equal(layer.weight, checkpoint_weight.t().contiguous())
     assert layer.weight_scale.shape == (3,)
     assert layer.weight_scale.dtype == torch.float32

@@ -169,6 +169,14 @@ class VLLMFLBackendBase(ABC):
         """Apply the optional pre-mix RMS normalization."""
         raise NotImplementedError
 
+    def prepare_w8a8_linear_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Prepare static INT8 [N,K] checkpoint values as scaled-mm B[K,N].
+
+        Providers may select strides, retaining every value and dtype. Called
+        once after loading, outside graph capture; no activation/state cache.
+        """
+        raise NotImplementedError
+
     def w8a8_scaled_mm(
         self,
         a: torch.Tensor,

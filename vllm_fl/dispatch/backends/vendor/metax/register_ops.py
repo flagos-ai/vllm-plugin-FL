@@ -158,6 +158,27 @@ def register_builtins(registry) -> None:
             raise
         scaled_mm = None
     if callable(scaled_mm):
+        from vllm_fl.dispatch.config import get_effective_config
+
+        from .impl.w8a8_linear import prepare_w8a8_linear_weight
+
+        impls.append(
+            OpImpl(
+                op_name="prepare_w8a8_linear_weight",
+                impl_id="vendor.metax",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(
+                    prepare_w8a8_linear_weight,
+                    lambda: (
+                        is_avail()
+                        and "prepare_w8a8_linear_weight"
+                        in get_effective_config().get("op_backends", {})
+                    ),
+                ),
+                vendor="metax",
+                priority=BackendPriority.VENDOR,
+            )
+        )
         impls.append(
             OpImpl(
                 op_name="w8a8_scaled_mm",

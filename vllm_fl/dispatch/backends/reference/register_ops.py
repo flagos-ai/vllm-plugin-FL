@@ -42,6 +42,11 @@ def _mhc_fp32_projection(rows, weight):
     return rows.flatten(1).float() @ weight.t()
 
 
+def _prepare_w8a8_linear_weight(weight):
+    """Retain the ordinary contiguous [K,N] scaled-mm weight layout."""
+    return weight.t().contiguous()
+
+
 def register_builtins(registry) -> None:
     """
     Register all PyTorch (REFERENCE) operator implementations.
@@ -97,6 +102,16 @@ def register_builtins(registry) -> None:
         )
     )
 
+    impls.append(
+        OpImpl(
+            op_name="prepare_w8a8_linear_weight",
+            impl_id="reference.torch",
+            kind=BackendImplKind.REFERENCE,
+            fn=_bind_is_available(_prepare_w8a8_linear_weight, is_avail),
+            vendor=None,
+            priority=BackendPriority.REFERENCE,
+        )
+    )
     impls.append(
         OpImpl(
             op_name="mhc_fp32_projection",
