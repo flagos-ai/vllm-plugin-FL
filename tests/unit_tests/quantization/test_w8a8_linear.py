@@ -23,6 +23,7 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.platforms import PlatformEnum
 
+from vllm_fl.dispatch.backends.flaggems.impl import w8a8_linear as linear_impl
 from vllm_fl.quantization.w8a8 import linear
 from vllm_fl.quantization.w8a8.reference import (
     dynamic_per_token_quant_int8,
@@ -141,7 +142,10 @@ def test_w8a8_linear_policy_disable_falls_back_to_native_candidate(monkeypatch):
     assert "disabled by policy" in reason
 
 
-def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
+def test_w8a8_linear_quantizes_then_calls_int8_scaled_mm(monkeypatch):
+    monkeypatch.setattr(
+        linear, "_w8a8_linear", linear_impl.w8a8_dynamic_per_token_linear
+    )
     calls = []
     x = torch.ones((2, 4), dtype=torch.bfloat16)
     x_q = torch.ones((2, 4), dtype=torch.int8)
@@ -151,18 +155,18 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
     expected = torch.full((2, 3), 2, dtype=torch.bfloat16)
 
     monkeypatch.setattr(
-        linear,
+        linear_impl,
         "_dynamic_per_token_quant_int8",
         lambda value: (x_q, x_scale),
     )
-    flag_gems = ModuleType("flag_gems")
+    flaggems_vllm = ModuleType("flaggems_vllm")
 
     def fake_scaled_mm(*args, **kwargs):
         calls.append((args, kwargs))
         return expected
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    flaggems_vllm.triton_scaled_mm = fake_scaled_mm
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", flaggems_vllm)
 
     kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
     kernel.layer_param_names = [
@@ -198,6 +202,9 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
 def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        linear, "_w8a8_linear", linear_impl.w8a8_dynamic_per_token_linear
+    )
     checkpoint_weight = torch.tensor(
         [
             [12, -7, 3, 9],
@@ -253,11 +260,11 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     assert torch.equal(layer.weight_scale, checkpoint_scale.reshape(-1))
 
     monkeypatch.setattr(
-        linear,
+        linear_impl,
         "_dynamic_per_token_quant_int8",
         dynamic_per_token_quant_int8,
     )
-    flag_gems = ModuleType("flag_gems")
+    flaggems_vllm = ModuleType("flaggems_vllm")
 
     def fake_scaled_mm(
         x_q,
@@ -278,8 +285,8 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
             output += bias.reshape(1, -1)
         return output.to(out_dtype)
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    flaggems_vllm.triton_scaled_mm = fake_scaled_mm
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", flaggems_vllm)
 
     actual = kernel.apply_weights(layer, x, bias)
 
