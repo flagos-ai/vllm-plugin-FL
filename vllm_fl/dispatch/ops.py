@@ -129,6 +129,25 @@ class VLLMFLBackendBase(ABC):
         """Mix the residual streams using FP32 coefficients."""
         raise NotImplementedError
 
+    def mhc_fp32_projection(self, rows, weight):
+        """Project flattened residuals with FP32 weights."""
+        raise NotImplementedError
+
+    def mhc_pre_from_projection(
+        self,
+        rows,
+        projection,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    ):
+        """Apply the pre-mix epilogue to a caller-provided FP32 projection."""
+        raise NotImplementedError
+
     def w8a8_scaled_mm(
         self,
         a: torch.Tensor,

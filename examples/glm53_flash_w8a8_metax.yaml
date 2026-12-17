@@ -8,6 +8,11 @@ sparse_mla:
 kernel_launch_configs:
   kda_wy: {num_warps: 4, num_stages: 1}
   rejection_insert: {num_warps: 1}
+  mhc_pre:
+    enabled: true
+    BLOCK_H: 1024
+    num_warps: 4
+    num_stages: 2
   mhc_post: {enabled: true, BLOCK_H: 1024, num_warps: 4, num_stages: 1}
   kda_recurrent:
     8: {BV: 16, num_warps: 1, num_stages: 1, query_lengths: [2]}
@@ -23,6 +28,8 @@ kernel_launch_configs:
 op_backends:
   staged_sparse_mla_fwd: ['vendor:metax']
   mhc_post: [flagos]
+  mhc_pre_from_projection: [flagos]
+  mhc_fp32_projection: [reference]
   attention_backend: ['vendor:metax']
   w8a8_scaled_mm: ['vendor:metax']
   w8a8_moe_experts: [flagos]

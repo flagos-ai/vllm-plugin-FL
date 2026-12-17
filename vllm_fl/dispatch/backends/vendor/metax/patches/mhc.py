@@ -86,6 +86,19 @@ class MacaMHCPostOp(MHCPostOp):
 
 
 class MacaMHCPreOp(MHCPreOp):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        choice = _mhc_choice("mhc_pre")
+        self._fgv_pre_enabled = choice is not None
+        if choice is not None:
+            from vllm_fl.dispatch.backends.vendor.metax.kernel_tuning import (
+                configure_mhc_pre_tuning,
+            )
+
+            self._projection = resolve_op("mhc_fp32_projection")
+            self._from_projection = resolve_op("mhc_pre_from_projection")
+            configure_mhc_pre_tuning(choice)
+
     def forward_oot(
         self,
         residual,
@@ -101,10 +114,65 @@ class MacaMHCPreOp(MHCPreOp):
         norm_weight=None,
         norm_eps=0.0,
     ):
+        qualified = (
+            getattr(self, "_fgv_pre_enabled", False)
+            and residual.ndim == 3
+            and residual.shape[1:] == (4, 4096)
+            and residual.shape[0] > 0
+            and residual.is_contiguous()
+            and residual.dtype == torch.bfloat16
+            and fn.shape == (24, 16384)
+            and fn.dtype == hc_scale.dtype == hc_base.dtype == torch.float32
+            and residual.device.type == "cuda"
+            and residual.device == fn.device == hc_scale.device == hc_base.device
+            and n_splits == 1
+        )
+        if qualified:
+            def normalize(value):
+                return _apply_mhc_norm(value, norm_weight, norm_eps)
+
+            # Retain vLLM's FP32 projection and the existing native mm provider.
+            # FGV consumes its result without converting projection weights.
+            def fgv_pre(rows):
+                projection = self._projection(rows, fn)
+                post, comb, layer_input = self._from_projection(
+                    rows,
+                    projection,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                )
+                return post, comb, normalize(layer_input)
+
+            if residual.shape[0] <= 4:
+                # Keep the native one-row projection and norm materialization.
+                # Only the pointwise Sinkhorn/mixing work moves into FGV.
+                logger.info_once(
+                    "MetaX GLM5Next tiny mHC pre uses one-row FP32 projection and FGV epilogue."
+                )
+                results = [fgv_pre(row) for row in residual.split(1)]
+                return tuple(torch.cat(part, dim=0) for part in zip(*results))
+            logger.info_once(
+                "MetaX GLM5Next mHC pre uses native FP32 projection and FGV fused epilogue."
+            )
+            return fgv_pre(residual)
+
         def pre(rows):
             post, comb, layer_input = mhc_pre_torch(
-                rows, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
-                hc_post_mult_value, sinkhorn_repeat, n_splits,
+                rows,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                n_splits,
             )
             return post, comb, _apply_mhc_norm(layer_input, norm_weight, norm_eps)
 

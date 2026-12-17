@@ -522,6 +522,8 @@ class TestCallOpIntegration:
             ("metax", "cp_gather_indexer_k_quant_cache", {}),
             ("metax", "staged_sparse_mla_fwd", {}),
             ("metax", "mhc_post", {}),
+            ("metax", "mhc_pre_from_projection", {}),
+            ("metax", "mhc_fp32_projection", {}),
         ],
     )
     @pytest.mark.parametrize("cached", [False, True])

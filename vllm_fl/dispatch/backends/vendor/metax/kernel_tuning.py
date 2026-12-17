@@ -22,6 +22,11 @@ def configure_mhc_post_tuning(choice):
     _configure_mhc_tuning(choice, "mhc_post", "mhc_post_kernel_hc_mult_4", "post")
 
 
+def configure_mhc_pre_tuning(choice):
+    """Select the existing FGV epilogue tile without changing the projection."""
+    _configure_mhc_tuning(choice, "mhc_pre", "mhc_pre_mm_fuse_kernel", "pre")
+
+
 def _configure_mhc_tuning(choice, module_name, kernel_name, label):
     tile = int(choice["BLOCK_H"])
     warps = int(choice["num_warps"])

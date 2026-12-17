@@ -35,6 +35,11 @@ def _reference_w8a8_moe_experts(*, activation, global_num_experts, **kwargs):
     return _native_w8a8_fused_experts(**kwargs)
 
 
+def _mhc_fp32_projection(rows, weight):
+    """Native FP32 projection used by the mHC epilogue on non-tiled layouts."""
+    return rows.flatten(1).float() @ weight.t()
+
+
 def register_builtins(registry) -> None:
     """
     Register all PyTorch (REFERENCE) operator implementations.
@@ -90,4 +95,14 @@ def register_builtins(registry) -> None:
         )
     )
 
+    impls.append(
+        OpImpl(
+            op_name="mhc_fp32_projection",
+            impl_id="reference.torch",
+            kind=BackendImplKind.REFERENCE,
+            fn=_bind_is_available(_mhc_fp32_projection, is_avail),
+            vendor=None,
+            priority=BackendPriority.REFERENCE,
+        )
+    )
     registry.register_many(impls)
