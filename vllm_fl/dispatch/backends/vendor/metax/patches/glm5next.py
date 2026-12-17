@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FlagOS Contributors
+"""Install optional GLM5Next policies once the worker has its device."""
+
+import torch
+
+from vllm_fl.dispatch.config import get_effective_config
+
+
+def configure_glm5next(vllm_config):
+    text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    if getattr(text, "model_type", None) not in (
+        "glm5_next",
+        "glm5_next_text",
+        "glm5_next_mtp",
+    ):
+        return
+    profile = get_effective_config()
+    if "C550" not in torch.cuda.get_device_name():
+        return
+    parallel = vllm_config.parallel_config
+    if parallel.tensor_parallel_size != 8 or parallel.pipeline_parallel_size != 1:
+        return
+    if "paged_mqa_logits" in profile.get("op_backends", {}):
+        from .indexer import install
+
+        install()

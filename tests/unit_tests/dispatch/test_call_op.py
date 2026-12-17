@@ -515,6 +515,11 @@ class TestCallOpIntegration:
             ("amd", "rotary_embedding", {}),
             ("metax", "w8a8_scaled_mm", {}),
             ("metax", "w8a8_moe_experts", {"clamp_limit": 10.0}),
+            ("metax", "fp8_fp4_mqa_logits", {}),
+            ("metax", "paged_mqa_logits", {}),
+            ("metax", "indexer_topk_prefill", {}),
+            ("metax", "indexer_topk_decode", {}),
+            ("metax", "cp_gather_indexer_k_quant_cache", {}),
         ],
     )
     @pytest.mark.parametrize("cached", [False, True])

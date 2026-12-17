@@ -10,6 +10,7 @@ Only impls for which use_flaggems_op(op_name) is True are passed to the registry
 from __future__ import annotations
 
 import functools
+import importlib
 
 from vllm.logger import init_logger
 
@@ -184,21 +185,43 @@ def register_builtins(registry) -> None:
         ),
     ]
 
-    scaled_mm = getattr(flag_gems, "scaled_mm", None)
-    if callable(scaled_mm):
-        impls.append(
-            OpImpl(
-                op_name="w8a8_scaled_mm",
-                impl_id="default.flagos",
-                kind=BackendImplKind.DEFAULT,
-                fn=_bind_is_available(scaled_mm, is_avail),
-                vendor=None,
-                priority=BackendPriority.DEFAULT,
+    def add_default(name, fn):
+        if callable(fn):
+            impls.append(
+                OpImpl(
+                    op_name=name,
+                    impl_id="default.flagos",
+                    kind=BackendImplKind.DEFAULT,
+                    fn=_bind_is_available(fn, is_avail),
+                    vendor=None,
+                    priority=BackendPriority.DEFAULT,
+                )
             )
-        )
+
+    gather = "cp_gather_indexer_k_quant_cache"
+    add_default(gather, getattr(flaggems_vllm, gather, None))
+    for op_name, module_name, function_name in (
+        ("fp8_fp4_mqa_logits", "fp8_fp4_mqa_logits", "fp8_fp4_mqa_logits"),
+        ("paged_mqa_logits", "paged_mqa", "paged_mqa_logits"),
+        ("indexer_topk_prefill", "top_k_per_row_prefill", "top_k_per_row_prefill"),
+        ("indexer_topk_decode", "top_k_per_row_decode", "top_k_per_row_decode"),
+    ):
+        qualified = f"flaggems_vllm.ops.{module_name}"
+        try:
+            module = importlib.import_module(qualified)
+        except ModuleNotFoundError as error:
+            if error.name != qualified:
+                raise
+            continue
+        add_default(op_name, getattr(module, function_name, None))
+    add_default("w8a8_scaled_mm", getattr(flag_gems, "scaled_mm", None))
     # Existing allowlists may select the complete layer instead of its inner op.
     whitelist, _ = get_flag_gems_whitelist_blacklist()
-    parents = {"w8a8_scaled_mm": "w8a8_dynamic_per_token_linear", "w8a8_moe_experts": "fused_moe"}
+    parents = {
+        "w8a8_scaled_mm": "w8a8_dynamic_per_token_linear",
+        "w8a8_moe_experts": "fused_moe",
+    }
+
     def enabled(name):
         parent = parents.get(name)
         return use_flaggems_op(parent if whitelist and parent in whitelist else name)

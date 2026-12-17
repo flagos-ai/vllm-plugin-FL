@@ -38,8 +38,16 @@ _RECORDED_FLAGOS_OPS: Set[Tuple[str, str]] = set()  # (op_name, impl_id)
 def _can_retry_failed_op(op_name: str) -> bool:
     if get_policy().strict:
         return False
-    if op_name in ("w8a8_scaled_mm", "w8a8_moe_experts"):
-        # These paths may already have launched quantization or a GEMM.
+    if op_name in (
+        "w8a8_scaled_mm",
+        "w8a8_moe_experts",
+        "fp8_fp4_mqa_logits",
+        "paged_mqa_logits",
+        "indexer_topk_prefill",
+        "indexer_topk_decode",
+        "cp_gather_indexer_k_quant_cache",
+    ):
+        # These operators may have launched work or modified caller-owned buffers.
         return False
     if op_name not in ("rms_norm", "rotary_embedding"):
         return True

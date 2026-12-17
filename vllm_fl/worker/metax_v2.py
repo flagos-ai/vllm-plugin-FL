@@ -44,6 +44,12 @@ def prepare_metax_v2_runtime(vllm_config) -> bool:
         _weak_ref_metax_tensor,
         _weak_ref_metax_tensors,
     )
+    from vllm_fl.dispatch.backends.vendor.metax.patches.glm5next import (
+        configure_glm5next,
+    )
+
+    configure_glm5next(vllm_config)
+
     if (
         getattr(getattr(vllm_config, "parallel_config", None), "nnodes_within_dp", 1)
         > 1

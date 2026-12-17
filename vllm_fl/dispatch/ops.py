@@ -59,6 +59,54 @@ class VLLMFLBackendBase(ABC):
 
     # ==================== Quantization Operators ====================
 
+    def fp8_fp4_mqa_logits(
+        self, q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=True
+    ):
+        """Return FP32 weighted ReLU Q[M,H,D] by K[N,D] scores.
+
+        Q is (encoded values, optional MXFP4 scales), KV is (encoded values,
+        FP32 per-key scales). FP8 query scales are folded into weights[M,H].
+        Each row is valid only in [cu_seqlen_ks, cu_seqlen_ke). With
+        clean_logits=True, invalid columns must be negative infinity.
+        """
+        raise NotImplementedError
+
+    def paged_mqa_logits(
+        self,
+        q,
+        kv_cache,
+        weights,
+        context_lens,
+        block_tables,
+        schedule_metadata,
+        max_model_len,
+        clean_logits=False,
+    ):
+        """Return FP32 scores for Q[B,next_n,H,D] and paged quantized keys.
+
+        Context lengths and physical block tables are device-resident inputs
+        that may change on graph replay. Output is [B*next_n,max_model_len].
+        FP8 pages contain packed key vectors followed by FP32 per-key scales.
+        These calls read cache storage without mutating it.
+        """
+        raise NotImplementedError
+
+    def indexer_topk_prefill(
+        self, logits, starts, ends, indices, rows, stride0, stride1, k
+    ):
+        """Write top-k indices in each [start, end) window, padding with -1."""
+        raise NotImplementedError
+
+    def indexer_topk_decode(
+        self, logits, next_n, seq_lens, indices, rows, stride0, stride1, k
+    ):
+        """Write top-k indices from per-row ends or per-request final lengths."""
+        raise NotImplementedError
+
+    def cp_gather_indexer_k_quant_cache(self, cache, keys, scales, tables, cu_lens):
+        """Gather physical FP8 pages and scales into caller-owned output buffers."""
+        raise NotImplementedError
+
     def w8a8_scaled_mm(
         self,
         a: torch.Tensor,

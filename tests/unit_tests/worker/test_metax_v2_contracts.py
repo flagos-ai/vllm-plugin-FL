@@ -98,6 +98,8 @@ def runtime(monkeypatch):
                 _weak_ref_metax_tensor=state.metax_weak,
                 _weak_ref_metax_tensors=state.metax_weak,
             )
+        if name == "vllm_fl.dispatch.backends.vendor.metax.patches.glm5next":
+            return SimpleNamespace(configure_glm5next=lambda cfg: None)
         return builtins.__import__(name, globals, locals, fromlist, level)
 
     scope = dict(
