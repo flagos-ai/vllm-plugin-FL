@@ -13,7 +13,7 @@ python -m flagos_compressor.cli.main quantize \
     --bits 8 --activation-bits 8 --strategy channel --scale-dtype fp32 \
     --n-candidates 21 --select-name "$layers"
 python -m flagos_compressor.cli.main validate --input "$dst"
-python - "$dst" <<'PY'
+python - "$dst" "$src" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -24,5 +24,8 @@ op = report["ops"]["mse_int8_quant"]
 if op["fallback"] or op["backends"] != {"npu": 31030}:
     raise RuntimeError(f"Unexpected placement or quantization coverage: {op}")
 print(op)
+# vLLM also reads AutoConfig from the separate tokenizer directory.
+tokenizer = root / "tokenizer-compat"
+if tokenizer.is_dir() and not (tokenizer / "config.json").exists():
+    (tokenizer / "config.json").write_bytes((Path(sys.argv[2]) / "config.json").read_bytes())
 PY
-

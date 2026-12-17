@@ -18,4 +18,12 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
                 config_dict[key] = dict(
                     config_dict[key], model_type=f"qwen4_exp_{section}"
                 )
+        # Text-only requests use ordinary position IDs, as in vLLM's
+        # Qwen4ExpForCausalLMConfig. Keep the checkpoint dictionary intact.
+        text = config_dict.get("text_config")
+        if isinstance(text, dict) and text.get("rope_parameters"):
+            rope = dict(text["rope_parameters"])
+            rope.pop("mrope_section", None)
+            rope.pop("mrope_interleaved", None)
+            text["rope_parameters"] = rope
         return super().from_dict(config_dict, **kwargs)
