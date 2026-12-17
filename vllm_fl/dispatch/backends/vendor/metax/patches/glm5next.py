@@ -25,6 +25,10 @@ def configure_glm5next(vllm_config):
         from .indexer import install
 
         install()
+    if profile.get("native_eager_all_reduce", False):
+        from . import pynccl_wrapper
+
+        pynccl_wrapper.enable_native_eager()
 
     from .. import kernel_tuning
     from .glm5next_gates import install_glm5next_gates

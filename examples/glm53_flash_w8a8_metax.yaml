@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 prefer: flagos
 strict: false
+native_eager_all_reduce: true
 sparse_mla:
   tp8_head_padding: staged
   skip_nope_query_copy: true
