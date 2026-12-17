@@ -7,7 +7,10 @@ from vllm.model_executor.custom_op import CustomOp
 from vllm_fl.utils import use_flaggems_op
 
 if use_flaggems_op("fused_recurrent_gated_delta_rule_fwd"):
-    from flag_gems.fused.FLA import fused_recurrent_gated_delta_rule_fwd
+    try:
+        from flag_gems.fused.FLA import fused_recurrent_gated_delta_rule_fwd
+    except ImportError:  # FlagGems >= 5.5 rc moved it to deprecated
+        from flag_gems.deprecated.FLA import fused_recurrent_gated_delta_rule_fwd
 else:
     from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
         fused_recurrent_gated_delta_rule_fwd,
