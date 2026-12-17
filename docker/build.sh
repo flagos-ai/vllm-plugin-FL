@@ -46,8 +46,6 @@ MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runt
 MUSA_VERSION="${MUSA_VERSION:-5.2.0}"
 MUSA_VLLM_VERSION="${MUSA_VLLM_VERSION:-0.32.0}"
 MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.10}"
-MUSA_TORCH_VERSION="${MUSA_TORCH_VERSION:-2.9.1}"
-MUSA_FLAGGEMS_VERSION="${MUSA_FLAGGEMS_VERSION:-5.4.0}"
 ASCEND_VLLM_VERSION="${ASCEND_VLLM_VERSION:-0.32.0}"
 ASCEND_BASE_IMAGE="${ASCEND_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0-910c:2.2.0-0.3.0@sha256:fc83d07a4fbecd090dc471e9caa5d978dc34715fcfcca537b7bbf720a298dd51}"
 ENFLAME_BASE_IMAGE="${ENFLAME_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.9.29:2.3.0}"
@@ -140,10 +138,8 @@ VERSIONS (override via environment variables):
   MUSA:
     MUSA_BASE_IMAGE      Moore Threads base image (default: ${MUSA_BASE_IMAGE})
     MUSA_VERSION         MUSA version used in image tag (default: ${MUSA_VERSION})
-    MUSA_VLLM_VERSION    vLLM empty-mode version (default: ${MUSA_VLLM_VERSION})
+    MUSA_VLLM_VERSION    vLLM wheel version, without the +flagos suffix (default: ${MUSA_VLLM_VERSION})
     MUSA_PYTHON_VERSION  Python version in base image (default: ${MUSA_PYTHON_VERSION})
-    MUSA_TORCH_VERSION   PyTorch version in base image (default: ${MUSA_TORCH_VERSION})
-    MUSA_FLAGGEMS_VERSION FlagGems version in base image (default: ${MUSA_FLAGGEMS_VERSION})
   Enflame:
     ENFLAME_BASE_IMAGE     Base image (default: ${ENFLAME_BASE_IMAGE})
     ENFLAME_DRIVER_VERSION Driver version recorded in image metadata (default: ${ENFLAME_DRIVER_VERSION})
@@ -376,15 +372,18 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
         IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "musa" ]]; then
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) TARGET="test" ;;
+    esac
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
     VLLM_VERSION="${MUSA_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
-        IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl"
+        IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "MUSA_BASE_IMAGE=${MUSA_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}"
-        --build-arg "FLAGGEMS_VERSION=${MUSA_FLAGGEMS_VERSION}"
+        --build-arg "BUILD_BASE_IMAGE=${MUSA_BASE_IMAGE}"
+        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}+flagos"
     )
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-musa-${TARGET}"
@@ -464,8 +463,6 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
 elif [[ "${PLATFORM}" == "musa" ]]; then
     msg "  MUSA:           ${MUSA_VERSION}"
     msg "  MUSA base:      ${MUSA_BASE_IMAGE}"
-    msg "  MUSA PyTorch:   ${MUSA_TORCH_VERSION}"
-    msg "  FlagGems:       ${MUSA_FLAGGEMS_VERSION}"
 elif [[ "${PLATFORM}" == "enflame" ]]; then
     msg "  Driver:         ${ENFLAME_DRIVER_VERSION}"
     msg "  Enflame Python: ${ENFLAME_PYTHON_VERSION}"
