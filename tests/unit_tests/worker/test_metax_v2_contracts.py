@@ -67,6 +67,7 @@ def runtime(monkeypatch):
     state.original_uva = lambda: True
     state.weak = ModuleType("torch_utils_contract")
     state.weak.weak_ref_tensor = object()
+    state.breakable = SimpleNamespace(weak_ref_tensor=state.weak.weak_ref_tensor)
 
     def metax_weak(value):
         state.weak_calls.append(value)
@@ -90,8 +91,13 @@ def runtime(monkeypatch):
             return SimpleNamespace(buffer_utils=state.buffers)
         if name == "vllm.utils":
             return SimpleNamespace(torch_utils=state.weak)
+        if name == "vllm.compilation":
+            return SimpleNamespace(breakable_cudagraph=state.breakable)
         if name == "vllm_fl.compilation.graph":
-            return SimpleNamespace(_weak_ref_metax_tensor=state.metax_weak)
+            return SimpleNamespace(
+                _weak_ref_metax_tensor=state.metax_weak,
+                _weak_ref_metax_tensors=state.metax_weak,
+            )
         return builtins.__import__(name, globals, locals, fromlist, level)
 
     scope = dict(
@@ -144,6 +150,7 @@ def test_out_of_scope_prepare_has_no_import_or_mutation(runtime, vendor, use_v2)
     assert runtime.imports == [] and runtime.queries == []
     assert runtime.buffers.is_uva_available is runtime.original_uva
     assert runtime.weak.weak_ref_tensor is runtime.weak_before
+    assert runtime.breakable.weak_ref_tensor is runtime.weak_before
 
 
 @pytest.mark.parametrize("native", [False, True, RuntimeError("no schema")])
@@ -158,6 +165,7 @@ def test_native_detection_uses_cpu_kernel_and_preserves_native_predicate(
     if native is True:
         assert runtime.buffers.is_uva_available is runtime.original_uva
     assert runtime.weak.weak_ref_tensor is runtime.metax_weak
+    assert runtime.breakable.weak_ref_tensor is runtime.metax_weak
     assert runtime.platform.device_type == "cpu"
 
 

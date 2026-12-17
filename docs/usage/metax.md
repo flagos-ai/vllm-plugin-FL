@@ -205,6 +205,27 @@ The tested checkpoint revision is `6df7a9b0309e530094e29b2a6ced3e21bed6c16d`.
 bash examples/glm53_flash_w8a8_metax.sh /models/GLM-5.3-Flash-W8A8
 ```
 
+#### Optional C550 graph profile
+
+The original example above retains the eager smoke configuration. For text
+serving with native K1 verification, use the graph example on eight C550s
+with the matching FlagGems and FlagGems-vLLM providers. Check provider availability before switching from the smoke profile.
+
+```bash
+bash examples/glm53_flash_w8a8_metax_graph.sh /models/GLM-5.3-Flash-W8A8 --language-model-only
+```
+
+The short and medium profile uses 4096 batched tokens, a 17408-token limit
+and 17.25 GiB of KV per GPU. For 65536 input tokens and 1024 generated
+tokens, append `--max-model-len 66560 --kv-cache-memory-bytes 17716740096`.
+The 64-request scheduler limit includes no guarantee that 64 long requests
+fit in cache. Cache pages remain replicated.
+
+The example uses a complete YAML configuration. A caller-supplied
+`VLLM_FL_CONFIG` replaces that file. The shell appends process-local ATen
+exclusions to `VLLM_FL_FLAGOS_BLACKLIST_APPEND`. An explicit whitelist takes
+precedence. The example lists each exclusion and its scope.
+
 ## Validation
 
 The adaptation has CPU regression coverage for attention selection and cache

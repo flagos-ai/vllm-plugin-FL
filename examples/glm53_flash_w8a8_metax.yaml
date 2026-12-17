@@ -1,0 +1,16 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+prefer: flagos
+strict: false
+op_backends:
+  attention_backend: ['vendor:metax']
+  w8a8_scaled_mm: ['vendor:metax']
+  w8a8_moe_experts: [flagos]
+  moe_align_block_size: ['vendor:metax']
+  silu_and_mul: [flagos, reference]
+  rms_norm: [flagos, reference]
+  rotary_embedding: [flagos, reference]
+  topk_softmax: [flagos, reference]
+# ATen exemptions are appended by this profile's launch example.
+flagos_blacklist: [w8a8_scaled_mm, masked_fill, masked_fill_]
+oot_blacklist: [masked_fill, masked_fill_]
