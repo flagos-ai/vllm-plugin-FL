@@ -222,7 +222,8 @@ The short and medium profile uses 4096 batched tokens, a 17408-token limit
 and 17.25 GiB of KV per GPU. For 65536 input tokens and 1024 generated
 tokens, append `--max-model-len 66560 --kv-cache-memory-bytes 17716740096`.
 The 64-request scheduler limit includes no guarantee that 64 long requests
-fit in cache. Cache pages remain replicated.
+fit in cache. The attention and indexer partitions exchange queries and
+indices while cache pages remain replicated.
 
 The example uses a complete YAML configuration. A caller-supplied
 `VLLM_FL_CONFIG` replaces that file. The shell appends process-local ATen

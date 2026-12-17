@@ -542,6 +542,28 @@ full-head SDK execution on large queries. Small batches use staged MLA.
 Keep the eight-head workspace and transport under the vLLM workspace manager.
 The SDK profile omits query partitioning and uses `tp8_head_padding: sdk`.
 
+For the GLM5Next C550 TP8 sparse indexer, the optional configuration below
+partitions large prefill query rows in paired early/late (zigzag) intervals.
+Merge this entry into a complete platform configuration:
+
+```yaml
+sparse_mla:
+  indexer_query_cp: {min_tokens: 256, min_score_elements: 12582912}
+```
+
+Both positive integer thresholds must be met. Score elements are the sum of
+each native chunk's query rows times its gathered pool count, computed from
+host metadata. Each rank retains all 32 indexer heads; the native score, TopK
+and pool expansion APIs are reused, followed by one compact integer-index
+AllGather. Projections, cache/tail writes and decode remain native. Persistent
+KV remains replicated. This policy is independent of MLA's `query_cp` entry.
+Omitting `indexer_query_cp` or setting it to `false` preserves native row-shard
+selection. Explicitly enabling it requires BF16, head dimension 128, pool size 4,
+TopK 2048, TP8/PP1/PCP1/DCP1, eager mixed prefill and no ubatching; unsupported
+configurations fail before model construction. Transport workspace is owned
+by the vLLM manager and reserved before memory profiling (about 10 MiB at
+MBT 4096). K1, asynchronous scheduling and decode Graph may remain enabled.
+
 For GLM5Next on C550, retain `kda_wy: {num_warps: 4, num_stages: 1}` under
 `kernel_launch_configs` in custom platform configurations to select the
 qualified native WY launch. This selects upstream
