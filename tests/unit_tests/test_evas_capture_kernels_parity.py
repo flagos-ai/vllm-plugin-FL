@@ -62,6 +62,13 @@ _VOCAB_VALUES = [
 ]
 
 
+def _require_lpu():
+    from tests.utils.device_utils import get_backend, is_accelerator_available
+
+    if get_backend() != "evas" or not is_accelerator_available():
+        pytest.skip("requires an LPU device")
+
+
 def _vocab_input(values: list[int], dtype: torch.dtype, layout: str) -> torch.Tensor:
     base = torch.tensor(values, dtype=dtype)
     if layout == "contig":
@@ -81,6 +88,7 @@ def _vocab_input(values: list[int], dtype: torch.dtype, layout: str) -> torch.Te
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("layout", ["contig", "strided", "offset"])
 def test_vocab_mask_kernel_matches_upstream(dtype, layout):
+    _require_lpu()
     from tests.utils.device_utils import get_device
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         get_masked_input_and_mask,
@@ -113,6 +121,7 @@ def test_vocab_mask_kernel_matches_upstream(dtype, layout):
 @pytest.mark.gpu
 def test_vocab_mask_kernel_single_element():
     """The capture-side M == 1 shape must match upstream too."""
+    _require_lpu()
     from tests.utils.device_utils import get_device
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         get_masked_input_and_mask,
@@ -145,6 +154,7 @@ def test_vocab_mask_kernel_single_element():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("m,d", [(1, 64), (5, 64), (1, 100), (4, 1)])
 def test_sigmoid_gate_mul_matches_torch(dtype, m, d):
+    _require_lpu()
     from tests.utils.device_utils import get_device
 
     device = get_device()
@@ -172,6 +182,7 @@ def test_sigmoid_gate_mul_matches_torch(dtype, m, d):
 @pytest.mark.parametrize("m", [1, 4])
 @pytest.mark.parametrize("num_heads,num_kv_heads,head_dim", [(8, 2, 64), (4, 4, 72)])
 def test_split_qkv_gate_matches_upstream_chunk(m, num_heads, num_kv_heads, head_dim):
+    _require_lpu()
     from tests.utils.device_utils import get_device
 
     device = get_device()
@@ -223,6 +234,7 @@ def test_gemma_rms_norm_kernel_matches_upstream(shape, residual):
     forces the two-pass kernel path (``SINGLE_PASS`` is only true for
     D <= 1024).
     """
+    _require_lpu()
     from vllm import ir
 
     from vllm_fl.dispatch.backends.vendor.evas.patches.rms_norm_operands import (
@@ -288,6 +300,7 @@ def test_rmsnorm_gated_kernel_matches_forward_static(
     the exact upstream reference. ``swish`` shares the silu path in both
     implementations; ``sigmoid`` selects the ``USE_SIGMOID`` kernel branch.
     """
+    _require_lpu()
     from vllm.model_executor.layers.layernorm import RMSNormGated
 
     from vllm_fl.dispatch.backends.vendor.evas.patches.rms_norm_operands import (
@@ -331,6 +344,7 @@ def test_rmsnorm_gated_kernel_matches_forward_static(
 @pytest.mark.gpu
 def test_rmsnorm_gated_kernel_without_gate_matches_reference():
     """z=None selects HAS_Z=false: plain grouped RMS norm on both sides."""
+    _require_lpu()
     from vllm.model_executor.layers.layernorm import RMSNormGated
 
     from vllm_fl.dispatch.backends.vendor.evas.patches.rms_norm_operands import (

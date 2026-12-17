@@ -5,12 +5,25 @@ The module is imported lazily (only when graph capture is requested), so the
 lpu branch is exercised here without enabling graph mode anywhere.
 """
 
+import sys
 from importlib import import_module
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+
+
+@pytest.fixture
+def fake_evas_launcher(monkeypatch):
+    """Mock the EVAS Triton launcher so the hook probes run off LPU."""
+    package = ModuleType("triton.backends.evas")
+    package.__path__ = []
+    launcher = ModuleType("triton.backends.evas.launcher")
+    package.launcher = launcher
+    monkeypatch.setitem(sys.modules, "triton.backends.evas", package)
+    monkeypatch.setitem(sys.modules, "triton.backends.evas.launcher", launcher)
+    return launcher
 
 
 def test_module_imports_and_capture_stream_uses_device_stream(monkeypatch):
@@ -35,9 +48,11 @@ def test_graph_class_selects_lpugraph_on_lpu():
     assert graph_module.Graph.graph is torch.lpu.LPUGraph
 
 
-def test_clear_all_graphs_releases_pinned_modules_when_hook_exists(monkeypatch):
+def test_clear_all_graphs_releases_pinned_modules_when_hook_exists(
+    monkeypatch, fake_evas_launcher
+):
     graph_module = import_module("vllm_fl.compilation.graph")
-    launcher = import_module("triton.backends.evas.launcher")
+    launcher = fake_evas_launcher
 
     called = []
     monkeypatch.setattr(graph_module.current_platform, "device_type", "lpu")
@@ -54,9 +69,9 @@ def test_clear_all_graphs_releases_pinned_modules_when_hook_exists(monkeypatch):
     assert called == ["cleared", True]
 
 
-def test_clear_all_graphs_tolerates_missing_unpin_hook(monkeypatch):
+def test_clear_all_graphs_tolerates_missing_unpin_hook(monkeypatch, fake_evas_launcher):
     graph_module = import_module("vllm_fl.compilation.graph")
-    launcher = import_module("triton.backends.evas.launcher")
+    launcher = fake_evas_launcher
 
     monkeypatch.setattr(graph_module.current_platform, "device_type", "lpu")
     monkeypatch.delattr(launcher, "unpin_graph_modules", raising=False)

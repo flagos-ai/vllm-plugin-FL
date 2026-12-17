@@ -16,6 +16,13 @@ from vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn import (
 )
 
 
+def _require_lpu():
+    from tests.utils.device_utils import get_backend, is_accelerator_available
+
+    if get_backend() != "evas" or not is_accelerator_available():
+        pytest.skip("requires an LPU device")
+
+
 def _reference(q, k, v, scale=None, enable_gqa=False):
     q, k, v = (x.transpose(1, 2) for x in (q, k, v))
     out = F.scaled_dot_product_attention(
@@ -97,6 +104,7 @@ def test_manual_sdpa_matches_reference_when_chunked(monkeypatch):
 @pytest.mark.gpu
 def test_flash_sdpa_matches_manual_at_vit_scale():
     """The flash kernel covers the real vision-attention shape."""
+    _require_lpu()
     import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
 
     if mm._load_flash_forward() is None:
@@ -121,6 +129,7 @@ def test_flash_sdpa_matches_manual_at_vit_scale():
 @pytest.mark.gpu
 def test_flash_sdpa_accepts_noncontiguous_chunks():
     """Varlen chunks sliced from a multi-image batch are non-contiguous."""
+    _require_lpu()
     import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
 
     if mm._load_flash_forward() is None:
@@ -330,6 +339,7 @@ def test_index_cache_reuses_per_key():
 @pytest.mark.gpu
 def test_hybrid_device_ops_match_cpu():
     """Pin each covered op the hybrid path uses on the device."""
+    _require_lpu()
     from tests.utils.device_utils import get_device
 
     device = get_device()
@@ -377,6 +387,7 @@ def test_hybrid_device_ops_match_cpu():
 @pytest.mark.gpu
 def test_hybrid_matches_reference_at_image_scale():
     """Image-scale guard: a reduced dim-0 sum used to diverge here."""
+    _require_lpu()
     from tests.utils.device_utils import get_device
 
     qwen3_vl = import_module("vllm.model_executor.models.qwen3_vl")
@@ -400,6 +411,7 @@ def test_hybrid_matches_reference_at_image_scale():
 
 @pytest.mark.gpu
 def test_hybrid_matches_upstream_native_on_device():
+    _require_lpu()
     from tests.utils.device_utils import get_device
 
     qwen3_vl = import_module("vllm.model_executor.models.qwen3_vl")

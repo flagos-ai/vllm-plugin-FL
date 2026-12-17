@@ -35,6 +35,13 @@ _GAP = (
 _SUM_OPS = ("sum", "sum_dim", "sum_out", "sum_dim_out")
 
 
+def _require_lpu():
+    from tests.utils.device_utils import get_backend, is_accelerator_available
+
+    if get_backend() != "evas" or not is_accelerator_available():
+        pytest.skip("requires an LPU device")
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _sum_dtype_guard():
     """Install the bool-sum guard once; the runtime worker installs it too."""
@@ -84,6 +91,7 @@ def _bad_fraction(got: torch.Tensor, ref: torch.Tensor) -> float:
     ids=["p15-bf16", "p15-fp32", "moe-big-bf16", "boundary-2p21"],
 )
 def test_flaggems_sum_dim0_is_exact(shape, dtype):
+    _require_lpu()
     import flag_gems
 
     dev = torch.zeros(1, device="lpu").device
@@ -107,6 +115,7 @@ def test_native_sum_dim0_corruption_negative_control():
     made the native reduce correct, this test fails loudly instead of leaving
     the routing test green for the wrong reason.
     """
+    _require_lpu()
     dev = torch.zeros(1, device="lpu").device
     torch.manual_seed(7)
     x_cpu = torch.randn(4, 4096, 1152, dtype=torch.bfloat16)
@@ -118,6 +127,7 @@ def test_native_sum_dim0_corruption_negative_control():
 @pytest.mark.gpu
 def test_native_sum_dim0_exact_at_boundary():
     """K == 2**21 is the exactness boundary and must not regress silently."""
+    _require_lpu()
     dev = torch.zeros(1, device="lpu").device
     torch.manual_seed(7)
     x_cpu = torch.randn(4, 2048, 1024, dtype=torch.bfloat16)
@@ -134,6 +144,7 @@ def test_bool_sum_routed_to_flaggems_keeps_int64_semantics():
     compiler rejects the scalar store, which is what killed the graph-arm
     engine init through the sampler warmup.
     """
+    _require_lpu()
     import flag_gems
 
     dev = torch.zeros(1, device="lpu").device
@@ -159,6 +170,7 @@ def test_bool_sum_routed_to_flaggems_keeps_int64_semantics():
 @pytest.mark.gpu
 def test_bool_sum_explicit_dtype_passes_through():
     """An explicit dtype is the caller's business; the guard must not rewrite it."""
+    _require_lpu()
     import flag_gems
 
     dev = torch.zeros(1, device="lpu").device

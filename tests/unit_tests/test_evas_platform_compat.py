@@ -1,11 +1,46 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 """LPU platform-compat helpers that are independent of the device."""
 
+import sys
+from types import ModuleType
+
+import pytest
+
 from vllm_fl.dispatch.backends.vendor.evas.patches import platform_compat as pc
 
 
-def test_evas_options_gains_launch_cooperative_grid():
-    from triton.backends.evas.compiler import EvasOptions
+@pytest.fixture
+def evas_options_cls(monkeypatch):
+    """Mock the EVAS Triton compiler module for non-LPU platforms."""
+    package = ModuleType("triton.backends.evas")
+    package.__path__ = []
+    compiler = ModuleType("triton.backends.evas.compiler")
+
+    class EvasOptions:
+        pass
+
+    compiler.EvasOptions = EvasOptions
+    package.compiler = compiler
+    monkeypatch.setitem(sys.modules, "triton.backends.evas", package)
+    monkeypatch.setitem(sys.modules, "triton.backends.evas.compiler", compiler)
+    return EvasOptions
+
+
+@pytest.fixture
+def fake_torch_lpu(monkeypatch):
+    """Mock torch_lpu.lpu so the event binding runs without the SDK."""
+    package = ModuleType("torch_lpu")
+    package.__path__ = []
+    lpu = ModuleType("torch_lpu.lpu")
+    lpu.Event = None
+    package.lpu = lpu
+    monkeypatch.setitem(sys.modules, "torch_lpu", package)
+    monkeypatch.setitem(sys.modules, "torch_lpu.lpu", lpu)
+    return lpu
+
+
+def test_evas_options_gains_launch_cooperative_grid(evas_options_cls):
+    EvasOptions = evas_options_cls
 
     pc._define_evas_options_fields()
     assert hasattr(EvasOptions, "launch_cooperative_grid")
@@ -16,9 +51,10 @@ def test_evas_options_gains_launch_cooperative_grid():
     assert EvasOptions.launch_cooperative_grid is False
 
 
-def test_lpu_event_replacements_delegate_to_sdk_events(monkeypatch):
+def test_lpu_event_replacements_delegate_to_sdk_events(monkeypatch, fake_torch_lpu):
     import torch
-    import torch_lpu.lpu as lpu
+
+    lpu = fake_torch_lpu
 
     calls = []
 
@@ -95,7 +131,9 @@ def test_lpu_event_replacements_delegate_to_sdk_events(monkeypatch):
     assert ("new", True, True) in calls
 
 
-def test_lpu_event_mirrors_when_base_record_silently_succeeds(monkeypatch):
+def test_lpu_event_mirrors_when_base_record_silently_succeeds(
+    monkeypatch, fake_torch_lpu
+):
     """LPU's base torch.Event.record() succeeds without raising and its
     query() stays True, so an error-driven mirror never engages.  The
     replacement must delegate unconditionally (same shape as the
@@ -103,7 +141,8 @@ def test_lpu_event_mirrors_when_base_record_silently_succeeds(monkeypatch):
     unrecorded SDK event and returns immediately -- the V1 runner then reads
     a pinned D2H buffer before the copy completes."""
     import torch
-    import torch_lpu.lpu as lpu
+
+    lpu = fake_torch_lpu
 
     calls = []
 

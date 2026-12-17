@@ -219,9 +219,20 @@ def test_group_restores_fp8_moe_bindings_and_retries(monkeypatch, reset_group):
 
     oracle = moe.import_module(moe._ORACLE_MODULE)
     scheme = moe.import_module(moe._SCHEME_MODULE)
-    original_oracle = oracle.select_fp8_moe_backend
-    original_scheme = scheme.select_fp8_moe_backend
-    original_init = scheme.Fp8MoEMethod._init_moe_kernel
+
+    def _unpatched_selector(*args, **kwargs):
+        raise AssertionError("upstream selector should not be called")
+
+    def _unpatched_init(self, layer):
+        raise AssertionError("upstream init should not be called")
+
+    # Isolate from other modules that may have installed the selector already.
+    original_oracle = _unpatched_selector
+    original_scheme = _unpatched_selector
+    original_init = _unpatched_init
+    monkeypatch.setattr(oracle, "select_fp8_moe_backend", original_oracle)
+    monkeypatch.setattr(scheme, "select_fp8_moe_backend", original_scheme)
+    monkeypatch.setattr(scheme.Fp8MoEMethod, "_init_moe_kernel", original_init)
     monkeypatch.setattr(current_platform, "device_type", "lpu")
 
     fail = types.ModuleType(patches.__name__ + ".fakepatch_fail")

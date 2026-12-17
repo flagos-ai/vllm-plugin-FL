@@ -80,9 +80,11 @@ def test_eager_fallback_graph_is_a_noop():
     evas_graph._EagerFallbackGraph().reset()
 
 
-def test_platform_hook_selects_the_evas_wrapper():
+def test_platform_hook_selects_the_evas_wrapper(monkeypatch):
     from vllm_fl.platform import PlatformFL
 
+    monkeypatch.setattr(PlatformFL, "device_type", "lpu")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "evas")
     assert (
         PlatformFL.get_static_graph_wrapper_cls()
         == "vllm_fl.dispatch.backends.vendor.evas.graph.LPUGraphWrapper"
