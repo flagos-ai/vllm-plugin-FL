@@ -153,4 +153,15 @@ def register_builtins(registry: OpRegistry) -> None:
         ),
     ]
 
+    sparse_fwd = get_vendor_operator("flash_mla", "flash_mla_sparse_fwd") if is_avail() else None
+    if callable(sparse_fwd):
+        sparse_fwd = _bind_is_available(sparse_fwd, is_avail)
+        impls.append(OpImpl(
+            op_name="flash_mla_sparse_fwd",
+            impl_id="vendor.hygon",
+            kind=BackendImplKind.VENDOR,
+            fn=sparse_fwd,
+            vendor="hygon",
+            priority=BackendPriority.VENDOR,
+        ))
     registry.register_many(impls)

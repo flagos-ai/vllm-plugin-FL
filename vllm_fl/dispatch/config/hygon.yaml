@@ -27,6 +27,11 @@ strict: false
 #   - vendor      : Any available vendor backend (auto-detected)
 #   - vendor:hygon : hygon-specific vendor backend
 op_backends:
+  flash_mla_sparse_fwd:
+    - flagos
+    - vendor:hygon
+    - reference
+
   fused_moe_wna16:
     - flagos
     - vendor:hygon

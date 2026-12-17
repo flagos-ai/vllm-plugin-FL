@@ -332,5 +332,9 @@ def register_model():
 
         # from vllm_fl.patches.glm_moe_dsa import apply_model_patches as glm5_model
         # glm5_model()
+
+        from vllm_fl.patches.glm_5_2 import register_glm_5_2
+
+        register_glm_5_2()
     except Exception as e:
         logger.error(f"Register GlmMoeDsa model error: {str(e)}")

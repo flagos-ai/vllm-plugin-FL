@@ -18,6 +18,44 @@ def apply_rotary_emb_dispatch(
     return _apply_rotary_emb(self, x, cos, sin)
 
 
+def apply_rotary_embedding(
+    positions,
+    query,
+    key,
+    head_size,
+    cos_sin_cache,
+    is_neox,
+    *,
+    rotary_dim=None,
+    layer=None,
+):
+    """Apply dispatched RoPE to the rotary prefix of each head."""
+    positions = positions.flatten()
+    if rotary_dim is None:
+        rotary_dim = cos_sin_cache.shape[-1]
+        # The DSA indexer can pass just the rotary slice of each head.
+        if query.ndim >= 3 and query.shape[-1] == rotary_dim:
+            head_size = rotary_dim
+    q = query.view(positions.numel(), -1, head_size)
+    k = None if key is None else key.view(positions.numel(), -1, head_size)
+    cos, sin = cos_sin_cache.chunk(2, dim=-1)
+    q_rot, k_rot = _rotary_embedding(
+        layer,
+        q[..., :rotary_dim],
+        None if k is None else k[..., :rotary_dim],
+        cos,
+        sin,
+        positions,
+        not is_neox,
+        True,
+    )
+    if rotary_dim < head_size:
+        q_rot = torch.cat((q_rot, q[..., rotary_dim:]), dim=-1)
+        if k is not None:
+            k_rot = torch.cat((k_rot, k[..., rotary_dim:]), dim=-1)
+    return q_rot.reshape_as(query), None if k is None else k_rot.reshape_as(key)
+
+
 class RotaryEmbeddingFL(RotaryEmbedding):
     def __init__(
         self,
@@ -49,41 +87,10 @@ class RotaryEmbeddingFL(RotaryEmbedding):
         # device-only conversion and the existing cache dtype.
         if current_platform.device_type != "npu" or not torch.compiler.is_compiling():
             self.cos_sin_cache = cos_sin_cache
-        positions = positions.flatten()
-        num_tokens = positions.shape[0]
-
-        query_shape = query.shape
-        key_shape = key.shape
-        query = query.view(num_tokens, -1, self.head_size)
-        key = key.view(num_tokens, -1, self.head_size)
-
-        query_rot = query[..., : self.rotary_dim]
-        key_rot = key[..., : self.rotary_dim]
-        if self.rotary_dim < self.head_size:
-            query_pass = query[..., self.rotary_dim :]
-            key_pass = key[..., self.rotary_dim :]
-
-        cos, sin = cos_sin_cache.chunk(2, dim=-1)
-
-        q_embed, k_embed = _rotary_embedding(
-            self,
-            query_rot,
-            key_rot,
-            cos,
-            sin,
-            positions,
-            not self.is_neox_style,  # rotary_interleaved
-            True,  # inplace
+        return apply_rotary_embedding(
+            positions, query, key, self.head_size, cos_sin_cache,
+            self.is_neox_style, rotary_dim=self.rotary_dim, layer=self,
         )
-
-        if self.rotary_dim < self.head_size:
-            query = torch.cat((q_embed, query_pass), dim=-1).reshape(query_shape)
-            key = torch.cat((k_embed, key_pass), dim=-1).reshape(key_shape)
-        else:
-            query = q_embed.reshape(query_shape)
-            key = k_embed.reshape(key_shape)
-
-        return query, key
 
     def forward_hip(
         self,
