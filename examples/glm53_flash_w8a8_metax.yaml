@@ -4,6 +4,7 @@ prefer: flagos
 strict: false
 sparse_mla:
   tp8_head_padding: staged
+  skip_nope_query_copy: true
 kernel_launch_configs:
   kda_wy: {num_warps: 4, num_stages: 1}
   rejection_insert: {num_warps: 1}

@@ -51,6 +51,26 @@ def test_target_draft_and_other_model_scope():
     assert not sparse._tp8_staged_scope(_config(), 8, "fp8_ds_mla")
 
 
+@pytest.mark.parametrize("skip,rope", [(True, 0), (False, 0), (True, 64)])
+def test_nope_query_alias_uses_native_tensor_interface(monkeypatch, skip, rope):
+    from vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla import sparse
+
+    impl = object.__new__(sparse.MacaSparseMLAImpl)
+    impl._tp8_skip_query_copy = skip
+    q = torch.empty(64, 8, 512, device="cuda", dtype=torch.bfloat16)
+    pe = torch.empty(64, 8, rope, device="cuda", dtype=torch.bfloat16)
+    inputs = (q, pe)
+    seen = []
+
+    def native(self, query, *args):
+        seen.append(query)
+        return query, None
+
+    monkeypatch.setattr(sparse.FlashMLASparseImpl, "forward_mqa", native)
+    impl.forward_mqa(inputs, None, None, None)
+    assert seen[0] is (q if skip and rope == 0 else inputs)
+
+
 @pytest.mark.parametrize("mode", [None, "staged", "sdk", "invalid"])
 def test_explicit_policy(monkeypatch, mode):
     from vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla import sparse

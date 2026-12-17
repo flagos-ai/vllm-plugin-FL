@@ -113,6 +113,11 @@ class MacaSparseMLAImpl(FlashMLASparseImpl):
             and _tp8_staged_scope(config, self.num_heads, self.kv_cache_dtype)
             and "C550" in torch.cuda.get_device_name()
         )
+        self._tp8_skip_query_copy = self._tp8_staged_enabled and (
+            get_effective_config()
+            .get("sparse_mla", {})
+            .get("skip_nope_query_copy", False)
+        )
         if self._tp8_staged_enabled:
             self._staged = resolve_op("staged_sparse_mla_fwd")
             self._tp8_max_tokens = config.scheduler_config.max_num_batched_tokens
@@ -165,6 +170,23 @@ class MacaSparseMLAImpl(FlashMLASparseImpl):
             "auto" if kv_cache_dtype == "bfloat16" else kv_cache_dtype,
             k_scale,
         )
+
+    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+        # Native forward_mqa already accepts a tensor or a (NoPE, RoPE) tuple.
+        # With no RoPE, the tensor is exactly the tuple's concatenated value.
+        if (
+            getattr(self, "_tp8_skip_query_copy", False)
+            and isinstance(q, tuple)
+            and len(q) == 2
+            and q[0].ndim == q[1].ndim == 3
+            and q[0].shape[1:] == (8, 512)
+            and q[1].shape == (q[0].shape[0], 8, 0)
+            and q[0].dtype == torch.bfloat16
+            and q[0].device.type == "cuda"
+            and q[0].stride(-1) == 1
+        ):
+            q = q[0]
+        return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
 
     def _bf16_flash_mla_kernel(
         self,
