@@ -12,7 +12,7 @@
 | PyTorch | `2.9.0+cu129` from the official FlagOS Runtime |
 | FlagTree and Triton | FlagTree `0.7.0+xpu3.6`, Triton `3.6.0` |
 | FlagGems | `5.5.0.dev20261129` |
-| FlagGems-vLLM | `0.3.0.dev20261129` in the image recipe. CI installs the pinned Kunlunxin provider from the checkout. |
+| FlagGems-vLLM | `0.3.0.dev20261129` plus the pinned Kunlunxin Runner V2 provider source (`8ae5c22f`) in the image recipe |
 | FlagCX | `0.14.1+xre5.37.1` for tensor-parallel inference |
 
 The published CI image includes the stack above and the dependencies needed to
@@ -29,12 +29,13 @@ Build the CI image with `bash docker/build.sh --platform kunlunxin --target ci`.
 The recipe uses the FlagOS Runtime 2.2.0 base image
 (`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.2.0`)
 with Python 3.10. It installs `flagcx==0.14.1+xre5.37.1` from the Kunlunxin
-index because the Runtime does not ship the Python 3.10 `flagcx` package, then
-installs FlagGems-vLLM and `vllm==0.32.0+flagos`. The plugin still requires the
-legacy `xtorch_ops` API for Kunlunxin attention, as tracked in
-[build-infra #2180](https://github.com/flagos-ai/build-infra/issues/2180).
-CI installs the pinned P800 FlagGems-vLLM provider for Runner V2 and the
-Python-only plugin from the checkout.
+index because the Runtime does not ship the Python 3.10 `flagcx` package,
+installs FlagGems-vLLM from the daily index, and replaces it with the pinned
+Kunlunxin provider source commit `8ae5c22f` that carries the P800 Runner V2
+sampling and grammar ops. It then installs `vllm==0.32.0+flagos`. The plugin
+still requires the legacy `xtorch_ops` API for Kunlunxin attention, as tracked
+in [build-infra #2180](https://github.com/flagos-ai/build-infra/issues/2180).
+CI installs only the Python-only plugin from the checkout.
 
 ## Start a service
 

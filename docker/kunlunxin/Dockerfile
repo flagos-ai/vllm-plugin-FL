@@ -24,6 +24,8 @@ SHELL ["/bin/bash", "-c"]
 
 ARG VLLM_VERSION=0.32.0+flagos
 ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
+ARG FLAGGEMS_VLLM_SOURCE_COMMIT=8ae5c22f5af6d650216f881c329c4dff20c182e1
+ARG FLAGGEMS_VLLM_SOURCE_SHA256=eab3544a5a6a2efaf7b3465a04ea0f867f77cfbe144ed7f2b8ad20c7b28bb36c
 ARG FLAGCX_VERSION=0.14.1+xre5.37.1
 ARG FLAGOS_DAILY_INDEX_URL
 ARG FLAGOS_KUNLUNXIN_INDEX_URL
@@ -47,6 +49,12 @@ RUN PYTHONPATH=/opt/triton \
     pip install --no-cache-dir \
         --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
         "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
+
+# P800 Runner V2 sampling and grammar ops are not in a published FlagGems-vLLM
+# wheel yet; reinstall from the pinned Kunlunxin provider source archive.
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir --no-deps --no-build-isolation --force-reinstall \
+        "flaggems-vllm @ https://codeload.github.com/flagos-ai/FlagGems-vllm/tar.gz/${FLAGGEMS_VLLM_SOURCE_COMMIT}#sha256=${FLAGGEMS_VLLM_SOURCE_SHA256}"
 
 # Install vLLM
 RUN PYTHONPATH=/opt/triton \
