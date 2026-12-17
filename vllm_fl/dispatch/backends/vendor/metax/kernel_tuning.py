@@ -616,10 +616,22 @@ def configure_kernel_tuning():
                 if not isinstance(values, dict):
                     raise ValueError("MoE launch entries must be dictionaries")
                 selected = deepcopy(values)
-                entries[int(tokens)] = {
-                    "gemm1": selected.copy(),
-                    "gemm2": selected.copy(),
-                }
+                if {"gemm1", "gemm2"}.intersection(selected):
+                    if set(selected) != {"gemm1", "gemm2"} or any(
+                        not isinstance(stage, dict) for stage in selected.values()
+                    ):
+                        raise ValueError("MoE stage entries require gemm1 and gemm2")
+                    block_m = selected["gemm1"].get("BLOCK_SIZE_M")
+                    if not isinstance(block_m, int) or block_m != selected["gemm2"].get(
+                        "BLOCK_SIZE_M"
+                    ):
+                        raise ValueError("MoE stages must share BLOCK_SIZE_M")
+                    entries[int(tokens)] = selected
+                else:
+                    entries[int(tokens)] = {
+                        "gemm1": selected.copy(),
+                        "gemm2": selected.copy(),
+                    }
             if name not in tables:
                 rollback.callback(tables.pop, name, None)
             device_table = tables.setdefault(name, {})

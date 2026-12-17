@@ -257,6 +257,35 @@ def test_invalid_moe_entry_leaves_no_device_table(tuning):
     assert tuning.kda.run is tuning.original
 
 
+def test_moe_stage_entries_keep_independent_launches(tuning):
+    first = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_K": 256, "SWAP_AB": True}
+    second = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_K": 128}
+    tuning.config["moe"]["tokens"][128] = {"gemm1": first, "gemm2": second}
+    tuning.module.configure_kernel_tuning()
+    stages = tuning.tables["MetaX_C550"]["288,256,int8_w8a8,0,0"][128]
+    assert stages == {"gemm1": first, "gemm2": second}
+    stages["gemm1"]["BLOCK_SIZE_K"] = 512
+    assert first["BLOCK_SIZE_K"] == 256
+    assert stages["gemm2"]["BLOCK_SIZE_K"] == 128
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"gemm1": {"BLOCK_SIZE_M": 16}},
+        {"gemm1": {}, "gemm2": {}},
+        {"gemm1": {"BLOCK_SIZE_M": 16}, "gemm2": {"BLOCK_SIZE_M": 32}},
+        {"gemm1": {"BLOCK_SIZE_M": 16}, "gemm2": None},
+    ],
+)
+def test_invalid_moe_stages_roll_back_before_table_install(tuning, entry):
+    tuning.config["moe"]["tokens"][128] = entry
+    with pytest.raises(ValueError, match="MoE stage"):
+        tuning.module.configure_kernel_tuning()
+    assert tuning.tables == {}
+    assert tuning.kda.run is tuning.original
+
+
 def test_moe_non_c550_keeps_library_scheduling(tuning, monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "other device")
     tuning.module.configure_kernel_tuning()
