@@ -121,10 +121,16 @@ platforms:
   musa:
     enabled: true
     trigger_paths:
+      - .github/configs/musa.yml
+      - .github/scripts/musa/
+      - docker/musa/
       - vllm_fl/dispatch/config/musa.yaml
       - vllm_fl/dispatch/backends/vendor/musa/
       - tests/platforms/musa.yaml
     exempt_from_global:
+      - .github/configs/musa.yml
+      - .github/scripts/musa/
+      - docker/musa/
       - vllm_fl/dispatch/config/musa.yaml
       - vllm_fl/dispatch/backends/vendor/musa/
   enflame:
