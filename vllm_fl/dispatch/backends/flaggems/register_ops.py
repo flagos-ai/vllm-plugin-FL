@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 
 from vllm.logger import init_logger
 
@@ -214,6 +215,13 @@ def register_builtins(registry) -> None:
                 raise
             continue
         add_default(op_name, getattr(module, function_name, None))
+    for name, api, options in (("mhc_post", "mhc_post", set()),):
+        fn = getattr(flaggems_vllm, api, None)
+        if not callable(fn) or (
+            options and not options.issubset(inspect.signature(fn).parameters)
+        ):
+            continue
+        add_default(name, fn)
     add_default("w8a8_scaled_mm", getattr(flag_gems, "scaled_mm", None))
     # Existing allowlists may select the complete layer instead of its inner op.
     whitelist, _ = get_flag_gems_whitelist_blacklist()

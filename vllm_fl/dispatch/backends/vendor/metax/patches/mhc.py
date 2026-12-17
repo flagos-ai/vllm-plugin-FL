@@ -1,20 +1,88 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Complete the optional RMSNorm on vLLM 0.32's native mHC paths."""
+"""Qualified fixed-order FP32 mHC with native layout and precision fallbacks."""
 
 import inspect
 from contextlib import ExitStack
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_torch
 from vllm.model_executor.layers.mhc import (
     MHCFusedPostPreOp,
+    MHCPostOp,
     MHCPreOp,
     _apply_mhc_norm,
 )
 
+from vllm_fl.dispatch import resolve_op
+from vllm_fl.dispatch.config import get_effective_config
+
+logger = init_logger(__name__)
+
+
+def _mhc_choice(name):
+    config = get_current_vllm_config_or_none()
+    if config is None or config.model_config is None:
+        return None
+    text = config.model_config.hf_text_config
+    parallel = config.parallel_config
+    choice = get_effective_config().get("kernel_launch_configs", {}).get(name)
+    if not choice or not choice.get("enabled", False):
+        return None
+    if (
+        getattr(text, "model_type", None)
+        not in ("glm5_next", "glm5_next_text", "glm5_next_mtp")
+        or parallel.tensor_parallel_size != 8
+        or parallel.pipeline_parallel_size != 1
+        or "C550" not in torch.cuda.get_device_name()
+    ):
+        return None
+    return choice
+
+
+class MacaMHCPostOp(MHCPostOp):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        choice = _mhc_choice("mhc_post")
+        self._fgv_post_enabled = choice is not None
+        if choice is not None:
+            from vllm_fl.dispatch.backends.vendor.metax.kernel_tuning import (
+                configure_mhc_post_tuning,
+            )
+
+            self._post = resolve_op("mhc_post")
+            configure_mhc_post_tuning(choice)
+
+    def forward_oot(self, x, residual, post_layer_mix, comb_res_mix):
+        qualified = (
+            self._fgv_post_enabled
+            and residual.ndim == 3
+            and residual.shape[1:] == (4, 4096)
+            and residual.shape[0] > 0
+            and x.shape == (residual.shape[0], 4096)
+            and x.dtype == residual.dtype == torch.bfloat16
+            and post_layer_mix.dtype == comb_res_mix.dtype == torch.float32
+            and x.device.type == "cuda"
+            and x.device
+            == residual.device
+            == post_layer_mix.device
+            == comb_res_mix.device
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and post_layer_mix.is_contiguous()
+            and comb_res_mix.is_contiguous()
+        )
+        if qualified:
+            logger.info_once(
+                "MetaX GLM5Next mHC post uses FGV HC4/D4096 with FP32 accumulation."
+            )
+            return self._post(x, residual, post_layer_mix, comb_res_mix)
+        # Keep the existing small-batch FP32 path and all unqualified layouts.
+        return mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
 
 
 class MacaMHCPreOp(MHCPreOp):
@@ -52,6 +120,7 @@ class MacaMHCFusedPostPreOp(MHCFusedPostPreOp):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.pre = MHCPreOp()
+        self.post = MHCPostOp()
 
     def forward_oot(
         self,
@@ -72,7 +141,7 @@ class MacaMHCFusedPostPreOp(MHCFusedPostPreOp):
         norm_weight=None,
         norm_eps=0.0,
     ):
-        state = mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
+        state = self.post(x, residual, post_layer_mix, comb_res_mix)
         post, comb, layer_input = self.pre(
             state,
             fn,
@@ -91,11 +160,16 @@ class MacaMHCFusedPostPreOp(MHCFusedPostPreOp):
 
 
 def _register_mhc():
-    pairs = ((MHCPreOp, MacaMHCPreOp), (MHCFusedPostPreOp, MacaMHCFusedPostPreOp))
+    pairs = (
+        (MHCPreOp, MacaMHCPreOp),
+        (MHCFusedPostPreOp, MacaMHCFusedPostPreOp),
+        (MHCPostOp, MacaMHCPostOp),
+    )
     for base, implementation in pairs:
-        inspect.signature(base.forward_native).bind_partial(
-            norm_weight=None, norm_eps=0.0
-        )
+        if base is not MHCPostOp:
+            inspect.signature(base.forward_native).bind_partial(
+                norm_weight=None, norm_eps=0.0
+            )
         current = op_registry_oot.get(base.__name__)
         if current is not None and current is not implementation:
             raise RuntimeError(f"Conflicting OOT registration for {base.__name__}")

@@ -47,6 +47,7 @@ def _can_retry_failed_op(op_name: str) -> bool:
         "indexer_topk_decode",
         "cp_gather_indexer_k_quant_cache",
         "staged_sparse_mla_fwd",
+        "mhc_post",
     ):
         # These operators may have launched work or modified caller-owned buffers.
         return False

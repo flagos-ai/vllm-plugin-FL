@@ -17,6 +17,39 @@ from vllm_fl.dispatch.config import get_effective_config
 logger = init_logger(__name__)
 
 
+def configure_mhc_post_tuning(choice):
+    """Select an existing FGV post tile before its first public API call."""
+    _configure_mhc_tuning(choice, "mhc_post", "mhc_post_kernel_hc_mult_4", "post")
+
+
+def _configure_mhc_tuning(choice, module_name, kernel_name, label):
+    tile = int(choice["BLOCK_H"])
+    warps = int(choice["num_warps"])
+    stages = int(choice["num_stages"])
+    if tile < 128 or tile > 8192 or tile & (tile - 1):
+        raise ValueError(f"MHC {label} BLOCK_H must be a power of two within 128..8192")
+    if warps not in (4, 8) or stages not in (1, 2):
+        raise ValueError(f"Unsupported MHC {label} launch parameters")
+    module = importlib.import_module(f"flaggems_vllm.ops.mhc.{module_name}")
+    kernel = getattr(module, kernel_name)
+    selected = (tile, warps, stages)
+    marker = f"_fl_metax_{label}_config"
+    previous = getattr(kernel, marker, None)
+    if previous == selected:
+        return
+    if previous is not None or kernel.cache:
+        raise RuntimeError(f"Configure MHC {label} before its first launch")
+    # A single validated tile is used for the full qualified active set. The
+    # public FGV API retains its layout checks and ordinary launch machinery.
+    config = triton.Config({"BLOCK_H": tile}, num_warps=warps, num_stages=stages)
+    with ExitStack() as rollback:
+        rollback.callback(setattr, kernel, "configs", kernel.configs)
+        rollback.callback(kernel.__dict__.pop, marker, None)
+        kernel.configs = [config]
+        setattr(kernel, marker, selected)
+        rollback.pop_all()
+
+
 def configure_kernel_tuning():
     config = get_effective_config().get("kernel_launch_configs", {})
     if not config:

@@ -125,6 +125,10 @@ class VLLMFLBackendBase(ABC):
         """Write BF16 attention and FP32 statistics using caller-managed scratch."""
         raise NotImplementedError
 
+    def mhc_post(self, x, residual, post_layer_mix, comb_res_mix):
+        """Mix the residual streams using FP32 coefficients."""
+        raise NotImplementedError
+
     def w8a8_scaled_mm(
         self,
         a: torch.Tensor,
