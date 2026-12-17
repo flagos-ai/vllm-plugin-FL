@@ -10,38 +10,39 @@ the whole algorithm.  flaggems-vllm already ships the same un-fused chain
 under its EVAS backend (int32 index math, double-die head split, fp32
 intermediates); this patch calls it at the model's FLA boundary instead.
 
-Dependency tier: ``flaggems_vllm.runtime.backend._evas.fused`` is the
-provider's **private** EVAS implementation namespace (underscore runtime
-backend, not the public ``flaggems_vllm`` operator surface).  It is a
-cross-team fallback contract, not a stable API.  This module owns only the
-FLA-boundary orchestration; the algorithm and its numeric contract belong to
-the flaggems-vllm EVAS backend.
+Dependency tier: ``flaggems_vllm.ops.FLA.chunk_gated_delta_rule_fwd`` and
+``flaggems_vllm.ops.chunk_gated_delta_rule._l2_normalize_last_dim`` are the
+provider's public operator surface.  This module owns only the FLA-boundary
+orchestration; the algorithm and its numeric contract belong to the
+flaggems-vllm EVAS backend.  On EVAS the public chunk forward resolves to the
+backend implementation, whose signature keeps optional ``chunk_indices`` /
+``chunk_offsets`` beyond the generic public signature; the adapter passes those
+only when the resolved callable accepts them.
 
 What this adapter owns (everything else is delegated):
 
 * FLA argument marshalling: scale default, ``output_final_state``, ``kwargs``.
-* q/k L2 normalization when FLA asks for it in-kernel -- the private forward
+* q/k L2 normalization when FLA asks for it in-kernel -- the low-level forward
   takes already-normalized q/k and has no in-kernel switch.
 * state layout, transposed on the way in and out (see below).
-* dense zero-offset ``cu_seqlens`` on LPU before calling the private forward.
+* dense zero-offset ``cu_seqlens`` on LPU before calling the forward.
 * the caller-provided ``core_attn_out`` buffer copy after the call.
 
-Consumers still awaiting a V2 (stable-API) replacement, all currently reached
-through that private module: ``chunk_local_cumsum``, ``chunk_scaled_dot_kkt``,
-``solve_tril``, ``recompute_w_u``, ``chunk_delta_h`` (exposed as
-``chunk_gated_delta_rule_fwd_h``), ``chunk_fwd_o``, plus the provider's chunk
-index preparation and non-finite recovery helpers.  Replacing them needs the
-provider to publish an official op plus numeric cases; the differences a
-replacement must preserve are:
+Consumers still awaiting a stable-API replacement: ``chunk_local_cumsum``,
+``chunk_scaled_dot_kkt``, ``solve_tril``, ``recompute_w_u``, ``chunk_delta_h``
+(exposed as ``chunk_gated_delta_rule_fwd_h``), ``chunk_fwd_o``, plus the
+provider's chunk index preparation and non-finite recovery helpers.  Replacing
+them needs the provider to publish an official op plus numeric cases; the
+differences a replacement must preserve are:
 
-* **Layout/stride**: the private state is ``[N, H, K, V]`` (dim 1 = head) and
+* **Layout/stride**: the provider state is ``[N, H, K, V]`` (dim 1 = head) and
   ``initial_state``/``final_state`` are transposed here because FLA and the
   model's ``ssm_state`` use ``[N, H, V, K]``.  With ``K == V == 128`` in this
   model the shapes alone do not catch a missed transpose.
 * **Dtype**: the chain keeps an fp32 triangular inverse and fp32
   intermediates until the public return; ``beta``/``g`` must be floating
   point, and ``initial_state`` may be the q dtype or fp32.
-* **Mutation**: the private forward returns fresh tensors and writes nothing
+* **Mutation**: the provider forward returns fresh tensors and writes nothing
   into caller buffers; the ``core_attn_out`` in-place contract is fulfilled
   here.  ``cu_seqlens`` is read-only and must be dense with zero storage
   offset on LPU.
@@ -63,6 +64,7 @@ can build the FLA chunk kernel family, and re-run the contract probe
 from __future__ import annotations
 
 import functools
+import inspect
 
 import torch
 
@@ -101,14 +103,12 @@ def _evas_chunk_gated_delta_rule(
     **_kwargs,
 ):
     """FLA ``chunk_gated_delta_rule`` contract on top of the EVAS chain."""
-    # Private provider tier (not a public flaggems_vllm API); the module
-    # docstring lists what this adapter owns and what a V2 replacement must
-    # preserve.  Import stays lazy so the dependency is only resolved when the
-    # GDN prefill path actually runs.
-    from flaggems_vllm.runtime.backend._evas.fused.chunk_gated_delta_public import (
-        _l2_normalize_last_dim,
-        chunk_gated_delta_rule_fwd as evas_fwd,
-    )
+    # Public provider API; on EVAS the public chunk forward resolves to the
+    # backend implementation.  The module docstring lists what this adapter
+    # owns and what a replacement must preserve.  Import stays lazy so the
+    # dependency is only resolved when the GDN prefill path actually runs.
+    from flaggems_vllm.ops.FLA import chunk_gated_delta_rule_fwd as evas_fwd
+    from flaggems_vllm.ops.chunk_gated_delta_rule import _l2_normalize_last_dim
 
     if use_qk_l2norm_in_kernel:
         q = _l2_normalize_last_dim(q)
@@ -121,6 +121,16 @@ def _evas_chunk_gated_delta_rule(
         state = initial_state.transpose(-1, -2).contiguous()
     if cu_seqlens is not None and cu_seqlens.device.type == "lpu":
         cu_seqlens = _dense_zero_offset(cu_seqlens)
+    # The generic public signature has no chunk metadata arguments; the EVAS
+    # backend implementation adds them.  Resolve the supported set instead of
+    # assuming one signature.
+    chunk_kwargs = {}
+    if chunk_indices is not None or chunk_offsets is not None:
+        parameters = inspect.signature(evas_fwd).parameters
+        if "chunk_indices" in parameters:
+            chunk_kwargs["chunk_indices"] = chunk_indices
+        if "chunk_offsets" in parameters:
+            chunk_kwargs["chunk_offsets"] = chunk_offsets
     _, o, _a, final_state, _, _, _ = evas_fwd(
         q,
         k,
@@ -131,8 +141,7 @@ def _evas_chunk_gated_delta_rule(
         state,
         output_final_state,
         cu_seqlens,
-        chunk_indices=chunk_indices,
-        chunk_offsets=chunk_offsets,
+        **chunk_kwargs,
     )
     if final_state is not None:
         # [N, H, K, V] -> [N, H, V, K] so the caller stores the FLA layout.

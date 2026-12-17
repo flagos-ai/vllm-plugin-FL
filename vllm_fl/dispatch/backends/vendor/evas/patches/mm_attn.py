@@ -46,11 +46,11 @@ _FLASH_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def _load_flash_forward():
-    """Return the EVAS flash forward, or ``None`` when it is unavailable."""
+    """Return the public FlagGems flash forward for this device, or ``None``."""
     try:
-        from flag_gems.runtime.backend._evas.ops.attention import (
-            flash_attention_forward,
-        )
+        # Public top-level binding; FlagGems vendor dispatch overrides it with
+        # the EVAS implementation on LPU (flag_gems.ops.attention stays generic).
+        from flag_gems import flash_attention_forward
     except Exception:  # noqa: BLE001 - optional dependency behind a flag
         return None
     return flash_attention_forward
@@ -74,6 +74,8 @@ def _flash_sdpa(
     def _unit_last(t):
         return t if t.stride(-1) == 1 else t.contiguous()
 
+    # Prefer flash over SDPA: the EVAS SDPA route lands on _attn_fwd_kernel,
+    # which hangs the device.
     out = flash(
         _unit_last(q),
         _unit_last(k),

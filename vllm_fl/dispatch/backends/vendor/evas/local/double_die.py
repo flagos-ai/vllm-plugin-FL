@@ -4,10 +4,10 @@
 Wrap the ``torch.ops.lpu`` double-die primitives (``clone_with_split_dim``,
 ``unzip_double_die_tensor``, ``zip_single_die_tensor``) and the descriptor
 repair that keeps a view's shards consistent with its logical shape. Backend
-ABI rather than ops, so the plugin must not reach into
-``flag_gems.runtime.backend._evas.utils``; copied so a FlagGems-internal path
-cannot be renamed out from under the plugin, carrying only the symbols the
-plugin consumes, byte-identical to the original.
+ABI rather than ops, so the helper is copied here instead of imported across
+repositories; this keeps an external internal path from being renamed out from
+under the plugin, carrying only the symbols the plugin consumes, byte-identical
+to the original.
 """
 
 from typing import Tuple

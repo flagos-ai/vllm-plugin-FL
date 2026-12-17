@@ -11,12 +11,15 @@ contract for CPU unit tests.
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 
 import torch
 
 from ..local.gems_ops import get_gems_op
 from ._patch_utils import rebind, record_binding
+
+logger = logging.getLogger(__name__)
 
 _PATCHED = False
 _EVAS_RECURRENT_FWD = None
@@ -65,13 +68,19 @@ def _evas_gdn_decode_ops():
             "fused_recurrent_gated_delta_rule_fwd", required=False
         )
         try:
-            from flaggems_vllm.runtime.backend._evas.fused.FLA.fused_recurrent_packed_decode import (
+            from flaggems_vllm.ops.FLA import (
                 fused_recurrent_gated_delta_rule_packed_decode as _packed,
             )
 
             _EVAS_PACKED_DECODE = _packed
-        except Exception:  # noqa: BLE001
+        except ImportError as exc:
             _EVAS_PACKED_DECODE = None
+            logger.warning(
+                "EVAS GDN packed decode public op unavailable (%s: %s); "
+                "keeping the pure-PyTorch fallback",
+                type(exc).__name__,
+                exc,
+            )
     return _EVAS_RECURRENT_FWD, _EVAS_PACKED_DECODE
 
 
