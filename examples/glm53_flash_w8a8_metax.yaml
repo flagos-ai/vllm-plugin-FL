@@ -7,6 +7,7 @@ sparse_mla:
   skip_nope_query_copy: true
 kda_metadata: {reuse_precomputed_chunks: true}
 kernel_launch_configs:
+  indexer_mqa: {BLOCK_M: 64, BLOCK_N: 64, HEAD_BLOCK: 2, num_warps: 4, num_stages: 1}
   kda_wy: {num_warps: 4, num_stages: 1}
   rejection_insert: {num_warps: 1}
   mhc_pre:

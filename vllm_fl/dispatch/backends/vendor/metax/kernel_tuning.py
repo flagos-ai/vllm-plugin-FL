@@ -17,6 +17,86 @@ from vllm_fl.dispatch.config import get_effective_config
 logger = init_logger(__name__)
 
 
+def _launch_choice(config, name, *, allow_mtp=True, **geometry):
+    """Select a configured launch only for matching C550 TP8 text layers."""
+    choice = get_effective_config().get("kernel_launch_configs", {}).get(name)
+    text = getattr(getattr(config, "model_config", None), "hf_text_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    model = getattr(text, "model_type", None)
+    if (
+        choice
+        and (
+            model in ("glm5_next", "glm5_next_text")
+            or (allow_mtp and model == "glm5_next_mtp")
+        )
+        and all(
+            getattr(text, field, None) == value for field, value in geometry.items()
+        )
+        and getattr(parallel, "tensor_parallel_size", None) == 8
+        and getattr(parallel, "pipeline_parallel_size", None) == 1
+        and "C550" in torch.cuda.get_device_name()
+    ):
+        return choice
+    return None
+
+
+def configure_indexer_mqa(vllm_config):
+    """Select the measured C550 FP8 prefill schedule before its first launch."""
+    choice = _launch_choice(
+        vllm_config, "indexer_mqa", index_n_heads=32, index_head_dim=128
+    )
+    if not choice:
+        return False
+    selected = tuple(
+        int(choice[k])
+        for k in ("BLOCK_M", "BLOCK_N", "HEAD_BLOCK", "num_warps", "num_stages")
+    )
+    bm, bn, hb, warps, stages = selected
+    if (
+        bm not in (16, 32, 64)
+        or bn not in (32, 64, 128)
+        or hb != 2
+        or warps not in (2, 4, 8)
+        or stages not in (1, 2)
+    ):
+        raise ValueError("Unsupported C550 prefill MQA schedule")
+    module = importlib.import_module("flaggems_vllm.ops.fp8_fp4_mqa_logits")
+    entry = module._fp8_fp4_mqa_logits_kernel
+    tuner = entry
+    while not hasattr(tuner, "configs"):
+        tuner = tuner.fn
+    previous = getattr(tuner, "_fl_metax_indexer_mqa", None)
+    if previous == selected:
+        return True
+    if previous is not None or any(getattr(entry, "kernel_cache", ())):
+        raise RuntimeError("Configure prefill MQA before the first launch")
+    # LibTuner may already have persistent SQL entries. Its setter assigns
+    # the selected configs a distinct hash/namespace, preserving old entries.
+    setter = getattr(tuner, "_set_configs_and_strategy", None)
+    if not callable(setter):
+        raise RuntimeError(
+            "The installed FGV tuner cannot select an isolated config namespace"
+        )
+    old_configs, old_strategy = tuner.configs, tuner.strategy
+    with ExitStack() as rollback:
+        rollback.callback(setter, old_configs, old_strategy)
+        rollback.callback(tuner.__dict__.pop, "_fl_metax_indexer_mqa", None)
+        setter(
+            [
+                triton.Config(
+                    {"BLOCK_M": bm, "BLOCK_N": bn, "HEAD_BLOCK": hb},
+                    num_warps=warps,
+                    num_stages=stages,
+                )
+            ],
+            old_strategy,
+        )
+        tuner._fl_metax_indexer_mqa = selected
+        logger.info_once("MetaX GLM prefill MQA schedule: %s", selected)
+        rollback.pop_all()
+    return True
+
+
 def configure_mhc_post_tuning(choice):
     """Select an existing FGV post tile before its first public API call."""
     _configure_mhc_tuning(choice, "mhc_post", "mhc_post_kernel_hc_mult_4", "post")
