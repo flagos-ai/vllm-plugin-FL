@@ -35,6 +35,7 @@ def configure_glm5next(vllm_config):
     from .kda_metadata import install_kda_metadata_reuse
 
     kernel_tuning.configure_kernel_tuning()
+    kernel_tuning.configure_kda_intra(vllm_config)
     kernel_tuning.configure_indexer_mqa(vllm_config)
     kernel_tuning.configure_paged_indexer(vllm_config)
     kernel_tuning.configure_mhc_projection(vllm_config)

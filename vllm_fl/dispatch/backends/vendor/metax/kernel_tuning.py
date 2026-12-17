@@ -10,6 +10,7 @@ from functools import wraps
 import torch
 import triton
 from triton.runtime.autotuner import Autotuner
+from triton.runtime.jit import JITFunction
 
 from vllm.logger import init_logger
 
@@ -194,6 +195,118 @@ def configure_paged_indexer(vllm_config):
     kernel.run = launch
     kernel._fl_metax_paged_indexer = selected
     logger.info_once("MetaX GLM page-32 paged-MQA row buckets: %s", selected)
+    return True
+
+
+def configure_kda_intra(vllm_config):
+    """Use an offline C550 schedule for long native KDA diagonal sub-blocks."""
+    choice = _launch_choice(vllm_config, "kda_intra", allow_mtp=False, hidden_size=4096)
+    if not choice:
+        return False
+    selected = tuple(
+        int(choice[k]) for k in ("min_rows", "max_rows", "num_warps", "num_stages")
+    )
+    minimum, maximum, warps, stages = selected
+    if minimum < 1 or maximum < minimum or warps not in (4, 8) or stages != 1:
+        raise ValueError("Unsupported C550 KDA intra schedule")
+    module = importlib.import_module(
+        "vllm.models.glm5next.nvidia.ops.third_party.kda.kernels"
+    )
+    symbol = "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra"
+    original = getattr(module, symbol)
+    previous = getattr(original, "_fl_metax_kda_intra", None)
+    if previous == selected:
+        return True
+    if previous is not None:
+        raise RuntimeError("Configure KDA intra before the first launch")
+    kernel = original
+    while not isinstance(kernel, JITFunction) and hasattr(kernel, "fn"):
+        kernel = kernel.fn
+    names = (
+        "q",
+        "k",
+        "g",
+        "beta",
+        "A",
+        "Aqk",
+        "scale",
+        "cu_seqlens",
+        "chunk_indices",
+        "T",
+        "H",
+        "K",
+        "BT",
+        "BC",
+        "BK",
+        "IS_VARLEN",
+    )
+    if not isinstance(kernel, JITFunction) or tuple(kernel.arg_names) != names:
+        raise RuntimeError("The native KDA intra launch contract is incompatible")
+    if getattr(kernel, "device_caches", {}):
+        raise RuntimeError("Configure KDA intra before the first launch")
+
+    class SelectedLaunch:
+        _fl_metax_kda_intra = selected
+        _reported = False
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def __getitem__(self, grid):
+            native = original[grid]
+
+            def launch(*args, **kwargs):
+                # Preserve explicit native launch options and malformed calls.
+                if len(args) > len(names) or set(names[: len(args)]) & kwargs.keys():
+                    return native(*args, **kwargs)
+                if any(name not in names for name in kwargs):
+                    return native(*args, **kwargs)
+                values = dict(zip(names, args))
+                values.update(kwargs)
+                t = values.get("T")
+                q = values.get("q")
+                tensors = [
+                    values.get(name) for name in ("q", "k", "g", "beta", "A", "Aqk")
+                ]
+                if not (
+                    isinstance(t, int)
+                    and minimum <= t <= maximum
+                    and tuple(values.get(k) for k in ("H", "K", "BT", "BC", "BK"))
+                    == (8, 128, 64, 16, 128)
+                    and all(
+                        isinstance(x, torch.Tensor) and x.is_cuda and x.is_contiguous()
+                        for x in tensors
+                    )
+                    and all(x.device == q.device for x in tensors)
+                    and tuple(q.shape) == (1, t, 8, 128)
+                    and tuple(tensors[1].shape) == tuple(q.shape)
+                    and tuple(tensors[2].shape) == tuple(q.shape)
+                    and tuple(tensors[3].shape) == (1, t, 8)
+                    and all(tuple(x.shape) == (1, t, 8, 64) for x in tensors[4:])
+                    and q.dtype == tensors[1].dtype == torch.bfloat16
+                    and all(x.dtype == torch.float32 for x in tensors[2:])
+                ):
+                    return native(*args, **kwargs)
+                varlen = values.get("cu_seqlens") is not None
+                if "IS_VARLEN" in values and values["IS_VARLEN"] != varlen:
+                    return native(*args, **kwargs)
+                options = dict(
+                    kwargs, IS_VARLEN=varlen, num_warps=warps, num_stages=stages
+                )
+                # IS_VARLEN is normally supplied by the upstream heuristics.
+                if len(args) == len(names):
+                    options.pop("IS_VARLEN")
+                if not self._reported:
+                    logger.info_once(
+                        "MetaX GLM KDA intra selected native fixed launch: %s", selected
+                    )
+                    self._reported = True
+                return kernel[grid](*args, **options)
+
+            return launch
+
+    setattr(module, symbol, SelectedLaunch())
+    logger.info_once("MetaX GLM native KDA intra row schedule: %s", selected)
     return True
 
 

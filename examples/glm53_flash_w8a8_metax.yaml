@@ -41,6 +41,7 @@ kernel_launch_configs:
       128: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
       2048: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 128, BLOCK_SIZE_K: 64, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
   scaled_int8_quant: {enabled: true, num_warps: 4, num_stages: 1}
+  kda_intra: {min_rows: 1536, max_rows: 4096, num_warps: 8, num_stages: 1}
 op_backends:
   staged_sparse_mla_fwd: ['vendor:metax']
   mhc_post: [flagos]
