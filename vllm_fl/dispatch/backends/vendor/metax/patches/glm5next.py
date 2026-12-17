@@ -27,5 +27,7 @@ def configure_glm5next(vllm_config):
         install()
 
     from .. import kernel_tuning
+    from .kda_metadata import install_kda_metadata_reuse
 
     kernel_tuning.configure_kernel_tuning()
+    install_kda_metadata_reuse(vllm_config)
