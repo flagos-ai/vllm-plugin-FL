@@ -182,9 +182,10 @@ def register_builtins(registry) -> None:
     ]
 
     filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
-    # Paged cross-attention is an explicit FLASH_ATTN specialization selected
-    # by the MUSA platform hook, not a general ATen FlagGems replacement.
-    # Keep it available when USE_FLAGGEMS=0 or an ATen allowlist is active.
+    # These explicit model/platform specializations are resolved through the
+    # unified dispatch layer (resolve_op) once before first use, then invoked on
+    # the hot path without per-call dispatch overhead. The global ATen allowlist
+    # controls only the regular FlagGems ATen dispatch path.
     specialized = [
         OpImpl(
             op_name="paged_cross_attention",
@@ -194,6 +195,46 @@ def register_builtins(registry) -> None:
                 backend.paged_cross_attention,
                 _paged_cross_attention_available,
             ),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
+        OpImpl(
+            op_name="whisper_encoder_add",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(backend.whisper_encoder_add, is_avail),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
+        OpImpl(
+            op_name="whisper_encoder_addmm",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(backend.whisper_encoder_addmm, is_avail),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
+        OpImpl(
+            op_name="whisper_encoder_layer_norm",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(backend.whisper_encoder_layer_norm, is_avail),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
+        OpImpl(
+            op_name="whisper_encoder_sdpa",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(backend.whisper_encoder_sdpa, is_avail),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
+        OpImpl(
+            op_name="whisper_flash_attn_varlen",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(backend.whisper_flash_attn_varlen, is_avail),
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),

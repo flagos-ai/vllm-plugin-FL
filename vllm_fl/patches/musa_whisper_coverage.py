@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Route selected Whisper attention call sites to FlagGems on MUSA.
+"""Route selected Whisper call sites through dispatch to FlagGems on MUSA.
 
 The global ATen whitelist is intentionally not used for ``add``,
 ``native_layer_norm`` and encoder SDPA. Registering those operators globally
@@ -32,7 +32,9 @@ model- and platform-scoped routes for Whisper on MUSA:
 
 The original ATen operator is still issued, so profiler traces retain the
 ``aten::`` parent event while the child device kernel is the real FlagGems or
-FlagGems-vllm implementation.
+FlagGems-vllm implementation. Each call-site route is resolved through the
+unified dispatch layer (``vllm_fl.dispatch.resolve_op``) before first use, and
+the selected backend callable is invoked directly on the hot path.
 """
 
 from __future__ import annotations
@@ -101,12 +103,32 @@ def _torch_op(name: str) -> Any:
     return op
 
 
+_RESOLVED_DISPATCH_OPS: dict[str, Callable[..., Any]] = {}
+
+
+def _dispatch_call(op_name: str, *args, **kwargs):
+    """Invoke one dispatch-selected Whisper specialization.
+
+    The implementation is resolved through the unified dispatch policy once,
+    then invoked directly on the hot encoder/graph-capture path. This matches
+    the existing ``paged_cross_attention`` binding and avoids per-call Python
+    dispatch overhead while keeping backend selection centralized.
+    """
+    fn = _RESOLVED_DISPATCH_OPS.get(op_name)
+    if fn is None:
+        import vllm_fl.dispatch as dispatch
+
+        fn = dispatch.resolve_op(op_name)
+        _RESOLVED_DISPATCH_OPS[op_name] = fn
+    return fn(*args, **kwargs)
+
+
 def _musa_sdpa_op_available() -> bool:
     try:
-        _torch_op("_scaled_dot_product_attention_flash_musa.default")
-    except AttributeError:
+        op = _torch_op("_scaled_dot_product_attention_flash_musa.default")
+    except (AttributeError, RuntimeError):
         return False
-    return True
+    return callable(op)
 
 
 class _SingleOpDispatchMode(TorchDispatchMode):
@@ -138,10 +160,76 @@ def _is_musa_half_tensor(value: Any) -> bool:
     return _is_musa_tensor(value) and value.dtype == torch.float16
 
 
-def _gems_add(self_tensor: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    """Issue aten.add, but execute the selected call through FlagGems."""
-    import flag_gems
+class _PositionWeightSlice(torch.Tensor):
+    """View of the position-embedding weight used only for the encoder add."""
 
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data, data.requires_grad)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs if kwargs is not None else {}
+        if (func is torch.Tensor.add or func is torch.add) and len(args) >= 2:
+            alpha = kwargs.get("alpha", 1)
+            left, right = args[:2]
+            if (
+                alpha == 1
+                and _is_musa_half_tensor(left)
+                and _is_musa_half_tensor(right)
+                and left.device == right.device
+            ):
+                left = (
+                    left.as_subclass(torch.Tensor)
+                    if isinstance(left, _PositionWeightSlice)
+                    else left
+                )
+                right = (
+                    right.as_subclass(torch.Tensor)
+                    if isinstance(right, _PositionWeightSlice)
+                    else right
+                )
+                return _gems_add_via_dispatch(left, right)
+        plain_args = tuple(
+            arg.as_subclass(torch.Tensor)
+            if isinstance(arg, _PositionWeightSlice)
+            else arg
+            for arg in args
+        )
+        return func(*plain_args, **kwargs)
+
+
+class _PositionWeight(torch.Tensor):
+    """Parameter-like tensor that returns scoped slices for the position add."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        tensor = torch.Tensor._make_subclass(cls, data, data.requires_grad)
+        tensor._is_param = True
+        return tensor
+
+    def __getitem__(self, item):
+        return _PositionWeightSlice(torch.Tensor.__getitem__(self, item))
+
+
+def _install_encoder_position_weight_site(encoder) -> bool:
+    embed_positions = getattr(encoder, "embed_positions", None)
+    weight = getattr(embed_positions, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        return False
+    if isinstance(weight, _PositionWeight):
+        return True
+
+    position_weight = _PositionWeight(weight.detach())
+    position_weight.requires_grad_(weight.requires_grad)
+    embed_positions.weight = position_weight
+    return True
+
+
+def _gems_add_via_dispatch(
+    self_tensor: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    """Issue aten.add once while routing the kernel through dispatch."""
     target = torch.ops.aten.add.Tensor
 
     def predicate(args, kwargs):
@@ -149,17 +237,27 @@ def _gems_add(self_tensor: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
             return False
         alpha = kwargs.get("alpha", args[2] if len(args) > 2 else 1)
         return (
-            _is_musa_half_tensor(args[0])
+            alpha == 1
+            and _is_musa_half_tensor(args[0])
             and _is_musa_half_tensor(args[1])
             and args[0].device == args[1].device
-            and alpha == 1
         )
 
-    def impl(args, kwargs):
-        return flag_gems.add(*args, **kwargs)
+    with _SingleOpDispatchMode(target, predicate, _gems_add_impl):
+        return target(self_tensor, other)
 
-    with _SingleOpDispatchMode(target, predicate, impl):
-        return torch.ops.aten.add.Tensor(self_tensor, other)
+
+def _gems_add_impl(args, kwargs):
+    """Dispatch the scoped positional add through FlagGems."""
+    self_tensor, other = args[:2]
+    alpha = kwargs.get("alpha", args[2] if len(args) > 2 else 1)
+    # The encoder transposes conv output before the positional add. Materialize
+    # that view once so the FlagGems elementwise kernel stays coalesced.
+    if not self_tensor.is_contiguous():
+        self_tensor = self_tensor.contiguous()
+    return _dispatch_call(
+        "whisper_encoder_add", self_tensor, other, alpha=alpha
+    )
 
 
 def _is_eligible_linear_addmm(input_tensor: Any, weight: Any, bias: Any) -> bool:
@@ -209,12 +307,12 @@ def _is_eligible_addmm_ops(args, kwargs) -> bool:
 
 
 def _gems_addmm_impl(args, kwargs):
-    import flag_gems
-
     bias, mat1, mat2 = args[:3]
     beta = kwargs.get("beta", args[3] if len(args) > 3 else 1)
     alpha = kwargs.get("alpha", args[4] if len(args) > 4 else 1)
-    return flag_gems.addmm(bias, mat1, mat2, beta=beta, alpha=alpha)
+    return _dispatch_call(
+        "whisper_encoder_addmm", bias, mat1, mat2, beta=beta, alpha=alpha
+    )
 
 
 class _LinearAddmmMode(TorchDispatchMode):
@@ -275,8 +373,7 @@ def _install_encoder_addmm_site(encoder) -> bool:
 def _gems_layer_norm_forward(
     layer_norm: torch.nn.LayerNorm, hidden_states: torch.Tensor
 ) -> torch.Tensor:
-    """Run one nn.LayerNorm forward through FlagGems' native_layer_norm."""
-    import flag_gems
+    """Run one nn.LayerNorm forward through the dispatch-backed native norm."""
 
     native_target = torch.ops.aten.native_layer_norm.default
 
@@ -290,7 +387,21 @@ def _gems_layer_norm_forward(
         )
 
     def impl(args, kwargs):
-        return flag_gems.native_layer_norm(*args, **kwargs)
+        input_tensor = args[0] if args else kwargs.get("input")
+        normalized_shape = (
+            args[1] if len(args) > 1 else kwargs.get("normalized_shape")
+        )
+        weight = args[2] if len(args) > 2 else kwargs.get("weight")
+        bias = args[3] if len(args) > 3 else kwargs.get("bias")
+        eps = args[4] if len(args) > 4 else kwargs.get("eps", 1e-5)
+        return _dispatch_call(
+            "whisper_encoder_layer_norm",
+            input_tensor,
+            tuple(normalized_shape),
+            weight,
+            bias,
+            eps,
+        )
 
     class LayerNormMode(TorchDispatchMode):
         """Handle both inference_mode's composite and eager native calls."""
@@ -332,52 +443,36 @@ def _gems_layer_norm_forward(
         )
 
 
-def _encoder_forward(
-    self,
-    input_features: torch.Tensor | list[torch.Tensor],
-) -> torch.Tensor:
-    """WhisperEncoder.forward with scoped FlagGems call sites."""
-    hidden_states = []
-    input_is_batched = None
-    for features in input_features:
-        embeds = torch.nn.functional.gelu(self.conv1(features))
-        embeds = torch.nn.functional.gelu(self.conv2(embeds))
+def _install_encoder_layer_norm_site(encoder) -> bool:
+    """Route only this encoder instance's final LayerNorm through dispatch."""
+    layer_norm = getattr(encoder, "layer_norm", None)
+    if not isinstance(layer_norm, torch.nn.LayerNorm):
+        return False
+    original_forward = layer_norm.forward
+    if getattr(original_forward, _PATCH_MARK, False):
+        return True
 
-        embeds = embeds.transpose(-1, -2)
-        positions = self.embed_positions.weight[: embeds.size(-2), :]
-        # The transpose above is column-major. Materializing it once keeps the
-        # FlagGems elementwise kernel coalesced and avoids a later copy in the
-        # first encoder LayerNorm.
-        if not embeds.is_contiguous():
-            embeds = embeds.contiguous()
-        embeds = _gems_add(embeds, positions).to(embeds.dtype)
+    def wrapped_forward(hidden_states):
+        return _gems_layer_norm_forward(layer_norm, hidden_states)
 
-        is_batched = embeds.ndim > 2
-        if input_is_batched is None:
-            input_is_batched = is_batched
-        elif input_is_batched != is_batched:
-            raise ValueError(
-                "Whisper encoder input features must share the same batch rank"
-            )
-        hidden_states.append(embeds)
-    if input_is_batched:
-        hidden_states = torch.cat(hidden_states)
-    else:
-        hidden_states = torch.stack(hidden_states, dim=0)
+    setattr(wrapped_forward, _PATCH_MARK, True)
+    layer_norm.forward = wrapped_forward
+    return True
 
-    for encoder_layer in self.layers:
-        hidden_states = encoder_layer(hidden_states)
 
-    hidden_states = _gems_layer_norm_forward(self.layer_norm, hidden_states)
-    return hidden_states
+def _make_encoder_forward(original_forward):
+    """Keep upstream WhisperEncoder.forward and scope only its position add."""
+
+    @functools.wraps(original_forward)
+    def forward(self, input_features):
+        _install_encoder_position_weight_site(self)
+        return original_forward(self, input_features)
+
+    return forward
 
 
 def _gems_sdpa_impl(args, kwargs):
-    """Execute one encoder SDPA through FlagGems core attention."""
-    from flag_gems.ops.attention import (
-        scaled_dot_product_attention_forward,
-    )
-
+    """Execute one encoder SDPA through the dispatch-backed attention route."""
     query, key, value = args[:3]
     attn_mask = args[3] if len(args) > 3 else kwargs.get("attn_mask")
     dropout_p = args[4] if len(args) > 4 else kwargs.get("dropout_p", 0.0)
@@ -387,10 +482,11 @@ def _gems_sdpa_impl(args, kwargs):
     )
     if return_debug_mask:
         raise ValueError("FlagGems SDPA path does not support return_debug_mask")
-    scale = kwargs.get("scale")
-    enable_gqa = query.shape[1] != key.shape[1]
+    scale = kwargs.get("scale", args[7] if len(args) > 7 else None)
+    enable_gqa = kwargs.get("enable_gqa", query.shape[1] != key.shape[1])
 
-    output, logsumexp = scaled_dot_product_attention_forward(
+    output, logsumexp = _dispatch_call(
+        "whisper_encoder_sdpa",
         query,
         key,
         value,
@@ -545,16 +641,20 @@ def _route_varlen_to_flaggems(*args, **kwargs):
     if params.get("alibi_slopes") is not None:
         return fallback("alibi_slopes is unsupported")
     # vLLM supplies unit FP32 descales even for unquantized FP16 on MUSA; the
-    # FP16 q/k/v checks above ensure quantized paths fall back.
+    # FP16 q/k/v checks above ensure quantized paths fall back. The FlagGems
+    # FP16 path deliberately drops those unit descales.
+    descale_shape = (batch_size, k.shape[-2])
     if any(
         params.get(name) is not None
         and (
             not isinstance(params.get(name), torch.Tensor)
             or params.get(name).dtype != torch.float32
+            or params.get(name).device != q.device
+            or params.get(name).shape != descale_shape
         )
         for name in ("q_descale", "k_descale", "v_descale")
     ):
-        return fallback("descale dtype is unsupported")
+        return fallback("descale tensor contract is unsupported")
     if (
         params.get("scheduler_metadata") is not None
         or params.get("s_aux") is not None
@@ -655,12 +755,11 @@ def _route_varlen_to_flaggems(*args, **kwargs):
             max_k,
         )
 
-    from flag_gems.ops.attention import flash_attn_varlen_func
-
     window_size = params.get("window_size")
     if window_size is not None:
         window_size = tuple(window_size)
-    return flash_attn_varlen_func(
+    return _dispatch_call(
+        "whisper_flash_attn_varlen",
         q=q,
         k=k,
         v=v,
@@ -760,12 +859,14 @@ def maybe_apply_musa_whisper_coverage_patch(vllm_config) -> bool:
             def wrapped_init(self, *args, **kwargs):
                 original_init(self, *args, **kwargs)
                 _install_encoder_addmm_site(self)
+                _install_encoder_layer_norm_site(self)
+                _install_encoder_position_weight_site(self)
 
             setattr(wrapped_init, _PATCH_MARK, True)
             install_attr(encoder_cls, "__init__", wrapped_init)
 
         if not getattr(encoder_cls.forward, _PATCH_MARK, False):
-            wrapped = functools.wraps(encoder_cls.forward)(_encoder_forward)
+            wrapped = _make_encoder_forward(encoder_cls.forward)
             setattr(wrapped, _PATCH_MARK, True)
             install_attr(encoder_cls, "forward", wrapped)
 

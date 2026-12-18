@@ -35,6 +35,16 @@ op_backends:
     - reference
   paged_cross_attention:
     - flagos
+  whisper_encoder_add:
+    - flagos
+  whisper_encoder_addmm:
+    - flagos
+  whisper_encoder_layer_norm:
+    - flagos
+  whisper_encoder_sdpa:
+    - flagos
+  whisper_flash_attn_varlen:
+    - flagos
   rms_norm:
     - flagos
     - vendor:musa

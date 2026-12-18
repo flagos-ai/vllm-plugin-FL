@@ -40,9 +40,9 @@ backends are untouched. Idempotent.
 
 from __future__ import annotations
 
-import logging
+from vllm.logger import init_logger
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 _installed = False
 _varlen_override = None
@@ -74,6 +74,8 @@ def _musa_fa2_available() -> bool:
     try:
         import flash_attn_interface  # noqa: F401
     except ImportError:
+        return False
+    if not callable(getattr(flash_attn_interface, "flash_attn_varlen_func", None)):
         return False
     try:
         import torch

@@ -213,6 +213,90 @@ class FlagGemsBackend(Backend):
             decode_only=decode_only,
         )
 
+    def whisper_encoder_add(
+        self, self_tensor: torch.Tensor, other: torch.Tensor, alpha: int = 1
+    ) -> torch.Tensor:
+        """Run the scoped Whisper encoder position add through FlagGems."""
+        import flag_gems
+
+        return flag_gems.add(self_tensor, other, alpha=alpha)
+
+    def whisper_encoder_addmm(
+        self,
+        bias: torch.Tensor,
+        mat1: torch.Tensor,
+        mat2: torch.Tensor,
+        beta: int = 1,
+        alpha: int = 1,
+    ) -> torch.Tensor:
+        """Run the scoped Whisper encoder projection through FlagGems."""
+        import flag_gems
+
+        return flag_gems.addmm(bias, mat1, mat2, beta=beta, alpha=alpha)
+
+    def whisper_encoder_layer_norm(
+        self,
+        input_tensor: torch.Tensor,
+        normalized_shape: tuple[int, ...],
+        weight: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        eps: float = 1e-5,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the scoped Whisper encoder final LayerNorm through FlagGems."""
+        import flag_gems
+
+        return flag_gems.native_layer_norm(
+            input_tensor, normalized_shape, weight, bias, eps
+        )
+
+    def whisper_encoder_sdpa(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale: float | None = None,
+        enable_gqa: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the scoped Whisper batch-1 encoder SDPA through FlagGems."""
+        from flag_gems.ops.attention import scaled_dot_product_attention_forward
+
+        return scaled_dot_product_attention_forward(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale,
+            enable_gqa,
+        )
+
+    def whisper_flash_attn_varlen(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        max_seqlen_q: int,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_k: int,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Run the scoped Whisper varlen attention route through FlagGems."""
+        from flag_gems.ops.attention import flash_attn_varlen_func
+
+        return flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            max_seqlen_q=max_seqlen_q,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_k=max_seqlen_k,
+            **kwargs,
+        )
+
     def moe_align_block_size(
         self,
         topk_ids: torch.Tensor,

@@ -76,6 +76,140 @@ def test_gems_addmm_impl_passes_positional_beta_alpha_as_keywords(monkeypatch):
     assert calls == [((bias, mat1, mat2), {"beta": 1, "alpha": 1})]
 
 
+def test_patch_has_no_direct_flag_gems_imports():
+    import inspect
+
+    assert "import flag_gems" not in inspect.getsource(patch)
+
+
+def test_gems_add_impl_materializes_and_dispatches(monkeypatch):
+    calls = []
+
+    def fake_dispatch(op_name, *args, **kwargs):
+        calls.append((op_name, args, kwargs))
+        return args[0]
+
+    monkeypatch.setattr(patch, "_dispatch_call", fake_dispatch)
+    storage = torch.zeros(1, 8, 16, dtype=torch.float16)
+    noncontiguous = storage.transpose(1, 2)
+    other = torch.zeros(1, 16, 8, dtype=torch.float16)
+    assert not noncontiguous.is_contiguous()
+
+    result = patch._gems_add_impl((noncontiguous, other), {})
+    assert result is calls[0][1][0]
+    assert calls[0][0] == "whisper_encoder_add"
+    assert calls[0][1][0].is_contiguous()
+    assert calls[0][2] == {"alpha": 1}
+
+
+def test_position_weight_preserves_parameter_contract():
+    module = torch.nn.Embedding(8, 4)
+    module.weight = patch._PositionWeight(module.weight.detach())
+    assert dict(module.named_parameters())["weight"] is module.weight
+    module.load_state_dict({"weight": torch.ones(8, 4)})
+    torch.testing.assert_close(
+        module.weight.as_subclass(torch.Tensor), torch.ones(8, 4)
+    )
+
+
+def test_position_weight_slice_routes_only_positional_add(monkeypatch):
+    calls = []
+
+    def fake_via_dispatch(left, right):
+        calls.append((left, right))
+        return left + right
+
+    monkeypatch.setattr(patch, "_gems_add_via_dispatch", fake_via_dispatch)
+    weight = patch._PositionWeight(torch.randn(16, 8, dtype=torch.float16))
+    embeds = torch.randn(1, 16, 8, dtype=torch.float16)
+    residual = torch.randn_like(embeds)
+    position_slice = weight[:16]
+    assert isinstance(position_slice, patch._PositionWeightSlice)
+
+    positioned = embeds + position_slice
+    unrelated = embeds + residual
+
+    assert len(calls) == 1
+    assert calls[0][0] is embeds
+    torch.testing.assert_close(positioned, embeds + weight.as_subclass(torch.Tensor))
+    torch.testing.assert_close(unrelated, embeds + residual)
+
+
+def test_make_encoder_forward_preserves_upstream_body(monkeypatch):
+    calls = []
+
+    def fake_via_dispatch(left, right):
+        calls.append("whisper_encoder_add")
+        return left + right
+
+    monkeypatch.setattr(patch, "_gems_add_via_dispatch", fake_via_dispatch)
+
+    class MiniEncoder:
+        def __init__(self):
+            self.embed_positions = types.SimpleNamespace(
+                weight=torch.randn(8, 4, dtype=torch.float16)
+            )
+            self.body_calls = 0
+
+        def forward(self, features):
+            self.body_calls += 1
+            embeds = features.transpose(-1, -2)
+            return (embeds + self.embed_positions.weight[: embeds.size(-2), :]).to(
+                embeds.dtype
+            )
+
+    original = MiniEncoder.forward
+    MiniEncoder.forward = patch._make_encoder_forward(original)
+    encoder = MiniEncoder()
+    features = torch.randn(1, 4, 8, dtype=torch.float16)
+    output = encoder.forward(features)
+
+    assert encoder.body_calls == 1
+    assert isinstance(encoder.embed_positions.weight, patch._PositionWeight)
+    assert calls == ["whisper_encoder_add"]
+    with torch._C._DisableTorchDispatch():
+        expected = (
+            features.transpose(-1, -2)
+            + encoder.embed_positions.weight.as_subclass(torch.Tensor)[:8, :]
+        ).to(features.dtype)
+    torch.testing.assert_close(output, expected)
+
+
+def test_install_encoder_layer_norm_site_is_instance_scoped(monkeypatch):
+    calls = []
+
+    def fake_dispatch(op_name, *args, **kwargs):
+        calls.append(op_name)
+        input_tensor, normalized_shape, weight, bias, eps = args
+        with torch._C._DisableTorchDispatch():
+            output = torch.nn.functional.layer_norm(
+                input_tensor, normalized_shape, weight, bias, eps
+            )
+        stats = input_tensor.new_ones((1,), dtype=torch.float32)
+        return output, stats, stats
+
+    monkeypatch.setattr(patch, "_dispatch_call", fake_dispatch)
+    encoder = types.SimpleNamespace(layer_norm=torch.nn.LayerNorm(8).half())
+    other_layer_norm = torch.nn.LayerNorm(8).half()
+
+    assert patch._install_encoder_layer_norm_site(encoder)
+    assert getattr(encoder.layer_norm.forward, patch._PATCH_MARK, False)
+    assert not getattr(other_layer_norm.forward, patch._PATCH_MARK, False)
+
+    hidden = torch.randn(1, 4, 8, dtype=torch.float16)
+    output = encoder.layer_norm(hidden)
+    assert calls == ["whisper_encoder_layer_norm"]
+    with torch._C._DisableTorchDispatch():
+        expected = torch.nn.functional.layer_norm(
+            hidden,
+            encoder.layer_norm.normalized_shape,
+            encoder.layer_norm.weight,
+            encoder.layer_norm.bias,
+            encoder.layer_norm.eps,
+        )
+    torch.testing.assert_close(output, expected)
+
+
 def test_gems_layer_norm_routes_through_flag_gems(monkeypatch):
     import flag_gems
 
