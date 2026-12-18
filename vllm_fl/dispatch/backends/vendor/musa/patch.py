@@ -26,6 +26,7 @@ def apply_musa_patches():
     patch_triton_mtgpu_alias_for_musa()
     patch_device_config_for_musa()
     patch_musa_vision_rotary_layout()
+    patch_torch_profiler_activities_for_musa()
     patch_flag_gems_capture_safe_tuning()
     patch_flag_gems_disable_flagtune()
 
@@ -173,6 +174,55 @@ def patch_accelerator_missing_attrs() -> bool:
     except Exception as e:
         logger.warning("Failed to patch torch.accelerator attrs for MUSA: %s", e)
         return False
+
+
+def patch_torch_profiler_activities_for_musa() -> None:
+    """Map ``ProfilerActivity.CUDA`` to MUSA/``PrivateUse1`` on MUSA builds.
+
+    torch_musa registers ``torch.profiler.ProfilerActivity.MUSA`` as an alias
+    of ``PrivateUse1`` but does not translate the ``CUDA`` activity, so every
+    caller that follows the standard CUDA profiling entry point (vLLM's
+    ``TorchProfilerWrapper`` behind ``VLLM_TORCH_PROFILER_DIR`` and the
+    graph-capture profiler in ``model_runner.py``) captures no MUSA kernels.
+    Normalising the activity list in ``torch.profiler.profile.__init__`` keeps
+    those call sites working unchanged.
+
+    Remove this once torch_musa maps ``ProfilerActivity.CUDA`` itself.
+    """
+    try:
+        import torch
+        import torch.profiler
+
+        profiler_mod = torch.profiler
+        profile_cls = getattr(profiler_mod, "profile", None)
+        if profile_cls is None or getattr(profile_cls, "_musa_activities_patched", False):
+            return
+        activity = getattr(profiler_mod, "ProfilerActivity", None)
+        cuda_activity = getattr(activity, "CUDA", None)
+        musa_activity = getattr(activity, "PrivateUse1", None)
+        if musa_activity is None:
+            musa_activity = getattr(activity, "MUSA", None)
+        if cuda_activity is None or musa_activity is None:
+            return
+
+        original_init = profile_cls.__init__
+
+        def _init(self, *args, **kwargs):
+            activities = kwargs.get("activities")
+            if activities is not None:
+                normalized = []
+                for act in activities:
+                    mapped = musa_activity if act == cuda_activity else act
+                    if mapped not in normalized:
+                        normalized.append(mapped)
+                kwargs["activities"] = normalized
+            original_init(self, *args, **kwargs)
+
+        profile_cls.__init__ = _init
+        profile_cls._musa_activities_patched = True
+        logger.info("Patched torch.profiler.profile activities for MUSA")
+    except Exception as e:
+        logger.warning("Failed to patch torch.profiler activities for MUSA: %s", e)
 
 
 def patch_cuda_stream_for_musa():

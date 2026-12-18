@@ -204,6 +204,7 @@ def test_patch_entry_point_retries_after_incomplete_vendor_api(
         "patch_triton_mtgpu_alias_for_musa",
         "patch_device_config_for_musa",
         "patch_musa_vision_rotary_layout",
+        "patch_torch_profiler_activities_for_musa",
         # These import flag_gems, so running them under the fake ``torch``
         # module below would cache a poisoned flag_gems in sys.modules.
         "patch_flag_gems_capture_safe_tuning",
@@ -264,6 +265,44 @@ def test_synchronize_vendor_errors_are_not_hidden(
     with pytest.raises(RuntimeError, match="MUSA device is unavailable"):
         torch.accelerator.synchronize(2)
     musa.synchronize.assert_called_once_with(2)
+
+
+def test_torch_profiler_cuda_activity_maps_to_musa_privateuse1(monkeypatch, musa_patch):
+    """#616: CUDA profiler activity must map to MUSA/PrivateUse1 on MUSA."""
+
+    class FakeActivity:
+        CPU = "cpu"
+        CUDA = "cuda"
+        PrivateUse1 = "privateuse1"
+
+    recorded = {}
+
+    class FakeProfile:
+        def __init__(self, *, activities=None, **kwargs):
+            recorded["activities"] = activities
+            recorded["kwargs"] = kwargs
+
+    fake_torch = ModuleType("torch")
+    fake_profiler = ModuleType("torch.profiler")
+    fake_profiler.profile = FakeProfile
+    fake_profiler.ProfilerActivity = FakeActivity
+    fake_torch.profiler = fake_profiler
+
+    with monkeypatch.context() as imports:
+        imports.setitem(sys.modules, "torch", fake_torch)
+        imports.setitem(sys.modules, "torch.profiler", fake_profiler)
+        musa_patch.patch_torch_profiler_activities_for_musa()
+
+    FakeProfile(activities=[FakeActivity.CPU, FakeActivity.CUDA], record_shapes=True)
+    assert recorded["activities"] == [FakeActivity.CPU, FakeActivity.PrivateUse1]
+    assert recorded["kwargs"]["record_shapes"] is True
+
+    # Idempotent, and CPU-only call sites stay untouched.
+    patched_init = FakeProfile.__init__
+    musa_patch.patch_torch_profiler_activities_for_musa()
+    assert FakeProfile.__init__ is patched_init
+    FakeProfile(activities=[FakeActivity.CPU])
+    assert recorded["activities"] == [FakeActivity.CPU]
 
 
 def _fake_torch_with_device(*, accepts_bare_musa):
