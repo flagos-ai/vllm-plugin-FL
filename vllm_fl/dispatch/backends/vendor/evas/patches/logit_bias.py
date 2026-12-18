@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 _NEG_INF = float("-inf")
 
@@ -113,10 +113,10 @@ def patch_logit_bias() -> None:
     from vllm.v1.worker.gpu.sample import logit_bias as module
 
     original = module.apply_logit_bias
-    if getattr(original, "_evas_torch", False):
+    if is_patched(original, "_evas_torch"):
         return
 
-    apply_logit_bias._evas_torch = True
+    mark_patched(apply_logit_bias, "_evas_torch")
     record_binding(module, "apply_logit_bias")
     module.apply_logit_bias = apply_logit_bias
     rebind({"apply_logit_bias": (original, apply_logit_bias)})

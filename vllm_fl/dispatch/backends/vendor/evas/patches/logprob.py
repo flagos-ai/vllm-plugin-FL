@@ -28,7 +28,7 @@ import torch
 
 from vllm.v1.outputs import LogprobsTensors
 
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 
 def compute_token_logprobs(
@@ -193,14 +193,14 @@ def patch_logprob() -> None:
     from vllm.v1.worker.gpu.sample import prompt_logprob as prompt_module
 
     original_token = module.compute_token_logprobs
-    if getattr(original_token, "_evas_torch", False):
+    if is_patched(original_token, "_evas_torch"):
         return
 
     original_topk = module.compute_topk_scores
     original_prompt = prompt_module.get_prompt_logprobs_token_ids
-    compute_token_logprobs._evas_torch = True
-    compute_topk_scores._evas_torch = True
-    get_prompt_logprobs_token_ids._evas_torch = True
+    mark_patched(compute_token_logprobs, "_evas_torch")
+    mark_patched(compute_topk_scores, "_evas_torch")
+    mark_patched(get_prompt_logprobs_token_ids, "_evas_torch")
     record_binding(module, "compute_token_logprobs")
     module.compute_token_logprobs = compute_token_logprobs
     record_binding(module, "compute_topk_scores")

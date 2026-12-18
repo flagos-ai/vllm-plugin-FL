@@ -68,7 +68,7 @@ import inspect
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 _PATCHED = False
 
@@ -190,7 +190,7 @@ def patch_gdn_prefill_evas() -> None:
         post_conv_mod = None
     if post_conv_mod is not None:
         orig_prep = getattr(post_conv_mod, "fused_post_conv_prep", None)
-        if orig_prep is not None and not getattr(orig_prep, "_evas_dense_guard", False):
+        if orig_prep is not None and not is_patched(orig_prep, "_evas_dense_guard"):
 
             @functools.wraps(orig_prep)
             def _evas_fused_post_conv_prep(
@@ -204,7 +204,7 @@ def patch_gdn_prefill_evas() -> None:
                     dt_bias = _dense_zero_offset(dt_bias)
                 return orig_prep(conv_output, a, b, A_log, dt_bias, *args, **kwargs)
 
-            _evas_fused_post_conv_prep._evas_dense_guard = True
+            mark_patched(_evas_fused_post_conv_prep, "_evas_dense_guard")
             record_binding(post_conv_mod, "fused_post_conv_prep")
             post_conv_mod.fused_post_conv_prep = _evas_fused_post_conv_prep
             rebind({"fused_post_conv_prep": (orig_prep, _evas_fused_post_conv_prep)})

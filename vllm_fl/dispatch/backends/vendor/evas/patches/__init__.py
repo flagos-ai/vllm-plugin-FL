@@ -103,12 +103,13 @@ def apply_evas_patches() -> None:
         patch_platform_compat()
         current = None
         for current, mod, fn in _resolve_patch_entries():
-            # Every patch module guards its entry point with a module-level
-            # latch (``_PATCHED`` / ``_APPLIED``).  A mid-group failure restores
-            # the bindings but would leave those latches set, so a retry --
-            # which the all-or-nothing contract promises is clean -- would see
-            # ``if _PATCHED: return`` and silently keep the patch unapplied.
-            # Record them generically here instead of one line per module.
+            # Patch modules guard their entry point with a module-level latch
+            # (``_PATCHED`` / ``_APPLIED``) or an idempotency marker on the
+            # replacement callable.  A mid-group failure restores bindings and
+            # latches; marker writes made through ``_patch_utils.mark_patched``
+            # are restored too, so the retry promised by the all-or-nothing
+            # contract starts clean.  Record module-level latches generically
+            # here instead of one line per module.
             for flag in (n for n in vars(mod) if n.endswith(("_PATCHED", "_APPLIED"))):
                 _patch_utils.record_binding(mod, flag)
             fn()

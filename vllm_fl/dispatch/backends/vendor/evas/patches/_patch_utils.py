@@ -16,6 +16,17 @@ _UNDO_LOG: list[Callable[[], None]] = []
 _MISSING = object()
 
 
+def is_patched(obj: Any, marker: str) -> bool:
+    """Return whether an object carries a truthy patch marker."""
+    return bool(getattr(obj, marker, False))
+
+
+def mark_patched(obj: Any, marker: str) -> None:
+    """Record and set a patch marker so failed installs can roll it back."""
+    record_binding(obj, marker)
+    setattr(obj, marker, True)
+
+
 def undo_mark() -> int:
     """Return a position in the binding log for a later ``undo_to``."""
     return len(_UNDO_LOG)

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 
 def apply_bad_words(
@@ -99,10 +99,10 @@ def patch_bad_words() -> None:
     from vllm.v1.worker.gpu.sample import bad_words as module
 
     original = module.apply_bad_words
-    if getattr(original, "_evas_torch", False):
+    if is_patched(original, "_evas_torch"):
         return
 
-    apply_bad_words._evas_torch = True
+    mark_patched(apply_bad_words, "_evas_torch")
     record_binding(module, "apply_bad_words")
     module.apply_bad_words = apply_bad_words
     rebind({"apply_bad_words": (original, apply_bad_words)})

@@ -31,7 +31,7 @@ from math import prod
 import torch
 
 from ..local.double_die import is_double_die_enabled
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -427,7 +427,7 @@ def _install_mamba_bind() -> None:
     from vllm.model_executor.layers.mamba.abstract import MambaBase
 
     original = MambaBase.bind_kv_cache
-    if getattr(original, "_evas_states_bind", False):
+    if is_patched(original, "_evas_states_bind"):
         return
 
     @functools.wraps(original)
@@ -438,7 +438,7 @@ def _install_mamba_bind() -> None:
             return
         return original(self, kv_cache)
 
-    bind._evas_states_bind = True
+    mark_patched(bind, "_evas_states_bind")
     record_binding(MambaBase, "bind_kv_cache")
     MambaBase.bind_kv_cache = bind
     logger.debug("evas: MambaBase.bind_kv_cache serves dense state arrays")
@@ -455,7 +455,7 @@ def patch_kv_cache_alloc() -> None:
         # that geometry has no LPU meaning and this patch would drop it.
         return
     original = worker_utils.allocate_kv_cache
-    if getattr(original, "_evas_per_layer", False):
+    if is_patched(original, "_evas_per_layer"):
         # Another install already owns allocation; the bind hook is still
         # needed so state-array placeholders are not handed to the upstream
         # binder.
@@ -464,7 +464,7 @@ def patch_kv_cache_alloc() -> None:
 
     _ORIGINAL = original
     replacement = functools.wraps(original)(_allocate_kv_cache_native)
-    replacement._evas_per_layer = True
+    mark_patched(replacement, "_evas_per_layer")
     record_binding(worker_utils, "allocate_kv_cache")
     worker_utils.allocate_kv_cache = replacement
     rebind({"allocate_kv_cache": (original, replacement)})
