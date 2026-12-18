@@ -64,14 +64,11 @@ class TestMaybeRandomizeInputs:
     def test_randomize_ids_overwrites_and_restores(self, monkeypatch):
         monkeypatch.setenv("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "1")
         runner, ids, _ = self._runner()
+        # An invalid token proves the buffer was overwritten even if the RNG
+        # legitimately returns only zeros.
+        ids.fill_(-1)
         with MR.ModelRunnerFL.maybe_randomize_inputs(runner, ids, None):
-            after = ids.clone()
-            # randint over [0, vocab) legitimately lands on 0 for individual
-            # elements, so "randomized" means at least one nonzero element
-            # (P(all-zero) = (1/64)^8); the restore assertion below pins the
-            # overwrite/restore contract, and all() here only made the test
-            # flaky on real hosts (1 - (63/64)^8 ≈ 12% per run).
-            assert (after != 0).any()  # randomized inside
+            assert ids.min() >= 0 and ids.max() < 64
         assert (ids == 0).all()  # zeroed on exit
 
     def test_randomize_embeds_overwrites_and_restores(self, monkeypatch):
