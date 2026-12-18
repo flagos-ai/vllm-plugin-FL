@@ -408,6 +408,20 @@ def register_model():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "hygon":
+        # vLLM 0.32 only implements the DeepSeek-V3.2 DSA indexer for
+        # CUDA/ROCm/XPU/CPU; HCU matches none of them. Rebind its kernels to
+        # the FlagGems Triton implementations before the model is built.
+        from vllm_fl.dispatch.backends.vendor.hygon.patches.dsa_indexer import (
+            install_dsa_indexer_patches,
+        )
+        from vllm_fl.dispatch.backends.vendor.hygon.patches.mla_cache_ops import (
+            register_mla_cache_ops,
+        )
+
+        install_dsa_indexer_patches()
+        register_mla_cache_ops()
+
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
             install_worker_cleanup,
