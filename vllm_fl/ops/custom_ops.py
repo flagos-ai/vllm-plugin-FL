@@ -3,7 +3,7 @@
 import logging
 import sys
 
-from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.custom_op import CustomOp, PluggableLayer, op_registry_oot
 
 from .activation import *  # noqa F403 F401
 from .fused_moe import *  # noqa F403 F401
@@ -137,6 +137,8 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
             continue
 
         op_cls, registration_name = OOT_OPS[op_name]
+        if op_registry_oot.get(registration_name) is op_cls:
+            continue
         logger.info(f"Registering oot op: {op_name} as '{registration_name}'")
         if issubclass(op_cls, PluggableLayer):
             PluggableLayer.register_oot(
