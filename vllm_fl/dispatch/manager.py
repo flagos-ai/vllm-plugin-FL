@@ -75,8 +75,10 @@ def _record_default_flagos_op(op_name: str, impl: OpImpl) -> None:
 @dataclass
 class _OpManagerState:
     """Internal state for OpManager."""
+
     init_pid: int = -1
     initialized: bool = False
+    initializing: bool = False
     policy_epoch: int = 0
 
 
@@ -123,15 +125,18 @@ class OpManager:
 
     def _reset_after_fork(self) -> None:
         """Reset state after process fork."""
-        with self._lock:
-            self._state.initialized = False
-            self._state.init_pid = -1
-            self._state.policy_epoch += 1
-            self._dispatch_cache.clear()
-            self._candidates_cache.clear()
-            self._called_ops.clear()
-            self._failed_impls.clear()
-            logger.debug("OpManager reset after fork")
+        # Only the forking thread survives in the child, so do not acquire a
+        # lock that another parent thread may have held at fork time.
+        self._lock = threading.RLock()
+        self._state.initialized = False
+        self._state.initializing = False
+        self._state.init_pid = -1
+        self._state.policy_epoch += 1
+        self._dispatch_cache.clear()
+        self._candidates_cache.clear()
+        self._called_ops.clear()
+        self._failed_impls.clear()
+        logger.debug("OpManager reset after fork")
 
     def bump_policy_epoch(self) -> None:
         """
@@ -187,30 +192,48 @@ class OpManager:
         Ensure the manager is initialized in the current process.
 
         Performs:
-        1. PID check (multi-process safety)
+        1. PID check (multi-process safety, handled at fork time)
         2. Register built-in operator implementations
-        """
-        with self._lock:
-            pid = os.getpid()
 
-            # Check if already initialized in this process
-            if self._state.initialized and self._state.init_pid == pid:
+        The already-initialized fast path must stay free of locks and of
+        ``os.getpid()``: it runs inside Dynamo-traced model forward passes in
+        vLLM graph mode, and neither construct is traceable.  Fork safety is
+        instead provided by ``os.register_at_fork(after_in_child=...)``, which
+        clears the initialized flag in the child process, so any traced call
+        site sees ``initialized == True`` only in the process that performed
+        the initialization.
+        """
+        if self._state.initialized:
+            return
+
+        with self._lock:
+            if self._state.initialized:
+                return
+            if self._state.initializing:
                 return
 
+            pid = os.getpid()
             logger.debug(f"Initializing OpManager in PID {pid}")
-
-            # Mark as initialized
-            self._state.initialized = True
-            self._state.init_pid = pid
 
             # Register built-in operators
             from . import builtin_ops
-            builtin_ops.register_builtins(self._registry)
 
-            # Invalidate cache
-            self._state.policy_epoch += 1
-            self._dispatch_cache.clear()
-            self._candidates_cache.clear()
+            self._state.initializing = True
+            try:
+                builtin_ops.register_builtins(self._registry)
+
+                # Invalidate cache
+                self._state.policy_epoch += 1
+                self._dispatch_cache.clear()
+                self._candidates_cache.clear()
+
+                # Publish readiness only after registration completes.  A
+                # concurrent caller that misses the lock-free fast path waits
+                # on the lock and then observes the fully initialized registry.
+                self._state.init_pid = pid
+                self._state.initialized = True
+            finally:
+                self._state.initializing = False
 
             # Print initialization summary
             snap = self._registry.snapshot()

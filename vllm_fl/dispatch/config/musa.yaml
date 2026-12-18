@@ -33,6 +33,8 @@ op_backends:
     - vendor:musa
     - flagos
     - reference
+  paged_cross_attention:
+    - flagos
   rms_norm:
     - flagos
     - vendor:musa

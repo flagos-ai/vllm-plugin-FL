@@ -539,6 +539,7 @@ Currently supported operators:
 | `rms_norm` | RMS normalization | ✓ | ✓ | ✓ |
 | `rotary_embedding` | Rotary position embedding | ✓ | ✓ | ✓ |
 | `attention_backend` | Attention backend class path | ✓ | - | ✓ |
+| `paged_cross_attention` | Non-causal encoder-decoder attention over a paged KV cache | ✓ | - | - |
 
 ## Selection Process
 

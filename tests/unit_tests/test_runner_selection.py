@@ -55,9 +55,7 @@ def _make_ascend_vllm_config(
     )
 
 
-@pytest.mark.parametrize(
-    "vendor", ["ascend", "mthreads", "enflame", "gcu", "tsingmicro"]
-)
+@pytest.mark.parametrize("vendor", ["ascend", "enflame", "gcu", "tsingmicro"])
 @pytest.mark.parametrize("requested, expected", [(None, "0"), ("0", "0"), ("1", "1")])
 def test_accelerator_defaults_to_fl_runner(monkeypatch, vendor, requested, expected):
     import os
@@ -84,10 +82,48 @@ def test_accelerator_defaults_to_fl_runner(monkeypatch, vendor, requested, expec
 
 
 @pytest.mark.parametrize(
+    "native_stack, requested, expected",
+    [
+        (True, None, None),
+        (True, "0", "0"),
+        (True, "1", "1"),
+        (False, None, "0"),
+    ],
+)
+def test_musa_runner_default_tracks_native_graph_stack(
+    monkeypatch, native_stack, requested, expected
+):
+    import os
+    from types import SimpleNamespace
+
+    import vllm_fl
+    import vllm_fl.utils
+
+    if requested is None:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", requested)
+    monkeypatch.setattr(vllm_fl, "_arm_cpu_platform", lambda: None)
+    monkeypatch.setattr(vllm_fl, "_init_vendor_device", lambda: None)
+    monkeypatch.setattr(vllm_fl, "_patch_custom_ops", lambda: None)
+    monkeypatch.setattr(vllm_fl, "_patch_flash_attn_import", lambda: None)
+    monkeypatch.setattr(vllm_fl, "_get_op_config", lambda: None)
+    monkeypatch.setattr(vllm_fl, "musa_uses_native_graph_stack", lambda: native_stack)
+    monkeypatch.setattr(
+        vllm_fl.utils, "DeviceInfo", lambda: SimpleNamespace(vendor_name="mthreads")
+    )
+
+    assert vllm_fl.register() == "vllm_fl.platform.PlatformFL"
+    if expected is None:
+        assert "VLLM_USE_V2_MODEL_RUNNER" not in os.environ
+    else:
+        assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == expected
+
+
+@pytest.mark.parametrize(
     "device_type,vendor,error_pattern",
     [
         ("npu", "ascend", "Ascend.*VLLM_USE_V2_MODEL_RUNNER=0"),
-        ("musa", "mthreads", "MUSA.*VLLM_USE_V2_MODEL_RUNNER=0"),
         ("gcu", "enflame", "VLLM_USE_V2_MODEL_RUNNER=0"),
         ("gcu", "gcu", "VLLM_USE_V2_MODEL_RUNNER=0"),
         ("txda", "tsingmicro", "Tsingmicro TXDA.*VLLM_USE_V2_MODEL_RUNNER=0"),
@@ -104,6 +140,34 @@ def test_accelerator_rejects_explicit_upstream_v2_runner(
     monkeypatch.setattr(PlatformFL, "vendor_name", vendor)
     with pytest.raises(ValueError, match=error_pattern):
         PlatformFL.check_and_update_config(SimpleNamespace(use_v2_model_runner=True))
+
+
+def test_legacy_musa_rejects_explicit_upstream_v2_runner(monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm_fl.platform as platform_module
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(platform_module, "musa_uses_native_graph_stack", lambda: False)
+
+    with pytest.raises(ValueError, match="MUSA.*VLLM_USE_V2_MODEL_RUNNER=0"):
+        PlatformFL.check_and_update_config(SimpleNamespace(use_v2_model_runner=True))
+
+
+def test_native_musa_accepts_explicit_upstream_v2_runner(monkeypatch):
+    import vllm_fl.platform as platform_module
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(platform_module, "musa_uses_native_graph_stack", lambda: True)
+    config = _make_ascend_vllm_config()
+    config.use_v2_model_runner = True
+    config.parallel_config.tensor_parallel_size = 1
+
+    PlatformFL.check_and_update_config(config)
 
 
 @pytest.mark.parametrize("tp", [1, 4])
@@ -453,3 +517,67 @@ def test_ascend_allows_layer_only_vllm_config(monkeypatch):
     assert config.model_config is None
     assert config.compilation_config.mode is CompilationMode.NONE
     assert config.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
+
+
+@pytest.mark.parametrize(
+    "native_stack,expected",
+    [
+        (
+            False,
+            "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper",
+        ),
+        (True, "vllm.compilation.cuda_graph.CUDAGraphWrapper"),
+    ],
+)
+def test_musa_graph_wrapper_tracks_runtime_capability(
+    monkeypatch, native_stack, expected
+):
+    import vllm_fl.platform as platform_fl
+
+    PlatformFL = platform_fl.PlatformFL
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(
+        platform_fl, "musa_uses_native_graph_stack", lambda: native_stack
+    )
+
+    assert PlatformFL.get_static_graph_wrapper_cls() == expected
+
+
+@pytest.mark.parametrize(
+    "native_stack,expected",
+    [(False, "eager"), (True, "inductor")],
+)
+def test_musa_compile_backend_follows_runtime_capability(
+    monkeypatch, native_stack, expected
+):
+    import vllm_fl.platform as platform_fl
+
+    PlatformFL = platform_fl.PlatformFL
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(
+        platform_fl, "musa_uses_native_graph_stack", lambda: native_stack
+    )
+
+    assert PlatformFL.get_compile_backend() == expected
+
+
+def test_musa_platform_defaults_delegate_to_vendor(monkeypatch):
+    pytest.importorskip("vllm_musa.platform")
+    from vllm_musa.platform import MUSAPlatform
+
+    from vllm_fl.platform import PlatformFL
+
+    called = []
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(
+        MUSAPlatform,
+        "apply_config_platform_defaults",
+        classmethod(lambda cls, config: called.append(config)),
+    )
+    config = object()
+
+    PlatformFL.apply_config_platform_defaults(config)
+
+    assert called == [config]

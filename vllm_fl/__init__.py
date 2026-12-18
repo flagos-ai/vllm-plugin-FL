@@ -47,23 +47,41 @@ def _patch_flag_gems_triton_import_compat():
         _unsupported_map_elementwise.__triton_builtin__ = True
         tl.map_elementwise = _unsupported_map_elementwise
 
+    import types
+
     try:
-        importlib.import_module("triton.knobs")
+        knobs = importlib.import_module("triton.knobs")
     except ModuleNotFoundError as exc:
         if exc.name != "triton.knobs":
             raise
-        import types
 
         knobs = types.ModuleType("triton.knobs")
-        knobs.autotuning = types.SimpleNamespace(adjust_block_size=True)
         sys.modules[knobs.__name__] = knobs
         triton.knobs = knobs
+
+    # Triton < 3.6 has no knobs module.  Its consumers probe three attribute
+    # groups: FlagGems (_spsolve) reads autotuning.adjust_block_size, vLLM's
+    # jit_monitor sets autotuning.print and reads
+    # runtime.jit_post_compile_hook, and torch._inductor reads
+    # runtime.launch_{enter,exit}_hook.  Fill in only the missing pieces so a
+    # real knobs module keeps its own values.
+    if not hasattr(knobs, "autotuning"):
+        knobs.autotuning = types.SimpleNamespace(adjust_block_size=True)
+    if not hasattr(knobs, "runtime"):
+        knobs.runtime = types.SimpleNamespace(
+            jit_post_compile_hook=None,
+            launch_enter_hook=None,
+            launch_exit_hook=None,
+        )
 
 
 _patch_flag_gems_triton_import_compat()
 
 from . import version as version  # PyTorch-style: vllm_fl.version.git_version
-from vllm_fl.utils import get_op_config as _get_op_config
+from vllm_fl.utils import (
+    get_op_config as _get_op_config,
+    musa_uses_native_graph_stack,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -431,7 +449,18 @@ def register():
                 _patch_transformers_compat,
             )
 
-        if vendor_name in ("ascend", "mthreads", "enflame", "gcu", "tsingmicro"):
+        disable_v2_runner = vendor_name in (
+            "ascend",
+            "enflame",
+            "gcu",
+            "tsingmicro",
+        )
+        if vendor_name == "mthreads":
+            # Official Torch 2.11/MUSA 5.2 images support vLLM's upstream V2
+            # runner and match their native defaults. Keep V1 only for legacy
+            # Torch 2.9/MUSA 4.3.5 builds that still require ModelRunnerFL.
+            disable_v2_runner = not musa_uses_native_graph_stack()
+        if disable_v2_runner:
             # v0.28 defaults some models to the upstream V2 runner. These
             # backends use ModelRunnerFL; choose it before VllmConfig reads
             # model defaults.

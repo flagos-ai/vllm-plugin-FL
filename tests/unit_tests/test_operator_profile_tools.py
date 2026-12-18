@@ -282,3 +282,52 @@ def test_extractor_selects_vllm_runtime_rank_zero(tmp_path, compressed):
     assert details[0]["mapping_status"] == "operator_shape_matched"
     assert json.loads(details[0]["input_shapes"]) == [[4], [4]]
     assert json.loads(details[0]["input_dtypes"]) == ["float", "float"]
+
+
+def test_extractor_keeps_shared_staged_aten_gemm_kernel_by_api(tmp_path):
+    kernel = "musa_asm_hhhhssgemm_nt_tce_128_64x64B128_epilogue_stage4_btmenc"
+    events = []
+    for external_id, api in ((1, "aten::addmm"), (2, "aten::mm")):
+        events.extend(
+            [
+                {
+                    "cat": "cpu_op",
+                    "name": api,
+                    "args": {"External id": external_id},
+                },
+                {
+                    "cat": "kernel",
+                    "name": kernel,
+                    "dur": external_id,
+                    "args": {"External id": external_id},
+                },
+            ]
+        )
+    trace = tmp_path / "rank0.pt.trace.json"
+    trace.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+    output = tmp_path / "results"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(EXTRACTOR_PATH),
+            "--trace-dir",
+            str(trace),
+            "--output-dir",
+            str(output),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    summary = json.loads((output / "summary.json").read_text())
+    assert all(
+        value for value in summary["conservation"].values() if isinstance(value, bool)
+    )
+    with (output / "operator_list.csv").open(newline="") as source:
+        rows = list(csv.DictReader(source))
+    assert {(row["operator_name"], row["operator_id"]) for row in rows} == {
+        ("aten::addmm", "1"),
+        ("aten::mm", "2"),
+    }

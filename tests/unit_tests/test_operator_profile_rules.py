@@ -161,6 +161,21 @@ def test_fp8_gemm_groups_all_template_specializations():
     assert identity(template_args) == identity(batched)
 
 
+def test_aten_operator_ignores_musa_gemm_stage_suffix():
+    first = operator_descriptor(
+        "aten::addmm",
+        "musa_asm_hhhhssgemm_nt_tce_128_32x128B128_epilogue_stage3_btmenc",
+    )
+    second = operator_descriptor(
+        "aten::addmm",
+        "musa_asm_hhhhssgemm_nt_tce_512_256x256B128_epilogue_persis_stage2",
+    )
+
+    assert first[1] == "aten"
+    assert first[2] == ("operator", "aten", "aten::addmm")
+    assert second[2] == first[2]
+
+
 def test_deep_gemm_function_name_groups_across_api_attribution():
     attributed = operator_descriptor(
         "vllm::gemm", "void deep_gemm::sm90_fp8_gemm_1d2d_impl<1>(float*)"
