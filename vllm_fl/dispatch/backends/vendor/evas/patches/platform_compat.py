@@ -223,6 +223,7 @@ def _patch_accelerator_synchronize() -> None:
                 torch_lpu.lpu.synchronize()
             else:
                 torch_lpu.lpu.synchronize(device)
+            return None
 
     mark_patched(_lpu_accelerator_synchronize, "_lpu_accelerator_patch")
     _set_binding(torch.accelerator, "synchronize", _lpu_accelerator_synchronize)
@@ -275,7 +276,6 @@ def _platform_accelerator_memory() -> None:
     ``get_memory_info``; both assert because the LPU allocator is not a
     ``torch._C.DeviceAllocator``.  ``torch_lpu.lpu`` exposes the same calls.
     """
-    global _MEMORY_PATCHED
     if _MEMORY_PATCHED:
         return
     import torch_lpu
@@ -295,7 +295,7 @@ def _platform_accelerator_memory() -> None:
         lambda device=None: torch.lpu.mem_get_info(device),
     )
     record_binding(sys.modules[__name__], "_MEMORY_PATCHED")
-    _MEMORY_PATCHED = True
+    globals()["_MEMORY_PATCHED"] = True
     _STEP_DONE.add("accelerator_memory")
 
 
@@ -467,7 +467,9 @@ _STEP_FUNCS = {
 
 def patch_platform_compat(steps=None) -> None:
     """Install the requested steps, always in canonical order (idempotent)."""
-    global _PATCHED, _STEP_DONE
+    if _PATCHED and steps is None:
+        return
+    global _STEP_DONE
     wanted = _STEP_ORDER if steps is None else tuple(steps)
     unknown = set(wanted) - set(_STEP_ORDER)
     if unknown:
@@ -484,4 +486,4 @@ def patch_platform_compat(steps=None) -> None:
             _STEP_FUNCS[name]()
     if steps is None:
         record_binding(mod, "_PATCHED")
-        _PATCHED = all(name in _STEP_DONE for name in _STEP_ORDER)
+        globals()["_PATCHED"] = all(name in _STEP_DONE for name in _STEP_ORDER)

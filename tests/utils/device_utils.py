@@ -206,6 +206,7 @@ def get_device_count() -> int:
             if getattr(torch, "musa", None) and torch.musa.is_available():
                 return torch.musa.device_count()
         except ImportError:
+            # The optional MUSA backend is absent on other platforms.
             pass
         return 0
 

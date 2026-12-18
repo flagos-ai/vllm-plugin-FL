@@ -69,7 +69,6 @@ def prepare_positions(
 
 def patch_rope_positions() -> None:
     """Route ``RopeState.prepare_positions`` to the PyTorch replacement."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.gpu.mm.rope import RopeState
@@ -79,4 +78,4 @@ def patch_rope_positions() -> None:
     record_binding(RopeState, "prepare_positions")
     RopeState.prepare_positions = prepare_positions
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True

@@ -148,13 +148,12 @@ class EvasFp8BlockScaledMMLinearKernel(Fp8BlockScaledMMLinearKernel):
         As: torch.Tensor,
         Bs: torch.Tensor,
     ) -> torch.Tensor:
-        global _FALLBACK_WARNED
         block = [self.weight_group_shape.row, self.weight_group_shape.col]
         x = A if A.is_contiguous() else A.contiguous()
         q_u8, a_scale = quant_act_per_block(x, block[1], _FP8_MAX)
         if not kernel_supported(q_u8, B, a_scale, Bs, block):
             if not _FALLBACK_WARNED:
-                _FALLBACK_WARNED = True
+                globals()["_FALLBACK_WARNED"] = True
                 logger.warning(
                     "evas W8A8 kernel declined A=%s B=%s block=%s; using the "
                     "torch W8A8 reference for this and later such layers",

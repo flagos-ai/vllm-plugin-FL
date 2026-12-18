@@ -95,13 +95,12 @@ def _warn_huge_linear_weight(weight: torch.Tensor) -> None:
     cheap. The largest weight in the tree (GLM-5.2 lm_head, ~1.45 GiB) stays
     below it, so this is a tripwire, not a fallback.
     """
-    global _huge_weight_warned
     if _huge_weight_warned:
         return
     nbytes = weight.numel() * weight.element_size()
     if nbytes <= _HUGE_WEIGHT_WARN_BYTES:
         return
-    _huge_weight_warned = True
+    globals()["_huge_weight_warned"] = True
     print(
         f"[gemm] WARNING: linear weight {tuple(weight.shape)} is "
         f"{nbytes / 2**30:.2f} GiB; a transpose-view sub-read of a >1.5 GiB "
@@ -293,7 +292,7 @@ def patch_gemm() -> None:
     ``_fg_bmm`` (flag_gems.bmm) for batched or wide products and keeps einsum
     for small ones.
     """
-    global _PATCHED, _ORIG_LINEAR, _ORIG_MATMUL, _ORIG_MM, _ORIG_BMM
+    global _ORIG_LINEAR, _ORIG_MATMUL, _ORIG_MM, _ORIG_BMM
     if _PATCHED:
         return
     _ORIG_LINEAR = _F.linear
@@ -308,4 +307,4 @@ def patch_gemm() -> None:
     torch.mm = _einsum_mm
     record_binding(torch, "bmm")
     torch.bmm = _einsum_bmm
-    _PATCHED = True
+    globals()["_PATCHED"] = True

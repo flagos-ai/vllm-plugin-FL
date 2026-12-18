@@ -157,17 +157,16 @@ def _postprocess_align(
 
 def patch_mamba_postprocess_align() -> None:
     """Replace the fused align postprocess with the plan-based copy path."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
     current = MambaSpecDecodeGPUContext.run_fused_postprocess_align
     if is_patched(current, "_evas_plan_aligned"):
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     mark_patched(_postprocess_align, "_evas_plan_aligned")
     MambaSpecDecodeGPUContext._evas_original_postprocess_align = current
     record_binding(MambaSpecDecodeGPUContext, "run_fused_postprocess_align")
     MambaSpecDecodeGPUContext.run_fused_postprocess_align = _postprocess_align
-    _PATCHED = True
+    globals()["_PATCHED"] = True

@@ -186,7 +186,6 @@ def _install_qwen3_vl(module) -> bool:
 
 def patch_mm_pos_embed_host() -> bool:
     """Route the vision position-embedding interpolation through the hybrid path."""
-    global _APPLIED
     if _APPLIED:
         return True
     from vllm.platforms import current_platform
@@ -200,5 +199,5 @@ def patch_mm_pos_embed_host() -> bool:
             "mm_pos_embed: qwen3_vl layout changed, keeping the upstream interpolation"
         )
         return False
-    _APPLIED = True
+    globals()["_APPLIED"] = True
     return True

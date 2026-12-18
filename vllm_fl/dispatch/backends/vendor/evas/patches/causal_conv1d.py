@@ -23,11 +23,11 @@ _EVAS_TRITON_PROBED = False
 
 
 def _evas_conv_ops():
-    global _EVAS_TRITON_CONV_FN, _EVAS_TRITON_CONV_UPDATE, _EVAS_TRITON_PROBED
+    global _EVAS_TRITON_CONV_FN, _EVAS_TRITON_CONV_UPDATE
     if os.environ.get("VLLM_FL_EVAS_TRITON_CONV1D", "1").strip() == "0":
         return None, None
     if not _EVAS_TRITON_PROBED:
-        _EVAS_TRITON_PROBED = True
+        globals()["_EVAS_TRITON_PROBED"] = True
         _EVAS_TRITON_CONV_FN = get_gems_op("causal_conv1d_fn", required=False)
         _EVAS_TRITON_CONV_UPDATE = get_gems_op("causal_conv1d_update", required=False)
     return _EVAS_TRITON_CONV_FN, _EVAS_TRITON_CONV_UPDATE
@@ -352,7 +352,6 @@ def _wrap():
 
 def patch_causal_conv1d() -> None:
     """Swap the GDN causal-convolution entry points for the torch contract."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.model_executor.layers.mamba.ops import causal_conv1d as upstream
@@ -367,4 +366,4 @@ def patch_causal_conv1d() -> None:
     record_binding(upstream, "causal_conv1d_update")
     upstream.causal_conv1d_update = update
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True

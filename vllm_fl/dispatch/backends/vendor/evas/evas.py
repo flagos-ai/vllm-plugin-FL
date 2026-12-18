@@ -24,7 +24,6 @@ def register_attention_backends() -> None:
     untouched on CUDA/NPU/etc.). GQA is the only attention backend this branch
     provides; MLA is rejected at selection time.
     """
-    global _backends_registered
     if _backends_registered:
         return
     if not EvasBackend().is_available():
@@ -39,7 +38,7 @@ def register_attention_backends() -> None:
         "vllm_fl.dispatch.backends.vendor.evas.impl.attention."
         "attention.EvasAttentionBackend",
     )
-    _backends_registered = True
+    globals()["_backends_registered"] = True
 
 
 class EvasBackend(Backend):

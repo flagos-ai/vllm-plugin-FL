@@ -60,11 +60,11 @@ def _supports_assume_unique_slots(evas_fwd):
 
 
 def _evas_gdn_decode_ops():
-    global _EVAS_RECURRENT_FWD, _EVAS_PACKED_DECODE, _EVAS_OPS_PROBED
+    global _EVAS_RECURRENT_FWD, _EVAS_PACKED_DECODE
     if os.environ.get("VLLM_FL_EVAS_TRITON_GDN_DECODE", "1").strip() == "0":
         return None, None
     if not _EVAS_OPS_PROBED:
-        _EVAS_OPS_PROBED = True
+        globals()["_EVAS_OPS_PROBED"] = True
         _EVAS_RECURRENT_FWD = get_gems_op(
             "fused_recurrent_gated_delta_rule_fwd", required=False
         )
@@ -444,7 +444,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
 
 def patch_gdn_fused_update() -> None:
     """Swap both GDN decode entry points for EVAS Triton / LPU-safe implementations."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.third_party.flash_linear_attention.ops import (
@@ -477,4 +476,4 @@ def patch_gdn_fused_update() -> None:
             fused_recurrent_gated_delta_rule_packed_decode
         )
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True

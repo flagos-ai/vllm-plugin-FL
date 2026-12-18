@@ -435,7 +435,7 @@ def _install_mamba_bind() -> None:
         states = getattr(kv_cache, "_evas_states", None)
         if states is not None:
             self.kv_cache = tuple(states)
-            return
+            return None
         return original(self, kv_cache)
 
     mark_patched(bind, "_evas_states_bind")

@@ -254,9 +254,7 @@ def test_gemma_rms_norm_kernel_matches_upstream(shape, residual):
             x_cpu, r_cpu, weight_cpu + 1.0, eps
         )
     else:
-        r_cpu = None
         ref_out = ir.ops.rms_norm(x_cpu, weight_cpu + 1.0, eps)
-        ref_res = None
 
     got = _lpu_gemma_rms_norm(
         x_cpu.to(dev),

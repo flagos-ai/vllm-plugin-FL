@@ -244,13 +244,12 @@ def run_fused_precopy(self, num_reqs, state_idx_gpu, src_col_gpu,
 
 def patch_mamba_precopy() -> None:
     """Replace the align pre-copy kernel with the torch contract."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
     if MambaSpecDecodeGPUContext.run_fused_precopy is run_fused_precopy:
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     MambaSpecDecodeGPUContext._evas_original_init = (
         MambaSpecDecodeGPUContext.initialize_from_forward_context
@@ -270,4 +269,4 @@ def patch_mamba_precopy() -> None:
         MambaSpecDecodeGPUContext.compute_aligned_state_indices = (
             _compute_aligned_state_indices
         )
-    _PATCHED = True
+    globals()["_PATCHED"] = True

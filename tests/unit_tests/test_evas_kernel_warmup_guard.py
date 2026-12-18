@@ -70,7 +70,7 @@ def _fake_worker():
         use_v2_model_runner=True,
         vllm_config=vllm_config,
         model_runner=types.SimpleNamespace(is_pooling_model=True),
-        get_model=lambda: object(),
+        get_model=object,
     )
 
 

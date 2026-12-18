@@ -225,16 +225,15 @@ def _init_kv_block_zeroer(
 
 def patch_kv_block_zero() -> None:
     """Swap the Triton zeroer for the host round-trip implementation."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.utils import KVBlockZeroer
 
     if KVBlockZeroer.zero_block_ids is _zero_block_ids:
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     record_binding(KVBlockZeroer, "__init__")
     KVBlockZeroer.__init__ = _init_kv_block_zeroer
     record_binding(KVBlockZeroer, "zero_block_ids")
     KVBlockZeroer.zero_block_ids = _zero_block_ids
-    _PATCHED = True
+    globals()["_PATCHED"] = True

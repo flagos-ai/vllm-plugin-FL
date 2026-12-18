@@ -133,7 +133,6 @@ def _lpu_split_qkv_gate(
 
 def patch_qwen3_next_qkv_gate() -> None:
     """Install the capture-safe QKV+gate Triton split on ``Qwen3NextAttention``."""
-    global _PATCHED
     if _PATCHED:
         return
     try:
@@ -143,7 +142,7 @@ def patch_qwen3_next_qkv_gate() -> None:
 
     orig = getattr(Qwen3NextAttention, "_project_qkv_gate", None)
     if orig is None or is_patched(orig, "_lpu_qkv_gate_patched"):
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
 
     @functools.wraps(orig)
@@ -176,7 +175,7 @@ def patch_qwen3_next_qkv_gate() -> None:
     mark_patched(_lpu_project_qkv_gate, "_lpu_qkv_gate_patched")
     record_binding(Qwen3NextAttention, "_project_qkv_gate")
     Qwen3NextAttention._project_qkv_gate = _lpu_project_qkv_gate
-    _PATCHED = True
+    globals()["_PATCHED"] = True
     logger.info(
         "EVAS capture-safe QKV+gate split installed on Qwen3NextAttention"
     )

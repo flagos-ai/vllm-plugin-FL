@@ -145,14 +145,13 @@ def _rewrite_forward_core(source: str) -> str:
 
 def patch_gdn_prefill_state() -> None:
     """Rebind ``QwenGatedDeltaNetAttention._forward_core`` with the rewrite."""
-    global _PATCHED
     if _PATCHED:
         return
     import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as gdn
 
     cls = gdn.QwenGatedDeltaNetAttention
     if is_patched(cls._forward_core, "_evas_zero_rows"):
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     source = textwrap.dedent(inspect.getsource(cls._forward_core))
     patched = _rewrite_forward_core(source)
@@ -167,7 +166,7 @@ def patch_gdn_prefill_state() -> None:
     mark_patched(forward_core, "_evas_zero_rows")
     record_binding(cls, "_forward_core")
     cls._forward_core = forward_core
-    _PATCHED = True
+    globals()["_PATCHED"] = True
     logger.info(
         "EVAS GDN prefill state gather/zero/scatter uses row-wise copy_/zero_ "
         "(avoids LPU index_put bugs on empty masks and padded single-die views)"

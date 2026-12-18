@@ -116,7 +116,6 @@ def apply_penalties(
 
 def patch_penalties() -> None:
     """Route the V2 penalties kernels to their PyTorch replacements."""
-    global _PATCHED
     if _PATCHED:
         return
     import vllm.v1.worker.gpu.sample.penalties as _penalties
@@ -130,4 +129,4 @@ def patch_penalties() -> None:
     record_binding(_penalties, "apply_penalties")
     _penalties.apply_penalties = apply_penalties
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True

@@ -11,7 +11,7 @@ import types
 
 import pytest
 
-import vllm_fl.dispatch.backends.vendor.evas.patches as patches
+from vllm_fl.dispatch.backends.vendor.evas import patches
 from vllm_fl.dispatch.backends.vendor.evas.patches import _patch_utils, platform_compat
 
 
@@ -300,7 +300,7 @@ def test_register_model_restores_front_loaded_shim_and_retries(
     monkeypatch, lpu_platform, reset_group, preflight
 ):
     import vllm_fl
-    from vllm_fl import utils
+    import vllm_fl.utils
     from vllm_fl.dispatch.backends.vendor.evas.patches import uva_compat
 
     monkeypatch.setattr(platform_compat, "_STEP_ORDER", ("scatter", "torch_compile"))
@@ -323,7 +323,7 @@ def test_register_model_restores_front_loaded_shim_and_retries(
     torch_stub = types.SimpleNamespace(Tensor=Tensor, compile=original_compile)
     monkeypatch.setattr(platform_compat, "torch", torch_stub)
     monkeypatch.setattr(
-        utils, "DeviceInfo", lambda: types.SimpleNamespace(vendor_name="evas")
+        vllm_fl.utils, "DeviceInfo", lambda: types.SimpleNamespace(vendor_name="evas")
     )
     for name in (
         "_register_flagcx_connector",

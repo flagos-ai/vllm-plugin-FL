@@ -353,8 +353,6 @@ def test_routing_shape_mismatch_is_rejected():
 
 
 def test_evas_default_policy_keeps_fused_moe_enabled(monkeypatch):
-    from vllm_fl.utils import use_flaggems_op
-
     monkeypatch.setenv("VLLM_FL_PLATFORM", "evas")
     monkeypatch.setenv("USE_FLAGGEMS", "1")
     monkeypatch.delenv("VLLM_FL_FLAGOS_WHITELIST", raising=False)
@@ -362,10 +360,10 @@ def test_evas_default_policy_keeps_fused_moe_enabled(monkeypatch):
     monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", raising=False)
 
     with patch("vllm.platforms.current_platform", SimpleNamespace(vendor_name="evas")):
-        assert use_flaggems_op("fused_moe") is True
-        assert use_flaggems_op("embedding") is True
-        assert use_flaggems_op("constant_pad_nd") is False
-        assert use_flaggems_op("chunk_gated_delta_rule_fwd") is False
+        assert fl_utils.use_flaggems_op("fused_moe") is True
+        assert fl_utils.use_flaggems_op("embedding") is True
+        assert fl_utils.use_flaggems_op("constant_pad_nd") is False
+        assert fl_utils.use_flaggems_op("chunk_gated_delta_rule_fwd") is False
 
 
 @pytest.fixture

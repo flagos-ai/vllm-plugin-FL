@@ -99,7 +99,6 @@ def _lpu_sigmoid_gate_mul(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
 
 def patch_qwen2_moe_gate() -> None:
     """Install the capture-safe shared-expert gate multiply on ``Qwen2MoeMLP``."""
-    global _PATCHED
     if _PATCHED:
         return
     try:
@@ -109,7 +108,7 @@ def patch_qwen2_moe_gate() -> None:
 
     orig = getattr(Qwen2MoeMLP, "forward", None)
     if orig is None or is_patched(orig, "_lpu_moe_gate_patched"):
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
 
     @functools.wraps(orig)
@@ -132,5 +131,5 @@ def patch_qwen2_moe_gate() -> None:
     mark_patched(_lpu_qwen2_moe_mlp_forward, "_lpu_moe_gate_patched")
     record_binding(Qwen2MoeMLP, "forward")
     Qwen2MoeMLP.forward = _lpu_qwen2_moe_mlp_forward
-    _PATCHED = True
+    globals()["_PATCHED"] = True
     logger.info("EVAS capture-safe shared-expert gate multiply installed on Qwen2MoeMLP")

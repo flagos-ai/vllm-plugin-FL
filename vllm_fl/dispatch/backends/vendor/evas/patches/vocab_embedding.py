@@ -178,10 +178,10 @@ def _lpu_get_masked_input_and_mask(
 
 def patch_vocab_embedding() -> None:
     """Replace ``get_masked_input_and_mask`` with the capture-safe LPU wrapper."""
-    global _PATCHED, _ORIG_GET_MASKED
+    global _ORIG_GET_MASKED
     if _PATCHED:
         return
     _ORIG_GET_MASKED = _vpe_mod.get_masked_input_and_mask
     record_binding(_vpe_mod, "get_masked_input_and_mask")
     _vpe_mod.get_masked_input_and_mask = _lpu_get_masked_input_and_mask
-    _PATCHED = True
+    globals()["_PATCHED"] = True

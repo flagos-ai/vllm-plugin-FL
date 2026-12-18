@@ -14,7 +14,6 @@ _PATCHED = False
 
 def patch_v2_graph() -> None:
     """Install ``EvasModelGraphManager`` for V2 FULL decode LPUGraph capture."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.gpu import cudagraph_utils
@@ -24,10 +23,10 @@ def patch_v2_graph() -> None:
     evas_cls = get_evas_model_graph_manager_cls()
     original = cudagraph_utils.ModelCudaGraphManager
     if original is evas_cls:
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     record_binding(cudagraph_utils, "ModelCudaGraphManager")
     cudagraph_utils.ModelCudaGraphManager = evas_cls
     rebind({"ModelCudaGraphManager": (original, evas_cls)})
-    _PATCHED = True
+    globals()["_PATCHED"] = True
     logger.info("EVAS V2 segmented LPUGraph manager installed")

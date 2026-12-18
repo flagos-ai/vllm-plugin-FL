@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm_fl.dispatch.backends.vendor.evas.patches import mm_attn as mm
 from vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn import (
     _auto_chunks,
     _flash_eligible,
@@ -170,8 +171,6 @@ def test_auto_chunks_reject_shape_over_budget():
 
 
 def test_manual_sdpa_matches_reference_when_chunked(monkeypatch):
-    import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
-
     # (2, 6, 8) after transpose: batch=2, keys=8 -> 96 bytes per plane; a
     # two-plane budget forces both head and query chunking.
     monkeypatch.setattr(mm, "SCORES_BUDGET_BYTES", 96)
@@ -188,7 +187,6 @@ def test_manual_sdpa_matches_reference_when_chunked(monkeypatch):
 def test_flash_sdpa_matches_manual_at_vit_scale():
     """The flash kernel covers the real vision-attention shape."""
     _require_lpu()
-    import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
 
     if mm._load_flash_forward() is None:
         pytest.skip("EVAS flash forward unavailable")
@@ -213,7 +211,6 @@ def test_flash_sdpa_matches_manual_at_vit_scale():
 def test_flash_sdpa_accepts_noncontiguous_chunks():
     """Varlen chunks sliced from a multi-image batch are non-contiguous."""
     _require_lpu()
-    import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
 
     if mm._load_flash_forward() is None:
         pytest.skip("EVAS flash forward unavailable")
@@ -259,8 +256,6 @@ def _fake_bshd(device="lpu", dtype=torch.bfloat16, heads=8, kv_heads=8):
 
 
 def test_flash_eligible_gate(monkeypatch):
-    import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
-
     monkeypatch.setattr(mm, "_flash_available", lambda: True)
     q, k, v = _fake_bshd()
     assert _flash_eligible(q, k, v, False)
@@ -281,8 +276,6 @@ def test_flash_eligible_gate(monkeypatch):
 
 
 def test_apply_sdpa_prefers_flash_when_eligible(monkeypatch):
-    import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
-
     module = types.SimpleNamespace(apply_sdpa=lambda *a, **k: None)
     assert _install_vit_attn(module)
     sentinel = torch.full((1, 4, 2, 8), 7.0)
@@ -304,7 +297,6 @@ def test_apply_sdpa_propagates_selected_kernel_failure(monkeypatch):
     # The implementation is chosen before it runs; once selected, a failure
     # surfaces instead of being retried through the explicit path, because the
     # device may already hold partial state.
-    import vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn as mm
 
     module = types.SimpleNamespace(apply_sdpa=lambda *a, **k: None)
     assert _install_vit_attn(module)

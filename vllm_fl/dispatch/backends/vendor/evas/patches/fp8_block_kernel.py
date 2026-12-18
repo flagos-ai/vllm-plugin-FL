@@ -14,7 +14,6 @@ _PATCHED = False
 
 def patch_fp8_block_kernel() -> None:
     """Install the evas kernel as the LPU candidate list (idempotent)."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.model_executor.kernels import linear as linear_kernels
@@ -29,4 +28,4 @@ def patch_fp8_block_kernel() -> None:
     candidates = linear_kernels._POSSIBLE_FP8_BLOCK_KERNELS
     record_mapping_entry(candidates, PlatformEnum.OOT)
     candidates[PlatformEnum.OOT] = [EvasFp8BlockScaledMMLinearKernel]
-    _PATCHED = True
+    globals()["_PATCHED"] = True

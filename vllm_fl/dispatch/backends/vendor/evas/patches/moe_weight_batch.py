@@ -165,7 +165,6 @@ def _batched_load_weights(moe, weights, original_load_weights):
 
 def patch_moe_weight_batch() -> bool:
     """Install the batched routed-expert loader (idempotent)."""
-    global _APPLIED
     if _APPLIED:
         return True
     from vllm.platforms import current_platform
@@ -189,5 +188,5 @@ def patch_moe_weight_batch() -> bool:
     load_weights._moe_weight_batch = True  # type: ignore[attr-defined]
     record_binding(RoutedExperts, "load_weights")
     RoutedExperts.load_weights = load_weights
-    _APPLIED = True
+    globals()["_APPLIED"] = True
     return True

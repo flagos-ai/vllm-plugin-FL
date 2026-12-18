@@ -171,9 +171,9 @@ _FLASH_FORWARD = None
 
 
 def _flash_available() -> bool:
-    global _FLASH_PROBED, _FLASH_FORWARD
+    global _FLASH_FORWARD
     if not _FLASH_PROBED:
-        _FLASH_PROBED = True
+        globals()["_FLASH_PROBED"] = True
         _FLASH_FORWARD = _load_flash_forward()
     return _FLASH_FORWARD is not None
 
@@ -236,7 +236,6 @@ def _install_vit_attn(module) -> bool:
 
 def patch_mm_attn() -> bool:
     """Route ViT attention through the flash kernel with an explicit fallback."""
-    global _APPLIED
     if _APPLIED:
         return True
     from vllm.platforms import current_platform
@@ -251,5 +250,5 @@ def patch_mm_attn() -> bool:
     if not _install_vit_attn(vit_attn_wrappers):
         logger.debug("mm_attn: apply_sdpa layout changed, keeping upstream")
         return False
-    _APPLIED = True
+    globals()["_APPLIED"] = True
     return True

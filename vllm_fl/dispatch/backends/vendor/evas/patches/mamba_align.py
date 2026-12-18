@@ -115,16 +115,15 @@ SHIM = _KernelShim()
 
 def patch_mamba_align() -> None:
     """Replace the align preprocess kernel with the torch contract."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker import mamba_utils
 
     original = mamba_utils.preprocess_mamba_align_fused_kernel
     if original is SHIM:
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     record_binding(mamba_utils, "preprocess_mamba_align_fused_kernel")
     mamba_utils.preprocess_mamba_align_fused_kernel = SHIM
     rebind({"preprocess_mamba_align_fused_kernel": (original, SHIM)})
-    _PATCHED = True
+    globals()["_PATCHED"] = True

@@ -55,16 +55,15 @@ def _fused_apply(self, tensors, output_ptrs, output_strides) -> None:
 
 def patch_buffer_writes() -> None:
     """Swap the Triton staged-write paths for the torch contract."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.gpu import buffer_utils
 
     if buffer_utils.StagedWriteTensor.apply_write is _apply_write:
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     record_binding(buffer_utils.StagedWriteTensor, "apply_write")
     buffer_utils.StagedWriteTensor.apply_write = _apply_write
     record_binding(buffer_utils.FusedStagedWriter, "apply")
     buffer_utils.FusedStagedWriter.apply = _fused_apply
-    _PATCHED = True
+    globals()["_PATCHED"] = True

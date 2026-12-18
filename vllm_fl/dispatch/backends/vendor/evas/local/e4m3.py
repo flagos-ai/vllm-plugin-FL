@@ -176,10 +176,10 @@ def _evas_act_quant_op():
     backend uses (flaggems_vllm first, flag_gems second) so a tree without the
     op degrades to the torch body instead of failing the first FP8 Linear.
     """
-    global _ACT_QUANT_OP, _ACT_QUANT_PROBED
+    global _ACT_QUANT_OP
     if _ACT_QUANT_PROBED:
         return _ACT_QUANT_OP
-    _ACT_QUANT_PROBED = True
+    globals()["_ACT_QUANT_PROBED"] = True
     try:
         from .gems_ops import get_gems_op
 

@@ -161,7 +161,6 @@ def _evas_chunk_gated_delta_rule(
 
 def patch_gdn_prefill_evas() -> None:
     """Swap the model's FLA chunk entry for the EVAS chain adapter."""
-    global _PATCHED
     if _PATCHED:
         return
     import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as gdn
@@ -170,7 +169,7 @@ def patch_gdn_prefill_evas() -> None:
     )
 
     if gdn.fla_chunk_gated_delta_rule is _evas_chunk_gated_delta_rule:
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     if gdn.fla_chunk_gated_delta_rule is not fla_entry:
         raise RuntimeError(
@@ -209,4 +208,4 @@ def patch_gdn_prefill_evas() -> None:
             post_conv_mod.fused_post_conv_prep = _evas_fused_post_conv_prep
             rebind({"fused_post_conv_prep": (orig_prep, _evas_fused_post_conv_prep)})
 
-    _PATCHED = True
+    globals()["_PATCHED"] = True

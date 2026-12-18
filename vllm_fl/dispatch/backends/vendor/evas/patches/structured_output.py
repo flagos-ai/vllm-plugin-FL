@@ -50,7 +50,6 @@ def _apply_grammar_bitmask_lpu(
 
 def patch_structured_output() -> None:
     """Route the V2 grammar bitmask kernel to its PyTorch replacement."""
-    global _PATCHED
     if _PATCHED:
         return
     import vllm.v1.worker.gpu.structured_outputs as _structured
@@ -60,4 +59,4 @@ def patch_structured_output() -> None:
         _apply_grammar_bitmask_lpu
     )
     rebind({"apply_grammar_bitmask": (previous, _apply_grammar_bitmask_lpu)})
-    _PATCHED = True
+    globals()["_PATCHED"] = True

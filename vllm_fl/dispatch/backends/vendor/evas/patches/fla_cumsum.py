@@ -166,7 +166,6 @@ _SHIM = _ChunkCumsumScalarKernel()
 
 def patch_fla_cumsum() -> None:
     """Replace the FLA chunk-local cumsum kernel with the torch contract."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.third_party.flash_linear_attention.ops import cumsum as fla_cumsum
@@ -175,4 +174,4 @@ def patch_fla_cumsum() -> None:
         raise RuntimeError("FLA cumsum module lacks the scalar kernel")
     record_binding(fla_cumsum, "chunk_local_cumsum_scalar_kernel")
     fla_cumsum.chunk_local_cumsum_scalar_kernel = _SHIM
-    _PATCHED = True
+    globals()["_PATCHED"] = True

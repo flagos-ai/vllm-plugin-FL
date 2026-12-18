@@ -65,6 +65,7 @@ def _safe_reset_graph(
                     exc,
                 )
             except Exception:
+                # Best-effort diagnostics; reset already failed.
                 pass
         _broken.append(graph)
         # Keep refcount > 0 across Py_FinalizeEx module teardown so CPython
@@ -73,6 +74,7 @@ def _safe_reset_graph(
         try:
             _py_incref(_py_object(graph))
         except Exception:
+            # Best-effort refcount pin; never mask the original reset failure.
             pass
 
 
@@ -179,6 +181,7 @@ class _SegmentedLPUGraph:
         try:
             self.reset()
         except Exception:
+            # Destructors must not raise during interpreter teardown.
             pass
 
 

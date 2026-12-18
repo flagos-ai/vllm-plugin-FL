@@ -163,7 +163,6 @@ def compute_slot_mappings(
 
 def patch_block_table() -> None:
     """Route the V2 block-table kernels to their PyTorch replacements."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.gpu.block_table import BlockTables
@@ -182,4 +181,4 @@ def patch_block_table() -> None:
         record_binding(BlockTables, name)
         setattr(BlockTables, name, fn)
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True

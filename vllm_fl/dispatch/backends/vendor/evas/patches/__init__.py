@@ -86,7 +86,6 @@ def _resolve_patch_entries() -> list[tuple[str, Any, Any]]:
 
 def apply_evas_patches() -> None:
     """Install platform compatibility and operator patches transactionally."""
-    global _applied
     if _applied:
         return
     from vllm.platforms import current_platform
@@ -128,7 +127,7 @@ def apply_evas_patches() -> None:
             f"evas patch group aborted at {current}; "
             "bindings, registry entries and patch latches restored"
         ) from exc
-    _applied = True
+    globals()["_applied"] = True
 
 
 _runtime_applied = False
@@ -136,7 +135,6 @@ _runtime_applied = False
 
 def apply_evas_runtime_patches() -> None:
     """Install FlagGems guards transactionally before op-table binding."""
-    global _runtime_applied
     if _runtime_applied:
         return
     from vllm.platforms import current_platform
@@ -163,4 +161,4 @@ def apply_evas_runtime_patches() -> None:
             f"evas runtime guard group aborted at {current}; "
             "bindings and patch latches restored"
         ) from exc
-    _runtime_applied = True
+    globals()["_runtime_applied"] = True

@@ -113,7 +113,6 @@ def _rewrap_entry(entry, cache):
 
 def install_evas_triton_dense_guard() -> bool:
     """Wrap the evas cat/tril entries wherever ``only_enable`` can find them."""
-    global _APPLIED
     if _APPLIED:
         return True
     try:
@@ -152,5 +151,5 @@ def install_evas_triton_dense_guard() -> bool:
         undo_to(mark)
         raise
 
-    _APPLIED = True
+    globals()["_APPLIED"] = True
     return True

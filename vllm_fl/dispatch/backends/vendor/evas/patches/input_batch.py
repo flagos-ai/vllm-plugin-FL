@@ -263,7 +263,6 @@ _REPLACEMENTS = {
 
 def patch_input_batch() -> None:
     """Route the V2 input-batch kernels to their PyTorch replacements."""
-    global _PATCHED
     if _PATCHED:
         return
     import vllm.v1.worker.gpu.input_batch as _input_batch
@@ -275,4 +274,4 @@ def patch_input_batch() -> None:
         record_binding(_input_batch, name)
         setattr(_input_batch, name, fn)
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True

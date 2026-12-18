@@ -128,7 +128,6 @@ def _scatter_num_accepted(idx_mapping, num_sampled, num_accepted, grid=()) -> No
 
 def patch_mamba_num_accepted() -> None:
     """Swap the sampled-step scatter kernel for the host route (idempotent)."""
-    global _PATCHED
     if _PATCHED:
         return
     from vllm.v1.worker.gpu.model_states import mamba_hybrid as MH
@@ -136,13 +135,13 @@ def patch_mamba_num_accepted() -> None:
     current = getattr(MH, "_scatter_num_accepted_kernel", None)
     if current is None:
         logger.debug("evas: mamba num-accepted kernel not present")
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     if is_patched(current, "_evas_shim"):
-        _PATCHED = True
+        globals()["_PATCHED"] = True
         return
     shim = _ScatterShim()
     mark_patched(shim, "_evas_shim")
     record_binding(MH, "_scatter_num_accepted_kernel")
     MH._scatter_num_accepted_kernel = shim
-    _PATCHED = True
+    globals()["_PATCHED"] = True

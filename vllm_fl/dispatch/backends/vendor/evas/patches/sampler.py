@@ -143,7 +143,6 @@ def _gumbel_sample_lpu(
 
 def patch_sampler() -> None:
     """Route the V2 sampling kernels to their PyTorch replacements."""
-    global _PATCHED
     if _PATCHED:
         return
     import vllm.v1.sample.ops.topk_topp_sampler as _topk_topp
@@ -169,4 +168,4 @@ def patch_sampler() -> None:
     record_binding(_min_p, "apply_min_p")
     _min_p.apply_min_p = _apply_min_p_lpu
     rebind(replacements)
-    _PATCHED = True
+    globals()["_PATCHED"] = True
