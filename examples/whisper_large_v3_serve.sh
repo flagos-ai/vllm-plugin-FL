@@ -33,9 +33,11 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SERVER_LOG="$(mktemp -t whisper-large-v3-server.XXXXXX.log)"
 export VLLM_PLUGINS="${VLLM_PLUGINS:-fl}"
 export GEMS_VENDOR="${GEMS_VENDOR:-mthreads}"
-# Whisper's performance path uses the paged cross-attention specialization and
-# keeps FlagGems ATen dispatch off by default. For operator-coverage runs, set
-# USE_FLAGGEMS=1 together with an explicit VLLM_FL_FLAGOS_WHITELIST.
+# Whisper's performance path keeps FlagGems ATen dispatch and call-site routes
+# off by default. USE_FLAGGEMS=0 does not disable the explicit FLASH_ATTN path's
+# MUSA FA2 bindings, Triton KV-cache writer, or paged cross-attention
+# specialization. For operator-coverage runs, set USE_FLAGGEMS=1 together with
+# an explicit VLLM_FL_FLAGOS_WHITELIST.
 export USE_FLAGGEMS="${USE_FLAGGEMS:-0}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-16}"

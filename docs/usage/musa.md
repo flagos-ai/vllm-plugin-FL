@@ -162,6 +162,10 @@ from the repository's pinned upstream commit
 installed. It checks that the existing runtime package versions remain unchanged.
 This provider is separate from the corrected FlagGems wheel already in the image.
 Do not install generic PyPI Torch/CUDA packages or replace the image's dependencies.
+The pinned public commit above does not yet export `paged_cross_attention`; the
+companion FlagGems-vllm PR adds that operator. Once it merges, update both this
+pin and `.github/scripts/install_flaggems_vllm.py` to the public merged commit so
+a fresh install enables the Whisper specialization.
 
 Check the runtime before loading the model:
 
@@ -222,15 +226,20 @@ change the host side of `--publish` and the two curl URLs together.
 
 For single-card Whisper large-v3 serving with explicit `FLASH_ATTN` selection,
 see [`examples/whisper_large_v3_serve.sh`](../../examples/whisper_large_v3_serve.sh).
-When the MUSA `FLASH_ATTN` path handles encoder-decoder cross-attention with
-the standard paged KV layout, the plugin uses FlagGems-vllm paged
-cross-attention; other attention shapes keep the original vLLM path. This
-specialization requires a FlagGems-vllm build that exports
-`paged_cross_attention`; if the operator is unavailable, the plugin retains the
-original vLLM attention path.
+Selecting `--attention-backend FLASH_ATTN` on MUSA installs the MUSA FA2
+bindings into vLLM's upstream `FlashAttentionBackend`, routes KV-cache updates
+through vLLM's Triton `reshape_and_cache_flash`, and enables the FlagGems-vllm
+paged cross-attention specialization when the installed FlagGems-vllm build
+exports `paged_cross_attention`. These changes belong to the explicit MUSA
+`FLASH_ATTN` path and are independent of `USE_FLAGGEMS`. In particular, the
+effective attention backend differs from the vendor image's native MUSA FA3
+path. If `paged_cross_attention` is unavailable, the plugin retains the original
+vLLM attention path.
 
-The Whisper example defaults to `USE_FLAGGEMS=0`, so only the paged
-cross-attention specialization is active. For operator-coverage runs, set
+The Whisper example defaults to `USE_FLAGGEMS=0`, which disables the FlagGems
+ATen allowlist and the Whisper call-site coverage routes. It does not disable
+the MUSA FA2 bindings, the Triton KV-cache writer, or the paged cross-attention
+specialization described above. For operator-coverage runs, set
 `USE_FLAGGEMS=1` and an explicit `VLLM_FL_FLAGOS_WHITELIST` (for example, the
 model-specific whitelist used by your validation profile); enabling every
 FlagGems ATen operator is not recommended for Whisper because the generic

@@ -150,14 +150,10 @@ def test_legacy_musa_rejects_explicit_upstream_v2_runner(monkeypatch):
 
     monkeypatch.setattr(PlatformFL, "device_type", "musa")
     monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
-    monkeypatch.setattr(
-        platform_module, "musa_uses_native_graph_stack", lambda: False
-    )
+    monkeypatch.setattr(platform_module, "musa_uses_native_graph_stack", lambda: False)
 
     with pytest.raises(ValueError, match="MUSA.*VLLM_USE_V2_MODEL_RUNNER=0"):
-        PlatformFL.check_and_update_config(
-            SimpleNamespace(use_v2_model_runner=True)
-        )
+        PlatformFL.check_and_update_config(SimpleNamespace(use_v2_model_runner=True))
 
 
 def test_native_musa_accepts_explicit_upstream_v2_runner(monkeypatch):
@@ -166,9 +162,7 @@ def test_native_musa_accepts_explicit_upstream_v2_runner(monkeypatch):
 
     monkeypatch.setattr(PlatformFL, "device_type", "musa")
     monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
-    monkeypatch.setattr(
-        platform_module, "musa_uses_native_graph_stack", lambda: True
-    )
+    monkeypatch.setattr(platform_module, "musa_uses_native_graph_stack", lambda: True)
     config = _make_ascend_vllm_config()
     config.use_v2_model_runner = True
     config.parallel_config.tensor_parallel_size = 1
