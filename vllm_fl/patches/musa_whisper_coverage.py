@@ -26,9 +26,9 @@ model- and platform-scoped routes for Whisper on MUSA:
 * the encoder layer-0 ``out_proj`` projection (fixed M=1500, N=1280, K=1280);
 * the final encoder LayerNorm (one call per encoder batch);
 * encoder attention for batch size 1 (a small, rare encoder batch).
-* batch-1 ``FlashAttnVarlenFunc`` calls, including paged decode attention,
-  through the MUSA FA2 varlen override. This override is installed only for a
-  Whisper worker and returns ``_UNHANDLED`` for other shapes.
+* ``FlashAttnVarlenFunc`` calls, including paged decode attention, through the
+  MUSA FA2 varlen override. This override is installed only for a Whisper
+  worker and returns ``_UNHANDLED`` for unsupported shapes.
 
 The original ATen operator is still issued, so profiler traces retain the
 ``aten::`` parent event while the child device kernel is the real FlagGems or
@@ -51,7 +51,8 @@ logger = init_logger(__name__)
 
 _PATCH_MARK = "_vllm_fl_whisper_coverage_patch"
 _MISSING = object()
-_varlen_route_logged = False
+_varlen_routes_logged: set[tuple[bool, bool]] = set()
+_varlen_fallback_logged: set[str] = set()
 
 # Positional order of flash_attn_interface.flash_attn_varlen_func after the
 # MUSA wrapper removes FA3-only arguments. The vendor signature has no
@@ -485,9 +486,17 @@ def _varlen_params(args, kwargs) -> dict[str, Any]:
 
 
 def _route_varlen_to_flaggems(*args, **kwargs):
-    """Route low-frequency batch-1 varlen attention to FlagGems core."""
-    global _varlen_route_logged
+    """Route supported Whisper varlen attention to FlagGems core."""
     from vllm_fl.patches import musa_flash_attn
+
+    def fallback(reason: str):
+        if reason not in _varlen_fallback_logged:
+            _varlen_fallback_logged.add(reason)
+            logger.warning(
+                "MUSA Whisper FlashAttnVarlenFunc fallback to vendor: %s",
+                reason,
+            )
+        return musa_flash_attn._UNHANDLED
 
     params = _varlen_params(args, kwargs)
     q = params.get("q")
@@ -500,112 +509,150 @@ def _route_varlen_to_flaggems(*args, **kwargs):
     block_table = params.get("block_table")
     seqused_k = params.get("seqused_k")
 
-    common_eligible = (
-        _is_musa_half_tensor(q)
-        and _is_musa_half_tensor(out)
-        and q.device == out.device
-        and q.ndim == 3
-        and q.shape == out.shape
-        and q.shape[0] > 0
-        and q.shape[1] > 0
-        and q.shape[-1] in (16, 32, 64, 128, 256)
-        and isinstance(cu_q, torch.Tensor)
-        and cu_q.device.type == "musa"
+    if not (_is_musa_half_tensor(q) and _is_musa_half_tensor(out)):
+        return fallback("q/out are not FP16 MUSA tensors")
+    if q.device != out.device:
+        return fallback("q/out device mismatch")
+    if q.ndim != 3 or q.shape != out.shape or q.shape[0] <= 0 or q.shape[1] <= 0:
+        return fallback("q/out shape is unsupported")
+    if q.shape[-1] not in (16, 32, 64, 128, 256):
+        return fallback(f"head size {q.shape[-1]} is unsupported")
+    if q.stride(-1) != 1 or out.stride(-1) != 1:
+        return fallback("q/out head dimension is not contiguous")
+    if not (
+        isinstance(cu_q, torch.Tensor)
         and cu_q.device == q.device
         and cu_q.dtype == torch.int32
-        and cu_q.numel() == 2
-        and params.get("page_table") is None
-        and params.get("seqused_q") is None
-        and params.get("qv") is None
-        # vLLM supplies unit FP32 descales even for unquantized FP16 on MUSA;
-        # the FP16 q/k/v dtype checks above ensure quantized paths fall back.
-        and all(
-            params.get(name) is None
-            or (
-                isinstance(params.get(name), torch.Tensor)
-                and params.get(name).dtype == torch.float32
-            )
-            for name in ("q_descale", "k_descale", "v_descale")
+        and cu_q.ndim == 1
+        and cu_q.numel() >= 2
+        and cu_q.is_contiguous()
+    ):
+        return fallback("cu_seqlens_q is not a contiguous MUSA int32 vector")
+    batch_size = cu_q.numel() - 1
+    if not (_is_musa_half_tensor(k) and _is_musa_half_tensor(v)):
+        return fallback("k/v are not FP16 MUSA tensors")
+    if k.device != q.device or v.device != q.device:
+        return fallback("k/v device mismatch")
+    if k.shape and v.shape and k.stride() != v.stride():
+        return fallback("k/v strides differ")
+    if k.ndim not in (3, 4) or k.stride(-1) != 1 or v.stride(-1) != 1:
+        return fallback("k/v rank or last-dimension stride is unsupported")
+
+    if params.get("page_table") is not None or params.get("seqused_q") is not None:
+        return fallback("page_table/seqused_q is unsupported")
+    if params.get("qv") is not None:
+        return fallback("q_v is unsupported")
+    if params.get("alibi_slopes") is not None:
+        return fallback("alibi_slopes is unsupported")
+    # vLLM supplies unit FP32 descales even for unquantized FP16 on MUSA; the
+    # FP16 q/k/v checks above ensure quantized paths fall back.
+    if any(
+        params.get(name) is not None
+        and (
+            not isinstance(params.get(name), torch.Tensor)
+            or params.get(name).dtype != torch.float32
         )
-        and params.get("scheduler_metadata") is None
-        and params.get("s_aux") is None
-        and params.get("sinks") is None
-        and not params.get("pack_gqa", False)
-        and params.get("attention_chunk") in (None, 0)
-        and params.get("sm_margin") in (None, 0)
-        and params.get("num_splits") in (None, 0)
-        and params.get("cp_world_size") in (None, 1)
-        and params.get("cp_rank") in (None, 0)
-        and params.get("cp_tot_seqused_k") is None
-        and not params.get("return_attn_probs", False)
-        and params.get("softcap", 0.0) == 0.0
-        and params.get("window_size") in (None, (-1, -1), [-1, -1])
-        and isinstance(causal, bool)
-        and isinstance(params.get("max_seqlen_q"), int)
-        and isinstance(params.get("max_seqlen_k"), int)
-    )
-    if not common_eligible:
-        return musa_flash_attn._UNHANDLED
+        for name in ("q_descale", "k_descale", "v_descale")
+    ):
+        return fallback("descale dtype is unsupported")
+    if (
+        params.get("scheduler_metadata") is not None
+        or params.get("s_aux") is not None
+        or params.get("sinks") is not None
+    ):
+        return fallback("scheduler metadata/sinks are unsupported")
+    if (
+        params.get("pack_gqa", False)
+        or params.get("attention_chunk") not in (None, 0)
+        or params.get("sm_margin") not in (None, 0)
+        or params.get("num_splits") not in (None, 0)
+    ):
+        return fallback("pack_gqa/attention_chunk/sm_margin/num_splits is unsupported")
+    if (
+        params.get("cp_world_size") not in (None, 1)
+        or params.get("cp_rank") not in (None, 0)
+        or params.get("cp_tot_seqused_k") is not None
+    ):
+        return fallback("context parallel is unsupported")
+    if params.get("return_attn_probs", False):
+        return fallback("return_attn_probs is unsupported")
+    if params.get("return_softmax_lse", False):
+        return fallback("return_softmax_lse is unsupported")
+    if params.get("dropout_p", 0.0) not in (0, 0.0):
+        return fallback("dropout_p > 0 is unsupported")
+    if params.get("softcap", 0.0) != 0.0:
+        return fallback("softcap is unsupported")
+    if params.get("window_size") not in (None, (-1, -1), [-1, -1]):
+        return fallback("sliding window is unsupported")
+    if not isinstance(causal, bool):
+        return fallback("non-scalar causal is unsupported")
+    max_q = params.get("max_seqlen_q")
+    max_k = params.get("max_seqlen_k")
+    if not (
+        isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and max_q > 0
+        and max_k > 0
+    ):
+        return fallback("max_seqlen_q/max_seqlen_k are unsupported")
 
     paged = (
         isinstance(block_table, torch.Tensor)
-        and block_table.device.type == "musa"
         and block_table.device == q.device
         and block_table.dtype == torch.int32
         and block_table.ndim == 2
-        and block_table.shape[0] == 1
+        and block_table.shape[0] == batch_size
+        and block_table.shape[1] > 0
+        and block_table.stride(1) == 1
         and isinstance(seqused_k, torch.Tensor)
-        and seqused_k.device.type == "musa"
         and seqused_k.device == q.device
         and seqused_k.dtype == torch.int32
-        and seqused_k.numel() == 1
+        and seqused_k.ndim == 1
+        and seqused_k.shape[0] == batch_size
+        and seqused_k.is_contiguous()
         and cu_k is None
-        and isinstance(k, torch.Tensor)
-        and isinstance(v, torch.Tensor)
-        and k.device.type == "musa"
-        and v.device.type == "musa"
-        and k.device == q.device
-        and v.device == q.device
-        and k.dtype == torch.float16
-        and v.dtype == torch.float16
         and k.ndim == 4
         and v.ndim == 4
         and k.shape == v.shape
         and k.shape[0] > 0
         and k.shape[1] > 0
         # vLLM passes paged K/V as [blocks, block_size, num_kv_heads,
-        # head_size]; Whisper uses MHA here, so the KV-head dim equals q's
-        # head count. The override is installed only for Whisper workers, and
-        # this batch-1 paged case is the gated FlashAttnVarlenFunc routing case.
+        # head_size]; Whisper uses MHA, so the KV-head dim equals q's heads.
         and k.shape[-2] == q.shape[1]
         and k.shape[-1] == q.shape[-1]
+        and block_table.shape[1] * k.shape[1] >= max_k
     )
     non_paged = (
         block_table is None
         and seqused_k is None
         and isinstance(cu_k, torch.Tensor)
-        and cu_k.device.type == "musa"
         and cu_k.device == q.device
         and cu_k.dtype == torch.int32
-        and cu_k.numel() == 2
-        and isinstance(k, torch.Tensor)
-        and isinstance(v, torch.Tensor)
-        and _is_musa_half_tensor(k)
-        and _is_musa_half_tensor(v)
-        and k.device == q.device
-        and v.device == q.device
+        and cu_k.ndim == 1
+        and cu_k.numel() == batch_size + 1
+        and cu_k.is_contiguous()
+        and k.ndim == 3
+        and v.ndim == 3
         and q.shape == k.shape == v.shape
     )
     if not (paged or non_paged):
-        return musa_flash_attn._UNHANDLED
+        return fallback(
+            "call does not match a supported paged or dense varlen layout "
+            f"(q={tuple(q.shape)}, k={tuple(k.shape)}, batch={batch_size}, "
+            f"max_q={max_q}, max_k={max_k})"
+        )
 
-    if not _varlen_route_logged:
-        _varlen_route_logged = True
+    route_key = (paged, non_paged)
+    if route_key not in _varlen_routes_logged:
+        _varlen_routes_logged.add(route_key)
         logger.info(
-            "Routing batch-1 FlashAttnVarlenFunc through FlagGems core "
-            "(paged=%s non_paged=%s)",
+            "Routing FlashAttnVarlenFunc through FlagGems core "
+            "(paged=%s non_paged=%s batch=%d max_q=%d max_k=%d)",
             paged,
             non_paged,
+            batch_size,
+            max_q,
+            max_k,
         )
 
     from flag_gems.ops.attention import flash_attn_varlen_func
@@ -617,10 +664,10 @@ def _route_varlen_to_flaggems(*args, **kwargs):
         q=q,
         k=k,
         v=v,
-        max_seqlen_q=params["max_seqlen_q"],
+        max_seqlen_q=max_q,
         cu_seqlens_q=cu_q,
-        max_seqlen_k=params["max_seqlen_k"],
-        cu_seqlens_k=cu_k,
+        max_seqlen_k=max_k,
+        cu_seqlens_k=cu_k if non_paged else None,
         seqused_k=seqused_k if paged else None,
         q_v=None,
         dropout_p=0.0,
@@ -744,7 +791,7 @@ def maybe_apply_musa_whisper_coverage_patch(vllm_config) -> bool:
 
     logger.info_once(
         "Enabled MUSA Whisper call-site routing: encoder position add, "
-        "encoder layer-0 out_proj addmm, final LayerNorm, batch-1 varlen "
+        "encoder layer-0 out_proj addmm, final LayerNorm, supported varlen "
         "FlashAttnVarlenFunc, and batch-1 encoder SDPA=%s use FlagGems.",
         can_patch_sdpa,
     )

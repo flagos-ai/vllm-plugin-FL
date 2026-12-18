@@ -280,5 +280,8 @@ def apply_musa_flash_attn_patch() -> bool:
                 setattr(module, name, original)
         raise
     _installed = True
-    logger.info("MUSA FlashAttention v2 bindings installed in fa_utils")
+    logger.info(
+        "MUSA FlashAttention v2 bindings installed in fa_utils; "
+        "KV cache updates use Triton reshape_and_cache_flash"
+    )
     return True

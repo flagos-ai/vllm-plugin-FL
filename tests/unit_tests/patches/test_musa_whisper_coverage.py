@@ -169,6 +169,235 @@ def test_varlen_route_rejects_cpu_inputs_and_maps_params():
     }
 
 
+def test_varlen_route_routes_batched_paged_attention(monkeypatch):
+    from flag_gems.ops import attention as gems_attention
+
+    batch = 4
+    q = torch.zeros(batch, 20, 64, dtype=torch.float16)
+    k = torch.zeros(16, 64, 20, 64, dtype=torch.float16)
+    v = torch.zeros_like(k)
+    out = torch.empty_like(q)
+    block_table = torch.arange(batch * 3, dtype=torch.int32).reshape(batch, 3)
+    seqused_k = torch.full((batch,), 128, dtype=torch.int32)
+    cu_q = torch.arange(batch + 1, dtype=torch.int32)
+    calls = []
+
+    def fake_varlen(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["out"]
+
+    monkeypatch.setattr(gems_attention, "flash_attn_varlen_func", fake_varlen)
+    result = patch._route_varlen_to_flaggems(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=None,
+        max_seqlen_q=1,
+        max_seqlen_k=128,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        softmax_scale=0.125,
+        causal=True,
+        window_size=(-1, -1),
+        num_splits=0,
+    )
+
+    assert result is out
+    assert len(calls) == 1
+    _, kwargs = calls[0]
+    assert kwargs["block_table"] is block_table
+    assert kwargs["seqused_k"] is seqused_k
+    assert kwargs["cu_seqlens_k"] is None
+    assert kwargs["out"] is out
+    assert kwargs["fa_version"] == 2
+
+
+def test_varlen_route_routes_batched_dense_attention(monkeypatch):
+    from flag_gems.ops import attention as gems_attention
+
+    batch = 3
+    q = torch.zeros(batch * 2, 20, 64, dtype=torch.float16)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    out = torch.empty_like(q)
+    cu = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    calls = []
+
+    def fake_varlen(*args, **kwargs):
+        calls.append(kwargs)
+        return kwargs["out"]
+
+    monkeypatch.setattr(gems_attention, "flash_attn_varlen_func", fake_varlen)
+    assert (
+        patch._route_varlen_to_flaggems(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=2,
+            max_seqlen_k=2,
+            softmax_scale=0.125,
+            causal=True,
+            window_size=None,
+            num_splits=0,
+        )
+        is out
+    )
+    assert calls[0]["cu_seqlens_k"] is cu
+    assert calls[0]["block_table"] is None
+    assert calls[0]["seqused_k"] is None
+
+
+def test_varlen_route_supports_paged_prefill_with_noncontiguous_rows(monkeypatch):
+    from flag_gems.ops import attention as gems_attention
+
+    batch = 3
+    q = torch.zeros(6, 20, 64, dtype=torch.float16)
+    k = torch.zeros(16, 64, 20, 64, dtype=torch.float16)
+    v = torch.zeros_like(k)
+    out = torch.empty_like(q)
+    block_storage = torch.arange(batch * 5, dtype=torch.int32).reshape(batch, 5)
+    block_table = block_storage[:, :3]
+    assert block_table.stride(0) == 5
+    seqused_k = torch.full((batch,), 128, dtype=torch.int32)
+    cu_q = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    calls = []
+
+    def fake_varlen(*args, **kwargs):
+        calls.append(kwargs)
+        return kwargs["out"]
+
+    monkeypatch.setattr(gems_attention, "flash_attn_varlen_func", fake_varlen)
+    assert (
+        patch._route_varlen_to_flaggems(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=None,
+            max_seqlen_q=2,
+            max_seqlen_k=128,
+            seqused_k=seqused_k,
+            block_table=block_table,
+            softmax_scale=0.125,
+            causal=True,
+            window_size=(-1, -1),
+        )
+        is out
+    )
+    assert calls[0]["block_table"] is block_table
+    assert calls[0]["cu_seqlens_q"] is cu_q
+    assert calls[0]["cu_seqlens_k"] is None
+
+
+def test_varlen_route_falls_back_for_unsupported_kwargs(monkeypatch):
+    from flag_gems.ops import attention as gems_attention
+
+    from vllm_fl.patches import musa_flash_attn
+
+    q = torch.zeros(2, 20, 64, dtype=torch.float16)
+    k = torch.zeros(2, 20, 64, dtype=torch.float16)
+    v = torch.zeros_like(k)
+    out = torch.empty_like(q)
+    cu = torch.arange(3, dtype=torch.int32)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("FlagGems should not be called for softcap")
+
+    monkeypatch.setattr(gems_attention, "flash_attn_varlen_func", fail_if_called)
+    assert (
+        patch._route_varlen_to_flaggems(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=1,
+            max_seqlen_k=1,
+            softcap=0.1,
+            window_size=(-1, -1),
+        )
+        is musa_flash_attn._UNHANDLED
+    )
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "cu_q_int64",
+        "q_noncontiguous",
+        "window",
+        "dense_batch_mismatch",
+        "paged_capacity",
+        "return_softmax_lse",
+        "dropout",
+    ],
+)
+def test_varlen_route_falls_back_for_invalid_layouts(monkeypatch, mutate):
+    from flag_gems.ops import attention as gems_attention
+
+    from vllm_fl.patches import musa_flash_attn
+
+    batch = 2
+    q = torch.zeros(batch, 20, 64, dtype=torch.float16)
+    k = torch.zeros(8, 64, 20, 64, dtype=torch.float16)
+    v = torch.zeros_like(k)
+    out = torch.empty_like(q)
+    block_table = torch.arange(batch * 2, dtype=torch.int32).reshape(batch, 2)
+    seqused_k = torch.full((batch,), 64, dtype=torch.int32)
+    cu_q = torch.arange(batch + 1, dtype=torch.int32)
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "out": out,
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_k": None,
+        "max_seqlen_q": 1,
+        "max_seqlen_k": 64,
+        "seqused_k": seqused_k,
+        "block_table": block_table,
+        "causal": True,
+    }
+
+    if mutate == "cu_q_int64":
+        kwargs["cu_seqlens_q"] = cu_q.long()
+    elif mutate == "q_noncontiguous":
+        storage = torch.zeros(batch, 20, 128, dtype=torch.float16)
+        kwargs["q"] = storage[..., ::2]
+        kwargs["out"] = torch.empty_like(kwargs["q"])
+    elif mutate == "window":
+        kwargs["window_size"] = (1, 1)
+    elif mutate == "dense_batch_mismatch":
+        kwargs.update(
+            k=torch.zeros_like(q),
+            v=torch.zeros_like(q),
+            block_table=None,
+            seqused_k=None,
+            cu_seqlens_k=torch.arange(batch + 2, dtype=torch.int32),
+            max_seqlen_q=1,
+            max_seqlen_k=1,
+        )
+    elif mutate == "paged_capacity":
+        kwargs["max_seqlen_k"] = 129
+    elif mutate == "return_softmax_lse":
+        kwargs["return_softmax_lse"] = True
+    elif mutate == "dropout":
+        kwargs["dropout_p"] = 0.1
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError(f"FlagGems should not be called for mutation {mutate}")
+
+    monkeypatch.setattr(gems_attention, "flash_attn_varlen_func", fail_if_called)
+    assert patch._route_varlen_to_flaggems(**kwargs) is musa_flash_attn._UNHANDLED
+
+
 def test_is_whisper_model_checks_model_type_and_architecture():
     whisper_config = types.SimpleNamespace(
         model_config=types.SimpleNamespace(
