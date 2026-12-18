@@ -408,6 +408,19 @@ def register_model():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "thead":
+        # vLLM 0.32's MXFP4 MoE oracle rejects every backend on PPU and its
+        # EMULATION path needs amd-quark. Enable pure-PyTorch MXFP4
+        # emulation on the plugin's Triton MoE path before MoE layers build.
+        try:
+            from vllm_fl.dispatch.backends.vendor.thead.patches.mxfp4_moe import (
+                install_thead_mxfp4_moe,
+            )
+
+            install_thead_mxfp4_moe()
+        except Exception as exc:
+            logger.warning("[vllm_fl] T-Head MXFP4 MoE patch not installed: %s", exc)
+
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
             install_worker_cleanup,
