@@ -446,9 +446,5 @@ def register_model():
 
     if vendor_name == "evas":
         from vllm_fl.dispatch.backends.vendor.evas.patches import apply_evas_patches
-        from vllm_fl.dispatch.backends.vendor.evas.patches.uva_compat import (
-            apply_uva_compat,
-        )
 
         apply_evas_patches()
-        apply_uva_compat()

@@ -320,6 +320,9 @@ class LPUGraphWrapper(GraphWrapper):
             if entry.graph is not None and hasattr(entry.graph, "reset"):
                 entry.graph.reset()
         super().clear_graphs()
+        # The EVAS launcher keeps graph-captured modules pinned; release them
+        # together with the graphs (same ownership pattern as MUSAGraphWrapper).
+        _unpin_evas_graph_caches()
 
     def _warmup_and_find_layer_list(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]

@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import torch
 
+from ._patch_utils import record_binding, undo_mark, undo_to
+
 _GATED = {"sum", "sum_out", "sum_dim", "sum_dim_out"}
 _APPLIED = False
 
@@ -114,25 +116,33 @@ def install_evas_sum_dtype_guard() -> bool:
         return False
 
     cache: dict[int, object] = {}
-    config = getattr(flag_gems, "_FULL_CONFIG", None)
-    if not config:
-        return False
-    entries = [_rewrap_entry(entry, cache) for entry in config]
-    if any(new is not old for new, old in zip(entries, config)):
-        flag_gems._FULL_CONFIG = tuple(entries)
+    mark = undo_mark()
+    try:
+        config = getattr(flag_gems, "_FULL_CONFIG", None)
+        if not config:
+            return False
+        entries = [_rewrap_entry(entry, cache) for entry in config]
+        if any(new is not old for new, old in zip(entries, config)):
+            record_binding(flag_gems, "_FULL_CONFIG")
+            flag_gems._FULL_CONFIG = tuple(entries)
 
-    by_func = getattr(flag_gems, "FULL_CONFIG_BY_FUNC", None)
-    if by_func:
-        flag_gems.FULL_CONFIG_BY_FUNC = {
-            name: [_rewrap_entry(entry, cache) for entry in items]
-            for name, items in by_func.items()
-        }
+        by_func = getattr(flag_gems, "FULL_CONFIG_BY_FUNC", None)
+        if by_func:
+            record_binding(flag_gems, "FULL_CONFIG_BY_FUNC")
+            flag_gems.FULL_CONFIG_BY_FUNC = {
+                name: [_rewrap_entry(entry, cache) for entry in items]
+                for name, items in by_func.items()
+            }
 
-    for wrapped in cache.values():
-        name = wrapped.__name__
-        current = getattr(flag_gems, name, None)
-        if callable(current) and not getattr(current, "_lpu_bool_sum_guard", False):
-            setattr(flag_gems, name, wrapped)
+        for wrapped in cache.values():
+            name = wrapped.__name__
+            current = getattr(flag_gems, name, None)
+            if callable(current) and not getattr(current, "_lpu_bool_sum_guard", False):
+                record_binding(flag_gems, name)
+                setattr(flag_gems, name, wrapped)
+    except Exception:
+        undo_to(mark)
+        raise
 
     _APPLIED = True
     return True

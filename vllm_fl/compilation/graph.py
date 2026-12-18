@@ -349,15 +349,6 @@ class GraphWrapper:
         """Clear captured graphs from all GraphWrapper instances."""
         for instance in list(cls._all_instances):
             instance.clear_graphs()
-        if current_platform.device_type == "lpu":
-            # The EVAS launcher keeps graph-captured modules pinned; release
-            # them with the graphs through the single backend cleanup hook.
-            with suppress(Exception):
-                from vllm_fl.dispatch.backends.vendor.evas.graph import (
-                    unpin_evas_graph_caches,
-                )
-
-                unpin_evas_graph_caches()
 
     def __init__(
         self,

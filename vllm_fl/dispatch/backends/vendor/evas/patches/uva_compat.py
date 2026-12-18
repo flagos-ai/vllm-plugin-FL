@@ -12,6 +12,8 @@ import sys
 
 from vllm.logger import init_logger
 
+from ._patch_utils import record_binding, undo_mark, undo_to
+
 logger = init_logger(__name__)
 
 _PATCH_FLAG = "_fl_lpu_uva_patched"
@@ -27,21 +29,29 @@ def apply_uva_compat() -> bool:
 
     if getattr(platform_utils, _PATCH_FLAG, False):
         return False
-    setattr(platform_utils, _PATCH_FLAG, True)
+    mark = undo_mark()
+    try:
+        record_binding(platform_utils, _PATCH_FLAG)
+        setattr(platform_utils, _PATCH_FLAG, True)
 
-    original = platform_utils.is_uva_available
-    # Drop any memoized True from an earlier probe before rebinding.
-    cache_clear = getattr(original, "cache_clear", None)
-    if cache_clear is not None:
-        cache_clear()
-    platform_utils.is_uva_available = _uva_unavailable
+        original = platform_utils.is_uva_available
+        # Drop any memoized True from an earlier probe before rebinding.
+        cache_clear = getattr(original, "cache_clear", None)
+        if cache_clear is not None:
+            cache_clear()
+        record_binding(platform_utils, "is_uva_available")
+        platform_utils.is_uva_available = _uva_unavailable
 
-    # ``from ... import is_uva_available`` copies the callable; rebind it in
-    # every vLLM module that already imported it.
-    for name, module in list(sys.modules.items()):
-        if name.startswith("vllm.") and module is not platform_utils:
-            if getattr(module, "is_uva_available", None) is not None:
-                module.is_uva_available = _uva_unavailable
+        # ``from ... import is_uva_available`` copies the callable; rebind it in
+        # every vLLM module that already imported it.
+        for name, module in list(sys.modules.items()):
+            if name.startswith("vllm.") and module is not platform_utils:
+                if getattr(module, "is_uva_available", None) is not None:
+                    record_binding(module, "is_uva_available")
+                    module.is_uva_available = _uva_unavailable
+    except Exception:
+        undo_to(mark)
+        raise
 
     logger.info(
         "LPU: reported UVA as unavailable (pinned memory exists but has no "

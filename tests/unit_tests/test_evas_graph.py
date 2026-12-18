@@ -52,28 +52,29 @@ def test_clear_all_graphs_releases_pinned_modules_when_hook_exists(
     monkeypatch, fake_evas_launcher
 ):
     graph_module = import_module("vllm_fl.compilation.graph")
+    evas_graph = import_module("vllm_fl.dispatch.backends.vendor.evas.graph")
     launcher = fake_evas_launcher
 
     called = []
-    monkeypatch.setattr(graph_module.current_platform, "device_type", "lpu")
     monkeypatch.setattr(
         launcher, "unpin_graph_modules", lambda: called.append(True), raising=False
     )
 
-    class _Wrapper:
-        def clear_graphs(self):
-            called.append("cleared")
-
-    monkeypatch.setattr(graph_module.GraphWrapper, "_all_instances", [_Wrapper()])
+    wrapper = object.__new__(evas_graph.LPUGraphWrapper)
+    wrapper.concrete_graph_entries = {}
+    monkeypatch.setattr(graph_module.GraphWrapper, "_all_instances", [wrapper])
     graph_module.GraphWrapper.clear_all_graphs()
-    assert called == ["cleared", True]
+    assert called == [True]
 
 
 def test_clear_all_graphs_tolerates_missing_unpin_hook(monkeypatch, fake_evas_launcher):
     graph_module = import_module("vllm_fl.compilation.graph")
+    evas_graph = import_module("vllm_fl.dispatch.backends.vendor.evas.graph")
     launcher = fake_evas_launcher
 
-    monkeypatch.setattr(graph_module.current_platform, "device_type", "lpu")
     monkeypatch.delattr(launcher, "unpin_graph_modules", raising=False)
 
+    wrapper = object.__new__(evas_graph.LPUGraphWrapper)
+    wrapper.concrete_graph_entries = {}
+    monkeypatch.setattr(graph_module.GraphWrapper, "_all_instances", [wrapper])
     graph_module.GraphWrapper.clear_all_graphs()  # must not raise

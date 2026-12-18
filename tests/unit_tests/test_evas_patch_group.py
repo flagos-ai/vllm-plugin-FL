@@ -31,6 +31,9 @@ def reset_group(monkeypatch):
     monkeypatch.setattr(patches, "_applied", False)
     monkeypatch.setattr(patches, "PATCH_ERRORS", {})
     monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+    from vllm_fl.dispatch.backends.vendor.evas.patches import uva_compat
+
+    monkeypatch.setattr(uva_compat, "apply_uva_compat", lambda: None)
 
 
 @pytest.fixture
@@ -372,3 +375,165 @@ def test_register_model_restores_front_loaded_shim_and_retries(
     assert {"preexisting", "scatter", "torch_compile"} == platform_compat._STEP_DONE
     assert platform_compat._PATCHED
     assert patches._applied
+
+
+def test_group_installs_uva_in_the_same_transaction(monkeypatch, lpu_platform):
+    from vllm.utils import platform_utils
+
+    from vllm_fl.dispatch.backends.vendor.evas.patches import uva_compat
+
+    monkeypatch.setattr(patches, "_applied", False)
+    monkeypatch.setattr(patches, "PATCH_ERRORS", {})
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+    monkeypatch.setattr(platform_compat, "patch_platform_compat", lambda: None)
+    monkeypatch.delattr(platform_utils, "_fl_lpu_uva_patched", raising=False)
+    original_uva = platform_utils.is_uva_available
+    monkeypatch.setattr(platform_utils, "is_uva_available", original_uva)
+    monkeypatch.setattr(uva_compat, "sys", types.SimpleNamespace(modules={}))
+    monkeypatch.setattr(patches, "_PATCH_MODULES", ())
+
+    mark = _patch_utils.undo_mark()
+    try:
+        patches.apply_evas_patches()
+        assert patches._applied is True
+        assert platform_utils.is_uva_available is uva_compat._uva_unavailable
+        assert getattr(platform_utils, "_fl_lpu_uva_patched", False) is True
+        assert patches.PATCH_ERRORS == {}
+    finally:
+        _patch_utils.undo_to(mark)
+    assert platform_utils.is_uva_available is original_uva
+    assert not hasattr(platform_utils, "_fl_lpu_uva_patched")
+
+
+def test_uva_compat_records_and_rolls_back_rebound_modules(monkeypatch):
+    from vllm.utils import platform_utils
+
+    from vllm_fl.dispatch.backends.vendor.evas.patches import uva_compat
+
+    monkeypatch.delattr(platform_utils, "_fl_lpu_uva_patched", raising=False)
+    original_uva = platform_utils.is_uva_available
+    monkeypatch.setattr(platform_utils, "is_uva_available", original_uva)
+    probe = types.ModuleType("vllm._fake_uva_importer")
+    probe.is_uva_available = original_uva
+    monkeypatch.setattr(
+        uva_compat, "sys", types.SimpleNamespace(modules={probe.__name__: probe})
+    )
+
+    mark = _patch_utils.undo_mark()
+    try:
+        assert uva_compat.apply_uva_compat() is True
+        assert platform_utils.is_uva_available is uva_compat._uva_unavailable
+        assert probe.is_uva_available is uva_compat._uva_unavailable
+        assert getattr(platform_utils, "_fl_lpu_uva_patched", False) is True
+    finally:
+        _patch_utils.undo_to(mark)
+    assert platform_utils.is_uva_available is original_uva
+    assert probe.is_uva_available is original_uva
+    assert not hasattr(platform_utils, "_fl_lpu_uva_patched")
+
+
+def test_evas_runtime_guard_group_rolls_back_flag_gems_writes(
+    monkeypatch, lpu_platform
+):
+    from vllm_fl.dispatch.backends.vendor.evas.patches import (
+        evas_triton_guard,
+        sum_dtype_guard,
+    )
+
+    def cat_fn(tensors, dim=0):
+        return None
+
+    def sum_fn(inp, *, dtype=None):
+        return None
+
+    sum_fn.__name__ = "sum"
+    fake = types.ModuleType("flag_gems")
+    fake._FULL_CONFIG = (("cat", cat_fn, None), ("sum", sum_fn, None))
+    fake.FULL_CONFIG_BY_FUNC = {
+        "cat": [("cat", cat_fn, None)],
+        "sum": [("sum", sum_fn, None)],
+    }
+    fake.cat = cat_fn
+    fake.sum = sum_fn
+    monkeypatch.setitem(sys.modules, "flag_gems", fake)
+    monkeypatch.setattr(evas_triton_guard, "_APPLIED", False)
+    monkeypatch.setattr(sum_dtype_guard, "_APPLIED", False)
+    monkeypatch.setattr(patches, "_runtime_applied", False)
+    monkeypatch.setattr(patches, "PATCH_ERRORS", {})
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+
+    def boom():
+        raise RuntimeError("sum guard boom")
+
+    monkeypatch.setattr(sum_dtype_guard, "install_evas_sum_dtype_guard", boom)
+    with pytest.raises(RuntimeError, match="aborted at sum_dtype_guard"):
+        patches.apply_evas_runtime_patches()
+    assert fake._FULL_CONFIG[0][1] is cat_fn
+    assert fake._FULL_CONFIG[1][1] is sum_fn
+    assert fake.FULL_CONFIG_BY_FUNC["cat"][0][1] is cat_fn
+    assert fake.FULL_CONFIG_BY_FUNC["sum"][0][1] is sum_fn
+    assert fake.cat is cat_fn and fake.sum is sum_fn
+    assert evas_triton_guard._APPLIED is False
+    assert patches._runtime_applied is False
+    assert "sum_dtype_guard" in patches.PATCH_ERRORS
+
+
+def test_nonblocking_copy_markers_are_rolled_back(monkeypatch):
+    import torch
+
+    from vllm_fl.dispatch.backends.vendor.evas.patches import nonblocking_copy
+
+    before = {
+        name: (hasattr(torch, name), getattr(torch, name, None))
+        for name in (
+            "_lpu_nonblocking_copy_patched",
+            "_lpu_verified_copy_to_gpu_patched",
+        )
+    }
+    original_copy = torch.Tensor.copy_
+    original_to = torch.Tensor.to
+    mark = _patch_utils.undo_mark()
+    try:
+        nonblocking_copy.patch_nonblocking_copy()
+        assert getattr(torch, "_lpu_nonblocking_copy_patched", False) is True
+    finally:
+        _patch_utils.undo_to(mark)
+    assert torch.Tensor.copy_ is original_copy
+    assert torch.Tensor.to is original_to
+    for name, (had, value) in before.items():
+        assert hasattr(torch, name) is had
+        if had:
+            assert getattr(torch, name) == value
+
+
+def test_uva_compat_rolls_back_when_a_later_module_rejects_rebinding(monkeypatch):
+    from vllm.utils import platform_utils
+
+    from vllm_fl.dispatch.backends.vendor.evas.patches import uva_compat
+
+    class RejectBinding(types.ModuleType):
+        def __setattr__(self, name, value):
+            if name == "is_uva_available":
+                raise RuntimeError("read-only binding")
+            super().__setattr__(name, value)
+
+    monkeypatch.delattr(platform_utils, "_fl_lpu_uva_patched", raising=False)
+    original_uva = platform_utils.is_uva_available
+    monkeypatch.setattr(platform_utils, "is_uva_available", original_uva)
+    probe = types.ModuleType("vllm._fake_uva_importer")
+    probe.is_uva_available = original_uva
+    hostile = RejectBinding("vllm._hostile_uva_importer")
+    types.ModuleType.__setattr__(hostile, "is_uva_available", original_uva)
+    monkeypatch.setattr(
+        uva_compat,
+        "sys",
+        types.SimpleNamespace(
+            modules={probe.__name__: probe, hostile.__name__: hostile}
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="read-only binding"):
+        uva_compat.apply_uva_compat()
+    assert platform_utils.is_uva_available is original_uva
+    assert probe.is_uva_available is original_uva
+    assert not hasattr(platform_utils, "_fl_lpu_uva_patched")

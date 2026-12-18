@@ -112,6 +112,11 @@ def apply_evas_patches() -> None:
             for flag in (n for n in vars(mod) if n.endswith(("_PATCHED", "_APPLIED"))):
                 _patch_utils.record_binding(mod, flag)
             fn()
+        current = "uva_compat"
+        from .uva_compat import apply_uva_compat
+
+        apply_uva_compat()
+        current = None
     except Exception as exc:  # noqa: BLE001 -- restore and abort the group
         _patch_utils.undo_to(mark)
         if current is None:  # preflight already reported its failures
@@ -123,3 +128,38 @@ def apply_evas_patches() -> None:
             "bindings, registry entries and patch latches restored"
         ) from exc
     _applied = True
+
+
+_runtime_applied = False
+
+
+def apply_evas_runtime_patches() -> None:
+    """Install FlagGems guards transactionally before op-table binding."""
+    global _runtime_applied
+    if _runtime_applied:
+        return
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "lpu":
+        return
+    from . import _patch_utils
+
+    mark = _patch_utils.undo_mark()
+    current = "evas_triton_guard"
+    try:
+        for current, module_name, fn_name in (
+            ("evas_triton_guard", "evas_triton_guard", "install_evas_triton_dense_guard"),
+            ("sum_dtype_guard", "sum_dtype_guard", "install_evas_sum_dtype_guard"),
+        ):
+            mod = importlib.import_module(f"{__name__}.{module_name}")
+            _patch_utils.record_binding(mod, "_APPLIED")
+            getattr(mod, fn_name)()
+    except Exception as exc:  # noqa: BLE001 -- restore and abort the group
+        _patch_utils.undo_to(mark)
+        PATCH_ERRORS[current] = exc
+        logger.error("evas runtime guard group aborted at %s", current)
+        raise RuntimeError(
+            f"evas runtime guard group aborted at {current}; "
+            "bindings and patch latches restored"
+        ) from exc
+    _runtime_applied = True

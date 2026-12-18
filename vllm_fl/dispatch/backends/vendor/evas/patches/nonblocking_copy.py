@@ -150,6 +150,7 @@ def patch_nonblocking_copy() -> None:
         torch.Tensor.copy_ = _lpu_copy_
         record_binding(torch.Tensor, "to")
         torch.Tensor.to = _lpu_to
+        record_binding(torch, "_lpu_nonblocking_copy_patched")
         torch._lpu_nonblocking_copy_patched = True  # type: ignore[attr-defined]
 
     if not getattr(torch, "_lpu_verified_copy_to_gpu_patched", False):
@@ -195,4 +196,5 @@ def patch_nonblocking_copy() -> None:
 
         record_binding(CpuGpuBuffer, "copy_to_gpu")
         CpuGpuBuffer.copy_to_gpu = _verified_copy_to_gpu  # type: ignore[method-assign]
+        record_binding(torch, "_lpu_verified_copy_to_gpu_patched")
         torch._lpu_verified_copy_to_gpu_patched = True  # type: ignore[attr-defined]
