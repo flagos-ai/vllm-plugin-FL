@@ -351,14 +351,13 @@ class GraphWrapper:
             instance.clear_graphs()
         if current_platform.device_type == "lpu":
             # The EVAS launcher keeps graph-captured modules pinned; release
-            # them with the graphs. The hook only exists in flagtree builds
-            # that implement module pinning, so probe for it.
+            # them with the graphs through the single backend cleanup hook.
             with suppress(Exception):
-                from triton.backends.evas import launcher as _evas_launcher
+                from vllm_fl.dispatch.backends.vendor.evas.graph import (
+                    unpin_evas_graph_caches,
+                )
 
-                unpin = getattr(_evas_launcher, "unpin_graph_modules", None)
-                if unpin is not None:
-                    unpin()
+                unpin_evas_graph_caches()
 
     def __init__(
         self,

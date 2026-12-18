@@ -142,7 +142,6 @@ class _SegmentedLPUGraph:
 
     def replay(self) -> None:
         self._replays += 1
-        debug = os.environ.get("VLLM_FL_EVAS_GRAPH_DEBUG", "0") == "1"
         for idx, graph in enumerate(self.graphs):
             try:
                 graph.replay()
@@ -170,18 +169,6 @@ class _SegmentedLPUGraph:
                     exc,
                 )
                 raise
-        if debug:
-            lpu = getattr(torch, "lpu", None)
-            if lpu is not None and hasattr(lpu, "mem_get_info"):
-                free_b, _ = lpu.mem_get_info()
-                logger.info(
-                    "EVAS LPUGraph replay OK: desc=%s replay=#%d free=%.1fMiB alloc=%.1fMiB resv=%.1fMiB",
-                    self.descriptor,
-                    self._replays,
-                    free_b / (1 << 20),
-                    lpu.memory_allocated() / (1 << 20),
-                    lpu.memory_reserved() / (1 << 20),
-                )
 
     def reset(self, _safe_reset=_safe_reset_graph) -> None:
         for graph in self.graphs:
@@ -222,6 +209,109 @@ def _candidate_layer_lists(root: Any, min_len: int) -> list[nn.ModuleList]:
     return found
 
 
+def _find_active_layer_list(root: Any, warmup_fn) -> nn.ModuleList | None:
+    """Run one eager warmup pass and pick the active decoder layer list."""
+    candidates = _candidate_layer_lists(root, 1)
+    hit_counts: dict[int, int] = {id(ml): 0 for ml in candidates}
+    probe_hooks: list[Any] = []
+    for ml in candidates:
+        ml_id = id(ml)
+
+        def _make_probe(target_id: int):
+            def _probe(_mod: nn.Module, _inp: Any) -> None:
+                hit_counts[target_id] += 1
+
+            return _probe
+
+        probe_hooks.append(ml[0].register_forward_pre_hook(_make_probe(ml_id)))
+
+    try:
+        # Eager warmup ensures all Triton ELFs are compiled/loaded and
+        # lazy weight caches are populated outside LPUGraph capture.
+        warmup_fn()
+        current_platform.torch_device_fn.synchronize()
+    finally:
+        for handle in probe_hooks:
+            handle.remove()
+
+    active = [ml for ml in candidates if hit_counts.get(id(ml), 0) > 0]
+    if not active:
+        return None
+    return max(active, key=len)
+
+
+def _split_boundary_layers(
+    target_list: nn.ModuleList | None, layers_per_seg: int
+) -> list[nn.Module]:
+    if target_list is None or len(target_list) <= layers_per_seg:
+        return []
+    return [
+        target_list[idx]
+        for idx in range(layers_per_seg, len(target_list), layers_per_seg)
+    ]
+
+
+def _install_split_hooks(
+    split_layers: list[nn.Module],
+    tracker: _GraphHandleTracker,
+    graph_cls: Any,
+    pool: Any,
+    state: dict[str, Any],
+) -> list[Any]:
+    """Start a new LPUGraph segment before each boundary layer."""
+
+    def _split_segment_hook(_mod: nn.Module, _inp: Any) -> None:
+        cur = state["cur"]
+        if cur is None:
+            return
+        state["cur"] = None
+        tracker.finish(cur, succeeded=True)
+        nxt = tracker.begin(graph_cls())
+        nxt.capture_begin(pool=pool)
+        state["cur"] = nxt
+
+    hooks: list[Any] = []
+    for layer in split_layers:
+        hooks.append(layer.register_forward_pre_hook(_split_segment_hook))
+    return hooks
+
+
+def _preupload_segmented_graph(segmented: _SegmentedLPUGraph) -> bool:
+    """Replay once on the default stream to catch TaskMem exhaustion early.
+
+    EVAS SDK uploads graph descriptors into its fixed-size TaskMem pool lazily
+    on the first evGraphLaunch and binds them to that launch stream. Pre-upload
+    once on the default stream (the live replay stream, while capture-time
+    dummy metadata keeps KV/SSM writes disabled via -1/0 sentinel slots) so
+    TaskMem exhaustion is detected at startup and degrades cleanly instead of
+    crashing live serving with evError_t=2057.
+
+    Returns False after resetting the segments when the pool is exhausted;
+    raises after resetting them for any other replay failure.
+    """
+    default_stream_fn = getattr(
+        current_platform.torch_device_fn, "default_stream", None
+    )
+    replay_stream_ctx = (
+        current_platform.torch_device_fn.stream(default_stream_fn())
+        if callable(default_stream_fn)
+        else nullcontext()
+    )
+    try:
+        with replay_stream_ctx:
+            segmented.replay()
+        current_platform.torch_device_fn.synchronize()
+        segmented._replays = 0
+        return True
+    except RuntimeError as exc:
+        if "2057" in str(exc) or "fail to allocate device memory" in str(exc):
+            segmented.reset()
+            current_platform.torch_device_fn.synchronize()
+            return False
+        segmented.reset()
+        raise
+
+
 class LPUGraphWrapper(GraphWrapper):
     """Platform-specific ``GraphWrapper`` for EVAS LPU segmented capture."""
 
@@ -231,70 +321,20 @@ class LPUGraphWrapper(GraphWrapper):
                 entry.graph.reset()
         super().clear_graphs()
 
-    @classmethod
-    def clear_all_graphs(cls) -> None:
-        super().clear_all_graphs()
-        # Graph-captured kernels may keep weight/bias buffers pinned; release
-        # them together with the graphs. These hooks only exist in trees that
-        # implement the corresponding caches, so probe for each one.
-        for module_name, attr in (
-            (
-                "vllm_fl.dispatch.backends.vendor.evas.patches.gemm",
-                "unpin_gemm_graph_caches",
-            ),
-            (
-                "vllm_fl.dispatch.backends.vendor.evas.impl.fp8_methods",
-                "unpin_fp8_graph_caches",
-            ),
-        ):
-            with suppress(Exception):
-                unpin = getattr(importlib.import_module(module_name), attr, None)
-                if unpin is not None:
-                    unpin()
-
     def _warmup_and_find_layer_list(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> nn.ModuleList | None:
         """Run one eager warmup pass and pick the active decoder layer list."""
-        candidates = _candidate_layer_lists(self.runnable, 1)
-        hit_counts: dict[int, int] = {id(ml): 0 for ml in candidates}
-        probe_hooks: list[Any] = []
-        for ml in candidates:
-            ml_id = id(ml)
-
-            def _make_probe(target_id: int):
-                def _probe(_mod: nn.Module, _inp: Any) -> None:
-                    hit_counts[target_id] += 1
-
-                return _probe
-
-            probe_hooks.append(ml[0].register_forward_pre_hook(_make_probe(ml_id)))
-
-        try:
-            # Eager warmup ensures all Triton ELFs are compiled/loaded and
-            # lazy weight caches are populated outside LPUGraph capture.
-            self.runnable(*args, **kwargs)
-            current_platform.torch_device_fn.synchronize()
-        finally:
-            for handle in probe_hooks:
-                handle.remove()
-
-        active = [ml for ml in candidates if hit_counts.get(id(ml), 0) > 0]
-        if not active:
-            return None
-        return max(active, key=len)
+        return _find_active_layer_list(
+            self.runnable, lambda: self.runnable(*args, **kwargs)
+        )
 
     def _warmup_and_find_split_layers(
         self, args: tuple[Any, ...], kwargs: dict[str, Any], layers_per_seg: int
     ) -> list[nn.Module]:
         """Run one eager warmup pass and pick split boundary layers."""
         target_list = self._warmup_and_find_layer_list(args, kwargs)
-        if target_list is None or len(target_list) <= layers_per_seg:
-            return []
-        return [
-            target_list[idx]
-            for idx in range(layers_per_seg, len(target_list), layers_per_seg)
-        ]
+        return _split_boundary_layers(target_list, layers_per_seg)
 
     def _replay_graph(self, entry, args, kwargs):
         if isinstance(entry.graph, _EagerFallbackGraph):
@@ -322,14 +362,7 @@ class LPUGraphWrapper(GraphWrapper):
         output = None
 
         while True:
-            split_layers = (
-                [
-                    target_list[idx]
-                    for idx in range(layers_per_seg, len(target_list), layers_per_seg)
-                ]
-                if target_list is not None and len(target_list) > layers_per_seg
-                else []
-            )
+            split_layers = _split_boundary_layers(target_list, layers_per_seg)
 
             # Free transient warmup / prior-attempt memory before capturing.
             current_platform.torch_device_fn.synchronize()
@@ -338,22 +371,9 @@ class LPUGraphWrapper(GraphWrapper):
 
             tracker = _GraphHandleTracker()
             state: dict[str, Any] = {"cur": None}
-            split_hooks: list[Any] = []
-
-            def _split_segment_hook(
-                _mod: nn.Module, _inp: Any, _tracker=tracker
-            ) -> None:
-                cur = state["cur"]
-                if cur is None:
-                    return
-                state["cur"] = None
-                _tracker.finish(cur, succeeded=True)
-                nxt = _tracker.begin(self._graph_type())
-                nxt.capture_begin(pool=pool)
-                state["cur"] = nxt
-
-            for layer in split_layers:
-                split_hooks.append(layer.register_forward_pre_hook(_split_segment_hook))
+            split_hooks = _install_split_hooks(
+                split_layers, tracker, self._graph_type(), pool, state
+            )
 
             try:
                 with ExitStack() as stack:
@@ -437,42 +457,17 @@ class LPUGraphWrapper(GraphWrapper):
         segmented = _SegmentedLPUGraph(
             tracker.captured, descriptor=entry.batch_descriptor
         )
-        # EVAS SDK uploads graph descriptors into its fixed-size TaskMem pool
-        # lazily on the first evGraphLaunch and binds them to that launch
-        # stream. Pre-upload once on the default stream (the live replay
-        # stream, while capture-time dummy metadata keeps KV/SSM writes
-        # disabled via -1/0 sentinel slots) so TaskMem exhaustion is detected
-        # at startup and degrades cleanly to eager instead of crashing live
-        # serving with evError_t=2057.
-        default_stream_fn = getattr(
-            current_platform.torch_device_fn, "default_stream", None
-        )
-        replay_stream_ctx = (
-            current_platform.torch_device_fn.stream(default_stream_fn())
-            if callable(default_stream_fn)
-            else nullcontext()
-        )
-        try:
-            with replay_stream_ctx:
-                segmented.replay()
-            current_platform.torch_device_fn.synchronize()
-            segmented._replays = 0
-        except RuntimeError as exc:
-            if "2057" in str(exc) or "fail to allocate device memory" in str(exc):
-                segmented.reset()
-                current_platform.torch_device_fn.synchronize()
-                logger.warning(
-                    "EVAS LPUGraph TaskMem exhausted uploading %s (%d segments); "
-                    "falling back to eager for this batch size.",
-                    entry.batch_descriptor,
-                    num_segments,
-                )
-                entry.output = None
-                entry.graph = _EagerFallbackGraph()
-                self._finish_capture_inputs(entry, capture_inputs)
-                return output
-            segmented.reset()
-            raise
+        if not _preupload_segmented_graph(segmented):
+            logger.warning(
+                "EVAS LPUGraph TaskMem exhausted uploading %s (%d segments); "
+                "falling back to eager for this batch size.",
+                entry.batch_descriptor,
+                num_segments,
+            )
+            entry.output = None
+            entry.graph = _EagerFallbackGraph()
+            self._finish_capture_inputs(entry, capture_inputs)
+            return output
 
         logger.info(
             "EVAS LPUGraph captured & uploaded %s: %d segment(s) (layers_per_segment=%d)",
@@ -488,27 +483,16 @@ class LPUGraphWrapper(GraphWrapper):
         return output
 
 
-def _unpin_evas_graph_caches() -> None:
-    """Release EVAS Triton/plugin graph-pinned caches when graphs are cleared."""
+def unpin_evas_graph_caches() -> None:
+    """Release EVAS Triton graph-pinned modules when graphs are cleared."""
     with suppress(Exception):
         launcher = importlib.import_module("triton.backends.evas.launcher")
         unpin = getattr(launcher, "unpin_graph_modules", None)
         if callable(unpin):
             unpin()
-    for module_name, attr in (
-        (
-            "vllm_fl.dispatch.backends.vendor.evas.patches.gemm",
-            "unpin_gemm_graph_caches",
-        ),
-        (
-            "vllm_fl.dispatch.backends.vendor.evas.impl.fp8_methods",
-            "unpin_fp8_graph_caches",
-        ),
-    ):
-        with suppress(Exception):
-            unpin = getattr(importlib.import_module(module_name), attr, None)
-            if callable(unpin):
-                unpin()
+
+
+_unpin_evas_graph_caches = unpin_evas_graph_caches
 
 
 def _make_evas_model_graph_manager_cls():
@@ -677,31 +661,7 @@ def _make_evas_model_graph_manager_cls():
         def _probe_active_layer_list(
             self, model: nn.Module, warmup_fn
         ) -> nn.ModuleList | None:
-            candidates = _candidate_layer_lists(model, 1)
-            hit_counts: dict[int, int] = {id(ml): 0 for ml in candidates}
-            probe_hooks: list[Any] = []
-            for ml in candidates:
-                ml_id = id(ml)
-
-                def _make_probe(target_id: int):
-                    def _probe(_mod: nn.Module, _inp: Any) -> None:
-                        hit_counts[target_id] += 1
-
-                    return _probe
-
-                probe_hooks.append(
-                    ml[0].register_forward_pre_hook(_make_probe(ml_id))
-                )
-            try:
-                warmup_fn()
-                current_platform.torch_device_fn.synchronize()
-            finally:
-                for handle in probe_hooks:
-                    handle.remove()
-            active = [ml for ml in candidates if hit_counts.get(id(ml), 0) > 0]
-            if not active:
-                return None
-            return max(active, key=len)
+            return _find_active_layer_list(model, warmup_fn)
 
         def _capture_segmented_desc(
             self,
@@ -714,16 +674,7 @@ def _make_evas_model_graph_manager_cls():
             graph_cls = self._graph_type()
 
             while True:
-                split_layers = (
-                    [
-                        target_list[idx]
-                        for idx in range(
-                            layers_per_seg, len(target_list), layers_per_seg
-                        )
-                    ]
-                    if target_list is not None and len(target_list) > layers_per_seg
-                    else []
-                )
+                split_layers = _split_boundary_layers(target_list, layers_per_seg)
                 forward_fn = create_forward_fn(desc, warmup=False)
                 current_platform.torch_device_fn.synchronize()
                 gc.collect()
@@ -733,29 +684,15 @@ def _make_evas_model_graph_manager_cls():
                 state: dict[str, Any] = {"cur": None}
                 split_hooks: list[Any] = []
 
-                def _split_segment_hook(
-                    _mod: nn.Module, _inp: Any, _tracker=tracker
-                ) -> None:
-                    cur = state["cur"]
-                    if cur is None:
-                        return
-                    state["cur"] = None
-                    _tracker.finish(cur, succeeded=True)
-                    nxt = _tracker.begin(graph_cls())
-                    nxt.capture_begin(pool=active_pool)
-                    state["cur"] = nxt
-
-                for layer in split_layers:
-                    split_hooks.append(
-                        layer.register_forward_pre_hook(_split_segment_hook)
-                    )
-
                 try:
                     with (
                         set_current_vllm_config(self.vllm_config),
                         capture_pool(self.pool, self.vllm_config) as active_pool,
                         current_platform.torch_device_fn.stream(capture_stream),
                     ):
+                        split_hooks = _install_split_hooks(
+                            split_layers, tracker, graph_cls, active_pool, state
+                        )
                         get_offloader().sync_prev_onload()
                         first_graph = tracker.begin(graph_cls())
                         first_graph.capture_begin(pool=active_pool)
@@ -798,35 +735,14 @@ def _make_evas_model_graph_manager_cls():
             num_segments = len(tracker.captured)
             segmented = _SegmentedLPUGraph(tracker.captured, descriptor=desc)
 
-            # Pre-upload on the live default stream so TaskMem exhaustion is
-            # caught at startup (while dummy slots are -1/0) and degrades
-            # cleanly instead of crashing live serving with evError_t=2057.
-            default_stream_fn = getattr(
-                current_platform.torch_device_fn, "default_stream", None
-            )
-            replay_ctx = (
-                current_platform.torch_device_fn.stream(default_stream_fn())
-                if callable(default_stream_fn)
-                else nullcontext()
-            )
-            try:
-                with replay_ctx:
-                    segmented.replay()
-                current_platform.torch_device_fn.synchronize()
-                segmented._replays = 0
-            except RuntimeError as exc:
-                if "2057" in str(exc) or "fail to allocate device memory" in str(exc):
-                    segmented.reset()
-                    current_platform.torch_device_fn.synchronize()
-                    logger.warning(
-                        "EVAS V2 LPUGraph TaskMem exhausted uploading %s "
-                        "(%d segments); dropping this capture bucket.",
-                        desc,
-                        num_segments,
-                    )
-                    return None
-                segmented.reset()
-                raise
+            if not _preupload_segmented_graph(segmented):
+                logger.warning(
+                    "EVAS V2 LPUGraph TaskMem exhausted uploading %s "
+                    "(%d segments); dropping this capture bucket.",
+                    desc,
+                    num_segments,
+                )
+                return None
 
             logger.info(
                 "EVAS V2 LPUGraph captured & uploaded %s: %d segment(s) "

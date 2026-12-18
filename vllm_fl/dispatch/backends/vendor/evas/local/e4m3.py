@@ -16,12 +16,9 @@ reciprocal -- see the fast-path comment above ``quant_act_per_block``.
 
 from __future__ import annotations
 
-import logging
 import os
 
 import torch
-
-logger = logging.getLogger(__name__)
 
 
 def dequant_e4m3(u8: torch.Tensor) -> torch.Tensor:
@@ -170,7 +167,6 @@ _ACT_QUANT_EVAS_ENABLED = os.environ.get(
 ).strip().lower() not in {"", "0", "false", "no", "off"}
 _ACT_QUANT_OP = None
 _ACT_QUANT_PROBED = False
-_ACT_QUANT_ANNOUNCED = {"done": False}
 
 
 def _evas_act_quant_op():
@@ -226,13 +222,6 @@ def _evas_act_quant_usable(A: torch.Tensor, block: int, fp8_max: float) -> bool:
     return _evas_act_quant_op() is not None
 
 
-def _announce_act_quant_path(path: str, detail: str = "") -> None:
-    if _ACT_QUANT_ANNOUNCED["done"]:
-        return
-    _ACT_QUANT_ANNOUNCED["done"] = True
-    logger.info("[fp8-act-quant] path: %s%s", path, f" ({detail})" if detail else "")
-
-
 def quant_act_per_block(
     A: torch.Tensor, block: int = 128, fp8_max: float = 448.0, eps: float = 1e-10
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -279,9 +268,7 @@ def quant_act_per_block(
         # process-wide switch that silently changes every later request.
         x2d = A if A.dim() == 2 else A.reshape(-1, k)
         q, s = _ACT_QUANT_OP(x2d, block, eps)
-        _announce_act_quant_path("kernel", "evas per_token_group_quant_fp8")
         return q.view(torch.uint8).reshape(A.shape), s.reshape(A.shape[:-1] + (nb,))
-    _announce_act_quant_path("torch", "kernel path not applicable")
     xf = A.float().reshape(-1, nb, block)
     amax = xf.abs().amax(dim=-1).clamp_min(eps)  # [M, nb]
     scale = (amax / fp8_max).to(torch.float32)

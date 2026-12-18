@@ -16,6 +16,7 @@ import os
 
 import torch
 
+from ..local.double_die import is_double_die_enabled
 from ..local.gems_ops import get_gems_op
 from ._patch_utils import rebind, record_binding
 
@@ -153,13 +154,7 @@ def _compute_gdn_gating_lpu(
         alog_flat = alog_flat.contiguous()
 
     M = a2.shape[0]
-    lpu = getattr(torch, "lpu", None)
-    dual = bool(
-        lpu is not None
-        and callable(getattr(lpu, "is_double_die_enabled", None))
-        and lpu.is_double_die_enabled()
-    )
-    if dual:
+    if is_double_die_enabled():
         # Keep tiny (M, HV) gating buffers single-die so reshaping to
         # (q_shape[0], q_shape[1], HV) with q_shape[0] == 1 never carries a
         # stale split_dim=0 descriptor across mixed prefill+decode batches.

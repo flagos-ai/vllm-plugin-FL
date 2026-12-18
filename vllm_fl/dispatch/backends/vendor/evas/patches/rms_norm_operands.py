@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+from ..local.double_die import is_double_die_enabled
 from ._patch_utils import record_binding
 
 _PATCHED_ATTR = "_lpu_rms_norm_operands_patched"
@@ -72,7 +73,7 @@ def _wrap_rms_norm(upstream):
     """Wrap the dispatch op so its operands are kernel-shaped and faithful."""
 
     def rms_norm(obj, x, residual=None):
-        if not torch.lpu.is_double_die_enabled():
+        if not is_double_die_enabled():
             return upstream(obj, x, residual)
         orig_shape = None
         if residual is None:
@@ -89,18 +90,12 @@ _GEMMA_RMS_NORM_KERNEL = None
 _RMSNORM_GATED_KERNEL = None
 
 
-def _is_lpu_double_die() -> bool:
-    lpu = getattr(torch, "lpu", None)
-    fn = getattr(lpu, "is_double_die_enabled", None)
-    return bool(callable(fn) and fn())
-
-
 def _alloc_matching_lpu(
     shape: tuple[int, ...],
     dtype: torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
-    if _is_lpu_double_die():
+    if is_double_die_enabled():
         sd = None if shape[0] <= 1 else 0
         return torch.ops.lpu.empty_with_format(
             list(shape),
@@ -224,7 +219,7 @@ def _lpu_gemma_rms_norm(
 ):
     import triton
 
-    if _is_lpu_double_die():
+    if is_double_die_enabled():
         x = _repair(x)
         if residual is not None:
             residual = _repair(residual)
@@ -376,7 +371,7 @@ def _lpu_rmsnorm_gated(
     if weight.shape != (hidden,) or not weight.is_contiguous():
         return None
 
-    if _is_lpu_double_die():
+    if is_double_die_enabled():
         x = _repair(x)
     x = _ensure_dense_zero_offset(x)
 
@@ -394,7 +389,7 @@ def _lpu_rmsnorm_gated(
         if z.shape != x.shape or z.stride(-1) != 1:
             return None
         z_in = _ensure_dense_zero_offset(z)
-        if _is_lpu_double_die():
+        if is_double_die_enabled():
             z_in = _repair(z_in)
         if x.ndim == 2:
             z_sm, z_sh = z_in.stride(0), g_dim

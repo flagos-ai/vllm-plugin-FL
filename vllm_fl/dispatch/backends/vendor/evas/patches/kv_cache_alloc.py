@@ -30,6 +30,7 @@ from math import prod
 
 import torch
 
+from ..local.double_die import is_double_die_enabled
 from ._patch_utils import rebind, record_binding
 
 logger = logging.getLogger(__name__)
@@ -179,12 +180,7 @@ def _plan(kv_cache_config, layout, kernel_block_sizes):
 
 
 def _is_lpu_double_die(device) -> bool:
-    dev = torch.device(device)
-    if dev.type != "lpu":
-        return False
-    lpu = getattr(torch, "lpu", None)
-    fn = getattr(lpu, "is_double_die_enabled", None)
-    return bool(callable(fn) and fn())
+    return torch.device(device).type == "lpu" and is_double_die_enabled()
 
 
 def _empty_cache_buffer(numel, dtype, device, *, die_affinity: int | None = None):

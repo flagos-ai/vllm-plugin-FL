@@ -24,64 +24,12 @@ and the module attributes.
 
 from __future__ import annotations
 
-import os
-import time
-
 import torch
 
 from ._patch_utils import record_binding
 
 _GATED = {"cat", "cat.out", "tril", "tril.out", "tril_"}
 _APPLIED = False
-
-# Optional low-overhead call marker for wedge chasing: one appended line per
-# call of a tracked op (name, shapes, pid, monotonic time). Set before engine
-# start; the extra names come from VLLM_FL_EVAS_OP_MARKER_OPS so a run can
-# narrow the tracked set without touching code. This is forensic-only: the
-# marker is a no-op unless VLLM_FL_EVAS_OP_MARKER is set.
-_MARKER_PATH = os.environ.get("VLLM_FL_EVAS_OP_MARKER")
-_MARKER_OPS = _GATED | {
-    name.strip()
-    for name in os.environ.get("VLLM_FL_EVAS_OP_MARKER_OPS", "").split(",")
-    if name.strip()
-}
-_marker_fd = None
-
-
-def _marker_write(name, args):
-    global _marker_fd
-    if not _MARKER_PATH:
-        return
-    try:
-        if _marker_fd is None:
-            _marker_fd = os.open(
-                _MARKER_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600
-            )
-        parts = [f"{time.monotonic_ns()} pid={os.getpid()} {name}"]
-        for t in args[:3]:
-            if isinstance(t, torch.Tensor):
-                parts.append(f"{tuple(t.shape)}:{t.dtype}:{t.storage_offset()}")
-            elif isinstance(t, (list, tuple)) and t and isinstance(t[0], torch.Tensor):
-                parts.append(
-                    f"list{len(t)}[{tuple(t[0].shape)}]:{t[0].dtype}:{t[0].storage_offset()}"
-                )
-        os.write(_marker_fd, (" ".join(parts) + "\n").encode())
-    except Exception:  # noqa: BLE001 - a marker must never break the op
-        pass
-
-
-def _marked(name, orig):
-    if getattr(orig, "_lpu_marker", False):
-        return orig
-
-    def fn(*args, **kwargs):
-        _marker_write(name, args)
-        return orig(*args, **kwargs)
-
-    fn._lpu_marker = True
-    fn.__name__ = getattr(orig, "__name__", name)
-    fn.__doc__ = getattr(orig, "__doc__", None)
-    return fn
 
 
 def _is_dense(t: torch.Tensor) -> bool:
@@ -151,17 +99,14 @@ def _rewrap_entry(entry, cache):
     if not entry or len(entry) < 2:
         return entry
     name = entry[0]
-    tracked = name in _GATED or (_MARKER_PATH and name in _MARKER_OPS)
-    if not tracked:
+    if name not in _GATED:
         return entry
     orig = entry[1]
     if not callable(orig):
         return entry
     wrapped = cache.get(id(orig))
     if wrapped is None:
-        wrapped = _wrap(name, orig) if name in _GATED else orig
-        if _MARKER_PATH and name in _MARKER_OPS:
-            wrapped = _marked(name, wrapped)
+        wrapped = _wrap(name, orig)
         cache[id(orig)] = wrapped
     return (entry[0], wrapped) + tuple(entry[2:])
 

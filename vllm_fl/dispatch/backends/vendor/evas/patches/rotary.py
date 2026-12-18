@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+from ..local.double_die import is_double_die_enabled
 from ._patch_utils import rebind, record_binding
 
 _PATCHED_ATTR = "_lpu_rope_operands_patched"
@@ -312,13 +313,7 @@ def _patch_mrope_forward() -> None:
             is_3d = positions.ndim == 2
             if is_3d:
                 cos_sin = cos_sin.reshape(3, num_tokens, self.rotary_dim)
-                lpu_mod = getattr(torch, "lpu", None)
-                if (
-                    lpu_mod is not None
-                    and callable(getattr(lpu_mod, "is_double_die_enabled", None))
-                    and lpu_mod.is_double_die_enabled()
-                    and cos_sin.split_dim() != -1
-                ):
+                if is_double_die_enabled() and cos_sin.split_dim() != -1:
                     cs_local = torch.ops.lpu.empty_with_format(
                         list(cos_sin.shape),
                         dtype=cos_sin.dtype,
@@ -478,13 +473,7 @@ def _patch_apply_rotary_emb_forward() -> None:
             cos_in = cos if (cos.is_contiguous() and cos.storage_offset() == 0) else cos.contiguous()
             sin_in = sin if (sin.is_contiguous() and sin.storage_offset() == 0) else sin.contiguous()
 
-            lpu_mod = getattr(torch, "lpu", None)
-            dual = bool(
-                lpu_mod is not None
-                and callable(getattr(lpu_mod, "is_double_die_enabled", None))
-                and lpu_mod.is_double_die_enabled()
-            )
-            if dual:
+            if is_double_die_enabled():
                 if cos_in.split_dim() != -1:
                     c_local = torch.ops.lpu.empty_with_format(
                         list(cos_in.shape),

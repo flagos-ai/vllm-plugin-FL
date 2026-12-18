@@ -410,7 +410,6 @@ Any unexpected value means a different wheel or checkout is on `PYTHONPATH`.
 | `USE_FLAGGEMS` | `1` | Framework default; LPU needs it on. |
 | `ENABLE_DOUBLE_DIE` | `1` | One device across both dies. |
 | `EV_SET_DEVICES` | unset | SDK card mask; unset enumerates every card. |
-| `VLLM_FL_EVAS_KV_CPU_DEQUANT_THRESHOLD` | `1610612736` | Bytes above which KV dequantisation runs on the CPU. |
 | `TRITON_ALWAYS_COMPILE` | `0` | Reuse the Triton disk cache between runs. |
 
 EVAS enables FlagGems by default and excludes the selectors in

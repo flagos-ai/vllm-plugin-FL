@@ -19,6 +19,7 @@ import logging
 
 import torch
 
+from ..local.double_die import is_double_die_enabled
 from ._patch_utils import record_binding
 
 logger = logging.getLogger(__name__)
@@ -87,13 +88,7 @@ def _lpu_split_qkv_gate(
     q_size = num_heads * head_dim
     kv_size = num_kv_heads * head_dim
 
-    lpu_mod = getattr(torch, "lpu", None)
-    dual = bool(
-        lpu_mod is not None
-        and callable(getattr(lpu_mod, "is_double_die_enabled", None))
-        and lpu_mod.is_double_die_enabled()
-    )
-    if dual:
+    if is_double_die_enabled():
         sd = 0 if (num_tokens >= 2 and num_tokens % 2 == 0) else None
         alloc = lambda cols: torch.ops.lpu.empty_with_format(
             (num_tokens, cols),

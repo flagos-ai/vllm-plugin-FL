@@ -29,7 +29,6 @@ def _fake_flag_gems(config, by_func, live):
 def _install(monkeypatch, module):
     monkeypatch.setitem(sys.modules, "flag_gems", module)
     monkeypatch.setattr(guard, "_APPLIED", False)
-    monkeypatch.setattr(guard, "_MARKER_PATH", None)
     assert guard.install_evas_triton_dense_guard() is True
 
 
