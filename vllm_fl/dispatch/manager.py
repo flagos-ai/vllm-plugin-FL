@@ -36,6 +36,10 @@ _RECORDED_FLAGOS_OPS: Set[Tuple[str, str]] = set()  # (op_name, impl_id)
 
 
 def _can_retry_failed_op(op_name: str) -> bool:
+    # A W8A8 failure can follow a quantization/GEMM launch. Never rerun the
+    # operation through another implementation after execution has started.
+    if op_name == "w8a8_dynamic_per_token_linear":
+        return False
     if get_policy().strict:
         return False
     if op_name not in ("rms_norm", "rotary_embedding"):

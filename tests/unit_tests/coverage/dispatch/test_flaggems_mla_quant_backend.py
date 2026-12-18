@@ -1446,10 +1446,11 @@ class TestFlagGemsRegisterOps:
         return registry
 
     def test_all_ops_registered(self, registered):
-        """The 12 distinct operator names land in the registry."""
+        """The 13 distinct operator names land in the registry."""
         ops = set(registered.list_operators())
         assert ops == {
             "dynamic_per_token_quant_int8",
+            "w8a8_dynamic_per_token_linear",
             "silu_and_mul",
             "gelu_and_mul",
             "rms_norm",
@@ -1543,7 +1544,7 @@ class TestFlagGemsRegisterOps:
         ops = set(registry.list_operators())
         assert "silu_and_mul" not in ops
         assert "rms_norm" in ops
-        assert len(ops) == 11
+        assert len(ops) == 12
 
     def test_bind_is_available_wraps_transparently(self, stubs):
         """_bind_is_available delegates and exposes the probe attribute."""
