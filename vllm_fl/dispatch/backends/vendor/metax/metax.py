@@ -33,6 +33,10 @@ def register_attention_backends():
         class_path="vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla.flashmla.MacaFlashMLABackend",
     )
     register_backend(
+        AttentionBackendEnum.FLASHMLA_SPARSE,
+        class_path="vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla.sparse.MacaSparseMLABackend",
+    )
+    register_backend(
         AttentionBackendEnum.FLASH_ATTN,
         class_path="vllm_fl.dispatch.backends.vendor.metax.impl.attention.flash_attn.MacaFlashAttentionBackend",
     )
@@ -163,10 +167,7 @@ class MacaBackend(Backend):
 
     def attention_backend(self, use_mla: bool = False, use_sparse: bool = False) -> str:
         """
-        Get the MACA FlashAttention or dense FlashMLA backend class path.
-
-        Sparse MLA needs a MACA-specific implementation; the native NVIDIA
-        FLASHMLA_SPARSE backend cannot execute on MetaX hardware.
+        Get the MACA attention backend class path.
 
         Args:
             use_mla: Whether to use Multi-head Latent Attention (MLA)
@@ -181,10 +182,7 @@ class MacaBackend(Backend):
 
         if use_mla:
             if use_sparse:
-                raise NotImplementedError(
-                    "Sparse MLA is not supported by the MetaX backend on vLLM 0.32; "
-                    "a MACA-specific sparse attention implementation is required."
-                )
+                return AttentionBackendEnum.FLASHMLA_SPARSE.get_path()
             return AttentionBackendEnum.FLASHMLA.get_path()
 
         # Default to FLASH_ATTN

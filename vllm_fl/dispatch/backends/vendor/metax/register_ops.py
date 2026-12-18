@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 
-from vllm_fl.dispatch.types import OpImpl, BackendImplKind, BackendPriority
+from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
 
 
 def _native_ops_available(hardware_available, *qualified_names: str) -> bool:
@@ -150,4 +151,77 @@ def register_builtins(registry) -> None:
         ),
     ]
 
+    try:
+        scaled_mm = getattr(importlib.import_module("flag_gems"), "mm_w8a8_int8", None)
+    except ModuleNotFoundError as error:
+        if error.name != "flag_gems":
+            raise
+        scaled_mm = None
+    if callable(scaled_mm):
+        from vllm_fl.dispatch.config import get_effective_config
+
+        from .impl.w8a8_linear import prepare_w8a8_linear_weight
+
+        impls.append(
+            OpImpl(
+                op_name="prepare_w8a8_linear_weight",
+                impl_id="vendor.metax",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(
+                    prepare_w8a8_linear_weight,
+                    lambda: (
+                        is_avail()
+                        and "prepare_w8a8_linear_weight"
+                        in get_effective_config().get("op_backends", {})
+                    ),
+                ),
+                vendor="metax",
+                priority=BackendPriority.VENDOR,
+            )
+        )
+        impls.append(
+            OpImpl(
+                op_name="w8a8_scaled_mm",
+                impl_id="vendor.metax",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(scaled_mm, is_avail),
+                vendor="metax",
+                priority=BackendPriority.VENDOR,
+            )
+        )
+    from .impl.w8a8_moe_sdk import (
+        available as sdk_moe_available,
+        w8a8_moe_experts as sdk_moe_experts,
+    )
+
+    impls.append(
+        OpImpl(
+            op_name="w8a8_moe_experts",
+            impl_id="vendor.metax.sdk",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(
+                sdk_moe_experts, functools.partial(sdk_moe_available, is_avail)
+            ),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        )
+    )
+    try:
+        fgv = importlib.import_module("flaggems_vllm")
+    except ModuleNotFoundError as error:
+        if error.name != "flaggems_vllm":
+            raise
+    else:
+        staged = getattr(fgv, "staged_sparse_mla_fwd", None)
+        if callable(staged) and "partial" in inspect.signature(staged).parameters:
+            impls.append(
+                OpImpl(
+                    op_name="staged_sparse_mla_fwd",
+                    impl_id="vendor.metax",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(staged, is_avail),
+                    vendor="metax",
+                    priority=BackendPriority.VENDOR,
+                )
+            )
     registry.register_many(impls)

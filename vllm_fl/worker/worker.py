@@ -110,6 +110,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_fl.dispatch.io_common import managed_inference_mode
+from vllm_fl.models.glm5next import install_glm5next_w8a8
 from vllm_fl.worker.runtime import _initialize_fl_runtime
 
 logger = init_logger(__name__)
@@ -726,6 +727,7 @@ class WorkerFL(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        install_glm5next_w8a8(self.vllm_config)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),

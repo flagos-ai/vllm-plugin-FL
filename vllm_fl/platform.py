@@ -425,6 +425,12 @@ class PlatformFL(Platform):
         from vllm_fl.dispatch.backends.vendor.metax.patches import ensure_patches
 
         failed_patches = ensure_patches()
+        if "mhc" in failed_patches:
+            text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+            if getattr(text_config, "mhc", False):
+                raise RuntimeError(
+                    "MetaX mHC registration is required for this model"
+                ) from failed_patches["mhc"]
         if failed_patches:
             logger.warning("metax patches not applied: %s", sorted(failed_patches))
 
@@ -886,6 +892,18 @@ class PlatformFL(Platform):
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
         )
+        if cls.vendor_name == "metax" and use_mla and use_sparse:
+            from vllm.utils.import_utils import resolve_obj_by_qualname
+
+            backend_cls = resolve_obj_by_qualname(backend_path)
+            reasons = backend_cls.validate_configuration(
+                **attn_selector_config._asdict(),
+                device_capability=cls.get_device_capability(),
+            )
+            if num_heads is not None and num_heads > 64:
+                reasons.append("MACA BF16 sparse MLA supports up to 64 local heads")
+            if reasons:
+                raise NotImplementedError(", ".join(reasons))
 
         logger.info_once(
             "Using attention backend via dispatch (use_mla=%s, use_sparse=%s): %s",
@@ -1322,15 +1340,24 @@ class PlatformFL(Platform):
             from vllm.ir import ops as ir_ops  # noqa: F401 - populate IR registry
             from vllm.ir.op import IrOp
 
+            from vllm_fl.dispatch.backends.vendor.metax.impl.attention.ops._kernel_utils import (
+                has_cuda_or_composite_kernel,
+            )
+
             preferred = ["native"] if using_inductor else ["vllm_c", "native"]
-            # An empty wheel's _C schemas do not register IR implementations.
-            # Filter each op separately, including defaults such as sparse GELU.
+            # An IR entry can also be present when the empty wheel has only
+            # the underlying _C schema. Check the individual norm kernels.
             return IrOpPriorityConfig(
                 **{
                     field.name: [
                         provider
                         for provider in preferred
                         if provider in IrOp.registry[field.name].impls
+                        and (
+                            provider != "vllm_c"
+                            or field.name not in ("rms_norm", "fused_add_rms_norm")
+                            or has_cuda_or_composite_kernel(f"_C::{field.name}")
+                        )
                     ]
                     for field in fields(IrOpPriorityConfig)
                 }
