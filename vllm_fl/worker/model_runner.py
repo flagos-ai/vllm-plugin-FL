@@ -7972,24 +7972,51 @@ class ModelRunnerFL(
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> dict[str, torch.Tensor]:
         """Allocate vLLM 0.32 manager views and bind each backend's kernel views."""
-        allocation_context = kv_cache_allocation_context or nullcontext()
-        with allocation_context:
-            kv_caches = allocate_kv_cache(
-                kv_cache_config,
-                self.device,
-                self.cache_config.get_resolved_kv_cache_layout(),
-                kernel_block_sizes,
-            )
-        for layer_name, target_layer_name in self.shared_kv_cache_layers.items():
-            logger.debug("%s reuses KV cache of %s", layer_name, target_layer_name)
-            kv_caches[layer_name] = kv_caches[target_layer_name]
-        num_attn_module = (
-            2 if self.model_config.hf_config.model_type == "longcat_flash" else 1
-        )
         attn_groups = [group for groups in self.attn_groups for group in groups]
         if self.speculative_config and get_pp_group().is_last_rank:
             attn_groups += getattr(self.drafter, "draft_attn_groups", [])
-        kernel_kv_caches = map_kv_caches_to_kernel_blocks(kv_caches, attn_groups)
+
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        allocation_context = kv_cache_allocation_context or nullcontext()
+        with allocation_context:
+            kernel_kv_caches = None
+            if self.use_ascend_attention and layout.name == "LHBNC":
+                from vllm_fl.dispatch.backends.vendor.ascend.impl.attention import (
+                    AscendAttentionBackend,
+                )
+                from vllm_fl.kv_cache.ascend.hybrid import allocate_ascend_kv_cache
+
+                cache_groups = [
+                    group
+                    for group in attn_groups
+                    if not isinstance(group.kv_cache_spec, EncoderOnlyAttentionSpec)
+                ]
+                if cache_groups and all(
+                    issubclass(group.backend, AscendAttentionBackend)
+                    for group in cache_groups
+                ):
+                    kernel_kv_caches, kv_caches, _ = allocate_ascend_kv_cache(
+                        kv_cache_config,
+                        self.device,
+                        layout,
+                        kernel_block_sizes,
+                        cache_groups,
+                        use_dense=False,
+                    )
+            if kernel_kv_caches is None:
+                kv_caches = allocate_kv_cache(
+                    kv_cache_config, self.device, layout, kernel_block_sizes
+                )
+        for layer_name, target_layer_name in self.shared_kv_cache_layers.items():
+            logger.debug("%s reuses KV cache of %s", layer_name, target_layer_name)
+            kv_caches[layer_name] = kv_caches[target_layer_name]
+            if kernel_kv_caches is not None:
+                kernel_kv_caches[layer_name] = kernel_kv_caches[target_layer_name]
+        num_attn_module = (
+            2 if self.model_config.hf_config.model_type == "longcat_flash" else 1
+        )
+        if kernel_kv_caches is None:
+            kernel_kv_caches = map_kv_caches_to_kernel_blocks(kv_caches, attn_groups)
         bind_kv_cache(
             kv_caches,
             self.compilation_config.static_forward_context,
