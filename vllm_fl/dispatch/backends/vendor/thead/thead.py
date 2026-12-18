@@ -66,7 +66,9 @@ class TheadBackend(Backend):
         """
         Get the attention backend class path for PPU.
 
-        Returns the TheadFlashAttentionBackend which uses the FA3 wheel.
+        Dense MHA uses the TheadFlashAttentionBackend (FA3 wheel). MLA models
+        use upstream's portable Triton MLA backend, because the PPU FA3 bridge
+        is dense-only and cannot handle the 576-wide MLA head.
 
         Args:
             use_mla: Whether to use Multi-head Latent Attention (MLA)
@@ -75,11 +77,21 @@ class TheadBackend(Backend):
         Returns:
             Fully qualified class path string
         """
-        if use_mla or use_sparse:
-            # Fall back to standard FLASH_ATTN for MLA/sparse
-            from vllm.v1.attention.backends.registry import AttentionBackendEnum
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-            return AttentionBackendEnum.FLASH_ATTN.get_path()
+        if use_sparse:
+            # DSA needs sparse MLA kernels that neither the PPU FA3 bridge nor
+            # upstream Triton MLA provide. Reject instead of silently routing
+            # a sparse model to a dense backend.
+            raise NotImplementedError(
+                "Sparse MLA (DSA) is not implemented for T-Head PPU yet."
+            )
+
+        if use_mla:
+            # Upstream Triton MLA is platform agnostic (no CUDA-only kernels
+            # and no compute-capability gate), so it runs on PPU via FlagTree
+            # Triton. FLASH_ATTN would mis-handle the MLA head layout.
+            return AttentionBackendEnum.TRITON_MLA.get_path()
 
         return (
             "vllm_fl.dispatch.backends.vendor.thead.impl.attention."
