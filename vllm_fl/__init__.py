@@ -408,6 +408,21 @@ def register_model():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "hygon":
+        # vLLM 0.32 serves sparse MLA through the native FlashMLA extension,
+        # which the HCU empty build does not ship. Rebind its kernels to the
+        # FlagGems Triton implementations before the model is built.
+        try:
+            from vllm_fl.dispatch.backends.vendor.hygon.patches.sparse_mla import (
+                install_sparse_mla_patches,
+            )
+
+            install_sparse_mla_patches()
+        except Exception as exc:
+            logger.warning(
+                "[vllm_fl] Hygon sparse MLA patch not installed: %s", exc
+            )
+
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
             install_worker_cleanup,
