@@ -1,0 +1,4 @@
+# Paired MiniCPM W8A8/K8V4 kernels: FlagGems #11029, commit 634d487.
+# Installed by .github/scripts/iluvatar/setup.sh, which sets the archive SCM version.
+# Install with --no-deps --no-build-isolation to preserve the accelerator stack.
+flag-gems @ https://codeload.github.com/flagos-ai/FlagGems/tar.gz/634d4879b057e163dbb92d4eae01a009de4ac93d#sha256=c66e8df672e1efd5429b3a4105c7e7039f52379c8119d8f92c3b0b11919aa8be

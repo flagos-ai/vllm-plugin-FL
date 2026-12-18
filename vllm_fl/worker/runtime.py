@@ -11,7 +11,9 @@ from vllm_fl.utils import get_flag_gems_whitelist_blacklist
 logger = init_logger(__name__)
 
 
-def _initialize_fl_runtime(rank: int) -> None:
+def _initialize_fl_runtime(
+    rank: int, *, flaggems_exclusions: tuple[str, ...] = ()
+) -> None:
     """Install FL dispatch hooks before model/operator construction."""
     from vllm_fl.ops.custom_ops import register_oot_ops
     from vllm.platforms import current_platform
@@ -43,9 +45,12 @@ def _initialize_fl_runtime(rank: int) -> None:
         "path": fl_envs.FLAGGEMS_ENABLE_OPLIST_PATH,
     }
     if whitelist:
+        whitelist = [op for op in whitelist if op not in flaggems_exclusions]
         logger.info("[FlagGems] Enable only the following ops: %s", whitelist)
-        flag_gems.only_enable(include=whitelist, **common)
-    elif blacklist:
+        if whitelist:
+            flag_gems.only_enable(include=whitelist, **common)
+    elif blacklist or flaggems_exclusions:
+        blacklist = list(dict.fromkeys([*(blacklist or []), *flaggems_exclusions]))
         logger.info("[FlagGems] Disable the following ops: %s", blacklist)
         from vllm.platforms import current_platform
 

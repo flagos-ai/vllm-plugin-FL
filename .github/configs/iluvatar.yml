@@ -14,7 +14,8 @@
 
 # Iluvatar CoreX (BI-V150) CI configuration.
 # The published image is the validated Iluvatar CI runtime and supplies the
-# backend dependencies; CI only installs the checked-out plugin.
+# base runtime; CI installs the checked-out plugin and the pinned FlagGems
+# kernels required by its MiniCPM W8A8/K8V4 optimizations.
 # Jobs need a self-hosted runner matching the label below.
 
 platform: iluvatar
