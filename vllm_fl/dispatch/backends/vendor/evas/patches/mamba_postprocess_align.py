@@ -50,7 +50,7 @@ import logging
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -163,10 +163,10 @@ def patch_mamba_postprocess_align() -> None:
     from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
     current = MambaSpecDecodeGPUContext.run_fused_postprocess_align
-    if getattr(current, "_evas_plan_aligned", False):
+    if is_patched(current, "_evas_plan_aligned"):
         _PATCHED = True
         return
-    _postprocess_align._evas_plan_aligned = True
+    mark_patched(_postprocess_align, "_evas_plan_aligned")
     MambaSpecDecodeGPUContext._evas_original_postprocess_align = current
     record_binding(MambaSpecDecodeGPUContext, "run_fused_postprocess_align")
     MambaSpecDecodeGPUContext.run_fused_postprocess_align = _postprocess_align

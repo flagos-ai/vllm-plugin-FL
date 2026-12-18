@@ -18,9 +18,12 @@ from vllm_fl.dispatch.backends.vendor.evas.patches import (
     _patch_utils,
     bad_words,
     gdn_prefill_evas,
+    gdn_prefill_state,
     kv_cache_alloc,
     logit_bias,
     logprob,
+    mamba_num_accepted,
+    mamba_postprocess_align,
     platform_compat,
     uva_compat,
 )
@@ -324,3 +327,200 @@ def test_gdn_prefill_evas_markers_roll_back_and_retry(monkeypatch, transaction):
         restored,
         installed,
     )
+
+
+def test_mamba_postprocess_align_marker_rolls_back_and_retries(
+    monkeypatch, transaction
+):
+    original = _old
+
+    class MambaSpecDecodeGPUContext:
+        run_fused_postprocess_align = original
+
+    _install_fake(
+        monkeypatch,
+        "vllm.v1.worker.mamba_utils",
+        MambaSpecDecodeGPUContext=MambaSpecDecodeGPUContext,
+    )
+    monkeypatch.setattr(mamba_postprocess_align, "_PATCHED", False)
+    captured = {}
+
+    def fail():
+        current = MambaSpecDecodeGPUContext.run_fused_postprocess_align
+        assert current is mamba_postprocess_align._postprocess_align
+        assert _patch_utils.is_patched(current, "_evas_plan_aligned")
+        captured["replacement"] = current
+        raise RuntimeError("late failure")
+
+    def restored():
+        assert MambaSpecDecodeGPUContext.run_fused_postprocess_align is original
+        assert not hasattr(captured["replacement"], "_evas_plan_aligned")
+        assert mamba_postprocess_align._PATCHED is False
+
+    def installed():
+        assert (
+            MambaSpecDecodeGPUContext.run_fused_postprocess_align
+            is mamba_postprocess_align._postprocess_align
+        )
+        assert _patch_utils.is_patched(
+            mamba_postprocess_align._postprocess_align, "_evas_plan_aligned"
+        )
+        assert mamba_postprocess_align._PATCHED is True
+
+    _assert_group_aborted_and_retried(
+        monkeypatch,
+        ("mamba_postprocess_align", "patch_mamba_postprocess_align"),
+        fail,
+        restored,
+        installed,
+    )
+
+
+def test_gdn_prefill_state_marker_rolls_back_and_retries(monkeypatch, transaction):
+    class QwenGatedDeltaNetAttention:
+        def _forward_core(
+            self,
+            ssm_state,
+            prefill_state_indices,
+            prefill_has_initial_state,
+            last_recurrent_state,
+        ):
+            initial_state = ssm_state[prefill_state_indices]
+            initial_state[~prefill_has_initial_state, ...] = 0
+            ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+
+    original = QwenGatedDeltaNetAttention._forward_core
+    gdn = _install_fake(
+        monkeypatch,
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+        QwenGatedDeltaNetAttention=QwenGatedDeltaNetAttention,
+    )
+    monkeypatch.setattr(gdn_prefill_state, "_PATCHED", False)
+    captured = {}
+
+    def fail():
+        replacement = gdn.QwenGatedDeltaNetAttention._forward_core
+        assert replacement is not original
+        assert _patch_utils.is_patched(replacement, "_evas_zero_rows")
+        captured["replacement"] = replacement
+        raise RuntimeError("late failure")
+
+    def restored():
+        assert gdn.QwenGatedDeltaNetAttention._forward_core is original
+        assert not hasattr(captured["replacement"], "_evas_zero_rows")
+        assert gdn_prefill_state._PATCHED is False
+
+    def installed():
+        replacement = gdn.QwenGatedDeltaNetAttention._forward_core
+        assert replacement is not original
+        assert _patch_utils.is_patched(replacement, "_evas_zero_rows")
+        assert gdn_prefill_state._PATCHED is True
+
+    _assert_group_aborted_and_retried(
+        monkeypatch,
+        ("gdn_prefill_state", "patch_gdn_prefill_state"),
+        fail,
+        restored,
+        installed,
+    )
+
+
+def test_mamba_num_accepted_marker_rolls_back_and_retries(monkeypatch, transaction):
+    original = _old
+    mamba_hybrid = _install_fake(
+        monkeypatch,
+        "vllm.v1.worker.gpu.model_states.mamba_hybrid",
+        _scatter_num_accepted_kernel=original,
+    )
+    monkeypatch.setattr(mamba_num_accepted, "_PATCHED", False)
+    captured = {}
+
+    def fail():
+        current = mamba_hybrid._scatter_num_accepted_kernel
+        assert isinstance(current, mamba_num_accepted._ScatterShim)
+        assert _patch_utils.is_patched(current, "_evas_shim")
+        assert not hasattr(mamba_num_accepted._ScatterShim, "_evas_shim")
+        captured["replacement"] = current
+        raise RuntimeError("late failure")
+
+    def restored():
+        assert mamba_hybrid._scatter_num_accepted_kernel is original
+        assert not hasattr(captured["replacement"], "_evas_shim")
+        assert mamba_num_accepted._PATCHED is False
+
+    def installed():
+        current = mamba_hybrid._scatter_num_accepted_kernel
+        assert isinstance(current, mamba_num_accepted._ScatterShim)
+        assert _patch_utils.is_patched(current, "_evas_shim")
+        assert mamba_num_accepted._PATCHED is True
+
+    _assert_group_aborted_and_retried(
+        monkeypatch,
+        ("mamba_num_accepted", "patch_mamba_num_accepted"),
+        fail,
+        restored,
+        installed,
+    )
+
+
+def test_platform_jit_monitor_marker_rolls_back_and_retries(monkeypatch):
+    original = _old
+    jit_monitor = _install_fake(
+        monkeypatch, "vllm.utils.jit_monitor", activate=original
+    )
+    monkeypatch.setattr(platform_compat, "_define_evas_options_fields", lambda: None)
+    monkeypatch.setattr(platform_compat, "_STEP_DONE", set())
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+    mark = _patch_utils.undo_mark()
+
+    platform_compat.patch_platform_compat(steps=("jit_monitor",))
+    installed = jit_monitor.activate
+    assert installed is not original
+    assert _patch_utils.is_patched(installed, "_evas_noop")
+    assert "jit_monitor" in platform_compat._STEP_DONE
+
+    _patch_utils.undo_to(mark)
+    assert jit_monitor.activate is original
+    assert not hasattr(installed, "_evas_noop")
+    assert "jit_monitor" not in platform_compat._STEP_DONE
+
+    platform_compat.patch_platform_compat(steps=("jit_monitor",))
+    assert jit_monitor.activate is not original
+    assert _patch_utils.is_patched(jit_monitor.activate, "_evas_noop")
+    assert "jit_monitor" in platform_compat._STEP_DONE
+
+    _patch_utils.undo_to(mark)
+    assert jit_monitor.activate is original
+
+
+def test_platform_torch_compile_marker_rolls_back_and_retries(monkeypatch):
+    original = _old
+    fake_torch = types.SimpleNamespace(compile=original)
+    monkeypatch.setattr(platform_compat, "torch", fake_torch)
+    monkeypatch.delattr(
+        platform_compat._lpu_torch_compile, "_lpu_compile_patch", raising=False
+    )
+    monkeypatch.setattr(platform_compat, "_STEP_DONE", set())
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+    mark = _patch_utils.undo_mark()
+
+    platform_compat.patch_platform_compat(steps=("torch_compile",))
+    assert fake_torch.compile is platform_compat._lpu_torch_compile
+    assert _patch_utils.is_patched(
+        platform_compat._lpu_torch_compile, "_lpu_compile_patch"
+    )
+    assert "torch_compile" in platform_compat._STEP_DONE
+
+    _patch_utils.undo_to(mark)
+    assert fake_torch.compile is original
+    assert not hasattr(platform_compat._lpu_torch_compile, "_lpu_compile_patch")
+    assert "torch_compile" not in platform_compat._STEP_DONE
+
+    platform_compat.patch_platform_compat(steps=("torch_compile",))
+    assert fake_torch.compile is platform_compat._lpu_torch_compile
+    assert _patch_utils.is_patched(
+        platform_compat._lpu_torch_compile, "_lpu_compile_patch"
+    )
+
+    _patch_utils.undo_to(mark)
+    assert fake_torch.compile is original

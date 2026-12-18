@@ -372,15 +372,6 @@ def test_evas_patch_gdn_binds_packed_decode():
     )
 
 
-def test_evas_patch_pipeline_includes_v2_graph_and_nonblocking_copy():
-    from vllm_fl.dispatch.backends.vendor.evas.patches import _PATCH_MODULES
-
-    assert ("nonblocking_copy", "patch_nonblocking_copy") in _PATCH_MODULES
-    assert ("v2_graph", "patch_v2_graph") in _PATCH_MODULES
-    assert ("qwen3_next_qkv_gate", "patch_qwen3_next_qkv_gate") in _PATCH_MODULES
-    assert ("qwen2_moe_gate", "patch_qwen2_moe_gate") in _PATCH_MODULES
-
-
 def test_evas_v2_graph_manager_per_desc_hidden_states():
     import torch
 

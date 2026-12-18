@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +91,7 @@ def _event_err_match(exc: RuntimeError) -> bool:
 
 def _patch_event_synchronize() -> None:
     if not _step_ready(
-        "event_synchronize", getattr(torch.Event, "_lpu_event_patch", False)
+        "event_synchronize", is_patched(torch.Event, "_lpu_event_patch")
     ):
         return
     import torch_lpu
@@ -160,7 +160,7 @@ def _patch_event_synchronize() -> None:
     # model runner allocates one unconditionally (AsyncOutput).  The stand-in
     # wraps a real LPU SDK event, so record/wait/query keep their ordering
     # contract across streams; ``synchronize`` waits on that event.
-    if not getattr(torch.cuda.Event, "_lpu_event_patch", False):
+    if not is_patched(torch.cuda.Event, "_lpu_event_patch"):
 
         class _LPUCudaEvent:
             _lpu_event_patch = True
@@ -206,7 +206,7 @@ def _patch_event_synchronize() -> None:
 def _patch_accelerator_synchronize() -> None:
     if not _step_ready(
         "accelerator_synchronize",
-        getattr(torch.accelerator.synchronize, "_lpu_accelerator_patch", False),
+        is_patched(torch.accelerator.synchronize, "_lpu_accelerator_patch"),
     ):
         return
     import torch_lpu
@@ -224,14 +224,14 @@ def _patch_accelerator_synchronize() -> None:
             else:
                 torch_lpu.lpu.synchronize(device)
 
-    _lpu_accelerator_synchronize._lpu_accelerator_patch = True
+    mark_patched(_lpu_accelerator_synchronize, "_lpu_accelerator_patch")
     _set_binding(torch.accelerator, "synchronize", _lpu_accelerator_synchronize)
 
 
 def _patch_accelerator_empty_cache() -> None:
     if not _step_ready(
         "accelerator_empty_cache",
-        getattr(torch.accelerator.empty_cache, "_lpu_empty_cache_patch", False),
+        is_patched(torch.accelerator.empty_cache, "_lpu_empty_cache_patch"),
     ):
         return
 
@@ -243,16 +243,16 @@ def _patch_accelerator_empty_cache() -> None:
         except Exception:  # noqa: BLE001 -- a flush failure must not break inference
             return
 
-    _lpu_empty_cache._lpu_empty_cache_patch = True
+    mark_patched(_lpu_empty_cache, "_lpu_empty_cache_patch")
     _set_binding(torch.accelerator, "empty_cache", _lpu_empty_cache)
 
 
 def _platform_events() -> None:
     installed = (
-        getattr(torch.Event, "_lpu_event_patch", False)
-        and getattr(torch.accelerator.synchronize, "_lpu_accelerator_patch", False)
-        and getattr(torch.accelerator.empty_cache, "_lpu_empty_cache_patch", False)
-        and getattr(torch.cuda.Event, "_lpu_event_patch", False)
+        is_patched(torch.Event, "_lpu_event_patch")
+        and is_patched(torch.accelerator.synchronize, "_lpu_accelerator_patch")
+        and is_patched(torch.accelerator.empty_cache, "_lpu_empty_cache_patch")
+        and is_patched(torch.cuda.Event, "_lpu_event_patch")
     )
     if not _step_ready("events", installed):
         return
@@ -388,14 +388,12 @@ def _lpu_torch_compile(
     return model
 
 
-_lpu_torch_compile._lpu_compile_patch = True
-
-
 def _platform_torch_compile() -> None:
     if not _step_ready(
-        "torch_compile", getattr(torch.compile, "_lpu_compile_patch", False)
+        "torch_compile", is_patched(torch.compile, "_lpu_compile_patch")
     ):
         return
+    mark_patched(_lpu_torch_compile, "_lpu_compile_patch")
     _set_binding(torch, "compile", _lpu_torch_compile)
     _STEP_DONE.add("torch_compile")
 
@@ -431,14 +429,14 @@ def _platform_jit_monitor() -> None:
     _define_evas_options_fields()
     from vllm.utils import jit_monitor
 
-    if getattr(jit_monitor.activate, "_evas_noop", False):
+    if is_patched(jit_monitor.activate, "_evas_noop"):
         _STEP_DONE.add("jit_monitor")
         return
 
     def activate(*args, **kwargs):
         logger.debug("evas: JIT monitor left inactive on LPU")
 
-    activate._evas_noop = True
+    mark_patched(activate, "_evas_noop")
     _set_binding(jit_monitor, "activate", activate)
     _STEP_DONE.add("jit_monitor")
 

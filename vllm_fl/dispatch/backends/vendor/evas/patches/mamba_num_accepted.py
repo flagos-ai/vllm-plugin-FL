@@ -38,7 +38,7 @@ import logging
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +50,6 @@ _MAX_REQS_GUARD = 1 << 20
 
 class _ScatterShim:
     """Callable with the Triton kernel's ``kernel[grid](...)`` calling shape."""
-
-    _evas_shim = True
 
     def __getitem__(self, grid):
         if isinstance(grid, int):
@@ -140,9 +138,11 @@ def patch_mamba_num_accepted() -> None:
         logger.debug("evas: mamba num-accepted kernel not present")
         _PATCHED = True
         return
-    if getattr(current, "_evas_shim", False):
+    if is_patched(current, "_evas_shim"):
         _PATCHED = True
         return
+    shim = _ScatterShim()
+    mark_patched(shim, "_evas_shim")
     record_binding(MH, "_scatter_num_accepted_kernel")
-    MH._scatter_num_accepted_kernel = _ScatterShim()
+    MH._scatter_num_accepted_kernel = shim
     _PATCHED = True

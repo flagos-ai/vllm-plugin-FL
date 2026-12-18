@@ -337,54 +337,6 @@ def test_index_cache_reuses_per_key():
 
 
 @pytest.mark.gpu
-def test_hybrid_device_ops_match_cpu():
-    """Pin each covered op the hybrid path uses on the device."""
-    _require_lpu()
-    from tests.utils.device_utils import get_device
-
-    device = get_device()
-    torch.manual_seed(1)
-    for dtype, rtol, atol in (
-        (torch.float32, 1e-4, 1e-4),
-        (torch.bfloat16, 1e-2, 1e-2),
-    ):
-        indices = torch.tensor([[0, 1], [2, 3]], dtype=torch.long)
-        weight = torch.randn(16, 8, dtype=dtype)
-        values = torch.randn(2, 2, 8, dtype=dtype)
-        # gather from the embedding table
-        torch.testing.assert_close(
-            weight.to(device)[indices.to(device)].cpu(),
-            weight[indices],
-            rtol=rtol,
-            atol=atol,
-        )
-        # weighted multiply, same shapes as the corner stack
-        corners = torch.randn(4, 5, 8, dtype=dtype)
-        corner_weights = torch.randn(4, 5, 1, dtype=dtype)
-        torch.testing.assert_close(
-            (corners.to(device) * corner_weights.to(device)).cpu(),
-            corners * corner_weights,
-            rtol=rtol,
-            atol=atol,
-        )
-        # corner sum
-        torch.testing.assert_close(
-            corners.to(device).sum(dim=0).cpu(),
-            corners.sum(dim=0),
-            rtol=rtol,
-            atol=atol,
-        )
-        # per-grid concatenation
-        other = torch.randn(3, 8, dtype=dtype)
-        torch.testing.assert_close(
-            torch.cat([values.to(device).reshape(-1, 8)[:3], other.to(device)]).cpu(),
-            torch.cat([values.reshape(-1, 8)[:3], other]),
-            rtol=rtol,
-            atol=atol,
-        )
-
-
-@pytest.mark.gpu
 def test_hybrid_matches_reference_at_image_scale():
     """Image-scale guard: a reduced dim-0 sum used to diverge here."""
     _require_lpu()

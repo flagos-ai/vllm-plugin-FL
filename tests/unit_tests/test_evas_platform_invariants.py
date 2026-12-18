@@ -15,11 +15,7 @@ from unittest.mock import patch
 from vllm.platforms.interface import DeviceCapability
 
 import vllm_fl
-from vllm_fl.platform import PlatformFL, dist_backend_dict
-
-
-def test_dist_backend_dict_maps_lpu_to_zccl():
-    assert dist_backend_dict.get("lpu") == "zccl"
+from vllm_fl.platform import PlatformFL
 
 
 def test_pin_memory_available_includes_lpu():

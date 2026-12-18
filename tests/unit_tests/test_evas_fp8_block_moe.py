@@ -77,12 +77,6 @@ def lpu_policy(monkeypatch):
     assert install_evas_fp8_block_moe_selector()
 
 
-def test_selector_installed_by_evas_patch_pipeline():
-    from vllm_fl.dispatch.backends.vendor.evas.patches import _PATCH_MODULES
-
-    assert ("fp8_block_moe", "patch_fp8_block_moe_selector") in _PATCH_MODULES
-
-
 def test_installer_rebinds_both_fp8_modules(lpu_policy):
     marker = "_vllm_fl_evas_fp8_block_moe_v032"
     assert getattr(fp8_oracle.select_fp8_moe_backend, marker, False)

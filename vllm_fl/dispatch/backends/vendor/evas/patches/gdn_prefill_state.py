@@ -35,7 +35,7 @@ import inspect
 import logging
 import textwrap
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,7 @@ def patch_gdn_prefill_state() -> None:
     import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as gdn
 
     cls = gdn.QwenGatedDeltaNetAttention
-    if getattr(cls._forward_core, "_evas_zero_rows", False):
+    if is_patched(cls._forward_core, "_evas_zero_rows"):
         _PATCHED = True
         return
     source = textwrap.dedent(inspect.getsource(cls._forward_core))
@@ -164,7 +164,7 @@ def patch_gdn_prefill_state() -> None:
     namespace["_evas_scatter_ssm_rows"] = _evas_scatter_ssm_rows
     exec(compile(patched, "<evas-gdn-forward-core>", "exec"), namespace)
     forward_core = namespace.pop("_forward_core")
-    forward_core._evas_zero_rows = True
+    mark_patched(forward_core, "_evas_zero_rows")
     record_binding(cls, "_forward_core")
     cls._forward_core = forward_core
     _PATCHED = True

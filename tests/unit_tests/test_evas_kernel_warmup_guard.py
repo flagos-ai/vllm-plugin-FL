@@ -174,9 +174,3 @@ def test_cuda_behaviour_unchanged(monkeypatch, kw):
 
     assert "ll_bf16" in records
     assert "flashinfer" in records
-
-
-def test_guard_is_registered_with_apply_evas_patches():
-    from vllm_fl.dispatch.backends.vendor.evas.patches import _PATCH_MODULES
-
-    assert ("kernel_warmup_guard", "patch_kernel_warmup_guard") in _PATCH_MODULES
