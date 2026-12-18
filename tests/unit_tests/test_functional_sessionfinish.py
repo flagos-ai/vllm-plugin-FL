@@ -23,7 +23,15 @@ if os.environ.get("PYTEST_XDIST_WORKER"):
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _run_probe(tmp_path, *, workers, fails=False, late_failure=False):
+def _run_probe(
+    tmp_path,
+    *,
+    workers,
+    fails=False,
+    late_failure=False,
+    metax_mask=None,
+    setup_error=None,
+):
     project = tmp_path / "project"
     project.mkdir()
     shutil.copyfile(
@@ -37,6 +45,7 @@ def _run_probe(tmp_path, *, workers, fails=False, late_failure=False):
         "import json, os\n"
         "from pathlib import Path\n"
         "import pytest\n"
+        "VISIBLE_AT_IMPORT = os.environ.get('MACA_VISIBLE_DEVICES')\n"
         "@pytest.hookimpl(wrapper=True, trylast=True)\n"
         "def pytest_sessionfinish(session, exitstatus):\n"
         "    result = yield\n"
@@ -44,7 +53,10 @@ def _run_probe(tmp_path, *, workers, fails=False, late_failure=False):
         "        session.exitstatus = pytest.ExitCode.TESTS_FAILED\n"
         "    worker = os.environ.get('PYTEST_XDIST_WORKER', 'master')\n"
         "    (Path(os.environ['PROBE_MARKERS']) / (worker + '.json')).write_text(\n"
-        "        json.dumps({'status': int(session.exitstatus)}))\n"
+        "        json.dumps({'status': int(session.exitstatus),\n"
+        "                    'visible_at_import': VISIBLE_AT_IMPORT,\n"
+        "                    'maca': os.environ.get('MACA_VISIBLE_DEVICES'),\n"
+        "                    'cuda': os.environ.get('CUDA_VISIBLE_DEVICES')}))\n"
         "    return result\n",
         encoding="utf-8",
     )
@@ -62,6 +74,12 @@ def _run_probe(tmp_path, *, workers, fails=False, late_failure=False):
             "MKL_NUM_THREADS": "1",
         }
     )
+    # Shutdown-only probes are CPU processes, not a nested hardware run.
+    env.pop("FL_TEST_PLATFORM", None)
+    if metax_mask is not None:
+        env["FL_TEST_PLATFORM"] = "metax"
+        env["MACA_VISIBLE_DEVICES"] = metax_mask
+        env["CUDA_VISIBLE_DEVICES"] = "wrong-inherited-mask"
     env.pop("PYTEST_ADDOPTS", None)
     command = [
         sys.executable,
@@ -96,6 +114,10 @@ def _run_probe(tmp_path, *, workers, fails=False, late_failure=False):
         check=False,
     )
     output = result.stdout + result.stderr
+    if setup_error is not None:
+        assert result.returncode != 0, output
+        assert setup_error in output, output
+        return markers, output
     assert result.returncode == int(fails or late_failure), output
     assert "node down" not in output.lower(), output
     assert "crashed worker" not in output.lower(), output
@@ -124,3 +146,64 @@ def test_finish_preserves_reports_exit_status_and_worker_handshake(
 def test_finish_preserves_status_changed_by_an_inner_hook(tmp_path):
     markers, _ = _run_probe(tmp_path, workers=0, late_failure=True)
     assert json.loads((markers / "master.json").read_text())["status"] == 1
+
+
+@pytest.mark.parametrize("mask", ["2,3", "3,2"])
+def test_metax_workers_are_pinned_before_import_and_preserve_physical_ids(
+    tmp_path, mask
+):
+    markers, _ = _run_probe(tmp_path, workers=2, metax_mask=mask)
+    for index, device in enumerate(mask.split(",")):
+        data = json.loads((markers / f"gw{index}.json").read_text())
+        assert data["visible_at_import"] == device
+        assert data["maca"] == data["cuda"] == device
+    # The controller keeps its original allocation for the serial stage.
+    data = json.loads((markers / "master.json").read_text())
+    assert data["maca"] == mask
+
+
+def test_metax_functional_plan_keeps_collectives_outside_single_device_workers(
+    monkeypatch,
+):
+    from tests.run import TestRunner
+    from tests.utils import device_utils
+
+    monkeypatch.setattr(device_utils, "get_device_count", lambda: 2)
+    parallel, serial = TestRunner("metax", "c550", scope="functional").discover_tests()
+    assert parallel.extra_args[parallel.extra_args.index("-m") + 1] == (
+        "not multi_gpu and not serial"
+    )
+    assert serial.extra_args[serial.extra_args.index("-m") + 1] == "multi_gpu or serial"
+    assert "-n" not in serial.extra_args
+    assert "--timeout=240" in parallel.extra_args
+    assert "--timeout=240" in serial.extra_args
+
+
+def test_metax_oversubscription_is_a_configuration_failure(tmp_path):
+    _run_probe(
+        tmp_path,
+        workers=2,
+        metax_mask="2",
+        setup_error="exceed visible devices",
+    )
+
+
+@pytest.mark.parametrize("serial, expected", [(False, False), (True, True)])
+def test_only_the_optional_serial_functional_stage_can_have_empty_selection(
+    monkeypatch, serial, expected
+):
+    from types import SimpleNamespace
+
+    from tests.run import TestCase, TestRunner
+
+    monkeypatch.setattr(
+        "tests.run.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=5),
+    )
+    runner = TestRunner("metax", "c550", scope="functional")
+    case = TestCase(
+        name="functional serial (metax)" if serial else "functional (metax)",
+        pytest_path="tests/functional_tests/",
+        task="functional",
+    )
+    assert runner._run_single(case).passed is expected

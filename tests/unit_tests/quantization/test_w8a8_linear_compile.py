@@ -61,6 +61,18 @@ def adapter():
     sys.modules.pop("_w8a8_compile_backend", None)
 
 
+@pytest.fixture
+def fresh_dynamo(monkeypatch):
+    # Each parameter has its own backend and closures. Do not let their guards
+    # exhaust a shared code object's recompilation budget across tests.
+    # A device runtime may opt out of compilation globally; this is an
+    # explicitly requested CPU Dynamo contract, not a device-runtime probe.
+    monkeypatch.setenv("TORCHDYNAMO_DISABLE", "0")
+    torch._dynamo.reset()
+    yield
+    torch._dynamo.reset()
+
+
 def _layer():
     return SimpleNamespace(
         weight=torch.arange(12, dtype=torch.int8).reshape(4, 3),
@@ -85,10 +97,13 @@ def _kernel(linear):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("eager_public_frontend", [False, True])
 def test_dynamic_fullgraph_preserves_opaque_dispatch(
-    adapter, monkeypatch, dtype, with_bias
+    adapter, monkeypatch, dtype, with_bias, eager_public_frontend, fresh_dynamo
 ):
     linear, _ = adapter
+    if eager_public_frontend:
+        monkeypatch.setattr(torch, "compile", lambda model, **kwargs: model)
     calls = []
     graphs = []
     layer = _layer()
@@ -110,7 +125,10 @@ def test_dynamic_fullgraph_preserves_opaque_dispatch(
         graphs.append(graph)
         return graph.forward
 
-    compiled = torch.compile(forward, backend=compiler, fullgraph=True, dynamic=True)
+    # Exercise CPU Dynamo itself: vendor SDKs can replace torch.compile with
+    # an eager wrapper for their device runtime. That wrapper cannot prove
+    # the symbolic graph contract, even though ordinary outputs still match.
+    compiled = torch._dynamo.optimize(compiler, nopython=True, dynamic=True)(forward)
     for tokens in (3, 7, 5):
         # A noncontiguous input and leading batch dimension exercise the bridge.
         x = torch.randn(2, 4, tokens, dtype=dtype).transpose(1, 2)
@@ -157,12 +175,14 @@ def test_fake_does_not_resolve_optional_backends(adapter, monkeypatch):
         assert output.stride() == (3, 1)
 
 
-def test_compiled_invocations_consult_runtime_dispatch(adapter, monkeypatch):
+def test_compiled_invocations_consult_runtime_dispatch(
+    adapter, monkeypatch, fresh_dynamo
+):
     linear, _ = adapter
     layer = _layer()
     kernel = _kernel(linear)
-    compiled = torch.compile(
-        lambda x: kernel.apply_weights(layer, x), backend="eager", fullgraph=True
+    compiled = torch._dynamo.optimize("eager", nopython=True)(
+        lambda x: kernel.apply_weights(layer, x)
     )
     x = torch.ones(2, 4)
     for offset in (1, 2):
@@ -176,7 +196,7 @@ def test_compiled_invocations_consult_runtime_dispatch(adapter, monkeypatch):
         torch.testing.assert_close(compiled(x), torch.full((2, 3), float(offset)))
 
 
-def test_runtime_failure_is_not_hidden_by_custom_op(adapter, monkeypatch):
+def test_runtime_failure_is_not_hidden_by_custom_op(adapter, monkeypatch, fresh_dynamo):
     linear, _ = adapter
     calls = []
 
@@ -187,8 +207,8 @@ def test_runtime_failure_is_not_hidden_by_custom_op(adapter, monkeypatch):
     monkeypatch.setattr(linear, "_w8a8_linear", fail)
     layer = _layer()
     kernel = _kernel(linear)
-    compiled = torch.compile(
-        lambda x: kernel.apply_weights(layer, x), backend="eager", fullgraph=True
+    compiled = torch._dynamo.optimize("eager", nopython=True)(
+        lambda x: kernel.apply_weights(layer, x)
     )
     with pytest.raises(RuntimeError, match="kernel launch failed"):
         compiled(torch.ones(2, 4))

@@ -11,8 +11,38 @@ from the root tests/conftest.py. Only functional-specific fixtures belong here.
 """
 
 import importlib
+import os
 
 import pytest
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_setupnodes(config, specs):
+    """Pin MetaX workers before their interpreters import the device runtime."""
+    platform = config.getoption("--platform", default="") or os.environ.get(
+        "FL_TEST_PLATFORM", ""
+    )
+    if platform != "metax":
+        return
+    mask = os.environ.get("MACA_VISIBLE_DEVICES") or os.environ.get(
+        "CUDA_VISIBLE_DEVICES"
+    )
+    if mask is None:
+        from tests.utils.device_utils import get_device_count
+
+        devices = [str(i) for i in range(get_device_count())]
+    else:
+        devices = [value.strip() for value in mask.split(",") if value.strip()]
+    if len(specs) > len(devices):
+        raise pytest.UsageError(
+            f"MetaX functional workers ({len(specs)}) exceed visible devices "
+            f"({len(devices)}); refusing to share a device"
+        )
+    for index, spec in enumerate(specs):
+        # XSpec.env is applied by execnet before starting the worker Python.
+        # Preserve physical IDs from an inherited mask rather than using gwN.
+        spec.env["MACA_VISIBLE_DEVICES"] = devices[index]
+        spec.env["CUDA_VISIBLE_DEVICES"] = devices[index]
 
 
 def pytest_sessionstart(session):

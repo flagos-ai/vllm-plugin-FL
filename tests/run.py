@@ -672,8 +672,13 @@ class TestRunner:
             f"[run] Functional tests parallel: {workers} workers, "
             f"device isolation via {visible_env_var}"
         )
+        visible_mask = os.environ.get(visible_env_var, "")
+        visible_ids = [
+            value.strip() for value in visible_mask.split(",") if value.strip()
+        ]
         for i in range(workers):
-            print(f"[run]   worker gw{i} → {visible_env_var}={i}")
+            device_id = visible_ids[i] if i < len(visible_ids) else str(i)
+            print(f"[run]   worker gw{i} → {visible_env_var}={device_id}")
 
         extra_args = [
             "-v",
@@ -696,14 +701,50 @@ class TestRunner:
             include_expr = " or ".join(func_filter.include)
             extra_args.extend(["-k", include_expr])
 
-        return [
+        parallel_args = list(extra_args)
+        if self.config.platform == "metax":
+            # These tests must retain the complete visible device set. Do not
+            # silently skip collectives by putting them in one-device workers.
+            parallel_args[parallel_args.index("--tb=short")] = "--tb=long"
+            parallel_args.extend(["-m", "not multi_gpu and not serial"])
+            # Bound native hangs and preserve the first real traceback in CI.
+            parallel_args.extend(
+                [
+                    "--timeout=240",
+                    "--timeout-method=thread",
+                    "--max-worker-restart=0",
+                    "--maxfail=1",
+                ]
+            )
+        cases = [
             TestCase(
                 name=f"functional ({self.config.platform})",
                 pytest_path=test_path,
                 task="functional",
-                extra_args=extra_args,
+                extra_args=parallel_args,
             )
         ]
+        if self.config.platform == "metax":
+            serial_args = list(extra_args)
+            worker_arg = serial_args.index("-n")
+            del serial_args[worker_arg : worker_arg + 2]
+            serial_args.extend(
+                [
+                    "-m",
+                    "multi_gpu or serial",
+                    "--timeout=240",
+                    "--timeout-method=thread",
+                ]
+            )
+            cases.append(
+                TestCase(
+                    name="functional serial (metax)",
+                    pytest_path=test_path,
+                    task="functional",
+                    extra_args=serial_args,
+                )
+            )
+        return cases
 
     def _discover_e2e_tests(self) -> list[TestCase]:
         """End-to-end model tests (including adaptation Gate)."""
@@ -905,7 +946,8 @@ class TestRunner:
         # pytest exits 5. Vacuous collection is not a failure; real test
         # failures still exit 1.
         passed = proc.returncode == 0 or (
-            proc.returncode == 5 and tc.name.startswith("unit-serial")
+            proc.returncode == 5
+            and tc.name.startswith(("unit-serial", "functional serial"))
         )
         message = "" if passed else f"pytest exited with code {proc.returncode}"
 
