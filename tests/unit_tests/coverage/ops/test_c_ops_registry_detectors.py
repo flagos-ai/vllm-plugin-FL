@@ -75,15 +75,26 @@ class TestCOpsPresent:
         # delattr path — setattr None hides the namespace
         assert reg._C_ops_present() is False or hasattr(torch.ops, "_C")
 
-    def test_present_when_any_query_op_exists(self, monkeypatch):
+    def test_present_when_a_cuda_fallback_op_exists(self, monkeypatch):
         class _OpsC:
             pass
 
-        # The first query impl name gets a stub
-        first_name = reg._QUERY_OP_IMPLS[0][0]
+        first_name = reg._CUDA_FALLBACK_IMPLS[0][0]
         setattr(_OpsC, first_name, lambda *a, **k: None)
         monkeypatch.setattr(torch.ops, "_C", _OpsC, raising=False)
         assert reg._C_ops_present() is True
+
+    def test_absent_when_only_a_plugin_query_op_exists(self, monkeypatch):
+        # vllm_fl._C registers weak_ref_tensor into _C on every backend that
+        # ships the native plugin; that is not vllm._C and must not suppress
+        # schema registration (kunlunxin silu_and_mul AttributeError).
+        class _OpsC:
+            pass
+
+        first_name = reg._QUERY_OP_IMPLS[0][0]
+        setattr(_OpsC, first_name, lambda *a, **k: None)
+        monkeypatch.setattr(torch.ops, "_C", _OpsC, raising=False)
+        assert reg._C_ops_present() is False
 
 
 class TestImplTables:
