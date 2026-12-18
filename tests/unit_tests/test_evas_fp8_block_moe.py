@@ -25,6 +25,11 @@ from vllm_fl.dispatch.backends.vendor.evas.impl.moe.moe_experts import (
 
 _BLOCK = 128
 
+pytestmark = pytest.mark.skipif(
+    not hasattr(torch, "float8_e4m3fn"),
+    reason="installed torch lacks float8_e4m3fn",
+)
+
 
 def _make_config(**kwargs):
     values = {

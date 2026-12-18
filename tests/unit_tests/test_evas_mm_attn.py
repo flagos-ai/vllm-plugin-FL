@@ -1,6 +1,8 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 """Unit tests for the explicit multimodal attention patch."""
 
+import inspect
+import math
 import types
 from importlib import import_module
 
@@ -15,6 +17,12 @@ from vllm_fl.dispatch.backends.vendor.evas.patches.mm_attn import (
     _manual_sdpa,
 )
 
+if not hasattr(F, "scaled_dot_product_attention"):
+    pytest.skip(
+        "torch build lacks F.scaled_dot_product_attention",
+        allow_module_level=True,
+    )
+
 
 def _require_lpu():
     from tests.utils.device_utils import get_backend, is_accelerator_available
@@ -23,11 +31,57 @@ def _require_lpu():
         pytest.skip("requires an LPU device")
 
 
+def _sdpa_supports_kwarg(name):
+    """Return whether this torch build accepts an optional SDPA keyword.
+
+    Builtin torch builds expose no inspectable signature, so after the
+    signature probe fall back to a tiny keyword call; a missing keyword
+    raises TypeError on builds that lack it.
+    """
+    try:
+        return name in inspect.signature(F.scaled_dot_product_attention).parameters
+    except (TypeError, ValueError):
+        pass
+    probe = torch.zeros(1, 1, 2, 2)
+    try:
+        if name == "enable_gqa":
+            F.scaled_dot_product_attention(probe, probe, probe, enable_gqa=False)
+        elif name == "scale":
+            F.scaled_dot_product_attention(probe, probe, probe, scale=0.5)
+        else:
+            return False
+        return True
+    except TypeError:
+        return False
+    except RuntimeError as exc:
+        if name in str(exc):
+            return False
+        return name in (F.scaled_dot_product_attention.__doc__ or "")
+
+
+_SDPA_PARAMS = {name: _sdpa_supports_kwarg(name) for name in ("scale", "enable_gqa")}
+
+
 def _reference(q, k, v, scale=None, enable_gqa=False):
+    """Version-independent SDPA reference.
+
+    GQA is expanded manually so this runs on torch builds that lack the
+    ``enable_gqa`` keyword (the keyword is only probed by the dedicated
+    direct-comparison test when the installed signature supports it).
+    """
     q, k, v = (x.transpose(1, 2) for x in (q, k, v))
-    out = F.scaled_dot_product_attention(
-        q, k, v, dropout_p=0.0, scale=scale, enable_gqa=enable_gqa
-    )
+    if enable_gqa and q.shape[1] != k.shape[1]:
+        groups = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(groups, dim=1)
+        v = v.repeat_interleave(groups, dim=1)
+    kwargs = {"dropout_p": 0.0}
+    if _SDPA_PARAMS["scale"]:
+        kwargs["scale"] = scale
+    elif scale is not None:
+        # SDPA applies its default 1/sqrt(head_dim) scale; compensate so the
+        # premultiplied query reproduces the requested scale exactly.
+        q = q * (scale * math.sqrt(q.shape[-1]))
+    out = F.scaled_dot_product_attention(q, k, v, **kwargs)
     return out.transpose(1, 2)
 
 
@@ -48,6 +102,35 @@ def test_manual_sdpa_matches_reference_with_gqa_and_scale():
     v = torch.randn(2, 6, 2, 16)
     got = _manual_sdpa(q, k, v, scale=0.25, enable_gqa=True)
     ref = _reference(q, k, v, scale=0.25, enable_gqa=True)
+    assert torch.allclose(got, ref, atol=1e-6, rtol=1e-5)
+
+
+def test_reference_scale_fallback_matches_manual_sdpa(monkeypatch):
+    monkeypatch.setitem(_SDPA_PARAMS, "scale", False)
+    torch.manual_seed(0)
+    q = torch.randn(2, 6, 8, 16)
+    k = torch.randn(2, 6, 2, 16)
+    v = torch.randn(2, 6, 2, 16)
+    got = _manual_sdpa(q, k, v, scale=0.25, enable_gqa=True)
+    ref = _reference(q, k, v, scale=0.25, enable_gqa=True)
+    assert torch.allclose(got, ref, atol=1e-6, rtol=1e-5)
+
+
+def test_manual_sdpa_matches_torch_enable_gqa_when_supported():
+    if not _SDPA_PARAMS["enable_gqa"]:
+        pytest.skip("installed torch F.scaled_dot_product_attention lacks enable_gqa")
+    torch.manual_seed(0)
+    q = torch.randn(2, 6, 8, 16)
+    k = torch.randn(2, 6, 2, 16)
+    v = torch.randn(2, 6, 2, 16)
+    got = _manual_sdpa(q, k, v, scale=0.25, enable_gqa=True)
+    qh, kh, vh = (x.transpose(1, 2) for x in (q, k, v))
+    kwargs = {"dropout_p": 0.0, "enable_gqa": True}
+    if _SDPA_PARAMS["scale"]:
+        kwargs["scale"] = 0.25
+    else:
+        qh = qh * 0.25
+    ref = F.scaled_dot_product_attention(qh, kh, vh, **kwargs).transpose(1, 2)
     assert torch.allclose(got, ref, atol=1e-6, rtol=1e-5)
 
 

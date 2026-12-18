@@ -51,9 +51,17 @@ def _sum_dtype_guard():
         install_evas_sum_dtype_guard,
     )
 
-    assert install_evas_sum_dtype_guard()
+    if not install_evas_sum_dtype_guard():
+        pytest.skip("flag_gems is unavailable for the bool-sum guard")
     # Idempotent: a second call must not re-wrap the wrappers.
     assert install_evas_sum_dtype_guard()
+
+
+def _require_flag_gems_use_gems():
+    flag_gems = pytest.importorskip("flag_gems")
+    if not hasattr(flag_gems, "use_gems"):
+        pytest.skip("installed flag_gems lacks use_gems")
+    return flag_gems
 
 
 def _yaml_blacklist() -> list[str]:
@@ -95,7 +103,7 @@ def _bad_fraction(got: torch.Tensor, ref: torch.Tensor) -> float:
 )
 def test_flaggems_sum_dim0_is_exact(shape, dtype):
     _require_lpu()
-    import flag_gems
+    flag_gems = _require_flag_gems_use_gems()
 
     dev = torch.zeros(1, device="lpu").device
     torch.manual_seed(7)
@@ -148,7 +156,7 @@ def test_bool_sum_routed_to_flaggems_keeps_int64_semantics():
     engine init through the sampler warmup.
     """
     _require_lpu()
-    import flag_gems
+    flag_gems = _require_flag_gems_use_gems()
 
     dev = torch.zeros(1, device="lpu").device
     torch.manual_seed(11)
@@ -174,7 +182,7 @@ def test_bool_sum_routed_to_flaggems_keeps_int64_semantics():
 def test_bool_sum_explicit_dtype_passes_through():
     """An explicit dtype is the caller's business; the guard must not rewrite it."""
     _require_lpu()
-    import flag_gems
+    flag_gems = _require_flag_gems_use_gems()
 
     dev = torch.zeros(1, device="lpu").device
     torch.manual_seed(13)

@@ -49,7 +49,7 @@ def _evas_runtime():
     """Return the LPU runtime; importing torch_lpu attaches ``torch.lpu``."""
     try:
         import torch_lpu  # noqa: F401 -- the import is what attaches torch.lpu
-    except ImportError:
+    except (ImportError, OSError):
         return None
     return getattr(torch, "lpu", None)
 
