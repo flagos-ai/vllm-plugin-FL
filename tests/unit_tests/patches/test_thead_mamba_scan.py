@@ -8,6 +8,20 @@ import torch
 from vllm_fl.dispatch.backends.vendor.thead.patches import mamba_scan
 
 
+@pytest.fixture(autouse=True)
+def require_thead_ppu():
+    """The Triton fallback is only installed on T-Head PPU."""
+
+    if not torch.cuda.is_available():
+        pytest.skip("THead PPU accelerator required")
+    vllm_platforms = pytest.importorskip("vllm.platforms")
+    if getattr(vllm_platforms.current_platform, "vendor_name", None) != "thead":
+        pytest.skip(
+            "T-Head PPU selective_scan_fwd fallback test; "
+            "other backends use the native kernel or a different device"
+        )
+
+
 def _reference_selective_scan(u, delta, A, B, C, D, z, delta_bias, delta_softplus):
     """Sequential Mamba-1 selective scan in pure PyTorch."""
     batch, dim, seqlen = u.shape
