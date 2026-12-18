@@ -25,6 +25,13 @@ def _initialize_fl_runtime(rank: int) -> None:
         # live bindings before any router/model caches a callable.
         ensure_patches()
 
+    if getattr(current_platform, "vendor_name", "") == "evas":
+        from vllm_fl.dispatch.backends.vendor.evas.patches import (
+            apply_evas_runtime_patches,
+        )
+
+        apply_evas_runtime_patches()
+
     # CustomOp caches its selected forward method in __init__, so the
     # multimodal attention patch must run before model construction.
     patch_mm_encoder_attention()
