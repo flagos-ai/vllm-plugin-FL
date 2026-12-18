@@ -19,7 +19,7 @@ platform: kunlunxin
 ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev@sha256:09f14d95e9907521bad6bb8c4dbf3047eef553f8c70bb2c71c0bcc26c405cd98
 
 runner_labels:
-  - kunlunxin-p800
+  - flagcicd-kunlunxin-dood-vllm032
 
 container_volumes:
   - /data:/data
