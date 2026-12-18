@@ -646,9 +646,14 @@ class AscendAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls):
         from vllm.v1.kv_cache_layout import KVCacheLayout
 
+        from vllm_fl.dispatch.backends.vendor.ascend.patches.minimax_m3 import (
+            uses_minimax_sparse_cache,
+        )
         from vllm_fl.kv_cache.ascend.hybrid import uses_dense_hybrid_cache
 
         config = get_current_vllm_config()
+        if uses_minimax_sparse_cache(config):
+            return (KVCacheLayout.LBHNC,)
         if uses_dense_hybrid_cache(config.model_config):
             # Dense hybrid pools use page-sized layer regions; their actual
             # convolution/SSM/K/V block planes are bound by the Ascend allocator.

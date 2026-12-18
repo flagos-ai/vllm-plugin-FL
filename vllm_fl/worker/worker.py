@@ -650,6 +650,13 @@ class WorkerFL(WorkerBase):
             _num_workspace_lanes(self.vllm_config, self.use_v2_model_runner),
         )
 
+        if current_platform.device_type == "npu":
+            from vllm_fl.dispatch.backends.vendor.ascend.patches.minimax_m3 import (
+                install_minimax_m3,
+            )
+
+            install_minimax_m3(self.vllm_config)
+
         # Construct the model runner
         if self.use_v2_model_runner:
             vendor = getattr(current_platform, "vendor_name", None)

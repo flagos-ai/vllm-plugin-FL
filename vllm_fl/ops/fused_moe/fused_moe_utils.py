@@ -285,14 +285,26 @@ def select_unquantized_moe_backend_oot(
 
     if current_platform.device_type == "npu":
         parallel = moe_config.moe_parallel_config
+        distributed_packed_swiglu = (
+            moe_config.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+            and parallel.use_ep
+            and parallel.all2all_backend == "allgather_reducescatter"
+            and parallel.pcp_size == 1
+            and not parallel.enable_eplb
+            and current_platform.get_device_communicator_cls()
+            == "vllm_fl.distributed.ascend_minimax_communicator.AscendMiniMaxCommunicator"
+        )
         if (
             moe_config.is_lora_enabled
-            or parallel.use_ep
-            or parallel.dp_size != 1
             or parallel.use_batched_activation_format
+            or (
+                (parallel.use_ep or parallel.dp_size != 1)
+                and not distributed_packed_swiglu
+            )
         ):
             raise NotImplementedError(
-                "Ascend grouped MoE currently requires non-EP, DP1 without LoRA"
+                "Ascend grouped MoE requires non-EP, DP1 without LoRA or "
+                "packed SwiGLU-OAI with all-gather/reduce-scatter EP"
             )
         if moe_config.moe_backend not in ("auto", "triton"):
             raise NotImplementedError("Unsupported explicit Ascend MoE backend")
@@ -465,6 +477,24 @@ def _prepare_expert_assignment(
 
 
 class TritonExpertsFL(TritonExperts):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if (
+            current_platform.device_type == "npu"
+            and self.moe_config.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+        ):
+            from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+
+            activation = self.activation_config
+            if activation.clamp_limit is None:
+                raise ValueError("Ascend grouped SwiGLU-OAI requires a clamp limit")
+            self._packed_swiglu = SiluAndMulWithClamp(
+                activation.clamp_limit,
+                activation.alpha,
+                activation.beta,
+                compile_native=False,
+            ).forward_native
+
     def workspace_shapes(
         self,
         M,
@@ -528,22 +558,25 @@ class TritonExpertsFL(TritonExperts):
         ):
             # v0.28 modular experts bypass the legacy fused_experts_impl patch.
             # Generic Triton MoE kernels are not usable on Ascend 910C.
-            output.copy_(
-                call_op(
-                    "grouped_moe_experts",
-                    hidden_states,
-                    w1,
-                    w2,
-                    topk_weights,
-                    topk_ids,
-                    activation=activation.value,
-                    expert_map=expert_map,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    w1_bias=self.w1_bias,
-                    w2_bias=self.w2_bias,
-                    clamp_limit=self.activation_config.clamp_limit,
-                )
+            args = (hidden_states, w1, w2, topk_weights, topk_ids)
+            options = dict(
+                activation=activation.value,
+                expert_map=expert_map,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                w1_bias=self.w1_bias,
+                w2_bias=self.w2_bias,
+                clamp_limit=self.activation_config.clamp_limit,
             )
+            if activation.value == "swigluoai_uninterleave":
+                grouped_experts = resolve_op("grouped_moe_experts")
+                result = grouped_experts(
+                    *args,
+                    **options,
+                    packed_activation=self._packed_swiglu,
+                )
+            else:
+                result = call_op("grouped_moe_experts", *args, **options)
+            output.copy_(result)
             return
 
         # vLLM 0.24 routes unquantized MoE through this modular Experts API.
