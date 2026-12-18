@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 
 def _scaled_fp8_quant_lpu(
@@ -90,7 +90,7 @@ def patch_fp8_quant() -> None:
     """
     from vllm import _custom_ops as ops
 
-    if getattr(ops, "_lpu_scaled_fp8_quant_patched", False):
+    if is_patched(ops, "_lpu_scaled_fp8_quant_patched"):
         return
 
     record_binding(ops, "scaled_fp8_quant")
@@ -102,8 +102,7 @@ def patch_fp8_quant() -> None:
     # and would die on a platform with no fp8 cast -- and it dies deep inside
     # the quantizer instead of reporting the import error that caused it.
     _redirect_group_quant()
-    record_binding(ops, "_lpu_scaled_fp8_quant_patched")
-    ops._lpu_scaled_fp8_quant_patched = True  # type: ignore[attr-defined]
+    mark_patched(ops, "_lpu_scaled_fp8_quant_patched")
 
 
 def _redirect_group_quant() -> None:
@@ -137,7 +136,7 @@ def _redirect_group_quant() -> None:
     """
     from vllm.model_executor.layers.fused_moe import utils as fused_moe_utils
 
-    if getattr(fused_moe_utils, "_lpu_group_quant_patched", False):
+    if is_patched(fused_moe_utils, "_lpu_group_quant_patched"):
         return
 
     from ..local.gems_ops import get_gems_op
@@ -156,8 +155,7 @@ def _redirect_group_quant() -> None:
     fused_moe_utils._fp8_quantize = _lpu_fp8_quantize(
         fused_moe_utils._fp8_quantize
     )
-    record_binding(fused_moe_utils, "_lpu_group_quant_patched")
-    fused_moe_utils._lpu_group_quant_patched = True  # type: ignore[attr-defined]
+    mark_patched(fused_moe_utils, "_lpu_group_quant_patched")
 
 
 def _as_uint8_container(group_quant: Callable) -> Callable:

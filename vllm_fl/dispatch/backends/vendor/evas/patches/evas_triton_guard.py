@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import torch
 
-from ._patch_utils import record_binding, undo_mark, undo_to
+from ._patch_utils import is_patched, mark_patched, record_binding, undo_mark, undo_to
 
 _GATED = {"cat", "cat.out", "tril", "tril.out", "tril_"}
 _APPLIED = False
@@ -46,7 +46,7 @@ def _densify(t):
 
 
 def _wrap(name: str, orig):
-    if getattr(orig, "_lpu_dense_guard", False):
+    if is_patched(orig, "_lpu_dense_guard"):
         return orig
 
     if name == "cat":
@@ -88,7 +88,7 @@ def _wrap(name: str, orig):
             input.copy_(result)
             return input
 
-    fn._lpu_dense_guard = True
+    mark_patched(fn, "_lpu_dense_guard")
     fn.__name__ = getattr(orig, "__name__", name)
     fn.__doc__ = getattr(orig, "__doc__", None)
     return fn
@@ -145,7 +145,7 @@ def install_evas_triton_dense_guard() -> bool:
         for wrapped in cache.values():
             name = wrapped.__name__
             current = getattr(flag_gems, name, None)
-            if callable(current) and not getattr(current, "_lpu_dense_guard", False):
+            if callable(current) and not is_patched(current, "_lpu_dense_guard"):
                 record_binding(flag_gems, name)
                 setattr(flag_gems, name, wrapped)
     except Exception:

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 _COPY_VERIFY_ATTEMPTS = 8
 _ENV_VERIFY_STRICT = "VLLM_FL_H2D_VERIFY_STRICT"
@@ -67,7 +67,7 @@ def patch_nonblocking_copy() -> None:
 
     logger = init_logger(__name__)
 
-    if not getattr(torch, "_lpu_nonblocking_copy_patched", False):
+    if not is_patched(torch, "_lpu_nonblocking_copy_patched"):
         _orig_copy_ = torch.Tensor.copy_
         _orig_to = torch.Tensor.to
 
@@ -150,10 +150,9 @@ def patch_nonblocking_copy() -> None:
         torch.Tensor.copy_ = _lpu_copy_
         record_binding(torch.Tensor, "to")
         torch.Tensor.to = _lpu_to
-        record_binding(torch, "_lpu_nonblocking_copy_patched")
-        torch._lpu_nonblocking_copy_patched = True  # type: ignore[attr-defined]
+        mark_patched(torch, "_lpu_nonblocking_copy_patched")
 
-    if not getattr(torch, "_lpu_verified_copy_to_gpu_patched", False):
+    if not is_patched(torch, "_lpu_verified_copy_to_gpu_patched"):
         try:
             from vllm.v1.utils import CpuGpuBuffer
         except ImportError:
@@ -166,8 +165,8 @@ def patch_nonblocking_copy() -> None:
                 return res
             cpu_view = self.cpu if n is None else self.cpu[:n]
             gpu_view = self.gpu if n is None else self.gpu[:n]
-            if getattr(
-                torch, "_lpu_nonblocking_copy_patched", False
+            if is_patched(
+                torch, "_lpu_nonblocking_copy_patched"
             ) and _should_verify_metadata_copy(gpu_view, cpu_view, torch):
                 return res
             for attempt in range(_COPY_VERIFY_ATTEMPTS + 1):
@@ -196,5 +195,4 @@ def patch_nonblocking_copy() -> None:
 
         record_binding(CpuGpuBuffer, "copy_to_gpu")
         CpuGpuBuffer.copy_to_gpu = _verified_copy_to_gpu  # type: ignore[method-assign]
-        record_binding(torch, "_lpu_verified_copy_to_gpu_patched")
-        torch._lpu_verified_copy_to_gpu_patched = True  # type: ignore[attr-defined]
+        mark_patched(torch, "_lpu_verified_copy_to_gpu_patched")

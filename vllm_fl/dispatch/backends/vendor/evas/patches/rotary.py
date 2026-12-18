@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 
 from ..local.double_die import is_double_die_enabled
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 _PATCHED_ATTR = "_lpu_rope_operands_patched"
 _INTERLEAVED_ATTR = "_lpu_interleaved_rope_patched"
@@ -168,13 +168,12 @@ def _apply_interleaved_rope_int32(x, mrope_section):
 def _patch_interleaved_rope() -> None:
     from vllm.model_executor.layers.rotary_embedding import mrope
 
-    if getattr(mrope, _INTERLEAVED_ATTR, False):
+    if is_patched(mrope, _INTERLEAVED_ATTR):
         return
     original = mrope.apply_interleaved_rope
     record_binding(mrope, "apply_interleaved_rope")
     mrope.apply_interleaved_rope = _apply_interleaved_rope_int32
-    record_binding(mrope, _INTERLEAVED_ATTR)
-    setattr(mrope, _INTERLEAVED_ATTR, True)
+    mark_patched(mrope, _INTERLEAVED_ATTR)
     rebind({"apply_interleaved_rope": (original, _apply_interleaved_rope_int32)})
 
 
@@ -271,7 +270,7 @@ def _patch_mrope_forward() -> None:
     except ImportError:
         return
     orig = getattr(MRotaryEmbedding, "forward_native", None)
-    if orig is None or getattr(orig, "_lpu_mrope_patched", False):
+    if orig is None or is_patched(orig, "_lpu_mrope_patched"):
         return
 
     def _lpu_mrope_forward_native(
@@ -362,7 +361,7 @@ def _patch_mrope_forward() -> None:
             return q_2d.reshape(q_shape), k_2d.reshape(k_shape)
         return orig(self, positions, query, key, offsets)
 
-    _lpu_mrope_forward_native._lpu_mrope_patched = True
+    mark_patched(_lpu_mrope_forward_native, "_lpu_mrope_patched")
     record_binding(MRotaryEmbedding, "forward_native")
     MRotaryEmbedding.forward_native = _lpu_mrope_forward_native
 
@@ -441,7 +440,7 @@ def _patch_apply_rotary_emb_forward() -> None:
     except ImportError:
         return
     orig = getattr(ApplyRotaryEmb, "forward_native", None)
-    if orig is None or getattr(orig, "_lpu_apply_rotary_patched", False):
+    if orig is None or is_patched(orig, "_lpu_apply_rotary_patched"):
         return
 
     def _lpu_apply_rotary_forward_native(
@@ -541,7 +540,7 @@ def _patch_apply_rotary_emb_forward() -> None:
             return out
         return orig(self, x, cos, sin)
 
-    _lpu_apply_rotary_forward_native._lpu_apply_rotary_patched = True
+    mark_patched(_lpu_apply_rotary_forward_native, "_lpu_apply_rotary_patched")
     record_binding(ApplyRotaryEmb, "forward_native")
     ApplyRotaryEmb.forward_native = _lpu_apply_rotary_forward_native
 
@@ -553,9 +552,8 @@ def patch_rotary() -> None:
     _patch_interleaved_rope()
     _patch_mrope_forward()
     _patch_apply_rotary_emb_forward()
-    if getattr(rope, _PATCHED_ATTR, False):
+    if is_patched(rope, _PATCHED_ATTR):
         return
     record_binding(rope, "_rotary_embedding")
     rope._rotary_embedding = _wrap_rotary(rope._rotary_embedding)
-    record_binding(rope, _PATCHED_ATTR)
-    setattr(rope, _PATCHED_ATTR, True)
+    mark_patched(rope, _PATCHED_ATTR)

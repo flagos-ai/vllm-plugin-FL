@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 _PATCH_FLAG = "_fl_lpu_warmup_guard"
 _GATED_NAMES = ("_warmup_ll_bf16_router_gemm", "flashinfer_autotune")
@@ -41,10 +41,9 @@ def patch_kernel_warmup_guard() -> bool:
         return False
     import vllm.model_executor.warmup.kernel_warmup as kernel_warmup
 
-    if getattr(kernel_warmup, _PATCH_FLAG, False):
+    if is_patched(kernel_warmup, _PATCH_FLAG):
         return False
-    record_binding(kernel_warmup, _PATCH_FLAG)
-    setattr(kernel_warmup, _PATCH_FLAG, True)
+    mark_patched(kernel_warmup, _PATCH_FLAG)
 
     patched = []
     for name in _GATED_NAMES + _DEVICE_GATED_NAMES:

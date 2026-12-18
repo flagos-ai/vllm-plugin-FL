@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import torch
 
-from ._patch_utils import record_binding, undo_mark, undo_to
+from ._patch_utils import is_patched, mark_patched, record_binding, undo_mark, undo_to
 
 _GATED = {"sum", "sum_out", "sum_dim", "sum_dim_out"}
 _APPLIED = False
@@ -81,7 +81,7 @@ def _wrap(name, orig):
                 return out
             return orig(inp, dim, keepdim, dtype=dtype, out=out)
 
-    fn._lpu_bool_sum_guard = True
+    mark_patched(fn, "_lpu_bool_sum_guard")
     fn.__name__ = getattr(orig, "__name__", name)
     fn.__doc__ = getattr(orig, "__doc__", None)
     return fn
@@ -96,7 +96,7 @@ def _rewrap_entry(entry, cache):
     # The config keys are ATen overloads (``sum.dim_IntList`` -> ``sum_dim``);
     # the function name is what identifies the guard's target.
     name = getattr(orig, "__name__", "")
-    if name not in _GATED or getattr(orig, "_lpu_bool_sum_guard", False):
+    if name not in _GATED or is_patched(orig, "_lpu_bool_sum_guard"):
         return entry
     wrapped = cache.get(id(orig))
     if wrapped is None:
@@ -137,7 +137,7 @@ def install_evas_sum_dtype_guard() -> bool:
         for wrapped in cache.values():
             name = wrapped.__name__
             current = getattr(flag_gems, name, None)
-            if callable(current) and not getattr(current, "_lpu_bool_sum_guard", False):
+            if callable(current) and not is_patched(current, "_lpu_bool_sum_guard"):
                 record_binding(flag_gems, name)
                 setattr(flag_gems, name, wrapped)
     except Exception:

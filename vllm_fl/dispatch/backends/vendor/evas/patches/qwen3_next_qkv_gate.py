@@ -20,7 +20,7 @@ import logging
 import torch
 
 from ..local.double_die import is_double_die_enabled
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,7 @@ def patch_qwen3_next_qkv_gate() -> None:
         return
 
     orig = getattr(Qwen3NextAttention, "_project_qkv_gate", None)
-    if orig is None or getattr(orig, "_lpu_qkv_gate_patched", False):
+    if orig is None or is_patched(orig, "_lpu_qkv_gate_patched"):
         _PATCHED = True
         return
 
@@ -173,7 +173,7 @@ def patch_qwen3_next_qkv_gate() -> None:
             return q, k, v, gate
         return orig(self, qkv, positions)
 
-    _lpu_project_qkv_gate._lpu_qkv_gate_patched = True
+    mark_patched(_lpu_project_qkv_gate, "_lpu_qkv_gate_patched")
     record_binding(Qwen3NextAttention, "_project_qkv_gate")
     Qwen3NextAttention._project_qkv_gate = _lpu_project_qkv_gate
     _PATCHED = True

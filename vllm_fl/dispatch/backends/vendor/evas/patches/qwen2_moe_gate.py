@@ -20,7 +20,7 @@ import logging
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,7 @@ def patch_qwen2_moe_gate() -> None:
         return
 
     orig = getattr(Qwen2MoeMLP, "forward", None)
-    if orig is None or getattr(orig, "_lpu_moe_gate_patched", False):
+    if orig is None or is_patched(orig, "_lpu_moe_gate_patched"):
         _PATCHED = True
         return
 
@@ -129,7 +129,7 @@ def patch_qwen2_moe_gate() -> None:
             return _lpu_sigmoid_gate_mul(gate, out)
         return torch.nn.functional.sigmoid(gate) * out
 
-    _lpu_qwen2_moe_mlp_forward._lpu_moe_gate_patched = True
+    mark_patched(_lpu_qwen2_moe_mlp_forward, "_lpu_moe_gate_patched")
     record_binding(Qwen2MoeMLP, "forward")
     Qwen2MoeMLP.forward = _lpu_qwen2_moe_mlp_forward
     _PATCHED = True

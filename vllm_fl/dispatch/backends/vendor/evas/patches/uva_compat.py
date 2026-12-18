@@ -12,7 +12,7 @@ import sys
 
 from vllm.logger import init_logger
 
-from ._patch_utils import record_binding, undo_mark, undo_to
+from ._patch_utils import is_patched, mark_patched, record_binding, undo_mark, undo_to
 
 logger = init_logger(__name__)
 
@@ -27,12 +27,11 @@ def apply_uva_compat() -> bool:
     """Report UVA as unavailable on LPU (idempotent)."""
     from vllm.utils import platform_utils
 
-    if getattr(platform_utils, _PATCH_FLAG, False):
+    if is_patched(platform_utils, _PATCH_FLAG):
         return False
     mark = undo_mark()
     try:
-        record_binding(platform_utils, _PATCH_FLAG)
-        setattr(platform_utils, _PATCH_FLAG, True)
+        mark_patched(platform_utils, _PATCH_FLAG)
 
         original = platform_utils.is_uva_available
         # Drop any memoized True from an earlier probe before rebinding.

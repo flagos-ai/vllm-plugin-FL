@@ -30,7 +30,7 @@ import math
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import is_patched, mark_patched, record_binding
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +215,7 @@ def _install_vit_attn(module) -> bool:
     original = getattr(module, "apply_sdpa", None)
     if original is None:
         return False
-    if getattr(original, "_lpu_attn_patch", False):
+    if is_patched(original, "_lpu_attn_patch"):
         return True
 
     def apply_sdpa(q, k, v, scale=None, enable_gqa=False):
@@ -228,7 +228,7 @@ def _install_vit_attn(module) -> bool:
                 return out
         return _manual_sdpa(q, k, v, scale=scale, enable_gqa=enable_gqa)
 
-    apply_sdpa._lpu_attn_patch = True
+    mark_patched(apply_sdpa, "_lpu_attn_patch")
     record_binding(module, "apply_sdpa")
     module.apply_sdpa = apply_sdpa
     return True
