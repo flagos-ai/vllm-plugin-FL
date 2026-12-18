@@ -10,14 +10,14 @@ are unusable on the LPU:
 * with that operator removed from the FlagGems list, the native torch SDPA
   rejects the call with ``RuntimeError: ParaCheck is fail``.
 
-This patch replaces ``apply_sdpa`` with a flash-first implementation backed by
-the public ``flaggems_vllm.vit_flash_attn_wrapper`` EVAS operator: it covers
-non-causal BSHD inputs in fp16/bf16, including strided image chunks and GQA.
-The implementation is chosen from public API + tensor metadata before any
-kernel runs; shapes and dtypes outside that contract take the same maths
-written from primitives (``matmul``/``softmax``), and a kernel that fails after
-being selected propagates. The host logic of the wrapper
-(``torch_sdpa_wrapper``) is untouched.
+This patch replaces ``apply_sdpa`` with a flash-first implementation: the EVAS
+flash kernel (``flash_attention_forward`` -> ``mha_fwd``) covers non-causal
+BSHD inputs in fp16/bf16, verified on ViT-scale shapes. The implementation is
+chosen from public API + tensor metadata before any kernel runs; shapes and
+dtypes outside that contract take the same maths written from primitives
+(``matmul``/``softmax``), and a kernel that fails after being selected
+propagates. The host logic of the wrapper (``torch_sdpa_wrapper``) is
+untouched.
 
 Retire this patch once ``F.scaled_dot_product_attention`` reaches the flash
 kernel on the LPU; the wrapper then no longer needs to redirect.
@@ -46,13 +46,14 @@ _FLASH_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def _load_flash_forward():
-    """Return the public FlagGems-vllm ViT attention op, or ``None``."""
+    """Return the public FlagGems flash forward for this device, or ``None``."""
     try:
-        from ..local.gems_ops import get_gems_op
-
-        return get_gems_op("vit_flash_attn_wrapper", required=False)
+        # Public top-level binding; FlagGems vendor dispatch overrides it with
+        # the EVAS implementation on LPU (flag_gems.ops.attention stays generic).
+        from flag_gems import flash_attention_forward
     except Exception:  # noqa: BLE001 - optional dependency behind a flag
         return None
+    return flash_attention_forward
 
 
 def _flash_sdpa(
@@ -61,17 +62,40 @@ def _flash_sdpa(
     v: torch.Tensor,
     scale: float | None = None,
 ) -> torch.Tensor | None:
-    """Attention over BSHD inputs through the public EVAS ViT op, or ``None``."""
+    """Attention over BSHD inputs through the EVAS flash kernel, or ``None``."""
     flash = _load_flash_forward()
     if flash is None:
         return None
-    # The public wrapper supports GQA when q heads divide by k heads and
-    # handles strided varlen chunks by packing them internally.
-    out = flash(q, k, v, q.shape[0], scale=scale)
-    if out is not None and out.shape != q.shape:
-        raise RuntimeError(
-            f"vit_flash_attn_wrapper returned {tuple(out.shape)} for {tuple(q.shape)}"
-        )
+
+    # mha_fwd carries the outer strides into the kernel and only requires a
+    # unit last-dim stride, so sliced varlen chunks are passed as views; a
+    # blanket contiguous() would copy every chunk through the slow transpose
+    # kernel during multimodal profiling.
+    def _unit_last(t):
+        return t if t.stride(-1) == 1 else t.contiguous()
+
+    # Prefer flash over SDPA: the EVAS SDPA route lands on _attn_fwd_kernel,
+    # which hangs the device.
+    out = flash(
+        _unit_last(q),
+        _unit_last(k),
+        _unit_last(v),
+        None,  # cumulative_sequence_length_q
+        None,  # cumulative_sequence_length_k
+        None,  # max_q
+        None,  # max_k
+        0.0,  # dropout_p
+        False,  # is_causal
+        False,  # return_debug_mask
+        scale=scale,
+        window_size_left=-1,
+        window_size_right=-1,
+        # Split-KV corrupts vision features when TP>1 cuts the head count
+        # (e.g. 4 heads at TP=4) and an image chunk is short (seqlen <= 384):
+        # mha_fwd then writes BHSD partials into the BSHD output buffer.
+        # Measured max_diff=0.34 at B=1, S=256, H=4, D=72; disable it.
+        disable_splitkv=True,
+    )[0]
     return out
 
 
@@ -182,9 +206,6 @@ def _flash_eligible(
     if k.shape[2] != v.shape[2]:
         return False
     if q.shape[-1] != k.shape[-1] or k.shape[-1] != v.shape[-1]:
-        return False
-    head_dim = q.shape[-1]
-    if head_dim < 8 or head_dim > 256 or head_dim % 8 != 0:
         return False
     return q.shape[2] == k.shape[2] or (enable_gqa and q.shape[2] % k.shape[2] == 0)
 
