@@ -277,7 +277,7 @@ class TestOperatorDelegation:
 
 
 class TestAttentionBackendRouting:
-    def _install_enum(self, monkeypatch, path_for):
+    def _install_enum(self, monkeypatch):
         class _Entry:
             def __init__(self, path):
                 self._path = path
@@ -286,30 +286,30 @@ class TestAttentionBackendRouting:
                 return self._path
 
         class _Enum:
-            FLASHMLA = _Entry("flashmla-path")
-            FLASHMLA_SPARSE = _Entry("flashmla-sparse-path")
             TRITON_ATTN = _Entry("triton-attn-path")
 
         registry = _leaf(
             "vllm.v1.attention.backends.registry", AttentionBackendEnum=_Enum
         )
         monkeypatch.setitem(sys.modules, registry.__name__, registry)
-        return _Enum
 
-    def test_mla_routes_to_flashmla(self, iluvatar, monkeypatch):
-        self._install_enum(monkeypatch, None)
+    def test_mla_routes_to_iluvatar_backend(self, iluvatar, monkeypatch):
+        self._install_enum(monkeypatch)
         backend = iluvatar.IluvatarBackend()
-        assert backend.attention_backend(use_mla=True) == "flashmla-path"
-
-    def test_mla_sparse_routes_to_sparse(self, iluvatar, monkeypatch):
-        self._install_enum(monkeypatch, None)
-        backend = iluvatar.IluvatarBackend()
-        assert backend.attention_backend(use_mla=True, use_sparse=True) == (
-            "flashmla-sparse-path"
+        assert backend.attention_backend(use_mla=True) == (
+            "vllm_fl.dispatch.backends.vendor.iluvatar.impl.mla.IluvatarMLABackend"
         )
 
+    def test_sparse_mla_is_rejected(self, iluvatar, monkeypatch):
+        self._install_enum(monkeypatch)
+        backend = iluvatar.IluvatarBackend()
+        with pytest.raises(
+            NotImplementedError, match="Sparse MLA is unsupported on Iluvatar"
+        ):
+            backend.attention_backend(use_mla=True, use_sparse=True)
+
     def test_default_routes_to_triton_attn(self, iluvatar, monkeypatch):
-        self._install_enum(monkeypatch, None)
+        self._install_enum(monkeypatch)
         backend = iluvatar.IluvatarBackend()
         assert backend.attention_backend() == "triton-attn-path"
 
