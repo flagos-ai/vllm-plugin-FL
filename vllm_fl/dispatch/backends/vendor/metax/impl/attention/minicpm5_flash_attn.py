@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import KVCacheLayout, KVCacheSpec, KVQuantMode
 # Note: use Maca's merge_attn_states to get cuda kernel invoked
 # --------------------------------------------------------------
 from .ops.merge_attn_states import merge_attn_states
+from .utils.fa_utils import reshape_and_cache_flash
 from .utils.minicpm5_fa_utils import (
     flash_attn_supports_fp8,
     get_flash_attn_version,
@@ -38,13 +39,12 @@ if is_flash_attn_varlen_func_available():
         flash_attn_varlen_func,
         flash_attn_with_kvcache,  # used for prefill decode split
         get_scheduler_metadata,
-        reshape_and_cache_flash,
     )
 
 import contextlib
 
 import vllm.envs as envs
-from vllm.config import VllmConfig, get_current_vllm_config, get_layers_from_vllm_config
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
@@ -74,22 +74,6 @@ class MacaFlashAttentionBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: KVCacheSpec | None = None,
     ) -> list[int | MultipleOf]:
-        vllm_config = get_current_vllm_config()
-        model_config = vllm_config.model_config
-        cache_config = vllm_config.cache_config
-        if (
-            model_config
-            and model_config.is_hybrid
-            and (
-                cache_config.mamba_ssm_cache_dtype == "float32"
-                or cache_config.mamba_cache_dtype == "float32"
-            )
-        ):
-            # NOTE(tdoublep): while in principle, FA supports
-            # MultipleOf(16), these are the block sizes that do not
-            # suffer from the NaN propagation problem described here:
-            # https://github.com/Dao-AILab/flash-attention/issues/1974
-            return [16, 32, 64]
         return [MultipleOf(16)]
 
     @staticmethod
@@ -736,9 +720,9 @@ def _install_adaptive_cudagraph_regime_hook() -> None:
         )
         from vllm.model_executor.offloader.base import get_offloader
         from vllm.platforms import current_platform
-        from vllm.utils.torch_utils import current_stream, weak_ref_tensors
+        from vllm.utils.torch_utils import current_stream
 
-        from vllm_fl.compilation.graph import GraphWrapper
+        from vllm_fl.compilation.graph import GraphWrapper, weak_ref_tensors
     except Exception:
         return
 
@@ -1255,11 +1239,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
         # /------------------------  Metax Modification -------------------------\
         # Partition the reordered V1 batch (`[decodes..., prefills...]`) purely on CPU numpy
-        # views (`query_start_loc_cpu`, `seq_lens_cpu`) to avoid GPU->CPU syncs and tensor slices.
+        # views to avoid GPU->CPU syncs and tensor slices.
         qsl_np = common_attn_metadata.query_start_loc_cpu.numpy()
-        sl_cpu_tensor = common_attn_metadata._seq_lens_cpu
+        sl_cpu_tensor = common_attn_metadata.seq_lens_cpu_upper_bound
         if sl_cpu_tensor is None:
-            sl_cpu_tensor = common_attn_metadata.seq_lens_cpu
+            sl_cpu_tensor = seq_lens.cpu()
         sl_np = sl_cpu_tensor.numpy()
 
         decode_threshold = self.reorder_batch_threshold

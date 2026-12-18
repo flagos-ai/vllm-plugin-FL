@@ -361,7 +361,19 @@ class WorkerFL(WorkerBase):
         ) == "kunlunxin" and _is_hybrid_kv_model(vllm_config):
             os.environ.setdefault("USE_RESHAPE_AND_CACHE_FLASH", "1")
 
-        _initialize_fl_runtime(self.rank)
+        flaggems_exclusions = ()
+        if (
+            getattr(current_platform, "vendor_name", None) == "metax"
+            and not self.use_v2_model_runner
+        ):
+            from vllm_fl.quantization.minicpm5 import minicpm5_enabled
+
+            if minicpm5_enabled(vllm_config, "metax"):
+                flaggems_exclusions = ("ceil", "ceil.out", "ceil_")
+        if flaggems_exclusions:
+            _initialize_fl_runtime(self.rank, flaggems_exclusions=flaggems_exclusions)
+        else:
+            _initialize_fl_runtime(self.rank)
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION

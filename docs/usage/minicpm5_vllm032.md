@@ -12,9 +12,10 @@ Torch `2.13.0+corex.5.0.1` and FlagTree `0.7.1a1+iluvatar3.6`.
 FlagGems PR #11029 (`634d4879b057e163dbb92d4eae01a009de4ac93d`) is required.
 It includes CoreX integer-negation and FakeTensor cat/neg compatibility fixes,
 Triton 3.0 comparison fixes, and the MetaX packed KV cache head-stride support.
-MetaX CI installs the same pinned source using `requirements/metax-optimizations.txt`.
-The MetaX vLLM 0.32 backend requires this paired source; its service startup,
-throughput and MATH-500 validation on C550 remain pending.
+MetaX CI installs the C550 compatibility follow-up from FlagGems PR #11029
+(`2ab5ab0d0f40fcba66792f73bc98346688021b3d`) using `requirements/metax-optimizations.txt`.
+The MiniCPM5 MetaX V1 worker uses native PyTorch for the `ceil` overloads
+to avoid the FlagGems kernel fault during CUDA graph startup.
 
 The image used was
 `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-iluvatar-dev`, digest

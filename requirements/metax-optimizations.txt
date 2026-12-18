@@ -1,1 +1,1 @@
-flag-gems @ https://codeload.github.com/flagos-ai/FlagGems/tar.gz/634d4879b057e163dbb92d4eae01a009de4ac93d#sha256=c66e8df672e1efd5429b3a4105c7e7039f52379c8119d8f92c3b0b11919aa8be
+flag-gems @ git+https://github.com/luoyc123/FlagGems.git@2ab5ab0d0f40fcba66792f73bc98346688021b3d
