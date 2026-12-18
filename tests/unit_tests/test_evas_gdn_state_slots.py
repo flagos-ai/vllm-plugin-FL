@@ -6,9 +6,7 @@ from the single-request e2e matrix, so these tests are its primary guard: they
 pin which cache slot each sequence writes, not merely that the call runs.
 """
 
-import inspect
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -90,105 +88,61 @@ def evas_inputs(monkeypatch):
         device=SimpleNamespace(type="lpu"), shape=args["q"].shape
     )
     monkeypatch.setattr(gdn_fused_update, "_dense_lpu_tensor", lambda tensor: tensor)
-    monkeypatch.setattr(
-        gdn_fused_update,
-        "_compute_gdn_gating_lpu",
-        lambda *args, **kwargs: (None, None),
-    )
     return args
 
 
-def test_evas_legacy_signature_is_called_once_and_probe_is_cached(
+def test_evas_public_update_is_called_once_with_state_and_args(
     monkeypatch, evas_inputs
 ):
     calls = []
 
-    def evas_fwd(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale,
-        initial_state,
-        *,
-        inplace_final_state,
-        cu_seqlens,
-        ssm_state_indices,
-        num_accepted_tokens,
-        use_qk_l2norm_in_kernel,
-    ):
-        calls.append(initial_state)
-        return v, None
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        return kwargs["v"], kwargs["initial_state"]
 
-    probe = Mock(wraps=inspect.signature)
-    monkeypatch.setattr(
-        gdn_fused_update,
-        "inspect",
-        SimpleNamespace(signature=probe, Parameter=inspect.Parameter),
-    )
-    monkeypatch.setattr(
-        gdn_fused_update, "_evas_gdn_decode_ops", lambda: (evas_fwd, None)
-    )
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
     for expected_calls in (1, 2):
         out, state = _run(evas_inputs, [1, 2, 3])
         assert len(calls) == expected_calls
         assert out is evas_inputs["v"]
-        assert state is calls[-1] is evas_inputs["initial_state"]
-    probe.assert_called_once_with(evas_fwd)
+        assert state is calls[-1]["initial_state"] is evas_inputs["initial_state"]
+    kwargs = calls[-1]
+    assert kwargs["inplace_final_state"] is True
+    assert kwargs["num_accepted_tokens"] is None
+    assert kwargs["is_kda"] is False
+    assert kwargs["beta"] == 1.0
+    assert kwargs["threshold"] == 20.0
+    assert kwargs["scale"] is None
+    assert kwargs["ssm_state_indices"].tolist() == [1, 2, 3]
+    assert kwargs["cu_seqlens"].tolist() == [0, 1, 2, 3]
+    assert kwargs["use_qk_l2norm_in_kernel"] is False
 
 
-@pytest.mark.parametrize("signature_kind", ["explicit", "kwargs", "opaque"])
-def test_evas_unique_slots_keyword(monkeypatch, evas_inputs, signature_kind):
+def test_evas_public_update_passes_l2norm_and_scale(monkeypatch, evas_inputs):
     calls = []
 
-    def explicit(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale,
-        initial_state,
-        *,
-        inplace_final_state,
-        cu_seqlens,
-        ssm_state_indices,
-        num_accepted_tokens,
-        use_qk_l2norm_in_kernel,
-        assume_unique_slots=None,
-    ):
-        calls.append(assume_unique_slots)
-        return v, None
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        return kwargs["v"], kwargs["initial_state"]
 
-    def variadic(*args, **kwargs):
-        calls.append(kwargs.get("assume_unique_slots"))
-        return args[2], None
-
-    evas_fwd = explicit if signature_kind == "explicit" else variadic
-    if signature_kind == "opaque":
-        evas_fwd.__signature__ = "unavailable"
-    monkeypatch.setattr(
-        gdn_fused_update, "_evas_gdn_decode_ops", lambda: (evas_fwd, None)
-    )
-
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
+    evas_inputs["use_qk_l2norm_in_kernel"] = True
+    evas_inputs["scale"] = 0.25
     _run(evas_inputs, [1, 2, 3])
-
-    assert calls == [None if signature_kind == "opaque" else True]
+    assert calls[-1]["use_qk_l2norm_in_kernel"] is True
+    assert calls[-1]["scale"] == 0.25
 
 
 def test_evas_type_error_after_write_propagates_without_retry(monkeypatch, evas_inputs):
     error = TypeError("fault after state write")
     calls = []
 
-    def evas_fwd(q, k, v, g, beta, scale, initial_state, **kwargs):
-        calls.append(kwargs.get("assume_unique_slots"))
-        initial_state.add_(1)
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        kwargs["initial_state"].add_(1)
         raise error
 
-    monkeypatch.setattr(
-        gdn_fused_update, "_evas_gdn_decode_ops", lambda: (evas_fwd, None)
-    )
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
     state = evas_inputs["initial_state"]
     expected = state + 1
 
@@ -196,5 +150,5 @@ def test_evas_type_error_after_write_propagates_without_retry(monkeypatch, evas_
         _run(evas_inputs, [1, 2, 3])
 
     assert exc.value is error
-    assert calls == [True]
+    assert len(calls) == 1
     torch.testing.assert_close(state, expected)

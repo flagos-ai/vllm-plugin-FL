@@ -10,23 +10,19 @@ the whole algorithm.  flaggems-vllm already ships the same un-fused chain
 under its EVAS backend (int32 index math, double-die head split, fp32
 intermediates); this patch calls it at the model's FLA boundary instead.
 
-Dependency tier: ``flaggems_vllm.ops.FLA.chunk_gated_delta_rule_fwd`` and
-``flaggems_vllm.ops.chunk_gated_delta_rule._l2_normalize_last_dim`` are the
-provider's public operator surface.  This module owns only the FLA-boundary
-orchestration; the algorithm and its numeric contract belong to the
-flaggems-vllm EVAS backend.  On EVAS the public chunk forward resolves to the
-backend implementation, whose signature keeps optional ``chunk_indices`` /
+Dependency tier: the public ``flaggems_vllm.chunk_gated_delta_rule`` operator
+(EVAS backend override) is the provider's operator surface.  It already owns
+q/k L2 normalization, head-first layout conversion, ``core_attn_out`` writes,
+and the full chunk algorithm; this module keeps only the FLA-boundary adapter.
+On EVAS the public wrapper also accepts optional ``chunk_indices`` /
 ``chunk_offsets`` beyond the generic public signature; the adapter passes those
 only when the resolved callable accepts them.
 
 What this adapter owns (everything else is delegated):
 
 * FLA argument marshalling: scale default, ``output_final_state``, ``kwargs``.
-* q/k L2 normalization when FLA asks for it in-kernel -- the low-level forward
-  takes already-normalized q/k and has no in-kernel switch.
 * state layout, transposed on the way in and out (see below).
-* dense zero-offset ``cu_seqlens`` on LPU before calling the forward.
-* the caller-provided ``core_attn_out`` buffer copy after the call.
+* dense zero-offset ``cu_seqlens`` on LPU before calling the public op.
 
 Consumers still awaiting a stable-API replacement: ``chunk_local_cumsum``,
 ``chunk_scaled_dot_kkt``, ``solve_tril``, ``recompute_w_u``, ``chunk_delta_h``
@@ -102,22 +98,17 @@ def _evas_chunk_gated_delta_rule(
     core_attn_out=None,
     **_kwargs,
 ):
-    """FLA ``chunk_gated_delta_rule`` contract on top of the EVAS chain."""
-    # Public provider API; on EVAS the public chunk forward resolves to the
-    # backend implementation.  The module docstring lists what this adapter
-    # owns and what a replacement must preserve.  Import stays lazy so the
-    # dependency is only resolved when the GDN prefill path actually runs.
-    from flaggems_vllm.ops.FLA import chunk_gated_delta_rule_fwd as evas_fwd
-    from flaggems_vllm.ops.chunk_gated_delta_rule import _l2_normalize_last_dim
+    """FLA ``chunk_gated_delta_rule`` contract on top of the public EVAS op."""
+    # Resolve the public provider operator lazily so the dependency is only
+    # imported when the GDN prefill path actually runs.
+    from ..local.gems_ops import get_gems_op
 
-    if use_qk_l2norm_in_kernel:
-        q = _l2_normalize_last_dim(q)
-        k = _l2_normalize_last_dim(k)
+    chunk_rule = get_gems_op("chunk_gated_delta_rule")
     if scale is None:
         scale = k.shape[-1] ** -0.5
     state = None
     if initial_state is not None:
-        # [N, H, V, K] (FLA) -> [N, H, K, V] (EVAS chain).
+        # [N, H, V, K] (FLA) -> [N, H, K, V] (public op).
         state = initial_state.transpose(-1, -2).contiguous()
     if cu_seqlens is not None and cu_seqlens.device.type == "lpu":
         cu_seqlens = _dense_zero_offset(cu_seqlens)
@@ -126,36 +117,34 @@ def _evas_chunk_gated_delta_rule(
     # assuming one signature.
     chunk_kwargs = {}
     if chunk_indices is not None or chunk_offsets is not None:
-        parameters = inspect.signature(evas_fwd).parameters
+        parameters = inspect.signature(chunk_rule).parameters
         if "chunk_indices" in parameters:
             chunk_kwargs["chunk_indices"] = chunk_indices
         if "chunk_offsets" in parameters:
             chunk_kwargs["chunk_offsets"] = chunk_offsets
-    _, o, _a, final_state, _, _, _ = evas_fwd(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        float(scale),
-        state,
-        output_final_state,
-        cu_seqlens,
+    # FLA passes seq-first [B, T, H, *] tensors while the public wrapper takes
+    # beta/g by keyword; head_first=False keeps the FLA layout without a
+    # transpose pair.  The wrapper also applies optional q/k L2 normalization
+    # and writes core_attn_out in place.
+    o, final_state = chunk_rule(
+        q=q,
+        k=k,
+        v=v,
+        beta=beta,
+        g=g,
+        BT=64,
+        initial_state=state,
+        output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+        head_first=False,
+        scale=float(scale),
+        use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
+        core_attn_out=core_attn_out,
         **chunk_kwargs,
     )
     if final_state is not None:
         # [N, H, K, V] -> [N, H, V, K] so the caller stores the FLA layout.
         final_state = final_state.transpose(-1, -2).contiguous()
-    if core_attn_out is not None:
-        flat_out = o.reshape(-1)
-        flat_buf = core_attn_out.reshape(-1)
-        if flat_buf.numel() < flat_out.numel():
-            raise ValueError(
-                f"core_attn_out has {flat_buf.numel()} elements, need "
-                f"{flat_out.numel()}"
-            )
-        flat_buf[: flat_out.numel()].copy_(flat_out)
-        o = core_attn_out
     return o, final_state
 
 

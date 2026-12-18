@@ -86,7 +86,6 @@ def _wrap_rms_norm(upstream):
     return rms_norm
 
 
-_GEMMA_RMS_NORM_KERNEL = None
 _RMSNORM_GATED_KERNEL = None
 
 
@@ -107,99 +106,6 @@ def _alloc_matching_lpu(
     return torch.empty(shape, dtype=dtype, device=device)
 
 
-def _get_gemma_rms_norm_kernel():
-    global _GEMMA_RMS_NORM_KERNEL
-    if _GEMMA_RMS_NORM_KERNEL is not None:
-        return _GEMMA_RMS_NORM_KERNEL
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _gemma_rms_norm_kernel(
-        x_ptr,
-        res_ptr,
-        w_ptr,
-        out_ptr,
-        res_out_ptr,
-        x_stride_m,
-        x_stride_h,
-        res_stride_m,
-        res_stride_h,
-        out_stride_m,
-        out_stride_h,
-        eps,
-        D: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        HAS_RESIDUAL: tl.constexpr,
-        SINGLE_PASS: tl.constexpr,
-    ):
-        m = tl.program_id(0)
-        h = tl.program_id(1)
-        x_row = m * x_stride_m + h * x_stride_h
-        out_row = m * out_stride_m + h * out_stride_h
-        if SINGLE_PASS:
-            offs = tl.arange(0, BLOCK_N)
-            mask = offs < D
-            xv = tl.load(x_ptr + x_row + offs, mask=mask, other=0.0).to(tl.float32)
-            if HAS_RESIDUAL:
-                res_row = m * res_stride_m + h * res_stride_h
-                rv = tl.load(res_ptr + res_row + offs, mask=mask, other=0.0).to(
-                    tl.float32
-                )
-                val = xv + rv
-                tl.store(
-                    res_out_ptr + out_row + offs,
-                    val.to(res_out_ptr.dtype.element_ty),
-                    mask=mask,
-                )
-            else:
-                val = xv
-            var = tl.sum(val * val, axis=0) / D
-            inv_rms = tl.rsqrt(var + eps)
-            wv = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0
-            out_v = (val * inv_rms * wv).to(out_ptr.dtype.element_ty)
-            tl.store(out_ptr + out_row + offs, out_v, mask=mask)
-        else:
-            sum_sq = 0.0
-            for start in range(0, D, BLOCK_N):
-                offs = start + tl.arange(0, BLOCK_N)
-                mask = offs < D
-                xv = tl.load(x_ptr + x_row + offs, mask=mask, other=0.0).to(tl.float32)
-                if HAS_RESIDUAL:
-                    res_row = m * res_stride_m + h * res_stride_h
-                    rv = tl.load(res_ptr + res_row + offs, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    val = xv + rv
-                    tl.store(
-                        res_out_ptr + out_row + offs,
-                        val.to(res_out_ptr.dtype.element_ty),
-                        mask=mask,
-                    )
-                else:
-                    val = xv
-                sum_sq += tl.sum(val * val, axis=0)
-            inv_rms = tl.rsqrt(sum_sq / D + eps)
-            for start in range(0, D, BLOCK_N):
-                offs = start + tl.arange(0, BLOCK_N)
-                mask = offs < D
-                xv = tl.load(x_ptr + x_row + offs, mask=mask, other=0.0).to(tl.float32)
-                if HAS_RESIDUAL:
-                    res_row = m * res_stride_m + h * res_stride_h
-                    rv = tl.load(res_ptr + res_row + offs, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    val = xv + rv
-                else:
-                    val = xv
-                wv = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0
-                out_v = (val * inv_rms * wv).to(out_ptr.dtype.element_ty)
-                tl.store(out_ptr + out_row + offs, out_v, mask=mask)
-
-    _GEMMA_RMS_NORM_KERNEL = _gemma_rms_norm_kernel
-    return _GEMMA_RMS_NORM_KERNEL
-
-
 def _ensure_dense_zero_offset(t: torch.Tensor) -> torch.Tensor:
     """Return a dense zero-offset tensor safe for FlagTree EVAS Triton launches."""
     if t.is_contiguous() and t.storage_offset() == 0:
@@ -217,72 +123,50 @@ def _lpu_gemma_rms_norm(
     eps: float,
     residual: torch.Tensor | None = None,
 ):
-    import triton
-
-    if is_double_die_enabled():
-        x = _repair(x)
-        if residual is not None:
-            residual = _repair(residual)
-    x = _ensure_dense_zero_offset(x)
-    if residual is not None:
-        residual = _ensure_dense_zero_offset(residual)
-
-    orig_shape = x.shape
-    D = orig_shape[-1]
-    if x.ndim == 2:
-        M, H = orig_shape[0], 1
-        x_sm, x_sh = x.stride(0), 0
-    elif x.ndim == 3:
-        M, H = orig_shape[0], orig_shape[1]
-        x_sm, x_sh = x.stride(0), x.stride(1)
-    else:
+    """Gemma RMSNorm via the public EVAS ops, keeping the non-mutating contract."""
+    if x.device.type != "lpu" or x.ndim not in (2, 3) or x.stride(-1) != 1:
+        return None
+    if residual is not None and (
+        residual.shape != x.shape or residual.stride(-1) != 1
+    ):
         return None
 
-    if residual is not None:
-        if residual.shape != orig_shape or residual.stride(-1) != 1:
+    from ..local.gems_ops import get_gems_op
+
+    if residual is None:
+        gemma = get_gems_op("gemma_rms_norm", required=False)
+        if gemma is None:
             return None
-        r_sm = residual.stride(0)
-        r_sh = residual.stride(1) if residual.ndim == 3 else 0
-    else:
-        r_sm, r_sh = 0, 0
+        if is_double_die_enabled():
+            x = _repair(x)
+        x = _ensure_dense_zero_offset(x)
+        return gemma(x, weight, float(eps))
 
-    out = _alloc_matching_lpu(orig_shape, x.dtype, x.device)
-    res_out = (
-        _alloc_matching_lpu(orig_shape, x.dtype, x.device)
-        if residual is not None
-        else out
-    )
+    fused_add = get_gems_op("fused_add_rms_norm", required=False)
+    if fused_add is None:
+        return None
+    if is_double_die_enabled():
+        x = _repair(x)
+        residual = _repair(residual)
+    x = _ensure_dense_zero_offset(x)
+    residual = _ensure_dense_zero_offset(residual)
+
+    # The upstream GemmaRMSNorm.forward_native contract returns fresh tensors;
+    # the public fused op updates its inputs in place, so stage private copies.
+    out = _alloc_matching_lpu(tuple(x.shape), x.dtype, x.device)
+    res_out = _alloc_matching_lpu(tuple(x.shape), x.dtype, x.device)
     if x.numel() == 0:
-        return (out, res_out) if residual is not None else out
-
-    out_sm = out.stride(0)
-    out_sh = out.stride(1) if out.ndim == 3 else 0
-    block_n = min(1024, triton.next_power_of_2(D))
-    single_pass = block_n >= D
-    kernel = _get_gemma_rms_norm_kernel()
-    kernel[(M, H)](
-        x,
-        residual if residual is not None else x,
-        weight,
+        return out, res_out
+    out.copy_(x)
+    res_out.copy_(residual)
+    fused_add(
         out,
         res_out,
-        x_sm,
-        x_sh,
-        r_sm,
-        r_sh,
-        out_sm,
-        out_sh,
+        (x.shape[-1],),
+        weight.to(torch.float32) + 1.0,
         float(eps),
-        D=D,
-        BLOCK_N=block_n,
-        HAS_RESIDUAL=residual is not None,
-        SINGLE_PASS=single_pass,
-        num_warps=1,
-        num_stages=1,
     )
-    if residual is not None:
-        return out, res_out
-    return out
+    return out, res_out
 
 
 def _get_rmsnorm_gated_kernel():

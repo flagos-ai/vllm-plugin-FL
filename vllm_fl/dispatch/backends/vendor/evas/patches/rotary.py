@@ -177,91 +177,7 @@ def _patch_interleaved_rope() -> None:
     rebind({"apply_interleaved_rope": (original, _apply_interleaved_rope_int32)})
 
 
-_MROPE_NEOX_KERNEL = None
 _APPLY_ROTARY_NEOX_TILED_KERNEL = None
-
-
-def _get_mrope_neox_kernel():
-    global _MROPE_NEOX_KERNEL
-    if _MROPE_NEOX_KERNEL is not None:
-        return _MROPE_NEOX_KERNEL
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _lpu_mrope_neox_kernel(
-        q_ptr,
-        k_ptr,
-        cos_sin_ptr,
-        q_stride_m,
-        k_stride_m,
-        cs_stride_s,
-        cs_stride_m,
-        n_qh: tl.constexpr,
-        n_kh: tl.constexpr,
-        head_dim: tl.constexpr,
-        half_rd: tl.constexpr,
-        pad_half_rd: tl.constexpr,
-        sec_t: tl.constexpr,
-        sec_h: tl.constexpr,
-        sec_w: tl.constexpr,
-        IS_3D: tl.constexpr,
-        IS_INTERLEAVED: tl.constexpr,
-    ):
-        m = tl.program_id(0)
-        h = tl.program_id(1)
-        offs = tl.arange(0, pad_half_rd)
-        mask = offs < half_rd
-
-        if IS_3D:
-            if IS_INTERLEAVED:
-                is_h = mask & ((offs % 3) == 1) & (offs < 3 * sec_h)
-                is_w = mask & ((offs % 3) == 2) & (offs < 3 * sec_w)
-                is_t = mask & ~(is_h | is_w)
-            else:
-                t_end = sec_t
-                h_end = t_end + sec_h
-                is_t = offs < t_end
-                is_h = (offs >= t_end) & (offs < h_end)
-                is_w = (offs >= h_end) & mask
-            t_base = m * cs_stride_m
-            h_base = cs_stride_s + m * cs_stride_m
-            w_base = 2 * cs_stride_s + m * cs_stride_m
-            cos_val = (
-                tl.load(cos_sin_ptr + t_base + offs, mask=is_t, other=0.0).to(tl.float32)
-                + tl.load(cos_sin_ptr + h_base + offs, mask=is_h, other=0.0).to(tl.float32)
-                + tl.load(cos_sin_ptr + w_base + offs, mask=is_w, other=0.0).to(tl.float32)
-            )
-            sin_val = (
-                tl.load(cos_sin_ptr + t_base + half_rd + offs, mask=is_t, other=0.0).to(tl.float32)
-                + tl.load(cos_sin_ptr + h_base + half_rd + offs, mask=is_h, other=0.0).to(tl.float32)
-                + tl.load(cos_sin_ptr + w_base + half_rd + offs, mask=is_w, other=0.0).to(tl.float32)
-            )
-        else:
-            base = m * cs_stride_m
-            cos_val = tl.load(cos_sin_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-            sin_val = tl.load(cos_sin_ptr + base + half_rd + offs, mask=mask, other=0.0).to(tl.float32)
-
-        if h < n_qh:
-            q_base = m * q_stride_m + h * head_dim
-            q1 = tl.load(q_ptr + q_base + offs, mask=mask, other=0.0).to(tl.float32)
-            q2 = tl.load(q_ptr + q_base + half_rd + offs, mask=mask, other=0.0).to(tl.float32)
-            oq1 = (q1 * cos_val - q2 * sin_val).to(q_ptr.dtype.element_ty)
-            oq2 = (q2 * cos_val + q1 * sin_val).to(q_ptr.dtype.element_ty)
-            tl.store(q_ptr + q_base + offs, oq1, mask=mask)
-            tl.store(q_ptr + q_base + half_rd + offs, oq2, mask=mask)
-
-        if h < n_kh:
-            k_base = m * k_stride_m + h * head_dim
-            k1 = tl.load(k_ptr + k_base + offs, mask=mask, other=0.0).to(tl.float32)
-            k2 = tl.load(k_ptr + k_base + half_rd + offs, mask=mask, other=0.0).to(tl.float32)
-            ok1 = (k1 * cos_val - k2 * sin_val).to(k_ptr.dtype.element_ty)
-            ok2 = (k2 * cos_val + k1 * sin_val).to(k_ptr.dtype.element_ty)
-            tl.store(k_ptr + k_base + offs, ok1, mask=mask)
-            tl.store(k_ptr + k_base + half_rd + offs, ok2, mask=mask)
-
-    _MROPE_NEOX_KERNEL = _lpu_mrope_neox_kernel
-    return _MROPE_NEOX_KERNEL
 
 
 def _patch_mrope_forward() -> None:
@@ -293,70 +209,55 @@ def _patch_mrope_forward() -> None:
             and key.storage_offset() == 0
             and self.rotary_dim <= 256
         ):
-            import torch.nn.functional as F
-            import triton
+            from ..local.gems_ops import get_gems_op
 
-            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            mrope_op = get_gems_op("mrope", required=False)
+            if mrope_op is None:
+                return orig(self, positions, query, key, offsets)
+
             num_tokens = positions.shape[-1]
+            if num_tokens == 0:
+                return query, key
             q_shape = query.shape
             k_shape = key.shape
             q_2d = query.reshape(num_tokens, -1)
             k_2d = key.reshape(num_tokens, -1)
-            n_qh = q_2d.shape[1] // self.head_size
-            n_kh = k_2d.shape[1] // self.head_size
-            if num_tokens == 0:
-                return query, key
-
-            pos_flat = positions.reshape(-1)
-            cos_sin = F.embedding(pos_flat, cos_sin_cache)
-            is_3d = positions.ndim == 2
-            if is_3d:
-                cos_sin = cos_sin.reshape(3, num_tokens, self.rotary_dim)
-                if is_double_die_enabled() and cos_sin.split_dim() != -1:
-                    cs_local = torch.ops.lpu.empty_with_format(
-                        list(cos_sin.shape),
-                        dtype=cos_sin.dtype,
-                        device=cos_sin.device,
-                        split_dim=None,
-                        die_affinity=0,
-                    )
-                    cs_local.copy_(cos_sin)
-                    cos_sin = cs_local
-                cs_stride_s = cos_sin.stride(0)
-                cs_stride_m = cos_sin.stride(1)
+            if positions.ndim == 2:
+                pos_in = positions.reshape(3, num_tokens).contiguous()
+                sections = self.mrope_section
                 sec_t, sec_h, sec_w = (
-                    int(self.mrope_section[0]),
-                    int(self.mrope_section[1]),
-                    int(self.mrope_section[2]),
+                    int(sections[0]),
+                    int(sections[1]),
+                    int(sections[2]),
                 )
             else:
-                cs_stride_s = 0
-                cs_stride_m = cos_sin.stride(0)
-                sec_t = sec_h = sec_w = 0
+                # Text-only positions use one position per token.  The public
+                # mrope op indexes three T/H/W rows; repeating the single row
+                # makes every axis select the same position.
+                pos_in = positions.reshape(1, num_tokens).expand(3, -1).contiguous()
+                if self.mrope_section:
+                    sec_t, sec_h, sec_w = (
+                        int(self.mrope_section[0]),
+                        int(self.mrope_section[1]),
+                        int(self.mrope_section[2]),
+                    )
+                else:
+                    sec_t, sec_h, sec_w = self.rotary_dim // 2, 0, 0
 
-            half_rd = self.rotary_dim // 2
-            pad_half_rd = triton.next_power_of_2(half_rd)
-            kernel = _get_mrope_neox_kernel()
-            kernel[(num_tokens, max(n_qh, n_kh))](
+            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            mrope_op(
                 q_2d,
                 k_2d,
-                cos_sin,
-                q_2d.stride(0),
-                k_2d.stride(0),
-                cs_stride_s,
-                cs_stride_m,
-                n_qh=n_qh,
-                n_kh=n_kh,
-                head_dim=self.head_size,
-                half_rd=half_rd,
-                pad_half_rd=pad_half_rd,
-                sec_t=sec_t,
-                sec_h=sec_h,
-                sec_w=sec_w,
-                IS_3D=is_3d,
-                IS_INTERLEAVED=bool(self.mrope_interleaved),
-                num_warps=1,
-                num_stages=1,
+                cos_sin_cache,
+                pos_in,
+                sec_t,
+                sec_h,
+                sec_w,
+                self.head_size,
+                self.rotary_dim,
+                is_interleaved=bool(self.mrope_interleaved),
+                is_interleaved_glm=False,
+                is_neox_style=True,
             )
             return q_2d.reshape(q_shape), k_2d.reshape(k_shape)
         return orig(self, positions, query, key, offsets)

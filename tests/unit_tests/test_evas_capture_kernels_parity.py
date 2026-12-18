@@ -9,7 +9,7 @@ These tests pin kernel output against the reference implementation:
 * ``_vocab_mask_kernel``       vs upstream ``get_masked_input_and_mask``
 * ``_sigmoid_gate_mul_kernel`` vs ``F.sigmoid(gate) * x``
 * ``_split_qkv_gate_kernel``   vs upstream ``split`` + ``view`` + ``chunk``
-* ``_gemma_rms_norm_kernel``   vs upstream ``ir.ops.rms_norm`` /
+* ``_lpu_gemma_rms_norm``      vs upstream ``ir.ops.rms_norm`` /
   ``fused_add_rms_norm`` (what ``GemmaRMSNorm.forward_native`` calls)
 * ``_rmsnorm_gated_kernel``    vs ``RMSNormGated.forward_static``
 
@@ -226,13 +226,12 @@ def test_split_qkv_gate_matches_upstream_chunk(m, num_heads, num_kv_heads, head_
 )
 @pytest.mark.parametrize("residual", [False, True])
 def test_gemma_rms_norm_kernel_matches_upstream(shape, residual):
-    """Pin ``_gemma_rms_norm_kernel`` against ``GemmaRMSNorm.forward_native``.
+    """Pin ``_lpu_gemma_rms_norm`` against ``GemmaRMSNorm.forward_native``.
 
     The upstream forward is literally ``ir.ops.rms_norm(x, weight + 1, eps)``
     (``vllm.ir`` native), so the reference calls that directly — no CustomOp
     instantiation, no dependence on whether the patch is installed. D=2048
-    forces the two-pass kernel path (``SINGLE_PASS`` is only true for
-    D <= 1024).
+    exercises the EVAS two-pass/loop kernel path.
     """
     _require_lpu()
     from vllm import ir

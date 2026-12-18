@@ -3,200 +3,43 @@
 
 Routes both ``fused_recurrent_gated_delta_rule_packed_decode`` (single-token
 non-spec decode fast path) and ``fused_sigmoid_gating_delta_rule_update``
-(mixed-batch / varlen decode) to ``flaggems_vllm``'s capture-safe EVAS Triton
+(mixed-batch / varlen decode) to the public ``flaggems_vllm`` EVAS Triton
 kernels on LPU with zero host synchronization, while retaining the pure-PyTorch
 contract for CPU unit tests.
 """
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 
 import torch
 
-from ..local.double_die import is_double_die_enabled
-from ..local.gems_ops import get_gems_op
 from ._patch_utils import rebind, record_binding
 
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-_EVAS_RECURRENT_FWD = None
+_EVAS_GDN_UPDATE = None
 _EVAS_PACKED_DECODE = None
 _EVAS_OPS_PROBED = False
-_GDN_GATING_KERNEL = None
 
 
-# Keep the callable alongside its identity to cache even unhashable callables.
-_UNIQUE_SLOTS_SUPPORT = {}
-
-
-def _supports_assume_unique_slots(evas_fwd):
-    # Cache signature inspection off the repeated decode path.
-    key = id(evas_fwd)
-    if key not in _UNIQUE_SLOTS_SUPPORT:
-        try:
-            params = inspect.signature(evas_fwd).parameters.values()
-        except (TypeError, ValueError):
-            # Opaque callables get the baseline arguments only.
-            supported = False
-        else:
-            supported = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                or (
-                    param.name == "assume_unique_slots"
-                    and param.kind
-                    in (
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        inspect.Parameter.KEYWORD_ONLY,
-                    )
-                )
-                for param in params
-            )
-        _UNIQUE_SLOTS_SUPPORT[key] = (evas_fwd, supported)
-    return _UNIQUE_SLOTS_SUPPORT[key][1]
-
-
-def _evas_gdn_decode_ops():
-    global _EVAS_RECURRENT_FWD, _EVAS_PACKED_DECODE
+def _evas_gdn_ops():
+    global _EVAS_GDN_UPDATE, _EVAS_PACKED_DECODE
     if os.environ.get("VLLM_FL_EVAS_TRITON_GDN_DECODE", "1").strip() == "0":
         return None, None
     if not _EVAS_OPS_PROBED:
         globals()["_EVAS_OPS_PROBED"] = True
-        _EVAS_RECURRENT_FWD = get_gems_op(
-            "fused_recurrent_gated_delta_rule_fwd", required=False
+        from ..local.gems_ops import get_gems_op
+
+        _EVAS_GDN_UPDATE = get_gems_op(
+            "fused_sigmoid_gating_delta_rule_update", required=False
         )
-        try:
-            from flaggems_vllm.ops.FLA import (
-                fused_recurrent_gated_delta_rule_packed_decode as _packed,
-            )
-
-            _EVAS_PACKED_DECODE = _packed
-        except ImportError as exc:
-            _EVAS_PACKED_DECODE = None
-            logger.warning(
-                "EVAS GDN packed decode public op unavailable (%s: %s); "
-                "keeping the pure-PyTorch fallback",
-                type(exc).__name__,
-                exc,
-            )
-    return _EVAS_RECURRENT_FWD, _EVAS_PACKED_DECODE
-
-
-def _get_gdn_gating_kernel():
-    global _GDN_GATING_KERNEL
-    if _GDN_GATING_KERNEL is not None:
-        return _GDN_GATING_KERNEL
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _gdn_gating_kernel(
-        a_ptr,
-        b_ptr,
-        dt_bias_ptr,
-        a_log_ptr,
-        g_ptr,
-        beta_ptr,
-        a_stride_m,
-        b_stride_m,
-        beta_sp,
-        threshold,
-        HV: tl.constexpr,
-        BLOCK_H: tl.constexpr,
-    ):
-        m = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_H)
-        mask = offs < HV
-        av = tl.load(a_ptr + m * a_stride_m + offs, mask=mask, other=0.0).to(tl.float32)
-        bv = tl.load(b_ptr + m * b_stride_m + offs, mask=mask, other=0.0).to(tl.float32)
-        dtv = tl.load(dt_bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        alog = tl.load(a_log_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        x = av + dtv
-        bx = beta_sp * x
-        safe_bx = tl.where(bx > threshold, 0.0, bx)
-        sp = tl.where(bx > threshold, x, tl.log(1.0 + tl.exp(safe_bx)) / beta_sp)
-        g_val = -tl.exp(alog) * sp
-        beta_val = 1.0 / (1.0 + tl.exp(-bv))
-        tl.store(g_ptr + m * HV + offs, g_val, mask=mask)
-        tl.store(beta_ptr + m * HV + offs, beta_val, mask=mask)
-
-    _GDN_GATING_KERNEL = _gdn_gating_kernel
-    return _GDN_GATING_KERNEL
-
-
-def _compute_gdn_gating_lpu(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    dt_bias: torch.Tensor,
-    A_log: torch.Tensor,
-    q_shape: tuple[int, ...],
-    hv: int,
-    beta_sp: float = 1.0,
-    threshold: float = 20.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute FP32 ``(g, beta_t)`` for decode recurrence in one Triton launch."""
-    import triton
-
-    a2 = a.reshape(-1, hv)
-    b2 = b.reshape(-1, hv)
-    if not a2.is_contiguous() or a2.storage_offset() != 0:
-        a2 = a2.contiguous()
-    if not b2.is_contiguous() or b2.storage_offset() != 0:
-        b2 = b2.contiguous()
-    dt_flat = dt_bias.reshape(-1)
-    if not dt_flat.is_contiguous() or dt_flat.storage_offset() != 0:
-        dt_flat = dt_flat.contiguous()
-    alog_flat = A_log.reshape(-1)
-    if not alog_flat.is_contiguous() or alog_flat.storage_offset() != 0:
-        alog_flat = alog_flat.contiguous()
-
-    M = a2.shape[0]
-    if is_double_die_enabled():
-        # Keep tiny (M, HV) gating buffers single-die so reshaping to
-        # (q_shape[0], q_shape[1], HV) with q_shape[0] == 1 never carries a
-        # stale split_dim=0 descriptor across mixed prefill+decode batches.
-        g_2d = torch.ops.lpu.empty_with_format(
-            (M, hv),
-            dtype=torch.float32,
-            device=a.device,
-            split_dim=None,
-            die_affinity=0,
+        _EVAS_PACKED_DECODE = get_gems_op(
+            "fused_recurrent_gated_delta_rule_packed_decode", required=False
         )
-        beta_2d = torch.ops.lpu.empty_with_format(
-            (M, hv),
-            dtype=torch.float32,
-            device=a.device,
-            split_dim=None,
-            die_affinity=0,
-        )
-    else:
-        g_2d = torch.empty((M, hv), dtype=torch.float32, device=a.device)
-        beta_2d = torch.empty((M, hv), dtype=torch.float32, device=a.device)
-    if M > 0:
-        kernel = _get_gdn_gating_kernel()
-        block_h = triton.next_power_of_2(max(hv, 16))
-        kernel[(M,)](
-            a2,
-            b2,
-            dt_flat,
-            alog_flat,
-            g_2d,
-            beta_2d,
-            a2.stride(0),
-            b2.stride(0),
-            float(beta_sp),
-            float(threshold),
-            HV=hv,
-            BLOCK_H=block_h,
-            num_warps=1,
-            num_stages=1,
-        )
-    return g_2d.reshape(q_shape[0], q_shape[1], hv), beta_2d.reshape(
-        q_shape[0], q_shape[1], hv
-    )
+    return _EVAS_GDN_UPDATE, _EVAS_PACKED_DECODE
 
 
 def _check_supported(is_kda, initial_state, inplace_final_state, num_accepted_tokens):
@@ -258,6 +101,34 @@ def fused_sigmoid_gating_delta_rule_update(
     """
     _check_supported(is_kda, initial_state, inplace_final_state, num_accepted_tokens)
 
+    if q.device.type == "lpu":
+        evas_update, _ = _evas_gdn_ops()
+        if evas_update is not None:
+            # The public EVAS op fuses gate computation, the delta rule, and
+            # the state write in one kernel.  Passing the original cache slot
+            # mapping keeps the mixed-batch extra prefill entry visible only
+            # to the op's own N-sequence slice.
+            out, final_state = evas_update(
+                A_log=A_log,
+                a=a,
+                b=b,
+                dt_bias=dt_bias,
+                q=_dense_lpu_tensor(q),
+                k=_dense_lpu_tensor(k),
+                v=_dense_lpu_tensor(v),
+                beta=beta,
+                threshold=threshold,
+                scale=scale,
+                initial_state=initial_state,
+                inplace_final_state=True,
+                cu_seqlens=cu_seqlens,
+                ssm_state_indices=ssm_state_indices,
+                num_accepted_tokens=None,
+                use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
+                is_kda=False,
+            )
+            return out, final_state
+
     B, T, H, K = k.shape
     HV = v.shape[2]
     V = v.shape[-1]
@@ -266,44 +137,6 @@ def fused_sigmoid_gating_delta_rule_update(
     N = B if cu_seqlens is None else int(cu_seqlens.numel()) - 1
     if scale is None:
         scale = float(K) ** -0.5
-
-    if (
-        q.device.type == "lpu"
-        and initial_state.ndim == 4
-        and tuple(initial_state.shape[1:]) == (HV, V, K)
-    ):
-        evas_fwd, _ = _evas_gdn_decode_ops()
-        if evas_fwd is not None:
-            g_t, beta_t = _compute_gdn_gating_lpu(
-                a, b, dt_bias, A_log, q.shape, HV, beta_sp=beta, threshold=threshold
-            )
-            cu_in = None if cu_seqlens is None else _dense_lpu_tensor(cu_seqlens)
-            idx_in = None
-            if ssm_state_indices is not None:
-                idx_in = _dense_lpu_tensor(ssm_state_indices.reshape(-1)[:N])
-            q_in = _dense_lpu_tensor(q)
-            k_in = _dense_lpu_tensor(k)
-            v_in = _dense_lpu_tensor(v)
-            # A TypeError can occur after an in-place write, so call only once.
-            kwargs = {}
-            if _supports_assume_unique_slots(evas_fwd):
-                kwargs["assume_unique_slots"] = True
-            out, _ = evas_fwd(
-                q_in,
-                k_in,
-                v_in,
-                g_t,
-                beta_t,
-                float(scale),
-                initial_state,
-                inplace_final_state=True,
-                cu_seqlens=cu_in,
-                ssm_state_indices=idx_in,
-                num_accepted_tokens=None,
-                use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
-                **kwargs,
-            )
-            return out, initial_state
 
     group = HV // H
 
@@ -395,7 +228,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
 ):
     """Route vLLM's packed single-token GDN decode to the EVAS Triton kernel."""
     if mixed_qkv.device.type == "lpu":
-        _, evas_packed = _evas_gdn_decode_ops()
+        _, evas_packed = _evas_gdn_ops()
         if evas_packed is not None:
             out_target = _dense_lpu_tensor(out)
             res_out, res_state = evas_packed(
