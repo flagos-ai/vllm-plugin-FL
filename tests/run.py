@@ -498,6 +498,19 @@ class TestRunner:
             "--json-report",
             f"--json-report-file=report-{self.config.platform}-serial.json",
         ]
+        if serialize_gpu_tests:
+            serial_args.extend(
+                [
+                    "-vv",
+                    "-s",
+                    "--tb=long",
+                    "-o",
+                    "faulthandler_timeout=90",
+                    "--timeout=240",
+                    "--timeout-method=thread",
+                    "--maxfail=1",
+                ]
+            )
         for pattern in unit_filter.exclude:
             serial_args.extend(["--ignore", f"tests/unit_tests/{pattern}"])
         if unit_filter.include != "*" and isinstance(unit_filter.include, list):
@@ -933,13 +946,32 @@ class TestRunner:
             env.update(extra_env_override)
 
         start = time.time()
-        proc = subprocess.run(
-            cmd,
-            capture_output=_quiet,
-            text=_quiet,
-            cwd=str(_REPO_ROOT),
-            env=env,
+        # Native SDK calls can hold the GIL, preventing pytest's timer thread
+        # from firing. Keep an outer bound as well and report a real failure.
+        timeout = (
+            600
+            if self.config.platform == "metax" and tc.name.startswith("unit-serial")
+            else None
         )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=_quiet,
+                text=_quiet,
+                cwd=str(_REPO_ROOT),
+                env=env,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return TestResult(
+                name=tc.name,
+                passed=False,
+                duration=time.time() - start,
+                task=tc.task,
+                model=tc.model,
+                case=tc.case,
+                message=f"{tc.name} exceeded its {timeout}s native-test budget",
+            )
         duration = time.time() - start
 
         # A platform filter can leave the serial pass empty, in which case

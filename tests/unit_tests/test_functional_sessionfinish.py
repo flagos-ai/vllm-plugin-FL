@@ -42,7 +42,19 @@ def _run_probe(
         encoding="utf-8",
     )
     (project / "finish_probe.py").write_text(
-        "import json, os\n"
+        "import json, os, sys, types\n"
+        "if os.environ.get('PROBE_STUB_TORCH') == '1':\n"
+        "    # Device-env probes exercise startup/reporting, not a GPU runtime.\n"
+        "    parent = None\n"
+        "    for name in ('torch', 'torch._inductor',\n"
+        "                 'torch._inductor.compile_worker',\n"
+        "                 'torch._inductor.compile_worker.subproc_pool'):\n"
+        "        module = types.ModuleType(name)\n"
+        "        module.__path__ = []\n"
+        "        sys.modules[name] = module\n"
+        "        if parent is not None:\n"
+        "            setattr(parent, name.rsplit('.', 1)[-1], module)\n"
+        "        parent = module\n"
         "from pathlib import Path\n"
         "import pytest\n"
         "VISIBLE_AT_IMPORT = os.environ.get('MACA_VISIBLE_DEVICES')\n"
@@ -78,6 +90,7 @@ def _run_probe(
     env.pop("FL_TEST_PLATFORM", None)
     if metax_mask is not None:
         env["FL_TEST_PLATFORM"] = "metax"
+        env["PROBE_STUB_TORCH"] = "1"
         env["MACA_VISIBLE_DEVICES"] = metax_mask
         env["CUDA_VISIBLE_DEVICES"] = "wrong-inherited-mask"
     env.pop("PYTEST_ADDOPTS", None)
@@ -207,3 +220,21 @@ def test_only_the_optional_serial_functional_stage_can_have_empty_selection(
         task="functional",
     )
     assert runner._run_single(case).passed is expected
+
+
+def test_metax_native_timeout_is_reported_as_failure(monkeypatch):
+    import subprocess
+
+    from tests.run import TestCase, TestRunner
+
+    def timed_out(command, **kwargs):
+        assert kwargs["timeout"] == 600
+        raise subprocess.TimeoutExpired(command, 600)
+
+    monkeypatch.setattr("tests.run.subprocess.run", timed_out)
+    case = TestCase(
+        name="unit-serial (metax)", pytest_path="tests/unit_tests/", task="unit"
+    )
+    result = TestRunner("metax", "c550", scope="unit")._run_single(case)
+    assert not result.passed
+    assert "600s" in result.message

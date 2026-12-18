@@ -39,7 +39,7 @@ def pytest_xdist_setupnodes(config, specs):
             f"({len(devices)}); refusing to share a device"
         )
     for index, spec in enumerate(specs):
-        # XSpec.env is applied by execnet before starting the worker Python.
+        # execnet applies XSpec.env before xdist starts pytest in the worker.
         # Preserve physical IDs from an inherited mask rather than using gwN.
         spec.env["MACA_VISIBLE_DEVICES"] = devices[index]
         spec.env["CUDA_VISIBLE_DEVICES"] = devices[index]
