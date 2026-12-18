@@ -9,8 +9,12 @@ the worker, input metadata, cache specification and Qwen interfaces also changed
 
 The validated stack is BI-V150 32 GiB, driver 5.0.1, vLLM `0.32.0+flagos`,
 Torch `2.13.0+corex.5.0.1` and FlagTree `0.7.1a1+iluvatar3.6`.
-FlagGems PR #11029 (`32b287755bb6dda442606fb0b4d10e0a04e1a1c2`) plus
-its CoreX integer-negation and FakeTensor cat/neg compatibility fixes is required.
+FlagGems PR #11029 (`634d4879b057e163dbb92d4eae01a009de4ac93d`) is required.
+It includes CoreX integer-negation and FakeTensor cat/neg compatibility fixes,
+Triton 3.0 comparison fixes, and the MetaX packed KV cache head-stride support.
+MetaX CI installs the same pinned source using `requirements/metax-optimizations.txt`.
+The MetaX vLLM 0.32 backend requires this paired source; its service startup,
+throughput and MATH-500 validation on C550 remain pending.
 
 The image used was
 `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-iluvatar-dev`, digest

@@ -19,8 +19,8 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     get_kv_quant_mode,
 )
-from vllm.v1.attention.ops.common import cp_lse_ag_out_rs
-from vllm.v1.kv_cache_interface import KVQuantMode
+from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+from vllm.v1.kv_cache_interface import KVCacheLayout, KVCacheSpec, KVQuantMode
 
 # --------------------------------------------------------------
 # Note: use Maca's merge_attn_states to get cuda kernel invoked
@@ -43,18 +43,17 @@ if is_flash_attn_varlen_func_available():
 
 import contextlib
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
-from vllm.model_executor.layers.batch_invariant import _batch_invariant_MODE as _bi_mode
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import (
     CommonAttentionMetadata,
     get_dcp_local_seq_lens,
-    get_kv_cache_layout,
     reshape_query_for_spec_decode,  # used for prefill decode split with mtp
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -72,7 +71,9 @@ class MacaFlashAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
         vllm_config = get_current_vllm_config()
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
@@ -113,38 +114,9 @@ class MacaFlashAttentionBackend(AttentionBackend):
     def get_builder_cls() -> type["FlashAttentionMetadataBuilder"]:
         return FlashAttentionMetadataBuilder
 
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        if block_size % 16 != 0:
-            raise ValueError("Block size must be a multiple of 16.")
-        return (2, num_blocks, block_size, num_kv_heads, head_size)
-
-    @staticmethod
-    def get_kv_cache_stride_order(
-        include_num_layers_dimension: bool = False,
-    ) -> tuple[int, ...]:
-        # `stride_order` indicates the permutation that gets
-        # us from `get_kv_cache_shape` to the actual memory layout we want.
-        cache_layout = get_kv_cache_layout()
-        if cache_layout == "NHD" and include_num_layers_dimension:
-            # (num_blocks, num_layers, 2, block_size, num_kv_heads, head_size)
-            return (2, 0, 1, 3, 4, 5)
-        elif cache_layout == "NHD":
-            stride_order = (0, 1, 2, 3, 4)
-        elif cache_layout == "HND" and include_num_layers_dimension:
-            # (num_blocks, num_kv_heads, num_layers, 2, block_size, head_size)
-            return (2, 4, 0, 1, 3, 5)
-        elif cache_layout == "HND":
-            stride_order = (0, 1, 3, 2, 4)
-        else:
-            raise ValueError(f"Unknown cache layout format {cache_layout}.")
-        return stride_order
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
 
     @staticmethod
     def get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
@@ -180,12 +152,15 @@ class MacaFlashAttentionBackend(AttentionBackend):
         head_size: int,
         dtype: torch.dtype,
         kv_cache_dtype: CacheDType | None,
-        block_size: int,
+        block_size: int | None,
         use_mla: bool,
         has_sink: bool,
         use_sparse: bool,
+        use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        if use_mm_prefix:
+            return "MetaX MiniCPM5 FlashAttention does not support mm_prefix attention masks"
         if has_sink and device_capability < DeviceCapability(9, 0):
             return "sink not supported on compute capability < 9.0"
         return None
@@ -721,6 +696,7 @@ def _launch_fused_qk_rope_and_cache_kv(
         NUM_Q_HEADS=h_q,
         NUM_KV_HEADS=h_kv,
         HEAD_DIM=d_h,
+        CACHE_HEAD_STRIDE=key_cache.stride(2),
         num_warps=num_warps,
     )
     return q_out
@@ -1359,7 +1335,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             decode_query_start_loc = query_start_loc[: num_decodes + 1]
             decode_seq_lens = seq_lens[:num_decodes]
             decode_block_table_tensor = block_table_tensor[:num_decodes]
-            if not _bi_mode and num_decode_tokens == num_decodes:
+            if not envs.VLLM_BATCH_INVARIANT and num_decode_tokens == num_decodes:
                 decode_num_splits = solve_decode_splits(
                     num_decodes,
                     decode_max_seq_len,
@@ -1369,7 +1345,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     self._dev_idx,
                 )
             else:
-                decode_num_splits = 1 if _bi_mode else 0
+                decode_num_splits = 1 if envs.VLLM_BATCH_INVARIANT else 0
             global _LAST_DECODE_NUM_SPLITS
             _LAST_DECODE_NUM_SPLITS = decode_num_splits
         else:
@@ -1433,7 +1409,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 num_prefills == 1
                 and self.dcp_world_size <= 1
                 and not use_cascade
-                and not _bi_mode
+                and not envs.VLLM_BATCH_INVARIANT
             ):
                 # Single continuation chunked prefill (`q_len < k_len`): `solve_chunked_prefill_splits`
                 # returns `-1` when fused ContigKV gather + linear `varlen_fwd` (`mode 5`) beats
@@ -1465,7 +1441,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     num_prefills == 2
                     and self.dcp_world_size <= 1
                     and not use_cascade
-                    and not _bi_mode
+                    and not envs.VLLM_BATCH_INVARIANT
                 ):
                     q0 = int(qsl_np[num_decodes + 1]) - num_decode_tokens
                     q1 = num_prefill_tokens - q0
@@ -1538,7 +1514,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_is_initial = False
         # \------------------------- Metax Modification -------------------------/
 
-        if _bi_mode:
+        if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1
 
         def schedule(
@@ -1747,7 +1723,7 @@ class FlashAttentionImpl(AttentionImpl):
         self.attn_type = attn_type
         self.vllm_flash_attn_version = get_flash_attn_version()
         # Cache the batch invariant result for use in forward passes
-        self.batch_invariant_enabled = _bi_mode
+        self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
         if (
             get_kv_quant_mode(self.kv_cache_dtype) != KVQuantMode.NONE
@@ -1814,12 +1790,13 @@ class FlashAttentionImpl(AttentionImpl):
     def _unbind_kv_cache(
         layer: Any, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, int, int, int]:
-        """Cache `kv_cache.unbind(0)` views and strides on `layer` to avoid 42x view ops per step."""
+        """Cache views of vLLM's packed K/V content and their strides on the layer."""
         if getattr(layer, "_fl_kv_src", None) is kv_cache:
             key_cache, value_cache = layer._fl_kv_pair
             stride_cb, stride_cs, block_size = layer._fl_kv_strides
         else:
-            key_cache, value_cache = kv_cache.unbind(0)
+            head_size = kv_cache.shape[-1] // 2
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(head_size, dim=-1)
             stride_cb, stride_cs, block_size = (
                 key_cache.stride(0),
                 key_cache.stride(1),
@@ -2136,6 +2113,7 @@ class FlashAttentionImpl(AttentionImpl):
                     NUM_Q_HEADS=self.num_heads,
                     NUM_KV_HEADS=self.num_kv_heads,
                     HEAD_DIM=self.head_size,
+                    CACHE_HEAD_STRIDE=key_cache.stride(2),
                     num_warps=rope_warps,
                 )
             return q_ret
@@ -2212,7 +2190,7 @@ class FlashAttentionImpl(AttentionImpl):
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size]
             kv_cache: shape =
-                [2, num_blocks, block_size, num_kv_heads, head_size]
+                [num_blocks, num_kv_heads, block_size, 2 * head_size]
             attn_metadata: Metadata for attention.
         Returns:
             shape = [num_tokens, num_heads * head_size]
