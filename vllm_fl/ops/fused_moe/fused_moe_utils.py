@@ -303,6 +303,15 @@ def select_unquantized_moe_backend_oot(
     if _should_use_fl_triton_experts():
         return UnquantizedMoeBackend.TRITON, TritonExpertsFL
 
+    # CoreX can run the FL kernel through vendor/reference dispatch even
+    # when the upstream Triton oracle rejects its non-CUDA-like platform.
+    if (
+        getattr(current_platform, "vendor_name", None) == "iluvatar"
+        and moe_config.moe_backend in ("auto", "triton")
+        and not moe_config.moe_parallel_config.use_batched_activation_format
+    ):
+        return UnquantizedMoeBackend.TRITON, TritonExpertsFL
+
     if moe_config.is_lora_enabled:
         if _trtllm_bf16_lora_supported(moe_config):
             from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
