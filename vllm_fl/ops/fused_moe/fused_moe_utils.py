@@ -464,6 +464,21 @@ def _prepare_expert_assignment(
     )
 
 
+def _is_metax_fast_path_supported(quant_config, expert_map) -> bool:
+    """Whether unquantized MetaX can take the fused FlagGems MoE fast path."""
+    return (
+        quant_config.quant_dtype is None
+        and quant_config.weight_quant_dtype is None
+        and not (
+            quant_config.use_fp8_w8a8
+            or quant_config.use_int8_w8a8
+            or quant_config.use_int8_w8a16
+            or quant_config.use_int4_w4a16
+        )
+        and expert_map is None
+    )
+
+
 class TritonExpertsFL(TritonExperts):
     def workspace_shapes(
         self,
@@ -584,8 +599,17 @@ class TritonExpertsFL(TritonExperts):
             )
             return
 
-        # Fast path (no LoRA, NVIDIA only): single fused FlagGems call.
-        if self._lora_context is None and current_platform.is_cuda():
+        # Fast path (no LoRA): single fused FlagGems call. CUDA vendors use it
+        # directly; unquantized MetaX uses the MetaX fused backend, which also
+        # avoids the step-by-step unfused numerical trajectory.
+        metax_fast_path = getattr(
+            current_platform, "vendor_name", None
+        ) == "metax" and _is_metax_fast_path_supported(
+            self.quant_config, expert_map
+        )
+        if self._lora_context is None and (
+            current_platform.is_cuda() or metax_fast_path
+        ):
             from flaggems_vllm import fused_experts_impl
 
             output.copy_(
