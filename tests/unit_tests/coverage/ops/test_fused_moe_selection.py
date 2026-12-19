@@ -1422,3 +1422,68 @@ class TestTritonExpertsFLApply:
             False,
         )
         assert order == ["w13", "w2"]
+
+    def test_apply_metax_fast_path_uses_flaggems_vllm(self, monkeypatch):
+        """Unquantized MetaX without LoRA delegates to fused_experts_impl."""
+        out, hidden, w1, w2, tw, ti = self._apply_args()
+        experts = self._make_experts(monkeypatch)
+        monkeypatch.setattr(
+            fmu,
+            "current_platform",
+            _FakePlatform(device_type="cuda", vendor_name="metax", is_cuda=False),
+        )
+        fake_pkg = types.ModuleType("flaggems_vllm")
+        calls = {}
+
+        def fake_impl(*args, **kwargs):
+            calls.update(kwargs)
+            return hidden * 4.0
+
+        fake_pkg.fused_experts_impl = fake_impl
+        monkeypatch.setitem(sys.modules, "flaggems_vllm", fake_pkg)
+        experts.apply(
+            out,
+            hidden,
+            w1,
+            w2,
+            tw,
+            ti,
+            _fl_enum("SILU"),
+            self.E,
+            None,
+            None,
+            None,
+            torch.zeros(1),
+            torch.zeros(1),
+            None,
+            False,
+        )
+        assert calls["activation"] == "silu"
+        torch.testing.assert_close(out, hidden * 4.0)
+
+    @pytest.mark.parametrize(
+        "overrides,expected",
+        [
+            ({}, True),
+            ({"expert_map": object()}, False),
+            ({"quant_dtype": torch.float8_e4m3fn}, False),
+            ({"weight_quant_dtype": torch.int8}, False),
+            ({"use_fp8_w8a8": True}, False),
+            ({"use_int8_w8a8": True}, False),
+            ({"use_int8_w8a16": True}, False),
+            ({"use_int4_w4a16": True}, False),
+        ],
+    )
+    def test_metax_fast_path_gate(self, overrides, expected):
+        quant = types.SimpleNamespace(
+            quant_dtype=None,
+            weight_quant_dtype=None,
+            use_fp8_w8a8=False,
+            use_int8_w8a8=False,
+            use_int8_w8a16=False,
+            use_int4_w4a16=False,
+        )
+        expert_map = overrides.pop("expert_map", None)
+        for name, value in overrides.items():
+            setattr(quant, name, value)
+        assert fmu._is_metax_fast_path_supported(quant, expert_map) is expected
