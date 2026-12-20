@@ -6,7 +6,9 @@ import pytest
 import torch
 
 from vllm.model_executor import parameter
+from vllm.model_executor.kernels import linear as linear_kernels
 from vllm.model_executor.kernels.linear import MPLinearLayerConfig
+from vllm.platforms import PlatformEnum
 from vllm.scalar_type import scalar_types
 
 from vllm_fl.quantization.wna16 import FLWNA16LinearKernel
@@ -71,6 +73,45 @@ def _layer(config, output_dim):
         layer.qzeros = parameter.PackedvLLMParameter(input_dim=1 - output_dim, **args)
     kernel = FLWNA16LinearKernel(config, "weight", "scales", "qzeros")
     return kernel, layer, weight, scales, zeros
+
+
+@pytest.mark.parametrize(
+    "oot,prefer,flaggems,blacklist,expect_fl",
+    [
+        ("1", "1", "1", "", True),
+        ("0", "1", "1", "", False),
+        ("1", "0", "1", "", False),
+        ("1", "1", "0", "", False),
+        ("1", "1", "1", "wna16_linear", False),
+    ],
+)
+def test_wna16_linear_selection_respects_policy(
+    monkeypatch, oot, prefer, flaggems, blacklist, expect_fl
+):
+    class FallbackKernel(FLWNA16LinearKernel):
+        @classmethod
+        def can_implement(cls, config):
+            return True, None
+
+    monkeypatch.setenv("VLLM_FL_OOT_ENABLED", oot)
+    monkeypatch.setenv("USE_FLAGGEMS", flaggems)
+    monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST", blacklist)
+    monkeypatch.setenv("VLLM_FL_PREFER_ENABLED", prefer)
+    monkeypatch.delenv("VLLM_FL_PREFER", raising=False)
+    monkeypatch.delenv("VLLM_FL_FLAGOS_WHITELIST", raising=False)
+    monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", raising=False)
+    monkeypatch.setattr("vllm_fl.dispatch.config.get_flagos_blacklist", lambda: [])
+    monkeypatch.setattr(linear_kernels.current_platform, "_enum", PlatformEnum.OOT)
+    monkeypatch.setitem(
+        linear_kernels._POSSIBLE_KERNELS,
+        PlatformEnum.OOT,
+        [FLWNA16LinearKernel, FallbackKernel],
+    )
+
+    selected = linear_kernels.choose_mp_linear_kernel(
+        _config(False), compute_capability=80
+    )
+    assert selected is (FLWNA16LinearKernel if expect_fl else FallbackKernel)
 
 
 @pytest.mark.parametrize("explicit", [True, False])

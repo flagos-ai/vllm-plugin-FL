@@ -12,6 +12,7 @@ from vllm.scalar_type import scalar_types
 
 from .kernel.w4a16_gemm import fl_triton_w4a16_gemm
 from .repack import repack_uint4_kpacked_to_npacked
+from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
 TRITON_W4A16_SUPPORTED_GROUP_SIZES = (-1, 32, 64, 128, 256)
 
@@ -27,6 +28,10 @@ class FLWNA16LinearKernel(MPLinearKernel):
 
     @classmethod
     def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
+        if not is_oot_enabled():
+            return False, "FL W4A16 linear is disabled"
+        if not use_flaggems_op("wna16_linear"):
+            return False, "FlagGems W4A16 linear is disabled by policy"
         if config.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
                 False,
