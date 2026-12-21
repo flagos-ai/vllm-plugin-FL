@@ -17,7 +17,6 @@ from vllm_fl.dispatch.backends.vendor.evas import patches
 from vllm_fl.dispatch.backends.vendor.evas.patches import (
     _patch_utils,
     bad_words,
-    evas_triton_guard,
     fp8_quant,
     gdn_prefill_evas,
     gdn_prefill_state,
@@ -35,7 +34,6 @@ from vllm_fl.dispatch.backends.vendor.evas.patches import (
     qwen3_next_qkv_gate,
     rms_norm_operands,
     rotary,
-    sum_dtype_guard,
     uva_compat,
 )
 
@@ -907,25 +905,6 @@ def test_nonblocking_copy_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     assert _patch_utils.is_patched(fake_torch, "_lpu_nonblocking_copy_patched")
     assert _patch_utils.is_patched(fake_torch, "_lpu_verified_copy_to_gpu_patched")
     _patch_utils.undo_to(fresh_undo)
-
-
-def test_runtime_guard_markers_roll_back_and_retry(fresh_undo):
-    original = _old
-    for guard, name, marker in (
-        (evas_triton_guard, "cat", "_lpu_dense_guard"),
-        (sum_dtype_guard, "sum", "_lpu_bool_sum_guard"),
-    ):
-        wrapped = guard._wrap(name, original)
-        assert wrapped is not original
-        assert _patch_utils.is_patched(wrapped, marker)
-
-        _patch_utils.undo_to(fresh_undo)
-        assert not hasattr(wrapped, marker)
-
-        retried = guard._wrap(name, original)
-        assert _patch_utils.is_patched(retried, marker)
-        _patch_utils.undo_to(fresh_undo)
-        assert not hasattr(retried, marker)
 
 
 def test_kernel_warmup_guard_marker_rolls_back_and_retries(monkeypatch, fresh_undo):

@@ -432,67 +432,6 @@ def test_uva_compat_records_and_rolls_back_rebound_modules(monkeypatch):
     assert not hasattr(platform_utils, "_fl_lpu_uva_patched")
 
 
-def test_evas_runtime_guard_group_rolls_back_flag_gems_writes(
-    monkeypatch, lpu_platform
-):
-    from vllm_fl.dispatch.backends.vendor.evas.patches import (
-        evas_triton_guard,
-        sum_dtype_guard,
-    )
-
-    def cat_fn(tensors, dim=0):
-        return None
-
-    def sum_fn(inp, *, dtype=None):
-        return None
-
-    sum_fn.__name__ = "sum"
-    fake = types.ModuleType("flag_gems")
-    fake._FULL_CONFIG = (("cat", cat_fn, None), ("sum", sum_fn, None))
-    fake.FULL_CONFIG_BY_FUNC = {
-        "cat": [("cat", cat_fn, None)],
-        "sum": [("sum", sum_fn, None)],
-    }
-    fake.cat = cat_fn
-    fake.sum = sum_fn
-    monkeypatch.setitem(sys.modules, "flag_gems", fake)
-    monkeypatch.setattr(evas_triton_guard, "_APPLIED", False)
-    monkeypatch.setattr(sum_dtype_guard, "_APPLIED", False)
-    monkeypatch.setattr(patches, "_runtime_applied", False)
-    monkeypatch.setattr(patches, "PATCH_ERRORS", {})
-    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
-
-    def boom():
-        raise RuntimeError("sum guard boom")
-
-    monkeypatch.setattr(sum_dtype_guard, "install_evas_sum_dtype_guard", boom)
-    with pytest.raises(RuntimeError, match="aborted at sum_dtype_guard"):
-        patches.apply_evas_runtime_patches()
-    assert fake._FULL_CONFIG[0][1] is cat_fn
-    assert fake._FULL_CONFIG[1][1] is sum_fn
-    assert fake.FULL_CONFIG_BY_FUNC["cat"][0][1] is cat_fn
-    assert fake.FULL_CONFIG_BY_FUNC["sum"][0][1] is sum_fn
-    assert fake.cat is cat_fn and fake.sum is sum_fn
-    assert evas_triton_guard._APPLIED is False
-    assert patches._runtime_applied is False
-    assert "sum_dtype_guard" in patches.PATCH_ERRORS
-
-
-def test_evas_runtime_guard_group_rejects_uninstalled_guard(monkeypatch, lpu_platform):
-    from vllm_fl.dispatch.backends.vendor.evas.patches import evas_triton_guard
-
-    monkeypatch.setattr(patches, "_runtime_applied", False)
-    monkeypatch.setattr(patches, "PATCH_ERRORS", {})
-    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
-    monkeypatch.setattr(
-        evas_triton_guard, "install_evas_triton_dense_guard", lambda: False
-    )
-    with pytest.raises(RuntimeError, match="aborted at evas_triton_guard"):
-        patches.apply_evas_runtime_patches()
-    assert patches._runtime_applied is False
-    assert "evas_triton_guard" in patches.PATCH_ERRORS
-
-
 def test_undo_to_logs_rollback_failures(monkeypatch):
     calls = []
     logged = []

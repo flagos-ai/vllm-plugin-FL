@@ -11,12 +11,10 @@ The routed numerical cases use the shipped blacklist directly, independent
 of environment overrides. The native negative control detects a silent
 fallback on the affected shape.
 
-Boolean reduces: FlagGems promotes them to an int64 output whose scalar store
-the EVAS compiler rejects (``PassManager::run failed``; first hit was the
-graph-arm engine init through ``warmup_kernels`` -> sampler). The guard in
-``patches/sum_dtype_guard.py`` accumulates in int32 and casts back, so the
-tests below install it first and pin the torch-visible semantics: int64 output,
-exact counts, and an untouched float path.
+Boolean reduces: FlagGems now writes int64 results through int32 word stores
+and the framework no longer installs a bool-sum guard. These cases pin the
+torch-visible semantics directly: int64 output, exact counts, and an untouched
+float path.
 """
 
 from pathlib import Path
@@ -42,19 +40,6 @@ def _require_lpu():
 
     if get_backend() != "evas" or not is_accelerator_available():
         pytest.skip("requires an LPU device")
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _sum_dtype_guard():
-    """Install the bool-sum guard once; the runtime worker installs it too."""
-    from vllm_fl.dispatch.backends.vendor.evas.patches.sum_dtype_guard import (
-        install_evas_sum_dtype_guard,
-    )
-
-    if not install_evas_sum_dtype_guard():
-        pytest.skip("flag_gems is unavailable for the bool-sum guard")
-    # Idempotent: a second call must not re-wrap the wrappers.
-    assert install_evas_sum_dtype_guard()
 
 
 def _require_flag_gems_use_gems():
@@ -149,11 +134,10 @@ def test_native_sum_dim0_exact_at_boundary():
 
 @pytest.mark.gpu
 def test_bool_sum_routed_to_flaggems_keeps_int64_semantics():
-    """A guarded bool reduce must still look like torch: int64, exact counts.
+    """A routed bool reduce must look like torch: int64 output, exact counts.
 
-    Without the guard the routed kernel asks for an int64 output and the EVAS
-    compiler rejects the scalar store, which is what killed the graph-arm
-    engine init through the sampler warmup.
+    The FlagGems EVAS sum path writes the int64 result through int32 word
+    stores, so no framework-side bool-sum guard is installed.
     """
     _require_lpu()
     flag_gems = _require_flag_gems_use_gems()

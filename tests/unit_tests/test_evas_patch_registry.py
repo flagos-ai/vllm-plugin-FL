@@ -15,8 +15,6 @@ def test_patch_registry_matches_patch_functions():
         "_patch_utils",
         "platform_compat",
         "uva_compat",
-        "evas_triton_guard",
-        "sum_dtype_guard",
     }
     patch_dir = Path(patches.__file__).parent
     entries = list(patches._PATCH_MODULES)

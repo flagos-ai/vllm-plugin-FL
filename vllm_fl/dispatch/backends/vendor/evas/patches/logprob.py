@@ -139,10 +139,9 @@ def compute_topk_scores(
             scores = compute_token_logprobs(logits, logprob_token_ids)
         scores = scores.masked_fill(~valid_mask, float("-inf"))
 
-    # int32 accumulator: a default bool reduce asks for int64 output, whose
-    # FlagGems kernel stores an i64 scalar that the EVAS compiler rejects
-    # (graph-arm engine init dies in warmup_kernels). Counts fit int32 by
-    # construction; the guard in sum_dtype_guard covers every other caller.
+    # int32 accumulator: counts fit int32 by construction and the result is
+    # cast to int64 for the rank dtype; the explicit dtype also avoids relying
+    # on a bool reduce default dtype.
     token_ranks = (
         (logits >= sampled_token_ids.unsqueeze(-1))
         .sum(dim=-1, dtype=torch.int32)
