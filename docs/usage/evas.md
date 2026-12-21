@@ -541,6 +541,8 @@ modes never share a card.
 
 ```bash
 # Terminal 1, from the repository root. Use the environment from section 5.
+# TP1 example: EV_SET_DEVICES=0 selects physical card 0. For TP4, remove this
+# prefix so the command inherits the four-card allocation (see below).
 cd tools/adaptation-gate-cases
 MODEL_PATH=/models/Qwen3.6-27B-FP8
 EV_SET_DEVICES=0 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
@@ -560,13 +562,39 @@ MODEL_PATH=/models/Qwen3.6-27B-FP8 PORT=8000 ./run_test.sh
 ```
 
 For graph mode, omit `--enforce-eager` and use the new port in both terminals.
-The TP1 27B arm uses the profiled KV pool. For TP4, set
-`--tensor-parallel-size 4 --disable-custom-all-reduce` and apply the section 5
+The TP1 27B arm uses the profiled KV pool. The 27B bf16 arm uses the profiled
+KV pool.
+
+For TP4, **remove the `EV_SET_DEVICES=0` prefix** from the Terminal 1 command
+above; leaving it pins the service to card 0 and overrides the job's four-card
+allocation. Run the TP4 command with the allocated four cards inherited from
+the environment (`EV_SET_DEVICES` exported by the job or environment wrapper;
+do not add `EV_SET_DEVICES=0`), and set
+`--tensor-parallel-size 4 --disable-custom-all-reduce` plus the section 5
 KV-pool setting for the checkpoint (`--num-gpu-blocks-override 48` for 27B FP8
-or `--kv-cache-memory-bytes 4831838208` for 35B). The 27B bf16 arm uses the
-profiled KV pool. Keep the original token budgets, image fixtures and quality
-assertions. The CI platform descriptor is
-[`tests/platforms/evas.yaml`](../../tests/platforms/evas.yaml).
+or `--kv-cache-memory-bytes 4831838208` for 35B). The 27B FP8 TP4 eager command
+is:
+
+```bash
+# Inherit the four-card allocation from EV_SET_DEVICES (for example,
+# EV_SET_DEVICES=8,9,10,11). Do not add an EV_SET_DEVICES=0 prefix.
+cd tools/adaptation-gate-cases
+MODEL_PATH=/models/Qwen3.6-27B-FP8
+vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port 8000 --tensor-parallel-size 4 \
+  --disable-custom-all-reduce \
+  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --gpu-memory-utilization 0.80 --num-gpu-blocks-override 48 \
+  --no-enable-prefix-caching --no-enable-flashinfer-autotune \
+  --trust-remote-code --allowed-local-media-path "$PWD/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' --enforce-eager
+```
+
+For 35B-A3B FP8 TP4, use `--gpu-memory-utilization 0.90
+--kv-cache-memory-bytes 4831838208` instead of `--num-gpu-blocks-override 48`.
+Keep the original token budgets, image fixtures and quality assertions. The CI
+platform descriptor is [`tests/platforms/evas.yaml`](../../tests/platforms/evas.yaml).
 
 ### Recorded acceptance
 
