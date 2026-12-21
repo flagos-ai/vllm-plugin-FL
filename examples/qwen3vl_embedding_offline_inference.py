@@ -40,9 +40,10 @@ selection and FlagGems dispatch configuration are set here):
     export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,mrope,silu_and_mul,add,alias,chunk,flatten,index,narrow,sigmoid,slice,split_with_sizes,sub,transpose,unbind,lift_fresh,fill_scalar_,fill_tensor_,to_copy,copy_from,max,sum,mm,mm_out,addmm,addmm_out,embedding,norm,norm_scalaropt_dim,true_divide,clamp_min,arange,zero_,reshape_and_cache_flash
     export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference;mrope=flagos|vendor:musa|reference'
 
-Install FlagGems, FlagGems-vllm (with MUSA TLE D=128 attention and the
-combined-view stride KV writer) and the FlagTree 3.6 TLE runtime so that they
-are importable ahead of the vendor Triton package.
+Install FlagGems (with ``copy_from`` and the MUSA ``mm``/``addmm`` changes),
+FlagGems-vllm (with MUSA TLE D=128 attention, the combined-view stride KV
+writer, and the KDA dispatch deduplication fix) and the FlagTree 3.6 TLE
+runtime so that they are importable ahead of the vendor Triton package.
 
 Usage:
 

@@ -18,16 +18,25 @@ runtime baseline is:
 | vLLM | 0.28.0 `empty` build | 0.28.0 vendor image |
 | Model runner | V1 | V1 (default; matches the vendor image and the reference baselines) |
 | Graph wrapper | FL MUSA wrapper | vLLM `CUDAGraphWrapper` |
-| Compiler adapter | FX/eager | Inductor (Triton 3.2) |
-| FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` (install separately; not in the vendor image) |
-| Compiler stack | FlagTree `0.7.0+mthreads3.6.git69148faf.profilefix1` | vendor Triton `3.2.0`; FlagTree 3.6 TLE runtime for the Qwen3-VL profile |
+| Compiler adapter | FX/eager | Inductor (Triton; see compiler stack) |
+| FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` | MUSA build from the FlagOS deployment flow (base `5.4.0`; not in the vendor image). The Qwen3-VL profile requires the release containing `copy_from` and the MUSA `mm`/`addmm` changes. |
+| Compiler stack | FlagTree `0.7.0+mthreads3.6.git69148faf.profilefix1` | Vendor Triton `3.2.0` by default; the Qwen3-VL profile runs with the FlagTree 3.6.0 TLE runtime ahead of vendor Triton on `PYTHONPATH`. |
 
-The Qwen3-VL-Embedding-8B profile additionally requires a FlagTree S5000 TLE
-runtime providing Triton 3.6.0 (`triton.experimental.tle`) ahead of the vendor
-Triton package on `PYTHONPATH`; the vendor Triton 3.2 package alone does not
-provide the TLE attention primitives. The FlagTree runtime and FlagGems-vllm
-are delivered by the FlagOS deployment flow at pinned public releases; this
-plugin does not add a model-specific fork pin (D3).
+The Qwen3-VL-Embedding-8B profile additionally requires:
+
+- a FlagTree S5000 TLE runtime providing Triton 3.6.0
+  (`triton.experimental.tle`) ahead of the vendor Triton package on
+  `PYTHONPATH`; the vendor Triton 3.2 package alone does not provide the TLE
+  attention primitives;
+- a FlagGems release containing `aten::_copy_from` and the MUSA `mm`/`addmm`
+  changes;
+- a FlagGems-vllm release containing the MUSA TLE D=128 attention,
+  combined-view KV-cache stride fix, and KDA dispatch deduplication fix
+  (required by torchada's CUDA-to-PrivateUse1 registration aliasing).
+
+The FlagTree runtime and both operator libraries are delivered through the
+FlagOS deployment flow at pinned public releases; this plugin does not add a
+model-specific fork pin (D3).
 
 The two stacks are not interchangeable: keep the Torch, TorchMUSA, MUSA SDK and
 compiler packages that ship with the image you deploy. The official 0.28 vendor
@@ -285,9 +294,11 @@ export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,mrop
 export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference;mrope=flagos|vendor:musa|reference'
 ```
 
-Install the FlagGems-vllm, FlagGems and FlagTree 3.6 TLE runtime so that
-`flaggems_vllm`, `flag_gems` and the FlagTree `triton` package are importable
-before the vendor Triton package.
+Install the FlagGems-vllm release (TLE D=128 attention, combined-view stride
+fix, and the KDA dispatch deduplication fix), the FlagGems release containing
+`copy_from` and the MUSA `mm`/`addmm` changes, and the FlagTree 3.6 TLE runtime
+so that `flaggems_vllm`, `flag_gems` and the FlagTree `triton` package are
+importable before the vendor Triton package.
 
 The validated profile computes MRoPE cos/sin caches on CPU and moves the
 finished tensors to the model device. `to_copy` and `copy_from` are enabled:
@@ -308,8 +319,10 @@ TorchMUSA 2.11 stack described above.
 An offline example is in
 [`examples/qwen3vl_embedding_offline_inference.py`](../../examples/qwen3vl_embedding_offline_inference.py).
 The attention and KV-cache write paths require a `flaggems_vllm` build that
-contains the MUSA TLE D=128 attention and combined-view stride fix; install a
-release that includes both before using this profile.
+contains the MUSA TLE D=128 attention, combined-view stride fix, and KDA
+dispatch deduplication fix; install a release that includes all three before
+using this profile. The profile also requires the FlagGems build containing
+`copy_from` and the MUSA `mm`/`addmm` changes.
 
 ## Graph behavior and limitations
 
