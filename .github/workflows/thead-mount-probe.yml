@@ -1,0 +1,77 @@
+# Debug-only heal probe for the thead CI machines (dsw-242 et al.).
+# NEVER MERGE. Succeeds the closed #603 vehicle lineage.
+#
+# Guarded, idempotent heal: fills Qwen3-0.6B into the machine-LOCAL model dir
+# only when (a) /mnt/airs-business/cicd/models is local disk (not NFS/CIFS),
+# (b) the machine is a provisioned thead-local node (Qwen3.6-27B marker),
+# (c) Qwen3-0.6B is missing. Shared mounts are never written.
+name: thead-mount-probe (debug only, never merge)
+
+on:
+  pull_request:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2, 3, 4, 5, 6]
+    runs-on: [flagcicd-810e]
+    timeout-minutes: 30
+    steps:
+      - name: Guarded heal of Qwen3-0.6B + verification
+        run: |
+          echo "=== [0] runner identity"
+          hostname
+          echo "RUNNER_NAME=${RUNNER_NAME:-unset}"
+
+          echo "=== [1] mount guard"
+          MODELS=/mnt/airs-business/cicd/models
+          FST=$(findmnt -T "$MODELS" -n -o FSTYPE 2>/dev/null || echo unknown)
+          SRC=$(findmnt -T "$MODELS" -n -o SOURCE 2>/dev/null || echo unknown)
+          echo "fstype=$FST source=$SRC"
+          case "$FST" in
+            ext4|xfs) echo "local disk — heal path allowed";;
+            *) echo "NOT local disk ($FST) — shared mount, SKIP heal"; exit 0;;
+          esac
+
+          echo "=== [2] provisioning guard (27B marker) + idempotence"
+          if [ -f "$MODELS/Qwen/Qwen3.6-27B/config.json" ] || [ -f "$MODELS/Qwen3.6-27B/config.json" ]; then
+            echo "27B marker OK — provisioned thead machine"
+          else
+            echo "no 27B marker — not a provisioned thead node, SKIP heal"; exit 0
+          fi
+          if [ -f "$MODELS/Qwen/Qwen3-0.6B/config.json" ] || [ -f "$MODELS/Qwen3-0.6B/config.json" ]; then
+            echo "Qwen3-0.6B already present — nothing to do"; exit 0
+          fi
+
+          echo "=== [3] flock + download Qwen3-0.6B (hf-mirror)"
+          exec 9>"$MODELS/.heal.lock"
+          flock 9
+          # double-check under lock (a sibling replica may share this disk)
+          if [ -f "$MODELS/Qwen3-0.6B/config.json" ] || [ -f "$MODELS/Qwen/Qwen3-0.6B/config.json" ]; then
+            echo "Qwen3-0.6B appeared while waiting on lock — nothing to do"; exit 0
+          fi
+          IMG="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b"
+          docker run --rm --entrypoint sh \
+            -v "$MODELS:/data/models" \
+            -e HF_ENDPOINT=https://hf-mirror.com \
+            -e "HTTP_PROXY=${HTTP_PROXY:-}" -e "http_proxy=${http_proxy:-}" \
+            -e "HTTPS_PROXY=${HTTPS_PROXY:-}" -e "https_proxy=${https_proxy:-}" \
+            -e "NO_PROXY=${NO_PROXY:-}" -e "no_proxy=${no_proxy:-}" \
+            "$IMG" -c '
+              python3 - <<PYEOF
+          from huggingface_hub import snapshot_download
+          p = snapshot_download("Qwen/Qwen3-0.6B", local_dir="/data/models/Qwen3-0.6B")
+          print("[download-model] downloaded to", p)
+          PYEOF'
+
+          echo "=== [4] verify + fingerprint"
+          ls -la "$MODELS/Qwen3-0.6B" | head -15
+          head -c 300 "$MODELS/Qwen3-0.6B/config.json"
+          echo
+          echo "=== [5] container-view check (exact CI mount, incl. Qwen symlink path)"
+          docker run --rm --entrypoint sh -v "$MODELS:/data/models" "$IMG" -c '
+            ls -la /data/models/Qwen/ 2>&1 | head -12
+            head -c 120 /data/models/Qwen/Qwen3-0.6B/config.json && echo'
+          echo "HEAL-DONE"
