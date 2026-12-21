@@ -20,12 +20,14 @@ runtime baseline is:
 | Graph wrapper | FL MUSA wrapper | vLLM `CUDAGraphWrapper` |
 | Compiler adapter | FX/eager | Inductor (Triton 3.2) |
 | FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` (install separately; not in the vendor image) |
-| Compiler stack | FlagTree `0.7.0+mthreads3.6.git69148faf.profilefix1` | vendor Triton `3.2.0` (no FlagTree) |
+| Compiler stack | FlagTree `0.7.0+mthreads3.6.git69148faf.profilefix1` | vendor Triton `3.2.0`; FlagTree 3.6 TLE runtime for the Qwen3-VL profile |
 
 The Qwen3-VL-Embedding-8B profile additionally requires a FlagTree S5000 TLE
 runtime providing Triton 3.6.0 (`triton.experimental.tle`) ahead of the vendor
 Triton package on `PYTHONPATH`; the vendor Triton 3.2 package alone does not
-provide the TLE attention primitives.
+provide the TLE attention primitives. The FlagTree runtime and FlagGems-vllm
+are delivered by the FlagOS deployment flow at pinned public releases; this
+plugin does not add a model-specific fork pin (D3).
 
 The two stacks are not interchangeable: keep the Torch, TorchMUSA, MUSA SDK and
 compiler packages that ship with the image you deploy. The official 0.28 vendor
