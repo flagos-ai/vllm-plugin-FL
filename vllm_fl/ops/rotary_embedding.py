@@ -1,6 +1,8 @@
 # Copyright (c) 2025 BAAI. All rights reserved.
 
 
+from collections.abc import Callable
+
 import torch
 
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
@@ -9,6 +11,21 @@ from vllm.platforms import current_platform
 from vllm_fl.dispatch import CachedOp
 
 _rotary_embedding = CachedOp("rotary_embedding")
+
+
+def compute_rope_cache_on_host(compute: Callable[[], torch.Tensor]) -> torch.Tensor:
+    """Build a RoPE cache on CPU for MUSA and move it back to its device.
+
+    Computing the cache on the accelerator can route through MUSA's
+    PrivateUse1 host-scalar copy path.  Building it on CPU matches the
+    HuggingFace reference and keeps cache construction off that path.  Other
+    devices, including meta and CPU construction, keep the upstream behavior.
+    """
+    if current_platform.device_type != "musa":
+        return compute()
+    with torch.device("cpu"):
+        cache = compute()
+    return cache.to(torch.device(current_platform.device_type))
 
 
 class RotaryEmbeddingFL(RotaryEmbedding):
@@ -37,6 +54,10 @@ class RotaryEmbeddingFL(RotaryEmbedding):
             )
 
             initialize_rotary_embedding_ascend()
+
+    def _compute_cos_sin_cache(self) -> torch.Tensor:
+        """Compute the RoPE cache on CPU on MUSA, then return it to its device."""
+        return compute_rope_cache_on_host(super()._compute_cos_sin_cache)
 
     def forward_oot(
         self,

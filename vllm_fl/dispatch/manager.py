@@ -187,16 +187,25 @@ class OpManager:
         Ensure the manager is initialized in the current process.
 
         Performs:
-        1. PID check (multi-process safety)
+        1. PID check (multi-process safety, handled at fork time)
         2. Register built-in operator implementations
-        """
-        with self._lock:
-            pid = os.getpid()
 
-            # Check if already initialized in this process
-            if self._state.initialized and self._state.init_pid == pid:
+        The already-initialized fast path must stay free of locks and of
+        ``os.getpid()``: it runs inside Dynamo-traced model forward passes in
+        vLLM graph mode, and neither construct is traceable.  Fork safety is
+        instead provided by ``os.register_at_fork(after_in_child=...)``, which
+        clears the initialized flag in the child process, so any traced call
+        site sees ``initialized == True`` only in the process that performed
+        the initialization.
+        """
+        if self._state.initialized:
+            return
+
+        with self._lock:
+            if self._state.initialized:
                 return
 
+            pid = os.getpid()
             logger.debug(f"Initializing OpManager in PID {pid}")
 
             # Mark as initialized

@@ -1,7 +1,10 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""
-Reference normalization operator implementations using PyTorch.
+"""MUSA normalization operator implementations.
+
+This backend exposes the MUSA device kernel directly.  Unsupported contracts
+are rejected before execution so the dispatcher can choose another backend;
+the vendor backend does not contain a PyTorch reference implementation.
 """
 
 from __future__ import annotations
@@ -11,34 +14,60 @@ from typing import Optional, Union
 import torch
 
 
+def _fused_rms_norm_available() -> bool:
+    return hasattr(torch.ops.aten, "_fused_rms_norm")
+
+
 def rms_norm_musa(
     obj,
     x: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-    """
-    RMS normalization using PyTorch.
+    """RMS normalization using the MUSA fused kernel.
 
-    Args:
-        obj: The calling obj (e.g., RMSNorm layer)
-        x: Input tensor
-        residual: Optional residual tensor
-
-    Returns:
-        Normalized tensor, or tuple of (normalized, residual) if residual is provided
+    ``aten::_fused_rms_norm`` returns ``(output, rstd)``.  It has no
+    ``variance_size_override`` mode and no add-and-normalize overload.  The
+    residual path therefore performs a device add followed by the vendor
+    RMSNorm kernel; all other unsupported contracts fail before execution.
     """
-    # Get weight and epsilon from obj
-    weight = obj.weight
+    # ``RMSNorm(has_weight=False)`` still allocates a placeholder weight but
+    # sets pass_weight/pass_weight_add=False.  Do not apply that placeholder.
+    pass_weight = getattr(
+        obj,
+        "pass_weight_add" if residual is not None else "pass_weight",
+        True,
+    )
+    weight = obj.weight if pass_weight else None
     epsilon = obj.variance_epsilon
+    hidden = getattr(obj, "hidden_size", None)
+    if hidden is None and weight is not None:
+        hidden = weight.shape[0]
+    variance_override = getattr(obj, "variance_size_override", None)
 
-    if residual is not None:
-        x = x + residual
-        residual = x
+    if not _fused_rms_norm_available():
+        raise RuntimeError("MUSA fused RMSNorm kernel is unavailable")
+    if variance_override is not None:
+        raise NotImplementedError(
+            "MUSA fused RMSNorm does not support variance_size_override"
+        )
+    if hidden is None or x.dim() < 1 or x.shape[-1] != hidden:
+        raise ValueError(
+            "MUSA fused RMSNorm requires the last dimension to equal hidden_size"
+        )
+    if weight is not None and (
+        weight.dim() != 1
+        or weight.shape[0] != hidden
+        or weight.dtype != x.dtype
+        or weight.device != x.device
+    ):
+        raise ValueError("MUSA fused RMSNorm received an incompatible weight")
 
-    variance = x.pow(2).mean(-1, keepdim=True)
-    x = x * torch.rsqrt(variance + epsilon)
-    output = weight * x
+    if residual is None:
+        out, _rstd = torch.ops.aten._fused_rms_norm(x, [hidden], weight, epsilon)
+        return out
 
-    if residual is not None:
-        return output, residual
-    return output
+    # No fused add-and-normalize kernel exists in this build.  This is the
+    # vendor residual path: one device add followed by the vendor RMSNorm.
+    summed = x + residual
+    out, _rstd = torch.ops.aten._fused_rms_norm(summed, [hidden], weight, epsilon)
+    return out, summed

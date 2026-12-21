@@ -163,10 +163,13 @@ class FlagGemsBackend(Backend):
         """
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        # TritonAttentionBackend requires CUDA, check if available
-        if not torch.cuda.is_available():
+        # The FL attention backend is also usable on MUSA when FlagTree/FlagGems-vllm
+        # provide the attention implementation.  Keep the original CUDA guard for
+        # other devices.
+        musa_available = hasattr(torch, "musa") and torch.musa.is_available()
+        if not (torch.cuda.is_available() or musa_available):
             raise RuntimeError(
-                "TritonAttentionBackend requires CUDA but CUDA is not available. "
+                "TritonAttentionBackend requires CUDA or MUSA, but neither is available. "
                 "Falling back to vendor implementation."
             )
 

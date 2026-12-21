@@ -171,15 +171,20 @@ class CachedOp:
         "__weakref__",
         "_op_name",
         "_impl",
+        "_allow_fallback",
         "_use_manager_call",
         "_manager_id",
         "_manager_epoch",
         "_policy_epoch",
     )
 
-    def __init__(self, op_name: str) -> None:
+    def __init__(self, op_name: str, allow_fallback: bool = True) -> None:
         self._op_name = op_name
         self._impl = None
+        # Callers whose kernel may already have run must disable fallback.
+        # The default retains the existing behavior for pre-execution
+        # capability failures at other call sites.
+        self._allow_fallback = allow_fallback
         self._use_manager_call = False
         self._manager_id = -1
         self._manager_epoch = -1
@@ -202,10 +207,18 @@ class CachedOp:
         mgr = get_default_manager()
 
         if not _OP_FAST_PATH_ENABLED:
-            return mgr.call(self._op_name, *args, **kwargs)
+            if self._allow_fallback:
+                return mgr.call(self._op_name, *args, **kwargs)
+            impl = mgr._resolve_impl(self._op_name)
+            mgr._record_first_use(self._op_name, impl)
+            return mgr._call_with_hooks(self._op_name, impl.fn, args, kwargs)
 
         if is_dump_enabled():
-            return mgr.call(self._op_name, *args, **kwargs)
+            if self._allow_fallback:
+                return mgr.call(self._op_name, *args, **kwargs)
+            impl = mgr._resolve_impl(self._op_name)
+            mgr._record_first_use(self._op_name, impl)
+            return mgr._call_with_hooks(self._op_name, impl.fn, args, kwargs)
 
         manager_epoch = mgr.policy_epoch
         manager_id = id(mgr)
@@ -240,7 +253,7 @@ class CachedOp:
             return impl.fn(*args, **kwargs)
         except Exception:
             self._impl = None
-            if get_policy().strict:
+            if not self._allow_fallback or get_policy().strict:
                 raise
             mgr._mark_failed_impl(self._op_name, impl.impl_id)
             self._use_manager_call = True

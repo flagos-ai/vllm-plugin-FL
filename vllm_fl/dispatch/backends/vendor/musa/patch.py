@@ -18,6 +18,7 @@ def apply_musa_patches():
     _patches_applied = True
 
     patch_topk_topp_sampler()
+    patch_fused_kernel_meta()
     patch_triton_reshape_and_cache_flash()
     patch_cuda_get_device_properties()
     _patches_applied = bool(patch_accelerator_missing_attrs())
@@ -576,3 +577,19 @@ def patch_musa_vision_rotary_layout():
 
     forward_native._musa_rotary_layout_patched = True
     ApplyRotaryEmb.forward_native = forward_native
+
+
+def patch_fused_kernel_meta():
+    """Register meta kernels for the fused MUSA operators.
+
+    ``aten::_fused_rms_norm`` / ``aten::swish_glu`` / ``aten::_fused_swiglu_forward``
+    ship without meta kernels in this build. vLLM serves with ``torch.compile``,
+    and Dynamo refuses to trace an operator that cannot run on fake tensors, so
+    enabling the fused path requires registering shape-only meta kernels first.
+    """
+    try:
+        from .impl.fused_kernels import register_fused_kernel_meta
+    except ImportError as exc:
+        logger.debug("Fused kernel meta registration is unavailable: %s", exc)
+        return
+    register_fused_kernel_meta()

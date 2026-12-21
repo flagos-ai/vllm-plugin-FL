@@ -20,6 +20,8 @@ from vllm_fl.utils import get_op_config
 
 logger = logging.getLogger(__name__)
 
+_POLICY_EPOCH = 0
+
 
 # Valid preference values for VLLM_FL_PREFER
 PREFER_DEFAULT = "flagos"
@@ -157,7 +159,7 @@ class PolicyManager:
         if hasattr(self, "_policy_epoch"):
             return
 
-        self._policy_epoch = 0
+        self._policy_epoch = _POLICY_EPOCH
         self._policy_epoch_lock = threading.Lock()
         self._global_policy = None
         self._global_policy_lock = threading.Lock()
@@ -183,8 +185,10 @@ class PolicyManager:
 
     def bump_policy_epoch(self) -> int:
         """Bump the policy epoch and return the new value."""
+        global _POLICY_EPOCH
         with self._policy_epoch_lock:
             self._policy_epoch += 1
+            _POLICY_EPOCH = self._policy_epoch
             return self._policy_epoch
 
     def get_policy(self) -> SelectionPolicy:
@@ -493,8 +497,8 @@ class _PolicyContext:
 
 # Convenience functions for easier access
 def get_policy_epoch() -> int:
-    """Get the current policy epoch."""
-    return PolicyManager.get_instance().get_policy_epoch()
+    """Return the process-wide policy epoch without tracing manager locks."""
+    return _POLICY_EPOCH
 
 
 def bump_policy_epoch() -> int:
