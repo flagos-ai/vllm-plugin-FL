@@ -898,20 +898,14 @@ def _install_fake_flaggems_attention_stack(
 def test_validate_flaggems_attention_stack_checks_capabilities(monkeypatch):
     import vllm_fl.patches.musa_flash_attn as flash_patch
 
-    _install_fake_flaggems_attention_stack(
-        monkeypatch, marker=True, warp_tle=True
-    )
+    _install_fake_flaggems_attention_stack(monkeypatch, marker=True, warp_tle=True)
     flash_patch.validate_flaggems_attention_stack()
 
-    _install_fake_flaggems_attention_stack(
-        monkeypatch, marker=False, warp_tle=True
-    )
+    _install_fake_flaggems_attention_stack(monkeypatch, marker=False, warp_tle=True)
     with pytest.raises(RuntimeError, match="combined-view stride"):
         flash_patch.validate_flaggems_attention_stack()
 
-    _install_fake_flaggems_attention_stack(
-        monkeypatch, marker=True, warp_tle=False
-    )
+    _install_fake_flaggems_attention_stack(monkeypatch, marker=True, warp_tle=False)
     with pytest.raises(RuntimeError, match="FlagTree 3.6"):
         flash_patch.validate_flaggems_attention_stack()
 
