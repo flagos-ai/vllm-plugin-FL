@@ -173,7 +173,7 @@ def _copy_entry(state, kind, conv_dim_first, width, src_id, dst_id, bias):
         state[dst_id].copy_(state[src_id])
 
 
-def _slot_gather(buffer, idx, what):
+def _slot_gather(buffer, idx_host, what):
     """Read a per-request-slot buffer at each batch row's slot.
 
     V2's align preprocess writes ``state_idx``/``src_col``/``token_bias`` at
@@ -181,19 +181,19 @@ def _slot_gather(buffer, idx, what):
     reads a different request's values whenever the mapping is not the
     identity.  Skipped batches (-1) read slot 0 and are dropped by the caller's
     ``req >= 0`` filter; an out-of-range slot is a corrupt mapping and must not
-    be guessed at.
+    be guessed at.  ``idx_host`` is the single host copy shared by all three
+    buffers in one pre-copy call.
     """
     host = buffer.cpu()
-    idx = idx.cpu()
-    if idx.numel():
-        lo = int(idx.min())
-        hi = int(idx.max())
+    if idx_host.numel():
+        lo = int(idx_host.min())
+        hi = int(idx_host.max())
         if lo < -1 or hi >= host.numel():
             raise RuntimeError(
                 f"mamba pre-copy {what} slot out of range: idx in "
                 f"[{lo}, {hi}] but the buffer has {host.numel()} slots"
             )
-    return host.index_select(0, idx.clamp_min(0)).tolist()
+    return host.index_select(0, idx_host.clamp_min(0)).tolist()
 
 
 def run_fused_precopy(self, num_reqs, state_idx_gpu, src_col_gpu,
@@ -215,11 +215,11 @@ def run_fused_precopy(self, num_reqs, state_idx_gpu, src_col_gpu,
     if idx_mapping is not None:
         import torch
 
-        idx = idx_mapping[:num_reqs].to(dtype=torch.long)
-        reqs = idx.cpu().tolist()
-        srcs = _slot_gather(src_col_gpu, idx, "src_col")
-        dsts = _slot_gather(state_idx_gpu, idx, "state_idx")
-        biases = _slot_gather(token_bias_gpu, idx, "token_bias")
+        idx_host = idx_mapping[:num_reqs].to(dtype=torch.long).cpu()
+        reqs = idx_host.tolist()
+        srcs = _slot_gather(src_col_gpu, idx_host, "src_col")
+        dsts = _slot_gather(state_idx_gpu, idx_host, "state_idx")
+        biases = _slot_gather(token_bias_gpu, idx_host, "token_bias")
     else:
         reqs = list(range(num_reqs))
         srcs = src_col_gpu[:num_reqs].cpu().tolist()

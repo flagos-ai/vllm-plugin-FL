@@ -14,6 +14,7 @@ import torch
 from ._patch_utils import rebind, record_binding
 
 _PATCHED = False
+_FG_ARGMAX = None
 
 # Same contract as upstream ``_DRAFT_NOISE_SALT``: a draft and the residual it
 # is resampled from must not share a noise stream.
@@ -22,14 +23,39 @@ _DRAFT_NOISE_SALT = 1 << 30
 _MASK64 = (1 << 64) - 1
 
 
-def _per_token(tensor: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
+def _per_token(
+    tensor: torch.Tensor,
+    mapping: torch.Tensor,
+    mapping_host: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Gather a per-request vector per token, on the host.
 
     ``tensor`` and ``mapping`` are both ``(num_tokens,)``-scale, so the copy is
     cheap.  The per-request value is only needed to pick a kernel argument, and
-    reading it host-side avoids a native comparison kernel.
+    reading it host-side avoids a native comparison kernel.  Callers that
+    gather several per-token vectors pass one shared host copy of ``mapping``.
     """
-    return tensor.cpu().float()[mapping.cpu().long()]
+    if mapping_host is None:
+        mapping_host = mapping.cpu().long()
+    return tensor.cpu().float()[mapping_host]
+
+
+def _device_argmax(logits: torch.Tensor) -> torch.Tensor | None:
+    """Run the greedy reduction on LPU when the FlagGems argmax op is usable."""
+    global _FG_ARGMAX
+    if _FG_ARGMAX is None:
+        try:
+            from flag_gems import argmax as _fg_argmax
+        except Exception:  # noqa: BLE001 -- fall back to the host reduction
+            _FG_ARGMAX = False
+        else:
+            _FG_ARGMAX = _fg_argmax
+    if _FG_ARGMAX is False:
+        return None
+    try:
+        return _FG_ARGMAX(logits, dim=-1)
+    except Exception:  # noqa: BLE001 -- host copy remains the safe fallback
+        return None
 
 
 def _mix_seed(seed: int, pos: int, is_drafting: bool) -> int:
@@ -84,19 +110,16 @@ def _gumbel_sample_lpu(
     use_fp64: bool = False,
     logits_cache_source: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Gumbel-max sampling over a host copy of the logits.
+    """Gumbel-max sampling, with a device argmax fast path for greedy rows.
 
     ``argmax(logits + Gumbel)`` is the same as ``argmax(logits - log(E))`` for
     ``E ~ Exp(1)``, so the noise is drawn as one exponential per logit instead
-    of a nested log.  Drawing it on the host keeps the whole reduction off the
-    LPU: the vendored evas argmax kernel returns wrong ids once a multi-row
-    reduction spans more than 32768 elements, and the vocabulary is larger.
-
-    Rows at temperature 0.0 are greedy and take a plain argmax.  The cost is
-    one ``(num_tokens, vocab)`` device-to-host copy per step; the noise is
-    seeded from (seed, position) so a request replays identically, and drafting
-    noise is salted apart from the stream its verification uses.  ``use_fp64``
-    is ignored: LPU aten has no float64.
+    of a nested log.  Rows at temperature 0.0 are greedy and use the FlagGems
+    device argmax when it is available, skipping the full logits host copy;
+    random rows still draw host noise and therefore copy logits to the host.
+    The noise is seeded from (seed, position) so a request replays identically,
+    and drafting noise is salted apart from the stream its verification uses.
+    ``use_fp64`` is ignored: LPU aten has no float64.
     """
     num_tokens, vocab_size = logits.shape
 
@@ -118,8 +141,13 @@ def _gumbel_sample_lpu(
     if num_tokens == 0:
         return logits.new_empty(0, dtype=torch.int64)
 
-    temp = _per_token(temperature, expanded_idx_mapping)
-    seeds = seed.cpu().long()[expanded_idx_mapping.cpu().long()]
+    mapping_host = expanded_idx_mapping.cpu().long()
+    temp = _per_token(temperature, expanded_idx_mapping, mapping_host)
+    if logits.device.type == "lpu" and not bool((temp != 0.0).any()):
+        greedy = _device_argmax(logits)
+        if greedy is not None:
+            return greedy.to(device=logits.device, dtype=torch.int64)
+    seeds = seed.cpu().long()[mapping_host]
     positions = pos.cpu().long()
 
     values = logits.float().cpu()

@@ -121,14 +121,15 @@ def _postprocess_align(
     # Index small per-request state vectors on the host to avoid LPU's
     # int64 index_tensor assert on 1-D double-die tensors.
     safe_idx = torch.tensor([s if s >= 0 else 0 for s in slots], dtype=torch.int64)
-    accepted = num_accepted_tokens_gpu.detach().cpu()[safe_idx].tolist()
+    accepted_host = num_accepted_tokens_gpu.detach().cpu()
+    accepted = accepted_host[safe_idx].tolist()
     src_cols = state_idx_gpu.detach().cpu()[safe_idx].tolist()
     new_computed = new_num_computed_tokens_gpu.detach().cpu()[safe_idx].tolist()
 
     resets, copies = _decide(slots, accepted, src_cols, new_computed, self.block_size)
 
     if resets:
-        host = num_accepted_tokens_gpu.cpu()
+        host = accepted_host.clone()
         index = torch.tensor(resets, dtype=torch.int64)
         if bool((index >= host.shape[0]).any()):
             raise ValueError(
