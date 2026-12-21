@@ -29,24 +29,12 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
-
-def _dense_lpu(tensor: torch.Tensor) -> torch.Tensor:
-    """Return a dense zero-offset tensor safe for EVAS Triton buffer_bridge."""
-    if not tensor.is_contiguous() or tensor.storage_offset() != 0:
-        return tensor.clone(memory_format=torch.contiguous_format)
-    if (
-        tensor.device.type == "lpu"
-        and tensor.numel() > 0
-        and getattr(tensor, "split_dim", lambda: -1)() != -1
-        and tensor.untyped_storage().size() // tensor.element_size() != tensor.numel()
-    ):
-        return tensor.clone(memory_format=torch.contiguous_format)
-    return tensor
+from ...local.lpu_tensors import dense_lpu_tensor
 
 
 def _dense_tokens(tensor: torch.Tensor, num_tokens: int) -> torch.Tensor:
     """Slice to the actual tokens and hand the launcher a dense base."""
-    return _dense_lpu(tensor[:num_tokens])
+    return dense_lpu_tensor(tensor[:num_tokens])
 
 
 def _split_kv_cache(
@@ -101,11 +89,11 @@ def _write_flash_cache(
             if slots.numel() > key.shape[0]:
                 slots = slots[: key.shape[0]]
             reshape_and_cache_flash(
-                _dense_lpu(key),
-                _dense_lpu(value),
+                dense_lpu_tensor(key),
+                dense_lpu_tensor(value),
                 key_cache,
                 value_cache,
-                _dense_lpu(slots),
+                dense_lpu_tensor(slots),
                 kv_cache_dtype,
                 k_scale,
                 v_scale,
@@ -373,7 +361,7 @@ class EvasAttentionBackendImpl(AttentionImpl):
         # Use device-resident index tensors directly: EVAS Triton
         # flash_attn_varlen_func reads cu_seqlens_q, seqused_k and block_table
         # on device.
-        cu_seqlens_q = _dense_lpu(attn_metadata.query_start_loc)
+        cu_seqlens_q = dense_lpu_tensor(attn_metadata.query_start_loc)
 
         # Encoder / encoder-only: no KV cache — each seq's KV is itself
         # (cu_seqlens_k == cu_seqlens_q), via a single non-paged varlen call.
@@ -417,8 +405,8 @@ class EvasAttentionBackendImpl(AttentionImpl):
                 layer._v_scale,
             )
 
-        seq_lens = _dense_lpu(attn_metadata.seq_lens)
-        block_table = _dense_lpu(attn_metadata.block_table)
+        seq_lens = dense_lpu_tensor(attn_metadata.seq_lens)
+        block_table = dense_lpu_tensor(attn_metadata.block_table)
 
         # Single paged varlen call for decode + prefill + mixed: the EVAS
         # Triton flash kernel gathers each seq's KV from the FA-layout paged

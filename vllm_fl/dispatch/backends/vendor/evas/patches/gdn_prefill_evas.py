@@ -62,24 +62,10 @@ from __future__ import annotations
 import functools
 import inspect
 
-import torch
-
+from ..local.lpu_tensors import dense_lpu_tensor
 from ._patch_utils import is_patched, mark_patched, rebind, record_binding
 
 _PATCHED = False
-
-
-def _dense_zero_offset(tensor: torch.Tensor) -> torch.Tensor:
-    if not tensor.is_contiguous() or tensor.storage_offset() != 0:
-        return tensor.clone(memory_format=torch.contiguous_format)
-    if (
-        tensor.device.type == "lpu"
-        and tensor.numel() > 0
-        and getattr(tensor, "split_dim", lambda: -1)() != -1
-        and tensor.untyped_storage().size() // tensor.element_size() != tensor.numel()
-    ):
-        return tensor.clone(memory_format=torch.contiguous_format)
-    return tensor
 
 
 def _evas_chunk_gated_delta_rule(
@@ -111,7 +97,7 @@ def _evas_chunk_gated_delta_rule(
         # [N, H, V, K] (FLA) -> [N, H, K, V] (public op).
         state = initial_state.transpose(-1, -2).contiguous()
     if cu_seqlens is not None and cu_seqlens.device.type == "lpu":
-        cu_seqlens = _dense_zero_offset(cu_seqlens)
+        cu_seqlens = dense_lpu_tensor(cu_seqlens)
     # The generic public signature has no chunk metadata arguments; the EVAS
     # backend implementation adds them.  Resolve the supported set instead of
     # assuming one signature.
@@ -185,11 +171,11 @@ def patch_gdn_prefill_evas() -> None:
                 conv_output, a, b, A_log, dt_bias, *args, **kwargs
             ):
                 if conv_output.device.type == "lpu":
-                    conv_output = _dense_zero_offset(conv_output)
-                    a = _dense_zero_offset(a)
-                    b = _dense_zero_offset(b)
-                    A_log = _dense_zero_offset(A_log)
-                    dt_bias = _dense_zero_offset(dt_bias)
+                    conv_output = dense_lpu_tensor(conv_output)
+                    a = dense_lpu_tensor(a)
+                    b = dense_lpu_tensor(b)
+                    A_log = dense_lpu_tensor(A_log)
+                    dt_bias = dense_lpu_tensor(dt_bias)
                 return orig_prep(conv_output, a, b, A_log, dt_bias, *args, **kwargs)
 
             mark_patched(_evas_fused_post_conv_prep, "_evas_dense_guard")

@@ -65,6 +65,33 @@ def test_causal_conv1d_rejects_unsupported_rotation_args(monkeypatch):
         update(object(), None, None, num_accepted_tokens=rotation)
 
 
+def test_causal_conv1d_requires_provider_on_lpu(monkeypatch):
+    sentinel = object()
+    _install_fake(
+        monkeypatch,
+        "vllm.model_executor.layers.mamba.ops.causal_conv1d",
+        PAD_SLOT_ID=-1,
+        NULL_BLOCK_ID=0,
+        causal_conv1d_fn=lambda *args, **kwargs: sentinel,
+        causal_conv1d_update=lambda *args, **kwargs: sentinel,
+    )
+    fn, update = causal_conv1d._wrap()
+    monkeypatch.setattr(causal_conv1d, "_evas_conv_ops", lambda: (None, None))
+    lpu_x = types.SimpleNamespace(
+        dtype=object(), device=types.SimpleNamespace(type="lpu")
+    )
+    with pytest.raises(RuntimeError, match="causal_conv1d_fn provider is required"):
+        fn(lpu_x, None, None, None, None)
+    with pytest.raises(RuntimeError, match="causal_conv1d_update provider is required"):
+        update(lpu_x, None, None)
+
+    cpu_x = types.SimpleNamespace(
+        dtype=object(), device=types.SimpleNamespace(type="cpu")
+    )
+    assert fn(cpu_x, None, None, None, None) is sentinel
+    assert update(cpu_x, None, None) is sentinel
+
+
 def test_copy_to_gpu_skips_readback_during_capture(monkeypatch):
     capturing = [True]
     readbacks = []

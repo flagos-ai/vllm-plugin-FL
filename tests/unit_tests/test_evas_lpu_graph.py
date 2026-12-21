@@ -590,9 +590,10 @@ def test_evas_gdn_prefill_dense_guard_and_qkv_gate_patch():
     from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
-    from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_prefill_evas import (
-        _dense_zero_offset,
+    from vllm_fl.dispatch.backends.vendor.evas.local.lpu_tensors import (
+        dense_lpu_tensor,
     )
+    from vllm_fl.dispatch.backends.vendor.evas.patches import gdn_prefill_evas
     from vllm_fl.dispatch.backends.vendor.evas.patches.qwen2_moe_gate import (
         patch_qwen2_moe_gate,
     )
@@ -603,7 +604,8 @@ def test_evas_gdn_prefill_dense_guard_and_qkv_gate_patch():
     base = torch.arange(24, dtype=torch.float32).reshape(6, 4)
     tail = base[2:]
     assert tail.storage_offset() > 0
-    fixed = _dense_zero_offset(tail)
+    assert gdn_prefill_evas.dense_lpu_tensor is dense_lpu_tensor
+    fixed = dense_lpu_tensor(tail)
     assert fixed.storage_offset() == 0 and fixed.is_contiguous()
     assert torch.equal(fixed, tail)
 
