@@ -82,6 +82,35 @@ def test_patch_has_no_direct_flag_gems_imports():
     assert "import flag_gems" not in inspect.getsource(patch)
 
 
+def test_whisper_dispatch_ops_use_cached_op_without_retry(monkeypatch):
+    import vllm_fl.dispatch as dispatch
+    from vllm_fl.dispatch import CachedOp
+
+    expected = {
+        "whisper_encoder_add",
+        "whisper_encoder_addmm",
+        "whisper_encoder_layer_norm",
+        "whisper_encoder_sdpa",
+        "whisper_flash_attn_varlen",
+    }
+    assert set(patch._WHISPER_DISPATCH_OPS) == expected
+    for op_name, cached_op in patch._WHISPER_DISPATCH_OPS.items():
+        assert isinstance(cached_op, CachedOp), op_name
+        assert cached_op._retry_on_error is False, op_name
+        assert cached_op in dispatch._CACHED_OPS, op_name
+
+    calls = []
+
+    class FakeOp:
+        def __call__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "sentinel"
+
+    monkeypatch.setitem(patch._WHISPER_DISPATCH_OPS, "whisper_encoder_add", FakeOp())
+    assert patch._dispatch_call("whisper_encoder_add", 1, 2, alpha=1) == "sentinel"
+    assert calls == [((1, 2), {"alpha": 1})]
+
+
 def test_gems_add_impl_materializes_and_dispatches(monkeypatch):
     calls = []
 
@@ -277,20 +306,41 @@ def test_gems_sdpa_impl_forwards_arguments_and_preserves_schema(monkeypatch):
     assert calls == [(query, key, value, None, 0.0, False, 0.125, False)]
 
 
-def test_varlen_route_rejects_cpu_inputs_and_maps_params():
+def test_varlen_route_rejects_cpu_inputs_and_maps_params(monkeypatch):
     from vllm_fl.patches import musa_flash_attn
+
+    monkeypatch.setattr(
+        patch,
+        "_is_musa_tensor",
+        lambda value: isinstance(value, torch.Tensor) and value.device.type == "musa",
+    )
+    monkeypatch.setattr(
+        patch,
+        "_is_musa_half_tensor",
+        lambda value: isinstance(value, torch.Tensor)
+        and value.device.type == "musa"
+        and value.dtype == torch.float16,
+    )
+    monkeypatch.setattr(
+        patch,
+        "_dispatch_call",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("CPU varlen inputs must not reach dispatch")
+        ),
+    )
 
     assert patch._route_varlen_to_flaggems() is musa_flash_attn._UNHANDLED
     q = torch.zeros(1, 20, 64, dtype=torch.float16)
     out = torch.empty_like(q)
-    cu_q = torch.zeros(2, dtype=torch.int32)
+    cu = torch.tensor([0, 1], dtype=torch.int32)
     assert (
         patch._route_varlen_to_flaggems(
             q=q,
             k=q,
             v=q,
             out=out,
-            cu_seqlens_q=cu_q,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
             max_seqlen_q=1,
             max_seqlen_k=1,
         )

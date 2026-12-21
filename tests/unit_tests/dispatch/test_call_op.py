@@ -148,6 +148,85 @@ class TestCallOp:
         assert cached_op_ref() is None
         assert len(cached_ops) == 0
 
+    def test_cached_op_refreshes_after_policy_and_manager_reset(self):
+        manager = get_default_manager()
+        manager._state.initialized = True
+        manager._state.init_pid = os.getpid()
+        manager.registry.register_impl(
+            OpImpl(
+                op_name="cached_policy_op",
+                impl_id="default.double",
+                kind=BackendImplKind.DEFAULT,
+                fn=lambda x: x * 2,
+            )
+        )
+        manager.registry.register_impl(
+            OpImpl(
+                op_name="cached_policy_op",
+                impl_id="reference.quadruple",
+                kind=BackendImplKind.REFERENCE,
+                fn=lambda x: x * 4,
+            )
+        )
+        cached_op = CachedOp("cached_policy_op")
+        warmup_cached_ops(manager)
+        assert cached_op(5) == 10
+
+        set_global_policy(SelectionPolicy(prefer=PREFER_REFERENCE))
+        assert cached_op(5) == 20
+
+        reset_default_manager()
+        new_manager = get_default_manager()
+        new_manager._state.initialized = True
+        new_manager._state.init_pid = os.getpid()
+        new_manager.registry.register_impl(
+            OpImpl(
+                op_name="cached_policy_op",
+                impl_id="default.triple",
+                kind=BackendImplKind.DEFAULT,
+                fn=lambda x: x * 3,
+            )
+        )
+        assert cached_op(5) == 15
+
+    def test_cached_op_no_retry_propagates_error(self):
+        manager = get_default_manager()
+        manager._state.initialized = True
+        manager._state.init_pid = os.getpid()
+        calls = []
+
+        def failing_impl(x):
+            calls.append("failing")
+            raise RuntimeError("execution failed")
+
+        def fallback_impl(x):
+            calls.append("fallback")
+            return x
+
+        manager.registry.register_impl(
+            OpImpl(
+                op_name="cached_no_retry_op",
+                impl_id="default.failing",
+                kind=BackendImplKind.DEFAULT,
+                fn=failing_impl,
+                priority=BackendPriority.DEFAULT + 10,
+            )
+        )
+        manager.registry.register_impl(
+            OpImpl(
+                op_name="cached_no_retry_op",
+                impl_id="reference.fallback",
+                kind=BackendImplKind.REFERENCE,
+                fn=fallback_impl,
+            )
+        )
+        cached_op = CachedOp("cached_no_retry_op", retry_on_error=False)
+        warmup_cached_ops(manager)
+
+        with pytest.raises(RuntimeError, match="execution failed"):
+            cached_op(5)
+        assert calls == ["failing"]
+
     def test_warmup_propagates_manager_initialization_failure(self, monkeypatch):
         dispatch = importlib.import_module("vllm_fl.dispatch")
 

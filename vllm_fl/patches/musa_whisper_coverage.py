@@ -32,9 +32,9 @@ model- and platform-scoped routes for Whisper on MUSA:
 
 The original ATen operator is still issued, so profiler traces retain the
 ``aten::`` parent event while the child device kernel is the real FlagGems or
-FlagGems-vllm implementation. Each call-site route is resolved through the
-unified dispatch layer (``vllm_fl.dispatch.resolve_op``) before first use, and
-the selected backend callable is invoked directly on the hot path.
+FlagGems-vllm implementation. Each call-site route uses ``CachedOp`` over the
+unified dispatch layer, participating in policy refresh, manager warmup and
+IO-dump hooks while invoking the selected backend directly on the hot path.
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.logger import init_logger
+
+from vllm_fl.dispatch import CachedOp
 
 logger = init_logger(__name__)
 
@@ -103,24 +105,27 @@ def _torch_op(name: str) -> Any:
     return op
 
 
-_RESOLVED_DISPATCH_OPS: dict[str, Callable[..., Any]] = {}
+_WHISPER_DISPATCH_OPS: dict[str, CachedOp] = {
+    name: CachedOp(name, retry_on_error=False)
+    for name in (
+        "whisper_encoder_add",
+        "whisper_encoder_addmm",
+        "whisper_encoder_layer_norm",
+        "whisper_encoder_sdpa",
+        "whisper_flash_attn_varlen",
+    )
+}
 
 
 def _dispatch_call(op_name: str, *args, **kwargs):
     """Invoke one dispatch-selected Whisper specialization.
 
-    The implementation is resolved through the unified dispatch policy once,
-    then invoked directly on the hot encoder/graph-capture path. This matches
-    the existing ``paged_cross_attention`` binding and avoids per-call Python
-    dispatch overhead while keeping backend selection centralized.
+    ``CachedOp`` resolves through unified dispatch, refreshes on manager or
+    policy epoch changes, participates in ``warmup_cached_ops()`` and honors
+    IO-dump hooks. ``retry_on_error=False`` preserves direct error propagation
+    after execution starts (B4).
     """
-    fn = _RESOLVED_DISPATCH_OPS.get(op_name)
-    if fn is None:
-        import vllm_fl.dispatch as dispatch
-
-        fn = dispatch.resolve_op(op_name)
-        _RESOLVED_DISPATCH_OPS[op_name] = fn
-    return fn(*args, **kwargs)
+    return _WHISPER_DISPATCH_OPS[op_name](*args, **kwargs)
 
 
 def _musa_sdpa_op_available() -> bool:
