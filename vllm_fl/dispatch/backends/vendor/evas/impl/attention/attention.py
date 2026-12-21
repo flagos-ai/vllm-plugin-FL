@@ -1,11 +1,11 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 """LPU (evas) GQA attention backend for the FL vLLM plugin.
 
-One flaggems evas pure-PyTorch ``flash_attn_varlen_func`` call per batch --
+One FlagGems-vLLM EVAS Triton ``flash_attn_varlen_func`` call per batch --
 paged for decode/prefill/mixed (``seqused_k`` = ``seq_lens``, causal offset
-Sk - Sq), non-paged for encoder -- since neither the FlagGems Triton kernels
-nor flash_evo/flash-attn work on LPU.  KV is written by
-``reshape_and_cache_flash`` in the same forward; sliding window and
+Sk - Sq), non-paged for encoder.  KV is written by the Triton
+``reshape_and_cache_flash`` in the same forward when available, with PyTorch
+indexing kept as the non-LPU/quantized fallback; sliding window and
 ``logits_soft_cap`` are forwarded; everything else (``alibi_slopes``,
 ``sinks``, FP8 KV, other attention types) raises ``NotImplementedError``.
 """
@@ -25,6 +25,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
+    MultipleOf,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
@@ -154,14 +155,28 @@ class EvasAttentionBackend(AttentionBackend):
     def get_name() -> str:
         return "CUSTOM"
 
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: AttentionSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # EVAS paged attention requires a 16-aligned block size; express it
+        # in the capability hook so block-size selection sees the constraint
+        # before get_kv_cache_shape raises.
+        return [MultipleOf(16)]
+
     @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
         return attn_type in (
             AttentionType.DECODER,
             AttentionType.ENCODER,
             AttentionType.ENCODER_ONLY,
-            AttentionType.ENCODER_DECODER,
         )
+
+    @classmethod
+    def supports_sliding_window(cls) -> bool:
+        # The EVAS flash kernel implements the left/right window mask and
+        # EvasAttentionBackendImpl forwards sliding_window into both paths.
+        return True
 
     @staticmethod
     def get_impl_cls() -> type["EvasAttentionBackendImpl"]:
@@ -288,13 +303,21 @@ class EvasAttentionBackendImpl(AttentionImpl):
         self.num_kv_heads = num_kv_heads
         self.num_queries_per_kv = num_heads // num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        if attn_type not in (
+            AttentionType.DECODER,
+            AttentionType.ENCODER,
+            AttentionType.ENCODER_ONLY,
+        ):
+            raise NotImplementedError(
+                f"Attention type {attn_type} is not supported by LPU_ATTN"
+            )
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
         # Flash-attn (left, right) window, same convention as vLLM's
         # FlashAttentionImpl: decoder SWA is causal so right is 0, while
         # encoder-only is bidirectional.  (-1, -1) means "no window" and is a
-        # no-op in the evas SDPA core (it skips the window mask).
+        # no-op in the EVAS flash varlen kernel (it skips the window mask).
         if sliding_window is None:
             self.sliding_window = (-1, -1)
         elif attn_type == AttentionType.ENCODER_ONLY:
@@ -397,11 +420,12 @@ class EvasAttentionBackendImpl(AttentionImpl):
         seq_lens = _dense_lpu(attn_metadata.seq_lens)
         block_table = _dense_lpu(attn_metadata.block_table)
 
-        # Single paged varlen call (class-A style) for decode + prefill + mixed:
-        # the placeholder gathers each seq's KV from the FA-layout paged cache
-        # and computes fp32 SDPA. ``seqused_k`` = vLLM ``seq_lens`` (decode:
-        # history; prefill: history + current) — positions >= seqused_k are cut
-        # by the gather and the causal mask (offset = Sk - Sq).
+        # Single paged varlen call for decode + prefill + mixed: the EVAS
+        # Triton flash kernel gathers each seq's KV from the FA-layout paged
+        # cache via ``block_table`` and accumulates attention in fp32.
+        # ``seqused_k`` = vLLM ``seq_lens`` (decode: history; prefill: history
+        # + current) — positions >= seqused_k are cut by the gather and the
+        # causal mask (offset = Sk - Sq).
         result = flash_attn_varlen_func(
             q=_dense_tokens(query, num_actual_tokens),
             k=key_cache,

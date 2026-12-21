@@ -85,8 +85,9 @@ def _lpu_fp8_quantize(orig: Callable) -> Callable:
 
 
 def patch_fp8_quant() -> None:
-    """Replace ``vllm._custom_ops.scaled_fp8_quant`` with the LPU pure-PyTorch
-    implementation.  Idempotent — safe to call multiple times.
+    """Replace ``vllm._custom_ops.scaled_fp8_quant`` with the LPU E4M3
+    container contract (EVAS Triton block quant when available, local torch
+    encoder otherwise).  Idempotent — safe to call multiple times.
     """
     from vllm import _custom_ops as ops
 

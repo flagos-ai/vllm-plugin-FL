@@ -1,5 +1,5 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Platform-local pure-PyTorch machinery for the evas backend.
+"""Platform-local helpers for the evas backend.
 
 Helpers that are not ops and so must not live in the FlagGems
 ``_evas/{ops,fused}`` tree: ``e4m3``, ``packed_cache``, and ``double_die``.

@@ -87,9 +87,10 @@ class EvasBackend(Backend):
     def attention_backend(self, use_mla: bool = False, use_sparse: bool = False) -> str:
         """Return the LPU attention backend class path.
 
-        GQA path (Qwen3 etc.): SDPA prefill + pure-PyTorch paged-attention
-        decode. MLA is not implemented on this branch, so requesting it is
-        rejected here instead of resolving to a module that does not exist.
+        GQA path (Qwen3 etc.): FlagGems-vLLM EVAS Triton
+        ``flash_attn_varlen_func`` for prefill and paged decode. MLA is not
+        implemented on this branch, so requesting it is rejected here instead
+        of resolving to a module that does not exist.
 
         Also binds the vLLM enum-slot registry (register_attention_backends) on
         first call — mirrors vendor/metax/metax.py:attention_backend calling

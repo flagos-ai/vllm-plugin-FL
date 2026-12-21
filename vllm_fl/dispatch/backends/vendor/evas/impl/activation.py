@@ -25,10 +25,9 @@ def gelu_and_mul_evas(obj, x: torch.Tensor) -> torch.Tensor:
         Output tensor of shape [..., d]
     """
     # Resolve via the top-level attribute first: vendor overrides (evas
-    # pure-PyTorch, e.g. _evas/fused/gelu_and_mul.py) are patched into the
+    # Triton, e.g. _evas/ops/gelu_and_mul.py) are patched into the
     # top-level ``flag_gems`` namespace by SpecOpRegistrar -- the fused
-    # submodule import would miss them and hit the Triton kernel, which does
-    # not compile on LPU.
+    # submodule import would miss them and hit the unsupported kernel.
     from ..local.gems_ops import get_gems_op
 
     gelu_and_mul = get_gems_op("gelu_and_mul")
