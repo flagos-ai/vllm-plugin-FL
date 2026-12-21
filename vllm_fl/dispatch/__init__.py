@@ -165,6 +165,9 @@ class CachedOp:
     Cache refresh is best-effort under concurrent calls. If another thread
     changes policy at the same time, a call may observe the previous impl once
     before the next epoch check refreshes it.
+
+    ``retry_on_error=False`` is for call sites that must propagate execution
+    failures directly instead of retrying through the manager fallback chain.
     """
 
     __slots__ = (
@@ -172,15 +175,17 @@ class CachedOp:
         "_op_name",
         "_impl",
         "_use_manager_call",
+        "_retry_on_error",
         "_manager_id",
         "_manager_epoch",
         "_policy_epoch",
     )
 
-    def __init__(self, op_name: str) -> None:
+    def __init__(self, op_name: str, *, retry_on_error: bool = True) -> None:
         self._op_name = op_name
         self._impl = None
         self._use_manager_call = False
+        self._retry_on_error = retry_on_error
         self._manager_id = -1
         self._manager_epoch = -1
         self._policy_epoch = -1
@@ -239,6 +244,8 @@ class CachedOp:
         try:
             return impl.fn(*args, **kwargs)
         except Exception:
+            if not self._retry_on_error:
+                raise
             self._impl = None
             if get_policy().strict:
                 raise

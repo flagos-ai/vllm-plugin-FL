@@ -17,6 +17,21 @@ def _env_vendor_name() -> str:
     return os.environ.get("GEMS_VENDOR", "").strip().lower()
 
 
+def musa_uses_native_graph_stack() -> bool:
+    """Return whether MUSA exposes vLLM's upstream graph wrapper contract."""
+    try:
+        from vllm_musa.platform import MUSAPlatform
+    except ImportError:
+        return False
+    try:
+        return (
+            MUSAPlatform.get_static_graph_wrapper_cls()
+            == "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+        )
+    except (AttributeError, NotImplementedError):
+        return False
+
+
 # Mapping used by dispatch registration to resolve the current runtime platform
 # into a backend directory under dispatch/backends/vendor.
 #
