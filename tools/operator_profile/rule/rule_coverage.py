@@ -25,13 +25,20 @@ FLAGGEMS_FUSED_API_RULES = {
 FLAGGEMS_VENDOR_API_RULES = {
     "GEMS_MTHREADS MM": frozenset({"aten::mm"}),
     "GEMS_MTHREADS MM_OUT": frozenset({"aten::mm"}),
+    "GEMS_MTHREADS MM_FMA": frozenset({"aten::mm"}),
+    "GEMS_MTHREADS MM_SQMMA": frozenset({"aten::mm"}),
+    "GEMS_MTHREADS MM_SQMMA_WS": frozenset({"aten::mm"}),
     "GEMS_MTHREADS ADDMM": frozenset({"aten::addmm"}),
     "GEMS_MTHREADS ADDMM_OUT": frozenset({"aten::addmm"}),
+    "GEMS_MTHREADS ADDMM_FMA": frozenset({"aten::addmm"}),
+    "GEMS_MTHREADS ADDMM_SQMMA": frozenset({"aten::addmm"}),
+    "GEMS_MTHREADS ADDMM_SQMMA_WS": frozenset({"aten::addmm"}),
     "GEMS_MTHREADS MAX": frozenset({"aten::max"}),
     "GEMS_MTHREADS MAX_DIM": frozenset({"aten::max"}),
 }
 _VENDOR_API_MARKER = re.compile(
-    r"\b(GEMS_MTHREADS (?:MM_OUT|ADDMM_OUT|MM|ADDMM|MAX_DIM|MAX))\b"
+    r"\b(GEMS_MTHREADS (?:ADDMM_SQMMA_WS|MM_SQMMA_WS|ADDMM_SQMMA|MM_SQMMA|"
+    r"ADDMM_FMA|MM_FMA|ADDMM_OUT|MM_OUT|ADDMM|MM|MAX_DIM|MAX))\b"
 )
 _VENDOR_DELEGATED_MARKERS = frozenset(
     {

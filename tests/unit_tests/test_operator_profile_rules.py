@@ -647,6 +647,39 @@ def test_musa_vendor_gemm_markers_map_to_aten(tmp_path, monkeypatch):
         )
 
 
+def test_musa_flag_gems_gemm_kernel_markers_map_to_aten(tmp_path, monkeypatch):
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {}
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "GEMS_MTHREADS MM_FMA\n"
+        "GEMS_MTHREADS MM_SQMMA\n"
+        "GEMS_MTHREADS MM_SQMMA_WS\n"
+        "GEMS_MTHREADS ADDMM_FMA\n"
+        "GEMS_MTHREADS ADDMM_SQMMA\n"
+        "GEMS_MTHREADS ADDMM_SQMMA_WS\n",
+        encoding="utf-8",
+    )
+
+    evidence = read_flagos_evidence(evidence_path)
+
+    assert evidence.aten_apis == {"aten::mm", "aten::addmm"}
+    assert evidence.delegated_apis == frozenset()
+    for operator, kernel in (
+        ("aten::mm", "mm_wide_tle_kernel"),
+        ("aten::addmm", "addmm_sqmma_kernel"),
+    ):
+        decision = classify_coverage(
+            operator_names={operator},
+            operator_kinds={"aten"},
+            kernel_names={kernel},
+            evidence=evidence,
+        )
+        assert decision.covered is True
+        assert decision.evidence == f"flaggems_enable_oplist: {operator}"
+
+
 def test_musa_max_marker_maps_to_aten_without_delegation(tmp_path, monkeypatch):
     flag_gems = ModuleType("flag_gems")
     flag_gems.FULL_CONFIG_BY_FUNC = {}
@@ -1062,6 +1095,42 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
     )
     assert covered.covered is True
     assert str(valid) in covered.evidence
+
+
+def test_flagtree_kernel_override_requires_metadata_directory(tmp_path):
+    baseline = tmp_path / "baseline.csv"
+    plugin = tmp_path / "plugin.csv"
+    for path in (baseline, plugin):
+        path.write_text(
+            "operator_id,operator_name,operator_kind,kernel_name\n",
+            encoding="utf-8",
+        )
+    report = tmp_path / "report.csv"
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "tools/operator_profile/generate_flagos_coverage.py"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--baseline",
+            str(baseline),
+            "--plugin",
+            str(plugin),
+            "--flagtree-kernels",
+            "_compute_slot_mapping_kernel",
+            "--output",
+            str(report),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "--flagtree-kernels requires --flagtree-metadata-dir" in result.stderr
 
 
 def test_musa_trace_kernel_rules_for_addmm_div_and_copy_from():

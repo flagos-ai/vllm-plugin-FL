@@ -92,6 +92,11 @@ def main() -> None:
     requested_flagtree = frozenset(
         item.strip() for item in args.flagtree_kernels.split(",") if item.strip()
     )
+    if requested_flagtree and args.flagtree_metadata_dir is None:
+        raise SystemExit(
+            "--flagtree-kernels requires --flagtree-metadata-dir so FlagTree "
+            "coverage is backed by validated compile metadata"
+        )
     flagtree_metadata: dict[str, str] = {}
     if args.flagtree_metadata_dir is not None:
         flagtree_metadata = flagtree_kernels_from_metadata(args.flagtree_metadata_dir)
