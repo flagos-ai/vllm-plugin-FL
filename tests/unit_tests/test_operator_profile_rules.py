@@ -647,37 +647,38 @@ def test_musa_vendor_gemm_markers_map_to_aten(tmp_path, monkeypatch):
         )
 
 
-def test_musa_flag_gems_gemm_kernel_markers_map_to_aten(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "marker, operator",
+    [
+        ("MM_FMA", "aten::mm"),
+        ("MM_SQMMA", "aten::mm"),
+        ("MM_SQMMA_WS", "aten::mm"),
+        ("ADDMM_FMA", "aten::addmm"),
+        ("ADDMM_SQMMA", "aten::addmm"),
+        ("ADDMM_SQMMA_WS", "aten::addmm"),
+    ],
+)
+def test_musa_flag_gems_gemm_kernel_markers_map_to_aten(
+    tmp_path, monkeypatch, marker, operator
+):
     flag_gems = ModuleType("flag_gems")
     flag_gems.FULL_CONFIG_BY_FUNC = {}
     monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
     evidence_path = tmp_path / "flaggems_enable_oplist.txt"
-    evidence_path.write_text(
-        "GEMS_MTHREADS MM_FMA\n"
-        "GEMS_MTHREADS MM_SQMMA\n"
-        "GEMS_MTHREADS MM_SQMMA_WS\n"
-        "GEMS_MTHREADS ADDMM_FMA\n"
-        "GEMS_MTHREADS ADDMM_SQMMA\n"
-        "GEMS_MTHREADS ADDMM_SQMMA_WS\n",
-        encoding="utf-8",
-    )
+    evidence_path.write_text(f"GEMS_MTHREADS {marker}\n", encoding="utf-8")
 
     evidence = read_flagos_evidence(evidence_path)
 
-    assert evidence.aten_apis == {"aten::mm", "aten::addmm"}
+    assert evidence.aten_apis == {operator}
     assert evidence.delegated_apis == frozenset()
-    for operator, kernel in (
-        ("aten::mm", "mm_wide_tle_kernel"),
-        ("aten::addmm", "addmm_sqmma_kernel"),
-    ):
-        decision = classify_coverage(
-            operator_names={operator},
-            operator_kinds={"aten"},
-            kernel_names={kernel},
-            evidence=evidence,
-        )
-        assert decision.covered is True
-        assert decision.evidence == f"flaggems_enable_oplist: {operator}"
+    decision = classify_coverage(
+        operator_names={operator},
+        operator_kinds={"aten"},
+        kernel_names={"vendor_kernel"},
+        evidence=evidence,
+    )
+    assert decision.covered is True
+    assert decision.evidence == f"flaggems_enable_oplist: {operator}"
 
 
 def test_musa_max_marker_maps_to_aten_without_delegation(tmp_path, monkeypatch):
@@ -1006,6 +1007,7 @@ def test_flagtree_slot_mapping_requires_explicit_flagtree_evidence():
         (),
         observed_kernels=observed,
         flagtree_kernels=frozenset({"_compute_slot_mapping_kernel"}),
+        flagtree_metadata=(("_compute_slot_mapping_kernel", "/tmp/metadata.json"),),
     )
 
     covered = classify_coverage(
@@ -1022,6 +1024,23 @@ def test_flagtree_slot_mapping_requires_explicit_flagtree_evidence():
             operator_kinds={"custom"},
             kernel_names={"_compute_slot_mapping_kernel"},
             evidence=no_flagtree,
+        ).covered
+        is False
+    )
+    no_metadata = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_operators=frozenset({"vllm::unified_kv_cache_update"}),
+        observed_kernels=observed,
+        flagtree_kernels=frozenset({"_compute_slot_mapping_kernel"}),
+    )
+    assert (
+        classify_coverage(
+            operator_names={"_compute_slot_mapping_kernel"},
+            operator_kinds={"custom"},
+            kernel_names={"_compute_slot_mapping_kernel"},
+            evidence=no_metadata,
         ).covered
         is False
     )
@@ -1048,6 +1067,7 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
                 "target": {"backend": "musa"},
                 "backend_name": "musa",
                 "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+                "hash": "abc123",
             }
         ),
         encoding="utf-8",
@@ -1078,7 +1098,7 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
     )
 
     found = flagtree_kernels_from_metadata(tmp_path)
-    assert found == {"_compute_slot_mapping_kernel": str(valid)}
+    assert found == {"_compute_slot_mapping_kernel": f"{valid} (hash=abc123)"}
     evidence = FlagOSEvidence(
         frozenset(),
         frozenset(),
@@ -1095,6 +1115,7 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
     )
     assert covered.covered is True
     assert str(valid) in covered.evidence
+    assert "hash=abc123" in covered.evidence
 
 
 def test_flagtree_kernel_override_requires_metadata_directory(tmp_path):

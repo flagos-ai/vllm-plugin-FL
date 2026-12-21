@@ -264,6 +264,13 @@ python3 tools/operator_profile/generate_flagos_coverage.py \
   --output /workspace/op_profile/qwen3.6_35b_a3b_flagos_coverage/operator_flagos_coverage.csv
 ```
 
+When framework Triton kernels are credited to FlagTree, pass both
+`--flagtree-kernels KERNEL[,KERNEL...]` and
+`--flagtree-metadata-dir DIR`. The kernel list is rejected without the metadata
+directory. The tool validates each compile metadata file's kernel name, FlagTree
+runtime Triton version (3.6+), MUSA backend, and FlagTree `llc` path, and records
+the metadata hash in the coverage evidence when available.
+
 The command also writes `operator_flagos_coverage_summary.csv` beside the
 detailed `operator_flagos_coverage.csv` report. It contains `covered_operator_count`,
 `undetermined_operator_count`, `total_operator_count`, and

@@ -326,7 +326,11 @@ def flagtree_kernels_from_metadata(directory: Path) -> dict[str, str]:
             and "/triton/backends/mthreads/" not in llc_path
         ):
             continue
-        found[str(name)] = str(path)
+        evidence = str(path)
+        digest = payload.get("hash")
+        if digest:
+            evidence = f"{evidence} (hash={digest})"
+        found[str(name)] = evidence
     return found
 
 
@@ -522,9 +526,11 @@ def _flagtree_rule_matches(
     kernel_names: set[str],
     evidence: FlagOSEvidence,
 ) -> bool:
+    metadata_kernels = {name for name, _path in evidence.flagtree_metadata}
     return (
         (rule.kernel_name in operator_names or rule.kernel_name in kernel_names)
         and rule.kernel_name in evidence.flagtree_kernels
+        and rule.kernel_name in metadata_kernels
         and rule.kernel_name in evidence.observed_kernels
     )
 
