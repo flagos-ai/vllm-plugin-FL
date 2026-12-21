@@ -1,6 +1,7 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""CPU contracts for the EVAS V2 sampler replacement."""
+"""CPU and LPU contracts for the EVAS V2 sampler replacement."""
 
+import pytest
 import torch
 
 from vllm_fl.dispatch.backends.vendor.evas.patches import sampler
@@ -11,6 +12,13 @@ from vllm_fl.dispatch.backends.vendor.evas.patches.sampler import (
     _mix_seed,
     _per_token,
 )
+
+
+def _require_lpu():
+    from tests.utils.device_utils import get_backend, is_accelerator_available
+
+    if get_backend() != "evas" or not is_accelerator_available():
+        pytest.skip("requires an LPU device")
 
 
 def test_device_argmax_fallback_returns_none(monkeypatch):
@@ -69,3 +77,35 @@ def test_gumbel_sample_random_rows_are_deterministic():
     assert torch.equal(first, second)
     assert first.dtype == torch.int64
     assert all(0 <= int(v) < logits.shape[1] for v in first)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_greedy_argmax_tie_breaking_matches_host(dtype):
+    _require_lpu()
+    flag_gems = pytest.importorskip("flag_gems")
+    dev = torch.zeros(1, device="lpu").device
+    logits_cpu = torch.tensor(
+        [
+            [1.0, 2.0, 2.0, 0.0],
+            [3.0, 1.0, 3.0, 2.0],
+            [5.0, 5.0, 5.0, 5.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=dtype,
+    )
+    expected = logits_cpu.float().argmax(dim=-1)
+    logits = logits_cpu.to(dev)
+    dev_argmax = flag_gems.argmax(logits, dim=-1).cpu()
+    assert torch.equal(dev_argmax, expected), (dtype, dev_argmax, expected)
+    sampled = _gumbel_sample_lpu(
+        logits,
+        torch.arange(4, dtype=torch.int64, device=dev),
+        torch.zeros(4, device=dev),
+        torch.zeros(4, dtype=torch.int64, device=dev),
+        torch.zeros(4, dtype=torch.int64, device=dev),
+        True,
+        False,
+    ).cpu()
+    assert sampled.dtype == torch.int64
+    assert torch.equal(sampled, expected), (dtype, sampled, expected)
