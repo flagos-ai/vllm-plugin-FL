@@ -67,8 +67,6 @@ def set_profile_flaggems_kvcache(enabled: bool) -> None:
     enabled = bool(enabled)
     if not enabled:
         _restore_vendor_musa_kvcache_patch()
-    if _installed and _installed_kvcache_route != enabled:
-        unapply_musa_flash_attn_patch()
     _profile_flaggems_kvcache = enabled
 
 
@@ -213,10 +211,9 @@ def apply_musa_flash_attn_patch() -> bool:
     """Install the MUSA FA2 bindings in ``vllm...fa_utils``. Idempotent."""
     global _fa_utils_patch_state, _installed, _installed_kvcache_route
     desired_kvcache_route = _prefer_flaggems_kvcache()
-    if _installed:
-        if _installed_kvcache_route == desired_kvcache_route:
-            return True
-        unapply_musa_flash_attn_patch()
+    if _installed and _installed_kvcache_route == desired_kvcache_route:
+        return True
+    previous_state = list(_fa_utils_patch_state) if _installed else []
     if not _musa_fa2_available():
         if desired_kvcache_route:
             raise RuntimeError(
@@ -306,7 +303,14 @@ def apply_musa_flash_attn_patch() -> bool:
             )
         replacements["reshape_and_cache_flash"] = writer
         logger.info("Routing reshape_and_cache through FlagGems-vllm")
-    originals = {name: getattr(fa_utils, name, _ABSENT) for name in _PATCHED_NAMES}
+    previous_objects = {
+        name: getattr(fa_utils, name, _ABSENT) for name in _PATCHED_NAMES
+    }
+    originals = dict(previous_objects)
+    if previous_state:
+        for module, name, original, _patched in previous_state:
+            if module is fa_utils:
+                originals[name] = original
     applied = []
     try:
         for name, replacement in replacements.items():
@@ -314,7 +318,7 @@ def apply_musa_flash_attn_patch() -> bool:
             applied.append(name)
     except Exception:
         for name in reversed(applied):
-            original = originals[name]
+            original = previous_objects[name]
             if original is _ABSENT:
                 if hasattr(fa_utils, name):
                     delattr(fa_utils, name)

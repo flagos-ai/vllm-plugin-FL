@@ -183,22 +183,20 @@ def apply_worker_defaults(config, platform, rank):
             musa_unquantized_gemm.unapply_musa_unquantized_gemm_patch()
         return False
 
-    from vllm_fl.patches.musa_mrope_dispatch import (
-        apply_musa_mrope_dispatch_patch,
-    )
-    from vllm_fl.patches.musa_unquantized_gemm import (
-        apply_musa_unquantized_gemm_patch,
-    )
+    from vllm_fl.patches import musa_mrope_dispatch, musa_unquantized_gemm
 
-    if not apply_musa_mrope_dispatch_patch():
+    mrope_was_installed = musa_mrope_dispatch._installed
+    if not musa_mrope_dispatch.apply_musa_mrope_dispatch_patch():
         raise RuntimeError("Qwen3-VL profile: MRoPE dispatch patch did not install")
-    if not apply_musa_unquantized_gemm_patch():
-        from vllm_fl.patches.musa_mrope_dispatch import (
-            unapply_musa_mrope_dispatch_patch,
-        )
-
-        unapply_musa_mrope_dispatch_patch()
-        raise RuntimeError("Qwen3-VL profile: unquantized-GEMM patch did not install")
+    try:
+        if not musa_unquantized_gemm.apply_musa_unquantized_gemm_patch():
+            raise RuntimeError(
+                "Qwen3-VL profile: unquantized-GEMM patch did not install"
+            )
+    except Exception:
+        if not mrope_was_installed:
+            musa_mrope_dispatch.unapply_musa_mrope_dispatch_patch()
+        raise
     set_profile_flaggems_attention(True)
     set_profile_vendor_attention(False)
     set_profile_flaggems_kvcache(True)

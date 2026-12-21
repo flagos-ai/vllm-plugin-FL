@@ -187,8 +187,36 @@ def test_flash_attn_patch_reapplies_when_kvcache_route_changes(monkeypatch):
     assert triton_writer is not gems_writer
 
     patch.set_profile_flaggems_kvcache(False)
-    assert patch._installed is False
-    assert not hasattr(fa_utils, "flash_attn_varlen_func")
+    assert patch._installed is True
+    assert patch._installed_kvcache_route is True
+    assert patch.apply_musa_flash_attn_patch() is True
+    assert fa_utils.reshape_and_cache_flash is triton_writer
+    assert patch._installed_kvcache_route is False
+
+
+def test_flash_attn_patch_preserves_previous_route_when_reconfigure_fails(monkeypatch):
+    import vllm_fl.patches.musa_flash_attn as patch
+
+    fa_utils = types.ModuleType("vllm.v1.attention.backends.fa_utils")
+    fa_utils.get_flash_attn_version = lambda **kwargs: None
+    fa_utils.is_fa_version_supported = lambda version: False
+    fa_utils.flash_attn_supports_sinks = lambda: False
+    fa_utils.flash_attn_supports_mla = lambda: False
+    _fake_modules(monkeypatch, fa_utils)
+    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", False)
+    assert patch.apply_musa_flash_attn_patch() is True
+    previous_varlen = fa_utils.flash_attn_varlen_func
+    previous_kv = fa_utils.reshape_and_cache_flash
+
+    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", True)
+    monkeypatch.setattr(patch, "_get_flag_gems_kvcache_writer", lambda: None)
+
+    with pytest.raises(RuntimeError, match="stride-aware FlagGems-vllm"):
+        patch.apply_musa_flash_attn_patch()
+    assert patch._installed is True
+    assert patch._installed_kvcache_route is False
+    assert fa_utils.flash_attn_varlen_func is previous_varlen
+    assert fa_utils.reshape_and_cache_flash is previous_kv
 
 
 def test_flash_attn_patch_rolls_back_partial_install(monkeypatch):

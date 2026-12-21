@@ -261,6 +261,7 @@ def test_worker_profile_fails_when_gemm_patch_does_not_install(monkeypatch, plat
         "set_profile_flaggems_kvcache",
         lambda enabled: calls.append(("kvcache", enabled)),
     )
+    monkeypatch.setattr(mrope_patch, "_installed", False)
     monkeypatch.setattr(mrope_patch, "apply_musa_mrope_dispatch_patch", lambda: True)
     monkeypatch.setattr(
         mrope_patch,
@@ -270,5 +271,57 @@ def test_worker_profile_fails_when_gemm_patch_does_not_install(monkeypatch, plat
     monkeypatch.setattr(gemm_patch, "apply_musa_unquantized_gemm_patch", lambda: False)
 
     with pytest.raises(RuntimeError, match="unquantized-GEMM"):
+        qwen3vl_embedding.apply_worker_defaults(_config(), platform, 0)
+    assert calls == [("mrope_unapply", None)]
+
+
+def test_worker_profile_preserves_preexisting_mrope_patch_on_gemm_failure(
+    monkeypatch, platform
+):
+    import vllm_fl.patches.musa_mrope_dispatch as mrope_patch
+    import vllm_fl.patches.musa_unquantized_gemm as gemm_patch
+    from vllm_fl.patches import musa_flash_attn
+
+    calls = []
+    monkeypatch.setattr(
+        musa_flash_attn, "set_profile_flaggems_kvcache", lambda enabled: None
+    )
+    monkeypatch.setattr(mrope_patch, "_installed", True)
+    monkeypatch.setattr(mrope_patch, "apply_musa_mrope_dispatch_patch", lambda: True)
+    monkeypatch.setattr(
+        mrope_patch,
+        "unapply_musa_mrope_dispatch_patch",
+        lambda: calls.append(("mrope_unapply", None)) or True,
+    )
+    monkeypatch.setattr(gemm_patch, "apply_musa_unquantized_gemm_patch", lambda: False)
+
+    with pytest.raises(RuntimeError, match="unquantized-GEMM"):
+        qwen3vl_embedding.apply_worker_defaults(_config(), platform, 0)
+    assert calls == []
+
+
+def test_worker_profile_rolls_back_mrope_when_gemm_patch_raises(monkeypatch, platform):
+    import vllm_fl.patches.musa_mrope_dispatch as mrope_patch
+    import vllm_fl.patches.musa_unquantized_gemm as gemm_patch
+    from vllm_fl.patches import musa_flash_attn
+
+    calls = []
+    monkeypatch.setattr(
+        musa_flash_attn, "set_profile_flaggems_kvcache", lambda enabled: None
+    )
+    monkeypatch.setattr(mrope_patch, "_installed", False)
+    monkeypatch.setattr(mrope_patch, "apply_musa_mrope_dispatch_patch", lambda: True)
+    monkeypatch.setattr(
+        mrope_patch,
+        "unapply_musa_mrope_dispatch_patch",
+        lambda: calls.append(("mrope_unapply", None)) or True,
+    )
+
+    def fail_gemm():
+        raise RuntimeError("injected GEMM failure")
+
+    monkeypatch.setattr(gemm_patch, "apply_musa_unquantized_gemm_patch", fail_gemm)
+
+    with pytest.raises(RuntimeError, match="injected GEMM failure"):
         qwen3vl_embedding.apply_worker_defaults(_config(), platform, 0)
     assert calls == [("mrope_unapply", None)]
