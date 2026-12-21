@@ -149,6 +149,9 @@ class TestBlackWhitelists:
         "version, excluded",
         [
             ("5.4.0", "ne_"),
+            ("5.5.0rc1", "ne_"),
+            ("5.5.0rc1.post20261210", "ne_"),
+            ("5.5.0rc1.post20261216", "ne_.Tensor"),
             ("5.5.0rc2.dev20261210", "ne_"),
             ("5.5.0rc2.dev20261211", "ne_.Tensor"),
             ("5.5.0", "ne_.Tensor"),

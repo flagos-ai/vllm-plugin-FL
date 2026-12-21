@@ -29,8 +29,6 @@ UV_VERSION="${UV_VERSION:-0.7.12}"
 CUDA_VERSION="${CUDA_VERSION:-12.8.1}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 VLLM_VERSION="${VLLM_VERSION:-0.19.0}"
-CANN_VERSION="${CANN_VERSION:-8.5.1}"
-CANN_CHIP="${CANN_CHIP:-910b}"
 METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-}"
 METAX_PYTHON_VERSION="${METAX_PYTHON_VERSION:-3.12}"
 METAX_MACA_VERSION="${METAX_MACA_VERSION:-3.10.1.11}"
@@ -46,15 +44,12 @@ MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runt
 MUSA_VERSION="${MUSA_VERSION:-5.2.0}"
 MUSA_VLLM_VERSION="${MUSA_VLLM_VERSION:-0.32.0}"
 MUSA_PYTHON_VERSION="${MUSA_PYTHON_VERSION:-3.10}"
-MUSA_TORCH_VERSION="${MUSA_TORCH_VERSION:-2.9.1}"
-MUSA_FLAGGEMS_VERSION="${MUSA_FLAGGEMS_VERSION:-5.4.0}"
+ASCEND_BASE_IMAGE="${ASCEND_BASE_IMAGE:-}"
 ASCEND_VLLM_VERSION="${ASCEND_VLLM_VERSION:-0.32.0}"
-ASCEND_BASE_IMAGE="${ASCEND_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0-910c:2.2.0-0.3.0@sha256:fc83d07a4fbecd090dc471e9caa5d978dc34715fcfcca537b7bbf720a298dd51}"
 ENFLAME_BASE_IMAGE="${ENFLAME_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.9.29:2.3.0}"
 ENFLAME_DRIVER_VERSION="${ENFLAME_DRIVER_VERSION:-1.9.29}"
 ENFLAME_PYTHON_VERSION="${ENFLAME_PYTHON_VERSION:-3.12}"
 ENFLAME_VLLM_VERSION="${ENFLAME_VLLM_VERSION:-0.32.0}"
-KUNLUNXIN_BASE_IMAGE="${KUNLUNXIN_BASE_IMAGE:-harbor.baai.ac.cn/flagos-app/vllm0.24.0-kunlunxin-xre5.37.1:2.3.0-0.3.0@sha256:db1cceff13d438142abfd695500ac0820ebfe6ae13d909017a2ce073ac607b17}"
 KUNLUNXIN_DRIVER_VERSION="${KUNLUNXIN_DRIVER_VERSION:-5.37.1}"
 KUNLUNXIN_PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION:-3.10}"
 KUNLUNXIN_TORCH_VERSION="${KUNLUNXIN_TORCH_VERSION:-2.9.0}"
@@ -99,7 +94,7 @@ Build the vllm-plugin-FL Docker image.
 OPTIONS:
     --platform PLATFORM    Platform to build: cuda, ascend, hygon, thead, metax, musa, enflame, kunlunxin, amd, sunrise (default: ${PLATFORM})
     --target TARGET        Build target: dev, ci, test, release (default: ${TARGET})
-    --image-name NAME      Image repository (default: ${IMAGE_NAME}; Ascend: harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend)
+    --image-name NAME      Image repository (default: ${IMAGE_NAME})
     --image-tag TAG        Image tag (default: auto-generated)
     --index-url URL        PyPI index URL (for custom mirrors)
     --extra-index-url URL  Extra PyPI index URL
@@ -120,11 +115,10 @@ VERSIONS (override via environment variables):
     SUNRISE_GIT_CONFIG   Optional git-only config file passed as a BuildKit secret
     SUNRISE_FLAGGEMS_VLLM_BUNDLE_DIR Optional directory containing flaggems-vllm.bundle
   Ascend:
-    CANN_VERSION         CANN version (default: ${CANN_VERSION})
-    CANN_CHIP            CANN chip: 910b, a3 (default: ${CANN_CHIP})
-    ASCEND_VLLM_VERSION  vLLM version to install in empty mode (default: ${ASCEND_VLLM_VERSION})
-    ASCEND_BASE_IMAGE    Ascend CANN / torch_npu base image (default: ${ASCEND_BASE_IMAGE})
-    FlagGems / FlagTree  Retained from ASCEND_BASE_IMAGE; not installed from separate refs
+    ASCEND_BASE_IMAGE    Optional override for the Dockerfile's pinned Runtime image
+    ASCEND_VLLM_VERSION  vLLM version installed from the FlagOS ascend index (default: ${ASCEND_VLLM_VERSION})
+    FlagGems             Installed from the FlagOS daily index by the Dockerfile
+    FlagTree             Preserved from the pinned FlagOS runtime image
   MetaX:
     METAX_BASE_IMAGE     Optional override for the Dockerfile Runtime image
     METAX_MACA_VERSION   MACA version used in generated image tag (default: ${METAX_MACA_VERSION})
@@ -141,17 +135,15 @@ VERSIONS (override via environment variables):
   MUSA:
     MUSA_BASE_IMAGE      Moore Threads base image (default: ${MUSA_BASE_IMAGE})
     MUSA_VERSION         MUSA version used in image tag (default: ${MUSA_VERSION})
-    MUSA_VLLM_VERSION    vLLM empty-mode version (default: ${MUSA_VLLM_VERSION})
+    MUSA_VLLM_VERSION    vLLM wheel version, without the +flagos suffix (default: ${MUSA_VLLM_VERSION})
     MUSA_PYTHON_VERSION  Python version in base image (default: ${MUSA_PYTHON_VERSION})
-    MUSA_TORCH_VERSION   PyTorch version in base image (default: ${MUSA_TORCH_VERSION})
-    MUSA_FLAGGEMS_VERSION FlagGems version in base image (default: ${MUSA_FLAGGEMS_VERSION})
   Enflame:
     ENFLAME_BASE_IMAGE     Base image (default: ${ENFLAME_BASE_IMAGE})
     ENFLAME_DRIVER_VERSION Driver version recorded in image metadata (default: ${ENFLAME_DRIVER_VERSION})
     ENFLAME_PYTHON_VERSION Python version in the base image (default: ${ENFLAME_PYTHON_VERSION})
     ENFLAME_VLLM_VERSION   vLLM version installed in empty mode (default: ${ENFLAME_VLLM_VERSION})
   Kunlunxin:
-    KUNLUNXIN_BASE_IMAGE     Base image (default: ${KUNLUNXIN_BASE_IMAGE})
+    KUNLUNXIN_BASE_IMAGE     Optional override for the Dockerfile's Runtime image
     KUNLUNXIN_DRIVER_VERSION Driver version used in generated image tag (default: ${KUNLUNXIN_DRIVER_VERSION})
     KUNLUNXIN_PYTHON_VERSION Python version in the base image (default: ${KUNLUNXIN_PYTHON_VERSION})
     KUNLUNXIN_TORCH_VERSION  PyTorch version in the base image (default: ${KUNLUNXIN_TORCH_VERSION})
@@ -169,12 +161,12 @@ EXAMPLES:
     # Build the NVIDIA vLLM 0.32 native CUDA CI image
     ./build.sh --platform cuda --target ci
 
-    # Build the validated Ascend CI image
-    ./build.sh --platform ascend --target ci
+    # Build the Ascend dev image
+    ./build.sh --platform ascend --target dev
 
     # Override the Ascend base image when validating a new stack
     ASCEND_BASE_IMAGE="registry.example/flagos/ascend:tag" \
-        ./build.sh --platform ascend --target ci
+        ./build.sh --platform ascend --target dev
 
     # Build Hygon dev image
     ./build.sh --platform hygon --target dev
@@ -291,18 +283,22 @@ elif [[ "${PLATFORM}" == "cuda" ]]; then
         IMAGE_TAG="cuda${CUDA_VERSION}-ubuntu${UBUNTU_VERSION}-py${PYTHON_VERSION}-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "ascend" ]]; then
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) err "The ascend runtime recipe has no release stage; use --target dev or --target test." ;;
+    esac
     VLLM_VERSION="${ASCEND_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
-        IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl-ascend"
+        IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "ASCEND_BASE_IMAGE=${ASCEND_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${ASCEND_VLLM_VERSION}"
+        --build-arg "VLLM_VERSION=${VLLM_VERSION}+flagos"
     )
-    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
-    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
+    if [[ -n "${ASCEND_BASE_IMAGE}" ]]; then
+        BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${ASCEND_BASE_IMAGE}")
+    fi
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="vllm${VLLM_VERSION}-a3-${TARGET}"
+        IMAGE_TAG="v${VLLM_VERSION}-ascend-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "hygon" ]]; then
     PYTHON_VERSION=3.12
@@ -377,15 +373,18 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
         IMAGE_TAG="v${METAX_VLLM_VERSION}-metax-maca${METAX_MACA_VERSION}-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "musa" ]]; then
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) TARGET="test" ;;
+    esac
     PYTHON_VERSION="${MUSA_PYTHON_VERSION}"
     VLLM_VERSION="${MUSA_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
-        IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl"
+        IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "MUSA_BASE_IMAGE=${MUSA_BASE_IMAGE}"
-        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}"
-        --build-arg "FLAGGEMS_VERSION=${MUSA_FLAGGEMS_VERSION}"
+        --build-arg "BUILD_BASE_IMAGE=${MUSA_BASE_IMAGE}"
+        --build-arg "VLLM_VERSION=${MUSA_VLLM_VERSION}+flagos"
     )
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-musa-${TARGET}"
@@ -402,19 +401,23 @@ elif [[ "${PLATFORM}" == "enflame" ]]; then
         IMAGE_TAG="v${ENFLAME_VLLM_VERSION}-enflame-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
-    BUILD_CONTEXT="${SCRIPT_DIR}/.."
+    case "${TARGET}" in
+        ci) TARGET="dev" ;;
+        release) err "The ${PLATFORM} Dockerfile supports --target dev or --target test." ;;
+    esac
     PYTHON_VERSION="${KUNLUNXIN_PYTHON_VERSION}"
     VLLM_VERSION="${KUNLUNXIN_VLLM_VERSION}"
     if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
         IMAGE_NAME="harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl"
     fi
     BUILD_ARGS+=(
-        --build-arg "KUNLUNXIN_BASE_IMAGE=${KUNLUNXIN_BASE_IMAGE}"
-        --build-arg "INDEX_URL=${INDEX_URL}"
-        --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
+        --build-arg "VLLM_VERSION=${VLLM_VERSION}+flagos"
     )
+    [[ -z "${KUNLUNXIN_BASE_IMAGE:-}" ]] || BUILD_ARGS+=(--build-arg "BUILD_BASE_IMAGE=${KUNLUNXIN_BASE_IMAGE}")
+    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "INDEX_URL=${INDEX_URL}")
+    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${KUNLUNXIN_VLLM_VERSION}-kunlunxin-ci"
+        IMAGE_TAG="v${KUNLUNXIN_VLLM_VERSION}-kunlunxin-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "amd" ]]; then
     PYTHON_VERSION="${AMD_PYTHON_VERSION}"
@@ -449,8 +452,8 @@ if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
 elif [[ "${PLATFORM}" == "cuda" ]]; then
     msg "  CUDA:           ${CUDA_VERSION}"
 elif [[ "${PLATFORM}" == "ascend" ]]; then
-    msg "  Base image:     ${ASCEND_BASE_IMAGE}"
-    msg "  Vendor stack:   preserved from the pinned FlagOS application image"
+    msg "  Base image:     ${ASCEND_BASE_IMAGE:-pinned in docker/ascend/Dockerfile}"
+    msg "  Vendor stack:   preserved from the pinned FlagOS runtime image"
 elif [[ "${PLATFORM}" == "hygon" ]]; then
     msg "  Base image:     ${HYGON_BASE_IMAGE:-pinned in docker/hygon/Dockerfile}"
     msg "  Vendor stack:   preserved from the pinned FlagOS runtime image"
@@ -461,15 +464,12 @@ elif [[ "${PLATFORM}" == "metax" ]]; then
 elif [[ "${PLATFORM}" == "musa" ]]; then
     msg "  MUSA:           ${MUSA_VERSION}"
     msg "  MUSA base:      ${MUSA_BASE_IMAGE}"
-    msg "  MUSA PyTorch:   ${MUSA_TORCH_VERSION}"
-    msg "  FlagGems:       ${MUSA_FLAGGEMS_VERSION}"
 elif [[ "${PLATFORM}" == "enflame" ]]; then
     msg "  Driver:         ${ENFLAME_DRIVER_VERSION}"
     msg "  Enflame Python: ${ENFLAME_PYTHON_VERSION}"
     msg "  Base image:     ${ENFLAME_BASE_IMAGE}"
 elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
     msg "  Driver:         ${KUNLUNXIN_DRIVER_VERSION}"
-    msg "  Kunlunxin base: ${KUNLUNXIN_BASE_IMAGE}"
     msg "  Kunlunxin PyTorch: ${KUNLUNXIN_TORCH_VERSION}"
 fi
 if [[ "${PLATFORM}" != "ascend" && "${PLATFORM}" != "sunrise" && ! ( "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ) ]]; then
