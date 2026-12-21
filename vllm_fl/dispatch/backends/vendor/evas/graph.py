@@ -40,6 +40,69 @@ logger = init_logger(__name__)
 _DEFAULT_LAYERS_PER_SEGMENT = 4
 _DEFAULT_MOE_LAYERS_PER_SEGMENT = 3
 
+# TP coordination vote slots for V2 capture.  Every rank contributes a
+# one-hot vector so the aggregated counts tell the ranks not only whether
+# anyone failed but also whether the failure is symmetric (safe to drop) or
+# asymmetric (some ranks may already be inside a collective-bearing replay).
+_VOTE_OK = 0
+_VOTE_DROP = 1
+_VOTE_RETRY = 2
+_VOTE_FATAL = 3
+_VOTE_WIDTH = 4
+
+
+class _CaptureRetry(Exception):
+    """Request a coordinated capture retry with fewer layers per segment."""
+
+
+def _is_taskmem_exhaustion(exc: BaseException) -> bool:
+    msg = str(exc)
+    return "2057" in msg or "fail to allocate device memory" in msg
+
+
+def _default_stream_context():
+    default_stream_fn = getattr(
+        current_platform.torch_device_fn, "default_stream", None
+    )
+    if callable(default_stream_fn):
+        return current_platform.torch_device_fn.stream(default_stream_fn())
+    return nullcontext()
+
+
+def _tp_vote(status: int) -> tuple[int, ...]:
+    """Aggregate a per-rank capture vote across the TP group.
+
+    Coordination runs on the TP group's CPU (gloo) process group so it is
+    independent of the device collective stream: a failing rank can report a
+    fatal error without ordering its vote against model collectives that
+    another rank is still executing.  A missing CPU group is fail-closed
+    rather than falling back to the device group, which could race with the
+    model collectives the vote is meant to coordinate.
+    """
+    counts = [0] * _VOTE_WIDTH
+    counts[status] = 1
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        group = get_tp_group()
+    except Exception:
+        return tuple(counts)
+    if getattr(group, "world_size", 1) <= 1:
+        return tuple(counts)
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is None:
+        raise RuntimeError(
+            "EVAS LPUGraph TP coordination requires the TP CPU process group"
+        )
+    try:
+        with torch.inference_mode(False):
+            flags = torch.tensor(counts, dtype=torch.int32)
+            torch.distributed.all_reduce(flags, group=cpu_group)
+            return tuple(int(x) for x in flags.tolist())
+    except Exception as exc:
+        raise RuntimeError("EVAS LPUGraph TP coordination vote failed") from exc
+
+
 # Broken torch.lpu.LPUGraph handles whose explicit reset() already raised
 # (e.g. evError_t=2058 after a failed TaskMem upload).  Keep a reference alive
 # for process lifetime so CPython never runs C++ LPUGraph::~LPUGraph(), which
@@ -141,9 +204,11 @@ class _SegmentedLPUGraph:
         self.graphs = graphs
         self.descriptor = descriptor
         self._replays = 0
+        self._launched_segments = 0
 
     def replay(self) -> None:
         self._replays += 1
+        self._launched_segments = 0
         for idx, graph in enumerate(self.graphs):
             try:
                 graph.replay()
@@ -171,6 +236,7 @@ class _SegmentedLPUGraph:
                     exc,
                 )
                 raise
+            self._launched_segments = idx + 1
 
     def reset(self, _safe_reset=_safe_reset_graph) -> None:
         for graph in self.graphs:
@@ -292,22 +358,14 @@ def _preupload_segmented_graph(segmented: _SegmentedLPUGraph) -> bool:
     Returns False after resetting the segments when the pool is exhausted;
     raises after resetting them for any other replay failure.
     """
-    default_stream_fn = getattr(
-        current_platform.torch_device_fn, "default_stream", None
-    )
-    replay_stream_ctx = (
-        current_platform.torch_device_fn.stream(default_stream_fn())
-        if callable(default_stream_fn)
-        else nullcontext()
-    )
     try:
-        with replay_stream_ctx:
+        with _default_stream_context():
             segmented.replay()
         current_platform.torch_device_fn.synchronize()
         segmented._replays = 0
         return True
     except RuntimeError as exc:
-        if "2057" in str(exc) or "fail to allocate device memory" in str(exc):
+        if _is_taskmem_exhaustion(exc):
             segmented.reset()
             current_platform.torch_device_fn.synchronize()
             return False
@@ -588,30 +646,50 @@ def _make_evas_model_graph_manager_cls():
                 aux = [x[: desc.num_tokens] for x in self.aux_hidden_states]
             return hidden_states, aux
 
-        def _all_ranks_drop_bucket(self, local_failed: bool) -> bool:
-            """Return True when every TP rank must drop the current bucket.
+        def _tp_vote(self, status: int) -> tuple[int, ...]:
+            """Aggregate one capture-phase vote across all TP ranks."""
+            return _tp_vote(status)
 
-            TaskMem upload success is a per-rank fact while the bucket is a
-            per-group decision: if one rank drops a descriptor and another
-            replays it, the collectives inside the two paths no longer line up.
-            Every rank therefore votes after each capture attempt and all of
-            them drop the bucket when any rank failed.  The caller releases the
-            freshly uploaded segments on a rank that voted to drop, so the
-            TaskMem it would have kept does not leak.
+        def _raise_capture_fatal(
+            self,
+            desc: BatchExecutionDescriptor,
+            stage: str,
+            local_exc: BaseException | None,
+            counts: tuple[int, ...],
+        ) -> None:
+            """Terminate every TP rank when the aggregated vote is fatal."""
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError(
+                f"EVAS V2 LPUGraph capture aborted during {stage} for {desc}: "
+                f"TP vote counts {counts} reported a fatal failure on another rank"
+            )
+
+        def _launch_segmented_graph(
+            self, segmented: _SegmentedLPUGraph
+        ) -> tuple[bool, BaseException | None]:
+            """Enqueue the first replay without synchronizing.
+
+            Returns ``(True, exc)`` for recoverable TaskMem exhaustion and
+            ``(False, exc)`` for any other launch failure.  The caller votes
+            before synchronizing so a rank that failed to launch can still
+            reach the host-side coordination point.
             """
             try:
-                from vllm.distributed.parallel_state import get_tp_group
-
-                group = get_tp_group()
-            except Exception:  # no distributed runtime: local decision stands
-                return local_failed
-            if group.world_size <= 1:
-                return local_failed
-            flag = torch.tensor(
-                [1 if local_failed else 0], dtype=torch.int32, device=self.device
-            )
-            total = group.all_reduce(flag)
-            return bool(int(total.item()) > 0)
+                with _default_stream_context():
+                    segmented.replay()
+            except RuntimeError as exc:
+                # Only a failure before any segment was enqueued is safely
+                # recoverable; later segments may already be waiting in a
+                # device collective and must terminate every rank instead.
+                recoverable = (
+                    _is_taskmem_exhaustion(exc)
+                    and segmented._launched_segments == 0
+                )
+                return recoverable, exc
+            except BaseException as exc:
+                return False, exc
+            return False, None
 
         def _drop_descriptor_buffers(self, desc: BatchExecutionDescriptor) -> None:
             """Release per-descriptor capture buffers for a dropped bucket."""
@@ -674,90 +752,66 @@ def _make_evas_model_graph_manager_cls():
             desc: BatchExecutionDescriptor,
             target_list: nn.ModuleList | None,
             create_forward_fn,
-        ) -> _SegmentedLPUGraph | None:
-            layers_per_seg = self._evas_layers_per_seg
+            layers_per_seg: int,
+        ) -> _SegmentedLPUGraph:
+            """Capture one bucket locally; callers coordinate the result.
+
+            Node-limit failures are reported as ``_CaptureRetry`` so every
+            rank can agree on the smaller segment count before any rank enters
+            the collective-bearing pre-upload replay.
+            """
             capture_stream = self._get_capture_stream()
             graph_cls = self._graph_type()
+            split_layers = _split_boundary_layers(target_list, layers_per_seg)
+            forward_fn = create_forward_fn(desc, warmup=False)
+            current_platform.torch_device_fn.synchronize()
+            gc.collect()
+            current_platform.torch_device_fn.empty_cache()
 
-            while True:
-                split_layers = _split_boundary_layers(target_list, layers_per_seg)
-                forward_fn = create_forward_fn(desc, warmup=False)
-                current_platform.torch_device_fn.synchronize()
-                gc.collect()
-                current_platform.torch_device_fn.empty_cache()
+            tracker = _GraphHandleTracker()
+            state: dict[str, Any] = {"cur": None}
+            split_hooks: list[Any] = []
 
-                tracker = _GraphHandleTracker()
-                state: dict[str, Any] = {"cur": None}
-                split_hooks: list[Any] = []
+            try:
+                with (
+                    set_current_vllm_config(self.vllm_config),
+                    capture_pool(self.pool, self.vllm_config) as active_pool,
+                    current_platform.torch_device_fn.stream(capture_stream),
+                ):
+                    split_hooks = _install_split_hooks(
+                        split_layers, tracker, graph_cls, active_pool, state
+                    )
+                    get_offloader().sync_prev_onload()
+                    first_graph = tracker.begin(graph_cls())
+                    first_graph.capture_begin(pool=active_pool)
+                    state["cur"] = first_graph
+                    succeeded = False
+                    try:
+                        forward_fn(CUDAGraphMode.NONE)
+                        get_offloader().join_after_forward()
+                        succeeded = True
+                    finally:
+                        cur = state["cur"]
+                        state["cur"] = None
+                        if cur is not None:
+                            tracker.finish(cur, succeeded)
+            except RuntimeError as exc:
+                tracker.abort()
+                if (
+                    "2050" in str(exc)
+                    and target_list is not None
+                    and layers_per_seg > 1
+                ):
+                    raise _CaptureRetry() from exc
+                raise
+            except BaseException:
+                tracker.abort()
+                raise
+            finally:
+                for handle in split_hooks:
+                    handle.remove()
 
-                try:
-                    with (
-                        set_current_vllm_config(self.vllm_config),
-                        capture_pool(self.pool, self.vllm_config) as active_pool,
-                        current_platform.torch_device_fn.stream(capture_stream),
-                    ):
-                        split_hooks = _install_split_hooks(
-                            split_layers, tracker, graph_cls, active_pool, state
-                        )
-                        get_offloader().sync_prev_onload()
-                        first_graph = tracker.begin(graph_cls())
-                        first_graph.capture_begin(pool=active_pool)
-                        state["cur"] = first_graph
-                        succeeded = False
-                        try:
-                            forward_fn(CUDAGraphMode.NONE)
-                            get_offloader().join_after_forward()
-                            succeeded = True
-                        finally:
-                            cur = state["cur"]
-                            state["cur"] = None
-                            if cur is not None:
-                                tracker.finish(cur, succeeded)
-                    break
-                except RuntimeError as exc:
-                    tracker.abort()
-                    if (
-                        "2050" in str(exc)
-                        and target_list is not None
-                        and layers_per_seg > 1
-                    ):
-                        next_seg = layers_per_seg - 1
-                        logger.info(
-                            "EVAS V2 LPUGraph segment exceeded node limit "
-                            "(evError_t=2050) at layers_per_segment=%d for %s; "
-                            "retrying with layers_per_segment=%d",
-                            layers_per_seg,
-                            desc,
-                            next_seg,
-                        )
-                        layers_per_seg = next_seg
-                        continue
-                    raise
-                finally:
-                    for handle in split_hooks:
-                        handle.remove()
-
-            self._evas_layers_per_seg = layers_per_seg
-            num_segments = len(tracker.captured)
-            segmented = _SegmentedLPUGraph(tracker.captured, descriptor=desc)
-
-            if not _preupload_segmented_graph(segmented):
-                logger.warning(
-                    "EVAS V2 LPUGraph TaskMem exhausted uploading %s "
-                    "(%d segments); dropping this capture bucket.",
-                    desc,
-                    num_segments,
-                )
-                return None
-
-            logger.info(
-                "EVAS V2 LPUGraph captured & uploaded %s: %d segment(s) "
-                "(layers_per_segment=%d)",
-                desc,
-                num_segments,
-                layers_per_seg,
-            )
-            return segmented
+            return _SegmentedLPUGraph(tracker.captured, descriptor=desc)
 
         @torch.inference_mode()
         def capture(
@@ -895,36 +949,134 @@ def _make_evas_model_graph_manager_cls():
                 if is_global_first_rank()
                 else descs
             )
+            layers_per_seg = self._evas_layers_per_seg
             for desc in iterable:
                 assert desc not in self.graphs, f"Graph already captured for {desc}"
-                warmup_fn = create_forward_fn(desc, warmup=True)
-                if target_list is None:
-                    target_list = self._probe_active_layer_list(
-                        model, lambda: warmup_fn(CUDAGraphMode.NONE)
-                    )
-                else:
-                    warmup_fn(CUDAGraphMode.NONE)
-                    current_platform.torch_device_fn.synchronize()
-
+                warmup_exc: BaseException | None = None
                 try:
-                    segmented = self._capture_segmented_desc(
-                        desc, target_list, create_forward_fn
+                    warmup_fn = create_forward_fn(desc, warmup=True)
+                    if target_list is None:
+                        target_list = self._probe_active_layer_list(
+                            model, lambda: warmup_fn(CUDAGraphMode.NONE)
+                        )
+                    else:
+                        warmup_fn(CUDAGraphMode.NONE)
+                        current_platform.torch_device_fn.synchronize()
+                except BaseException as exc:
+                    warmup_exc = exc
+                counts = self._tp_vote(
+                    _VOTE_FATAL if warmup_exc is not None else _VOTE_OK
+                )
+                if counts[_VOTE_FATAL]:
+                    self._raise_capture_fatal(desc, "warmup", warmup_exc, counts)
+
+                while True:
+                    segmented: _SegmentedLPUGraph | None = None
+                    capture_exc: BaseException | None = None
+                    try:
+                        segmented = self._capture_segmented_desc(
+                            desc, target_list, create_forward_fn, layers_per_seg
+                        )
+                    except _CaptureRetry as exc:
+                        capture_exc = exc
+                    except BaseException as exc:
+                        capture_exc = exc
+
+                    if isinstance(capture_exc, _CaptureRetry):
+                        capture_status = _VOTE_RETRY
+                    elif capture_exc is not None:
+                        capture_status = _VOTE_FATAL
+                    else:
+                        capture_status = _VOTE_OK
+                    counts = self._tp_vote(capture_status)
+                    if counts[_VOTE_FATAL]:
+                        self._raise_capture_fatal(
+                            desc,
+                            "capture",
+                            None
+                            if isinstance(capture_exc, _CaptureRetry)
+                            else capture_exc,
+                            counts,
+                        )
+                    if counts[_VOTE_RETRY]:
+                        if segmented is not None:
+                            segmented.reset()
+                        if layers_per_seg <= 1:
+                            raise RuntimeError(
+                                "EVAS V2 LPUGraph capture exceeded the node "
+                                f"limit at layers_per_segment=1 for {desc}"
+                            )
+                        next_seg = layers_per_seg - 1
+                        logger.info(
+                            "EVAS V2 LPUGraph segment exceeded node limit "
+                            "(evError_t=2050) at layers_per_segment=%d for %s; "
+                            "retrying with layers_per_segment=%d",
+                            layers_per_seg,
+                            desc,
+                            next_seg,
+                        )
+                        layers_per_seg = next_seg
+                        continue
+                    break
+
+                # Capture succeeded on every rank.  Only now may a rank enter
+                # the first replay, which uploads TaskMem and executes the
+                # collectives captured inside the graph.
+                assert segmented is not None
+                launch_drop, launch_exc = self._launch_segmented_graph(segmented)
+                if launch_drop:
+                    launch_status = _VOTE_DROP
+                elif launch_exc is not None:
+                    launch_status = _VOTE_FATAL
+                else:
+                    launch_status = _VOTE_OK
+                counts = self._tp_vote(launch_status)
+                if counts[_VOTE_FATAL]:
+                    segmented.reset()
+                    self._raise_capture_fatal(
+                        desc, "pre-upload launch", launch_exc, counts
                     )
-                except BaseException:
-                    # A rank that raises must still tell the others to drop
-                    # this bucket, otherwise they keep a graph whose
-                    # collectives this rank will never replay.
-                    with suppress(Exception):
-                        self._all_ranks_drop_bucket(True)
-                    raise
-                # One rank failing the upload must drop the bucket on every
-                # rank; a rank that succeeded but loses the vote releases the
-                # segments it just uploaded instead of keeping them.
-                if self._all_ranks_drop_bucket(segmented is None):
-                    if segmented is not None:
-                        segmented.reset()
+                if counts[_VOTE_DROP]:
+                    num_segments = len(segmented.graphs)
+                    segmented.reset()
+                    if counts[_VOTE_OK]:
+                        # Some ranks already enqueued a collective-bearing
+                        # replay while others did not; continuing would leave
+                        # the launched ranks waiting inside the graph.
+                        self._raise_capture_fatal(
+                            desc, "pre-upload launch", launch_exc, counts
+                        )
+                    logger.warning(
+                        "EVAS V2 LPUGraph TaskMem exhausted uploading %s "
+                        "(%d segments); dropping this capture bucket.",
+                        desc,
+                        num_segments,
+                    )
                     self._prune_failed_descriptor(desc)
                     continue
+
+                sync_exc: BaseException | None = None
+                try:
+                    current_platform.torch_device_fn.synchronize()
+                except BaseException as exc:
+                    sync_exc = exc
+                counts = self._tp_vote(
+                    _VOTE_FATAL if sync_exc is not None else _VOTE_OK
+                )
+                if counts[_VOTE_FATAL]:
+                    segmented.reset()
+                    self._raise_capture_fatal(
+                        desc, "pre-upload synchronize", sync_exc, counts
+                    )
+                segmented._replays = 0
+                self._evas_layers_per_seg = layers_per_seg
+                logger.info(
+                    "EVAS V2 LPUGraph captured & uploaded %s: %d segment(s) "
+                    "(layers_per_segment=%d)",
+                    desc,
+                    len(segmented.graphs),
+                    layers_per_seg,
+                )
                 self.graphs[desc] = segmented
                 compilation_counter.num_cudagraph_captured += 1
 

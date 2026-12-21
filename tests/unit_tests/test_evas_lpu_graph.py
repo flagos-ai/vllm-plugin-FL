@@ -756,8 +756,8 @@ def test_handle_tracker_abort_resets_captured_and_pending():
     assert tracker.captured == [] and tracker.pending == []
 
 
-def test_all_ranks_drop_bucket_votes_across_tp(monkeypatch):
-    from types import SimpleNamespace
+def test_tp_vote_aggregates_one_hot_counts_on_cpu_group(monkeypatch):
+    import torch
 
     import vllm.distributed.parallel_state as ps
 
@@ -765,25 +765,27 @@ def test_all_ranks_drop_bucket_votes_across_tp(monkeypatch):
     mgr = object.__new__(mgr_cls)
     mgr.device = "cpu"
 
-    sums = iter([1, 0])
-    calls = []
+    cpu_group = object()
+    seen = []
+
+    def fake_all_reduce(flags, group=None):
+        seen.append((tuple(flags.tolist()), group, flags.device.type))
+        # Peer rank reports OK while the local rank reports DROP.
+        flags.add_(torch.tensor([1, 0, 0, 0], dtype=torch.int32))
 
     class _Group:
         world_size = 2
 
-        def all_reduce(self, flag):
-            calls.append(int(flag.item()))
-            return SimpleNamespace(item=lambda: next(sums))
+        def __init__(self):
+            self.cpu_group = cpu_group
 
     monkeypatch.setattr(ps, "get_tp_group", lambda: _Group())
-    # Local success but a peer failed -> everyone drops.
-    assert mgr._all_ranks_drop_bucket(False) is True
-    # Local success and every peer succeeded -> keep.
-    assert mgr._all_ranks_drop_bucket(False) is False
-    assert calls == [0, 0]
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    assert mgr._tp_vote(evas_graph._VOTE_DROP) == (1, 1, 0, 0)
+    assert seen == [((0, 1, 0, 0), cpu_group, "cpu")]
 
 
-def test_all_ranks_drop_is_local_when_single_process(monkeypatch):
+def test_tp_vote_is_local_when_single_process(monkeypatch):
     from types import SimpleNamespace
 
     import vllm.distributed.parallel_state as ps
@@ -792,8 +794,8 @@ def test_all_ranks_drop_is_local_when_single_process(monkeypatch):
     mgr = object.__new__(mgr_cls)
     mgr.device = "cpu"
     monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
-    assert mgr._all_ranks_drop_bucket(True) is True
-    assert mgr._all_ranks_drop_bucket(False) is False
+    assert mgr._tp_vote(evas_graph._VOTE_FATAL) == (0, 0, 0, 1)
+    assert mgr._tp_vote(evas_graph._VOTE_OK) == (1, 0, 0, 0)
 
 
 def test_prune_failed_descriptor_drops_capture_buffers():
@@ -817,3 +819,31 @@ def test_prune_failed_descriptor_drops_capture_buffers():
     assert mgr._desc_hidden_states == {}
     assert mgr._desc_aux_hidden_states == {}
     assert mgr._desc_intermediate_tensors == {}
+
+
+def test_launch_reports_late_taskmem_failure_as_fatal(monkeypatch):
+    from contextlib import nullcontext
+
+    class _Graph:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def replay(self):
+            if self.fail:
+                raise RuntimeError("evError_t=2057")
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(evas_graph, "_default_stream_context", nullcontext)
+    mgr_cls = evas_graph.get_evas_model_graph_manager_cls()
+    mgr = object.__new__(mgr_cls)
+    mgr.device = "cpu"
+
+    first_only = evas_graph._SegmentedLPUGraph([_Graph(fail=True)])
+    drop, exc = mgr._launch_segmented_graph(first_only)
+    assert drop is True and "2057" in str(exc)
+
+    second_segment = evas_graph._SegmentedLPUGraph([_Graph(), _Graph(fail=True)])
+    drop, exc = mgr._launch_segmented_graph(second_segment)
+    assert drop is False and "2057" in str(exc)
