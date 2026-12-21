@@ -191,3 +191,41 @@ def test_bool_sum_explicit_dtype_passes_through():
         got = m.sum(dim=-1, dtype=torch.int32)
     assert got.dtype == torch.int32
     assert torch.equal(got.cpu().to(torch.int64), m.cpu().sum(dim=-1))
+
+
+@pytest.mark.gpu
+def test_bool_sum_out_resizes_empty_and_wrong_shaped_out():
+    """Bool out= variants must keep the FlagGems out shape/resize contract."""
+    _require_lpu()
+    flag_gems = _require_flag_gems_use_gems()
+
+    dev = torch.zeros(1, device="lpu").device
+    m_cpu = torch.tensor([[True, True, False], [True, True, True]], dtype=torch.bool)
+    expected = [2, 3]
+    m = m_cpu.to(dev)
+
+    out_empty = torch.empty(0, dtype=torch.int64, device=dev)
+    ret = flag_gems.sum_dim_out(m, -1, out=out_empty)
+    assert ret is out_empty
+    assert out_empty.shape == (2,)
+    assert out_empty.cpu().tolist() == expected
+
+    out_wrong = torch.full((2, 2), -1, dtype=torch.int64, device=dev)
+    ret = flag_gems.sum_dim_out(m, -1, out=out_wrong)
+    assert ret is out_wrong
+    assert out_wrong.shape == (2,)
+    assert out_wrong.cpu().tolist() == expected
+
+    out_scalar = torch.full((2, 2), -1, dtype=torch.int64, device=dev)
+    ret = flag_gems.sum_out(m, out=out_scalar)
+    assert ret is out_scalar
+    assert out_scalar.shape == ()
+    assert out_scalar.cpu().item() == 5
+
+    base = torch.full((5,), -7, dtype=torch.int64, device=dev)
+    out_nc = base[::2][:2]
+    ret = flag_gems.sum_dim_out(m, -1, out=out_nc)
+    assert ret is out_nc
+    assert out_nc.stride() == (2,)
+    assert out_nc.cpu().tolist() == expected
+    assert base.cpu().tolist() == [2, -7, 3, -7, -7]

@@ -21,6 +21,7 @@ _ORIG_BMM = None
 # False=import/API failure, else the callable.  A call-time exception
 # propagates and does not latch.
 _FG_MM = None
+_FG_MM_OUT = None
 
 
 def _on_lpu(*tensors: torch.Tensor) -> bool:
@@ -52,10 +53,47 @@ def _fg_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return _FG_MM(a, b)
 
 
+def _check_out_device(ref: torch.Tensor, out: torch.Tensor) -> None:
+    """Reject a device-mismatched out before any kernel launch or resize."""
+    if out.device != ref.device:
+        raise RuntimeError(
+            f"Expected out tensor to be on device {ref.device}, "
+            f"but got {out.device}"
+        )
+
+
+def _commit_out(out: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+    """Commit a staged result honoring the FlagGems out= resize contract."""
+    if tuple(out.shape) != tuple(res.shape):
+        out.resize_(res.shape)
+    if res.numel() > 0:
+        out.copy_(res)
+    return out
+
+
+def _fg_mm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """[M,K] @ [K,N] into ``out`` via flag_gems.mm_out (unified out contract)."""
+    global _FG_MM_OUT
+    if not _on_lpu(a, b):
+        return _commit_out(out, torch.einsum("mk,kn->mn", a, b))
+    if _FG_MM_OUT is None:
+        try:
+            from flag_gems import mm_out as _fg  # evas override = Triton GEMM
+            _FG_MM_OUT = _fg
+        except Exception as exc:  # noqa: BLE001 — fail-safe, never breaks infer
+            print(f"[gemm] flag_gems.mm_out import failed, using staged "
+                  f"fallback: {exc}", flush=True)
+            _FG_MM_OUT = False
+    if _FG_MM_OUT is False:
+        return _commit_out(out, _fg_mm(a, b))
+    return _FG_MM_OUT(a, b, out=out)
+
+
 # --- flag_gems.bmm for 3D x 3D (lazy, same fail-safe shape as _fg_mm) --------
 # The evas bmm kernel costs the same per launch while einsum pays per batch,
 # so large batches or large tiles take the kernel and small ones keep einsum.
 _FG_BMM = None  # None=untried, False=unavailable/failed, else the callable
+_FG_BMM_OUT = None
 _BMM_TRITON_MIN_MACS = 1 << 24  # b < min batch: below this einsum was faster
 _BMM_TRITON_MIN_BATCH = 32  # per-batch einsum cost dominates from here
 
@@ -81,6 +119,30 @@ def _fg_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if _FG_BMM is False:
         return torch.einsum("bik,bkj->bij", a, b)
     return _FG_BMM(a, b)
+
+
+def _fg_bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """[B,M,K] @ [B,K,N] into ``out`` via flag_gems.bmm_out (unified contract)."""
+    global _FG_BMM_OUT
+    if not _on_lpu(a, b):
+        return _commit_out(out, torch.einsum("bik,bkj->bij", a, b))
+    if _FG_BMM_OUT is None:
+        try:
+            from flag_gems import bmm_out as _fg  # evas override = Triton bmm
+            _FG_BMM_OUT = _fg
+        except Exception as exc:  # noqa: BLE001 — fail-safe, never breaks infer
+            print(f"[gemm] flag_gems.bmm_out import failed, using staged "
+                  f"fallback: {exc}", flush=True)
+            _FG_BMM_OUT = False
+    if _FG_BMM_OUT is False:
+        batch, m, k = a.shape
+        n = b.shape[-1]
+        if _use_triton_bmm(batch, m, k, n):
+            res = _fg_bmm(a, b)
+        else:
+            res = torch.einsum("bik,bkj->bij", a, b)
+        return _commit_out(out, res)
+    return _FG_BMM_OUT(a, b, out=out)
 
 
 _HUGE_WEIGHT_WARN_BYTES = 1536 << 20  # 1.5 GiB
@@ -227,6 +289,12 @@ def _orig_mm(input, mat2, out=None, out_dtype=None):
 def _einsum_mm(input: torch.Tensor, mat2: torch.Tensor, *, out=None, out_dtype=None):
     """Route torch.mm through the FlagGems evas Triton GEMM on LPU.
 
+    ``out`` goes through ``flag_gems.mm_out`` so the EVAS out-tensor contract
+    (resize of empty/wrong-shaped out, non-contiguous staging, dtype/device
+    checks, overlap rejection, alias safety) lives in FlagGems instead of a
+    local ``out.copy_``.  A ``flag_gems.mm_out`` import failure falls back to
+    the staged result with the same resize-before-copy behavior.
+
     ``out_dtype`` (torch 2.11 mm API, e.g. the DSV4 compressor's
     ``torch.mm(..., out_dtype=torch.float32)``) asks for the accumulation to
     be written at that precision.  Casting a bf16/fp16 result afterwards
@@ -241,17 +309,31 @@ def _einsum_mm(input: torch.Tensor, mat2: torch.Tensor, *, out=None, out_dtype=N
     if not _on_lpu(input, mat2):
         return _orig_mm(input, mat2, out=out, out_dtype=out_dtype)
     if input.dim() == 2 and mat2.dim() == 2:
+        if out is not None:
+            _check_out_device(input, out)
         if (out_dtype is not None and out_dtype == torch.float32
                 and input.dtype in (torch.bfloat16, torch.float16)
                 and mat2.dtype == input.dtype):
-            res = _fg_mm(input.to(torch.float32), mat2.to(torch.float32))
-        else:
-            res = _fg_mm(input, mat2)  # mat2 is [K,N] (torch.mm layout)
-            if out_dtype is not None:
-                res = res.to(out_dtype)
+            a = input.to(torch.float32)
+            b = mat2.to(torch.float32)
+            if out is not None:
+                return _fg_mm_out(a, b, out)
+            return _fg_mm(a, b)
+        if out is not None and (
+            out_dtype is None
+            or (out_dtype == input.dtype and mat2.dtype == input.dtype)
+        ):
+            return _fg_mm_out(input, mat2, out)  # mat2 is [K,N]
+        res = _fg_mm(input, mat2)
+        if out_dtype is not None:
+            res = res.to(out_dtype)
         if out is not None:
-            out.copy_(res)
-            return out
+            if out.dtype != res.dtype:
+                raise RuntimeError(
+                    f"Expected out tensor to have dtype {res.dtype}, "
+                    f"but got {out.dtype} instead"
+                )
+            return _commit_out(out, res)
         return res
     return _orig_mm(input, mat2, out=out, out_dtype=out_dtype)
 
@@ -259,9 +341,11 @@ def _einsum_mm(input: torch.Tensor, mat2: torch.Tensor, *, out=None, out_dtype=N
 def _einsum_bmm(input: torch.Tensor, mat2: torch.Tensor, *, out=None):
     """Route torch.bmm for 3D x 3D on LPU.
 
-    Batched or wide products go through the FlagGems evas Triton bmm kernel
-    (flag_gems.bmm); small ones stay on einsum, which was measurably faster
-    there.  Neither the LPU native kernel nor the einsum-only safety net is
+    Batched or wide products without ``out`` go through the FlagGems evas
+    Triton bmm kernel (flag_gems.bmm); small ones stay on einsum, which was
+    measurably faster there.  With ``out`` the call goes through
+    ``flag_gems.bmm_out`` so the EVAS out-tensor contract is shared with
+    FlagGems.  Neither the LPU native kernel nor the einsum-only safety net is
     left on the path: the native kernel is the ~80x slow one and einsum pays
     per batch, which is what made this worth wiring.
     """
@@ -270,16 +354,14 @@ def _einsum_bmm(input: torch.Tensor, mat2: torch.Tensor, *, out=None):
     if not _on_lpu(input, mat2):
         return _ORIG_BMM(input, mat2, out=out)
     if input.dim() == 3 and mat2.dim() == 3:
+        if out is not None:
+            _check_out_device(input, out)
+            return _fg_bmm_out(input, mat2, out)
         b, m, k = input.shape
         n = mat2.shape[-1]
         if _use_triton_bmm(b, m, k, n):
-            res = _fg_bmm(input, mat2)
-        else:
-            res = torch.einsum("bik,bkj->bij", input, mat2)
-        if out is not None:
-            out.copy_(res)
-            return out
-        return res
+            return _fg_bmm(input, mat2)
+        return torch.einsum("bik,bkj->bij", input, mat2)
     return _ORIG_BMM(input, mat2, out=out)
 
 
@@ -290,7 +372,8 @@ def patch_gemm() -> None:
     are on the model hot path and route through ``_fg_mm`` (flag_gems.mm, with
     a local einsum only as the fail-safe); torch.bmm routes through
     ``_fg_bmm`` (flag_gems.bmm) for batched or wide products and keeps einsum
-    for small ones.
+    for small ones.  Calls with ``out=`` go through ``flag_gems.mm_out`` /
+    ``flag_gems.bmm_out`` for the shared EVAS out-tensor contract.
     """
     global _ORIG_LINEAR, _ORIG_MATMUL, _ORIG_MM, _ORIG_BMM
     if _PATCHED:

@@ -22,7 +22,9 @@ The guard wraps the whitelisted entries before ``only_enable`` binds them
 dtype is accumulated in ``int32`` and cast to the ``int64`` that PyTorch
 semantics require. A bool reduce counts elements, so the accumulator cannot
 exceed ``numel`` and int32 cannot overflow for any tensor this stack can
-allocate. Non-boolean inputs pass through untouched.
+allocate. Non-boolean inputs pass through untouched. For the ``out=``
+variants the staged result resizes ``out`` before copying, matching the
+FlagGems EVAS out-tensor contract for empty and wrong-shaped outputs.
 
 Restore condition: drop once the EVAS compiler accepts ``i64`` scalar stores
 (re-run the bool branch of tests/unit_tests/test_evas_sum_route.py).
@@ -36,6 +38,23 @@ from ._patch_utils import is_patched, mark_patched, record_binding, undo_mark, u
 
 _GATED = {"sum", "sum_out", "sum_dim", "sum_dim_out"}
 _APPLIED = False
+
+
+def _commit_bool_out(tmp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Commit a staged bool-sum result honoring the FlagGems out= contract."""
+    if tuple(out.shape) != tuple(tmp.shape):
+        out.resize_(tmp.shape)
+    if tmp.numel() > 0:
+        out.copy_(tmp.to(out.dtype))
+    return out
+
+
+def _check_bool_out_device(inp: torch.Tensor, out: torch.Tensor) -> None:
+    if out.device != inp.device:
+        raise RuntimeError(
+            f"Expected out tensor to be on device {inp.device}, "
+            f"but got {out.device}"
+        )
 
 
 def _wrap(name, orig):
@@ -54,10 +73,10 @@ def _wrap(name, orig):
                 and dtype is None
                 and isinstance(out, torch.Tensor)
             ):
+                _check_bool_out_device(inp, out)
                 tmp = torch.empty(0, dtype=torch.int32, device=out.device)
                 orig(inp, dtype=torch.int32, out=tmp)
-                out.copy_(tmp.to(out.dtype))
-                return out
+                return _commit_bool_out(tmp, out)
             return orig(inp, dtype=dtype, out=out)
 
     elif name == "sum_dim":
@@ -75,10 +94,10 @@ def _wrap(name, orig):
                 and dtype is None
                 and isinstance(out, torch.Tensor)
             ):
+                _check_bool_out_device(inp, out)
                 tmp = torch.empty(0, dtype=torch.int32, device=out.device)
                 orig(inp, dim, keepdim, dtype=torch.int32, out=tmp)
-                out.copy_(tmp.to(out.dtype))
-                return out
+                return _commit_bool_out(tmp, out)
             return orig(inp, dim, keepdim, dtype=dtype, out=out)
 
     mark_patched(fn, "_lpu_bool_sum_guard")
