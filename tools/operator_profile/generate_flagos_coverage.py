@@ -7,6 +7,7 @@ import argparse
 import csv
 import json
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -62,12 +63,41 @@ def main() -> None:
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--plugin", required=True, type=Path)
     parser.add_argument("--flaggems-oplist", type=Path)
+    parser.add_argument(
+        "--flagtree-kernels",
+        default="",
+        help=(
+            "comma-separated Triton kernels whose compile metadata confirms "
+            "FlagTree execution (spec section 6 category 2)"
+        ),
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
 
     baseline = group_by_operator_id(read_rows(args.baseline))
     plugin = group_by_operator_id(read_rows(args.plugin))
     evidence = read_flagos_evidence(args.flaggems_oplist)
+    flagtree_kernels = frozenset(
+        item.strip() for item in args.flagtree_kernels.split(",") if item.strip()
+    )
+    observed_operators = frozenset(
+        name
+        for values in plugin.values()
+        for name in values["operator_names"]
+        if name.strip().lower() not in {"", "null"}
+    )
+    observed_kernels = frozenset(
+        kernel
+        for values in plugin.values()
+        for kernel in values["kernel_names"]
+        if kernel.strip()
+    )
+    evidence = replace(
+        evidence,
+        observed_operators=observed_operators,
+        observed_kernels=observed_kernels,
+        flagtree_kernels=flagtree_kernels,
+    )
 
     plugin_by_name: dict[str, set[int]] = defaultdict(set)
     for operator_id, values in plugin.items():

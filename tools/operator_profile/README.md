@@ -272,13 +272,15 @@ Operators without enough evidence to make a coverage decision have empty
 `flagos_covered` and `flagos_type` fields; they remain in the total operator
 count.
 
-The current policy counts every observed Triton operation in the numerator.
-Other operations require auditable FlagGems evidence. An ATen API is covered
-when a recorded FlagGems callable maps to that API through the installed
-FlagGems ATen registration table. Without an enable-op list, ATen coverage is
-undetermined rather than false. Kernel names are not used as secondary ATen
-replacement evidence. Communication remains in the
-denominator and requires FlagCX evidence to enter the numerator. Coverage is
-based on operator kinds and is not weighted by calls or execution time. The
-report writes Boolean `flagos_covered` values and a `flagos_type`
-classification before the `kernel_name` column.
+Operator coverage requires executed FlagOS evidence, not merely a Triton
+kernel. An ATen API is covered when a recorded FlagGems callable maps to that
+API through the installed FlagGems ATen registration table. A Triton, custom,
+or cross-API replacement is covered only by an explicit rule in
+`rule/rule_coverage.py` whose required enable-op markers are present in the
+oplist and whose replacement operator/kernel is present in the plugin trace.
+Without an enable-op list, ATen coverage is undetermined rather than false.
+Kernel names are not used as secondary ATen replacement evidence.
+Communication remains in the denominator and requires FlagCX evidence to enter
+the numerator. Coverage is based on operator kinds and is not weighted by calls
+or execution time. The report writes Boolean `flagos_covered` values and a
+`flagos_type` classification before the `kernel_name` column.
