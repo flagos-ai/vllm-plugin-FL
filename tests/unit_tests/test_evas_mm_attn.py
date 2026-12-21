@@ -47,8 +47,11 @@ def _sdpa_supports_kwarg(name):
     if params is not None and name not in params:
         return False
     if name == "enable_gqa":
-        q = torch.zeros(1, 2, 2, 2)
-        kv = torch.zeros(1, 1, 2, 2)
+        # Use the same head geometry as the comparison test (Hq=8, Hk=2):
+        # Hk=1 / ratio=2 is a degenerate zone where a naive broadcast vendor
+        # can accept the kwarg without implementing GQA expansion.
+        q = torch.zeros(1, 8, 2, 2)
+        kv = torch.zeros(1, 2, 2, 2)
         try:
             F.scaled_dot_product_attention(q, kv, kv, enable_gqa=True)
         except Exception:
