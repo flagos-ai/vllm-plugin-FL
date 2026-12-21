@@ -25,6 +25,15 @@ from vllm_fl.dispatch.registry import OpRegistry
 from vllm_fl.dispatch.types import BackendImplKind, OpImpl
 
 
+@pytest.fixture(autouse=True)
+def reset_flash_attn_patch_state(monkeypatch):
+    import vllm_fl.patches.musa_flash_attn as patch
+
+    monkeypatch.setattr(patch, "_installed", False)
+    monkeypatch.setattr(patch, "_installed_kvcache_route", None)
+    monkeypatch.setattr(patch, "_fa_utils_patch_state", [])
+
+
 def _impl(op_name, impl_id):
     return OpImpl(
         op_name=op_name,
@@ -127,6 +136,59 @@ def test_flash_attn_patch_is_idempotent(monkeypatch):
     assert fa_utils.flash_attn_varlen_func is first
     with pytest.raises(ValueError, match="fa_version=2"):
         fa_utils.flash_attn_varlen_func(fa_version=3)
+
+
+def test_flash_attn_patch_unapply_restores_original_bindings(monkeypatch):
+    import vllm_fl.patches.musa_flash_attn as patch
+
+    original_version = lambda **kwargs: None
+    fa_utils = types.ModuleType("vllm.v1.attention.backends.fa_utils")
+    fa_utils.get_flash_attn_version = original_version
+    fa_utils.is_fa_version_supported = lambda version: False
+    fa_utils.flash_attn_supports_sinks = lambda: False
+    fa_utils.flash_attn_supports_mla = lambda: False
+
+    _fake_modules(monkeypatch, fa_utils)
+    assert patch.apply_musa_flash_attn_patch() is True
+    assert patch.unapply_musa_flash_attn_patch() is True
+    assert fa_utils.get_flash_attn_version is original_version
+    assert not hasattr(fa_utils, "flash_attn_varlen_func")
+    assert patch._installed is False
+    assert patch.unapply_musa_flash_attn_patch() is False
+
+
+def test_flash_attn_patch_reapplies_when_kvcache_route_changes(monkeypatch):
+    import vllm_fl.patches.musa_flash_attn as patch
+
+    fa_utils = types.ModuleType("vllm.v1.attention.backends.fa_utils")
+    fa_utils.get_flash_attn_version = lambda **kwargs: None
+    fa_utils.is_fa_version_supported = lambda version: False
+    fa_utils.flash_attn_supports_sinks = lambda: False
+    fa_utils.flash_attn_supports_mla = lambda: False
+    _fake_modules(monkeypatch, fa_utils)
+    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", False)
+
+    assert patch.apply_musa_flash_attn_patch() is True
+    triton_writer = fa_utils.reshape_and_cache_flash
+
+    def gems_writer(*args, **kwargs):
+        return "gems"
+
+    gems_writer.SUPPORTS_COMBINED_VIEW_STRIDES = True
+    gem_module = types.ModuleType("flaggems_vllm.ops.reshape_and_cache_flash")
+    gem_module.reshape_and_cache_flash = gems_writer
+    _install_module_chain(
+        monkeypatch, "flaggems_vllm.ops.reshape_and_cache_flash", gem_module
+    )
+    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", True)
+
+    assert patch.apply_musa_flash_attn_patch() is True
+    assert fa_utils.reshape_and_cache_flash is gems_writer
+    assert triton_writer is not gems_writer
+
+    patch.set_profile_flaggems_kvcache(False)
+    assert patch._installed is False
+    assert not hasattr(fa_utils, "flash_attn_varlen_func")
 
 
 def test_flash_attn_patch_rolls_back_partial_install(monkeypatch):

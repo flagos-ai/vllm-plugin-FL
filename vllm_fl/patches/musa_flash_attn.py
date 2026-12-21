@@ -54,6 +54,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 _installed = False
+_installed_kvcache_route: bool | None = None
+_fa_utils_patch_state: list[tuple[object, str, object, object]] = []
 _profile_flaggems_kvcache = False
 _profile_flaggems_attention = False
 _profile_vendor_attention = False
@@ -65,6 +67,8 @@ def set_profile_flaggems_kvcache(enabled: bool) -> None:
     enabled = bool(enabled)
     if not enabled:
         _restore_vendor_musa_kvcache_patch()
+    if _installed and _installed_kvcache_route != enabled:
+        unapply_musa_flash_attn_patch()
     _profile_flaggems_kvcache = enabled
 
 
@@ -207,11 +211,14 @@ def _musa_fa2_available() -> bool:
 
 def apply_musa_flash_attn_patch() -> bool:
     """Install the MUSA FA2 bindings in ``vllm...fa_utils``. Idempotent."""
-    global _installed
+    global _fa_utils_patch_state, _installed, _installed_kvcache_route
+    desired_kvcache_route = _prefer_flaggems_kvcache()
     if _installed:
-        return True
+        if _installed_kvcache_route == desired_kvcache_route:
+            return True
+        unapply_musa_flash_attn_patch()
     if not _musa_fa2_available():
-        if _prefer_flaggems_kvcache():
+        if desired_kvcache_route:
             raise RuntimeError(
                 "Qwen3-VL profile requires the MUSA FA2 interface and the "
                 "stride-aware FlagGems-vllm KV-cache writer."
@@ -289,7 +296,7 @@ def apply_musa_flash_attn_patch() -> bool:
         "flash_attn_supports_mla": lambda: False,
     }
 
-    if _prefer_flaggems_kvcache():
+    if desired_kvcache_route:
         writer = _get_flag_gems_kvcache_writer()
         if writer is None:
             raise RuntimeError(
@@ -314,9 +321,45 @@ def apply_musa_flash_attn_patch() -> bool:
             else:
                 setattr(fa_utils, name, original)
         raise
+    _fa_utils_patch_state = [
+        (fa_utils, name, originals[name], replacements[name]) for name in applied
+    ]
+    _installed_kvcache_route = desired_kvcache_route
     _installed = True
     logger.info("MUSA FlashAttention v2 bindings installed in fa_utils")
     return True
+
+
+def unapply_musa_flash_attn_patch() -> bool:
+    """Restore the upstream ``fa_utils`` bindings owned by this patch."""
+    global _fa_utils_patch_state, _installed, _installed_kvcache_route
+    originals = _fa_utils_patch_state
+    _fa_utils_patch_state = []
+    _installed_kvcache_route = None
+    _installed = False
+    if not originals:
+        return False
+
+    restored = False
+    for module, name, original, patched in reversed(originals):
+        if getattr(module, name, _ABSENT) is not patched:
+            logger.warning(
+                "Skipping restore of externally replaced %s.%s binding",
+                getattr(module, "__name__", module),
+                name,
+            )
+            continue
+        if original is _ABSENT:
+            try:
+                delattr(module, name)
+            except AttributeError:
+                pass
+        else:
+            setattr(module, name, original)
+        restored = True
+    if restored:
+        logger.info("Restored upstream MUSA fa_utils bindings")
+    return restored
 
 
 _vendor_kvcache_installed = False

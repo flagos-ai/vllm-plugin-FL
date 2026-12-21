@@ -193,6 +193,11 @@ def apply_worker_defaults(config, platform, rank):
     if not apply_musa_mrope_dispatch_patch():
         raise RuntimeError("Qwen3-VL profile: MRoPE dispatch patch did not install")
     if not apply_musa_unquantized_gemm_patch():
+        from vllm_fl.patches.musa_mrope_dispatch import (
+            unapply_musa_mrope_dispatch_patch,
+        )
+
+        unapply_musa_mrope_dispatch_patch()
         raise RuntimeError("Qwen3-VL profile: unquantized-GEMM patch did not install")
     set_profile_flaggems_attention(True)
     set_profile_vendor_attention(False)

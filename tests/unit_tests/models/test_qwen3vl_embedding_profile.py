@@ -262,8 +262,13 @@ def test_worker_profile_fails_when_gemm_patch_does_not_install(monkeypatch, plat
         lambda enabled: calls.append(("kvcache", enabled)),
     )
     monkeypatch.setattr(mrope_patch, "apply_musa_mrope_dispatch_patch", lambda: True)
+    monkeypatch.setattr(
+        mrope_patch,
+        "unapply_musa_mrope_dispatch_patch",
+        lambda: calls.append(("mrope_unapply", None)) or True,
+    )
     monkeypatch.setattr(gemm_patch, "apply_musa_unquantized_gemm_patch", lambda: False)
 
     with pytest.raises(RuntimeError, match="unquantized-GEMM"):
         qwen3vl_embedding.apply_worker_defaults(_config(), platform, 0)
-    assert calls == []
+    assert calls == [("mrope_unapply", None)]

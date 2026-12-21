@@ -246,11 +246,6 @@ def test_rope_caches_initialize_with_flaggems_to_copy_enabled(tmp_path):
         import vllm_fl
         import flag_gems
 
-        oplist_path = os.environ["TOCOPY_OPLIST_PATH"]
-        flag_gems.only_enable(
-            include=["to_copy"], record=True, once=False, path=oplist_path
-        )
-
         from vllm.config import VllmConfig, set_current_vllm_config
         from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
         from vllm_fl.ops.rotary_embedding import RotaryEmbeddingFL
@@ -273,6 +268,13 @@ def test_rope_caches_initialize_with_flaggems_to_copy_enabled(tmp_path):
         config = VllmConfig()
         config.compilation_config.custom_ops = ["all"]
         with set_current_vllm_config(config):
+            # Match the worker order: install model patches, then enable
+            # FlagGems ops, then construct the rotary modules.
+            assert apply_musa_mrope_dispatch_patch()
+            oplist_path = os.environ["TOCOPY_OPLIST_PATH"]
+            flag_gems.only_enable(
+                include=["to_copy"], record=True, once=False, path=oplist_path
+            )
             with torch.device("musa"):
                 rotary = RotaryEmbeddingFL(
                     head_size=128,
@@ -288,7 +290,6 @@ def test_rope_caches_initialize_with_flaggems_to_copy_enabled(tmp_path):
                 reference_cache(8192, 128, 10000.0, torch.bfloat16),
             )
 
-            assert apply_musa_mrope_dispatch_patch()
             with torch.device("musa"):
                 mrope = MRotaryEmbedding(
                     head_size=128,
@@ -333,7 +334,11 @@ def test_rope_caches_initialize_with_flaggems_to_copy_enabled(tmp_path):
         assert torch.equal(y, new_x.float())
         assert not torch.isnan(y).any()
         with open(oplist_path, encoding="utf-8") as stream:
-            assert "flag_gems.ops.to.to_copy: GEMS TO_COPY" in stream.read()
+            oplist = stream.read()
+        assert (
+            "flag_gems.ops.to.to_copy: GEMS TO_COPY" in oplist
+            or "flag_gems.ops.to._to_copy_same_device: GEMS TO_COPY" in oplist
+        )
         """
     )
     env = os.environ.copy()
