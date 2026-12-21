@@ -1,10 +1,12 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""PyTorch replacements for the V2 penalties kernels.
+"""Device-side replacements for the V2 penalties kernels.
 
 ``vllm/v1/worker/gpu/sample/penalties.py`` keeps per-request token statistics
-with Triton kernels.  Both replacements run on the host: the statistics are only
-built for requests that actually set a penalty, and one request's counts fit in
-a single vocabulary-sized row.
+with Triton kernels.  The Triton kernels fail to compile on LPU, so the penalty
+pass is rebuilt from aten ops on the device: it keeps the logits on the LPU
+instead of copying each vocabulary row to the host and back.  ``bincount``
+still builds the initial per-request statistics on the host because it runs
+only for newly added requests.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from ._patch_utils import rebind, unpack_bits, record_binding
+from ._patch_utils import rebind, record_binding
 
 _PATCHED = False
 
@@ -21,10 +23,6 @@ _BITS_PER_WORD = 32
 
 def _host(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.cpu().long()
-
-
-def _host_float(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor.cpu().float()
 
 
 def bincount(
@@ -74,44 +72,55 @@ def apply_penalties(
     output_bin_counts: torch.Tensor,
 ) -> None:
     num_tokens, vocab_size = logits.shape
-    mapping = _host(expanded_idx_mapping)
-    positions = _host(expanded_local_pos)
-    repetitions = _host_float(repetition_penalty)
-    frequencies = _host_float(frequency_penalty)
-    presences = _host_float(presence_penalty)
+    if num_tokens == 0:
+        return
+    device = logits.device
+    mapping = expanded_idx_mapping.to(torch.long)
+    repetition = repetition_penalty[mapping].float()
+    frequency = frequency_penalty[mapping].float()
+    presence = presence_penalty[mapping].float()
+    counts = output_bin_counts[mapping].float()
 
-    for token_idx in range(num_tokens):
-        req = int(mapping[token_idx])
-        repetition = float(repetitions[req])
-        frequency = float(frequencies[req])
-        presence = float(presences[req])
-        if repetition == 1.0 and frequency == 0.0 and presence == 0.0:
-            continue
+    # Counts include the draft tokens sitting before this row in the request.
+    positions = expanded_local_pos.to(torch.int32)
+    max_pos = int(positions.max().item())
+    if max_pos:
+        # LPU scatter_add requires int32 indices; desktop CPU aten wants int64.
+        idx_dtype = torch.int32 if device.type == "lpu" else torch.int64
+        row_ids = torch.arange(num_tokens, device=device, dtype=idx_dtype)
+        src = row_ids - positions.to(idx_dtype) + 1
+        for k in range(max_pos):
+            valid = positions > k
+            src_k = (src + k).clamp_(0, num_tokens - 1)
+            tokens = token_ids[src_k].to(idx_dtype).unsqueeze(1)
+            counts.scatter_add_(1, tokens, valid.float().unsqueeze(1))
+    seen = counts > 0
 
-        # Counts include the draft tokens sitting before this row in the request.
-        pos = int(positions[token_idx])
-        start = token_idx - pos
-        counts = output_bin_counts[req].float().cpu()
-        if pos:
-            for token in token_ids[start + 1 : start + 1 + pos].long().tolist():
-                counts[token] += 1
-        seen = counts > 0
-
-        row = logits[token_idx].float().cpu()
-        if repetition != 1.0:
-            # Only tokens already seen in the prompt or the output are penalized.
-            in_prompt = torch.from_numpy(
-                unpack_bits(prompt_bin_mask[req].cpu(), vocab_size)
-            )
-            scale = torch.where(
-                in_prompt | seen, torch.tensor(repetition), torch.ones(())
-            )
-            row = row * torch.where(row > 0, 1.0 / scale, scale)
-        if frequency:
-            row -= frequency * counts
-        if presence:
-            row -= presence * seen.float()
-        logits[token_idx] = row.to(logits.dtype)
+    logits_f = logits.float()
+    if bool((repetition != 1.0).any().item()):
+        # The SDK rejects bitwise right shift, so unpack the int32 mask word by
+        # word with an explicit bit-mask instead of a shift.
+        words = prompt_bin_mask[mapping].to(torch.int32)
+        bit_masks = torch.tensor(
+            [1 << i for i in range(_BITS_PER_WORD - 1)]
+            + [-(1 << (_BITS_PER_WORD - 1))],
+            dtype=torch.int32,
+            device=device,
+        )
+        in_prompt = (
+            ((words.unsqueeze(-1) & bit_masks) != 0)
+            .reshape(num_tokens, -1)[:, :vocab_size]
+            .to(torch.bool)
+        )
+        scale = torch.where(
+            in_prompt | seen,
+            repetition[:, None],
+            torch.ones((), dtype=torch.float32, device=device),
+        )
+        logits_f = logits_f * torch.where(logits_f > 0, 1.0 / scale, scale)
+    logits_f = logits_f - frequency[:, None] * counts
+    logits_f = logits_f - presence[:, None] * seen.float()
+    logits.copy_(logits_f.to(logits.dtype))
 
 
 def patch_penalties() -> None:
