@@ -89,10 +89,35 @@ def apply_musa_unquantized_gemm_patch() -> bool:
         return original(layer, x, weight, bias)
 
     default_unquantized_gemm._fl_bias_addmm = True
+    default_unquantized_gemm._fl_original = original
     layers_utils.default_unquantized_gemm = default_unquantized_gemm
     _installed = True
     logger.info("Bias GEMMs on MUSA now use aten::addmm")
     return True
 
 
-__all__ = ["apply_musa_unquantized_gemm_patch"]
+def unapply_musa_unquantized_gemm_patch() -> bool:
+    """Restore the upstream helper when a profile is no longer active."""
+    global _installed
+    try:
+        from vllm.model_executor.layers import utils as layers_utils
+    except ImportError:
+        _installed = False
+        return False
+
+    current = getattr(layers_utils, "default_unquantized_gemm", None)
+    original = getattr(current, "_fl_original", None)
+    if not getattr(current, "_fl_bias_addmm", False) or original is None:
+        _installed = False
+        return False
+
+    layers_utils.default_unquantized_gemm = original
+    _installed = False
+    logger.info("Restored vLLM default_unquantized_gemm on MUSA")
+    return True
+
+
+__all__ = [
+    "apply_musa_unquantized_gemm_patch",
+    "unapply_musa_unquantized_gemm_patch",
+]

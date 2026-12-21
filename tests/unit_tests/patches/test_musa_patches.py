@@ -436,8 +436,8 @@ def test_mrope_wrapper_routes_through_dispatch(monkeypatch):
         is_neox_style=True,
         _match_cos_sin_cache_dtype=lambda q: cache,
     )
-    query = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
-    key = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
+    query = torch.zeros(2, 32, dtype=torch.bfloat16)
+    key = torch.zeros(2, 8, dtype=torch.bfloat16)
     positions = torch.zeros(3, 2, dtype=torch.long)
 
     q_out, k_out = MRotaryEmbedding.forward_native(module, positions, query, key)
@@ -552,6 +552,7 @@ def test_mrope_patch_installs_cache_when_forward_wrapper_already_present(monkeyp
         "sections_bad",
         "dtype",
         "partial_rotary",
+        "query_3d",
     ],
 )
 def test_mrope_wrapper_falls_back_before_dispatch(monkeypatch, case):
@@ -589,8 +590,8 @@ def test_mrope_wrapper_falls_back_before_dispatch(monkeypatch, case):
     assert patch.apply_musa_mrope_dispatch_patch() is True
 
     positions = torch.zeros(3, 2, dtype=torch.long)
-    query = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
-    key = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
+    query = torch.zeros(2, 32, dtype=torch.bfloat16)
+    key = torch.zeros(2, 8, dtype=torch.bfloat16)
     offsets = None
     module = types.SimpleNamespace(
         mrope_section=(2, 2, 2),
@@ -617,6 +618,9 @@ def test_mrope_wrapper_falls_back_before_dispatch(monkeypatch, case):
         key = key.float()
     elif case == "partial_rotary":
         module.rotary_dim = 4
+    elif case == "query_3d":
+        query = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
+        key = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
 
     result = MRotaryEmbedding.forward_native(
         module, positions, query, key, offsets=offsets
@@ -659,6 +663,117 @@ def test_mrope_patch_rolls_back_forward_wrapper_on_cache_failure(monkeypatch):
     assert manager.registry.get_implementation("mrope", "default.flagos") is None
     assert manager.registry.get_implementation("mrope", "reference.torch") is None
     assert patch._installed is False
+
+
+def test_mrope_patch_unapply_restores_upstream_methods_and_registry(monkeypatch):
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    import vllm_fl.dispatch as dispatch
+    import vllm_fl.patches.musa_mrope_dispatch as patch
+
+    fake = types.ModuleType("flaggems_vllm.ops.mrope")
+    fake.mrope = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
+    monkeypatch.setattr(patch, "_musa", lambda: True)
+    monkeypatch.setattr(patch, "_installed", False)
+    monkeypatch.setattr(patch, "_registration_state", None)
+    manager = _Manager()
+    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
+    monkeypatch.setattr(
+        MRotaryEmbedding, "forward_native", MRotaryEmbedding.forward_native
+    )
+    monkeypatch.setattr(
+        MRotaryEmbedding,
+        "_compute_cos_sin_cache",
+        MRotaryEmbedding._compute_cos_sin_cache,
+    )
+
+    original_forward = MRotaryEmbedding.forward_native
+    original_cache = MRotaryEmbedding._compute_cos_sin_cache
+    assert patch.apply_musa_mrope_dispatch_patch() is True
+    assert patch._installed is True
+    assert manager.registry.get_implementation("mrope", "default.flagos") is not None
+
+    assert patch.unapply_musa_mrope_dispatch_patch() is True
+    assert MRotaryEmbedding.forward_native is original_forward
+    assert MRotaryEmbedding._compute_cos_sin_cache is original_cache
+    assert manager.registry.get_implementation("mrope", "default.flagos") is None
+    assert manager.registry.get_implementation("mrope", "reference.torch") is None
+    assert patch._installed is False
+    assert patch.unapply_musa_mrope_dispatch_patch() is False
+
+
+def test_unquantized_gemm_patch_fallback_and_unapply(monkeypatch):
+    import torch
+
+    from vllm.model_executor.layers import utils as layers_utils
+    from vllm.platforms import current_platform
+
+    import vllm_fl.patches.musa_unquantized_gemm as patch
+
+    calls = []
+
+    def original(layer, x, weight, bias=None):
+        calls.append((x.shape, weight.shape, bias is None))
+        return "original"
+
+    monkeypatch.setattr(layers_utils, "default_unquantized_gemm", original)
+    monkeypatch.setattr(patch, "_installed", False)
+    monkeypatch.setattr(current_platform, "device_type", "musa", raising=False)
+
+    assert patch.apply_musa_unquantized_gemm_patch() is True
+    patched = layers_utils.default_unquantized_gemm
+    assert patched is not original
+    x = torch.zeros(8, 16, dtype=torch.bfloat16)
+    weight = torch.zeros(24, 16, dtype=torch.bfloat16)
+    bias = torch.zeros(24, dtype=torch.bfloat16)
+    assert patched(None, x, weight, bias) == "original"
+    assert calls == [((8, 16), (24, 16), False)]
+
+    assert patch.unapply_musa_unquantized_gemm_patch() is True
+    assert layers_utils.default_unquantized_gemm is original
+    assert patch._installed is False
+    assert patch.unapply_musa_unquantized_gemm_patch() is False
+
+
+@pytest.mark.skipif(
+    not (
+        hasattr(__import__("torch"), "musa") and __import__("torch").musa.is_available()
+    ),
+    reason="requires a MUSA device",
+)
+def test_unquantized_gemm_patch_bias_addmm_accuracy(monkeypatch):
+    import torch
+
+    from vllm.model_executor.layers import utils as layers_utils
+    from vllm.platforms import current_platform
+
+    import vllm_fl.patches.musa_unquantized_gemm as patch
+
+    def original(layer, x, weight, bias=None):
+        return torch.nn.functional.linear(x, weight, bias)
+
+    monkeypatch.setattr(layers_utils, "default_unquantized_gemm", original)
+    monkeypatch.setattr(patch, "_installed", False)
+    monkeypatch.setattr(current_platform, "device_type", "musa", raising=False)
+    assert patch.apply_musa_unquantized_gemm_patch() is True
+
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16, device="musa")
+    weight = torch.randn(24, 16, dtype=torch.bfloat16, device="musa")
+    bias = torch.randn(24, dtype=torch.bfloat16, device="musa")
+    out = layers_utils.default_unquantized_gemm(None, x, weight, bias)
+    ref = (
+        torch.nn.functional.linear(
+            x.cpu().float().reshape(-1, 16),
+            weight.cpu().float(),
+            bias.cpu().float(),
+        )
+        .reshape(2, 4, 24)
+        .to(torch.bfloat16)
+    )
+    assert out.shape == (2, 4, 24)
+    torch.testing.assert_close(out.cpu(), ref, atol=2e-2, rtol=1e-2)
+    patch.unapply_musa_unquantized_gemm_patch()
 
 
 class _SelectedBackend:

@@ -60,6 +60,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 _installed = False
+_registration_state = None
 
 
 def _mrope_flaggems_impl(
@@ -113,6 +114,7 @@ def _musa() -> bool:
 
 
 def _register_op() -> bool:
+    global _registration_state
     try:
         import torch
 
@@ -290,6 +292,8 @@ def _register_op() -> bool:
                     or offsets is not None
                     or positions.ndim != 2
                     or positions.shape[0] != 3
+                    or query.ndim != 2
+                    or key.ndim != 2
                     or not getattr(self, "mrope_section", None)
                     or len(self.mrope_section) != 3
                     or query.dtype not in (torch.bfloat16, torch.float16)
@@ -322,6 +326,13 @@ def _register_op() -> bool:
             manager.registry.unregister_impl(op_impl.op_name, op_impl.impl_id)
         logger.exception("Failed to install the mrope dispatch wrapper")
         return False
+    _registration_state = (
+        MRotaryEmbedding,
+        original_forward,
+        original_cache,
+        manager,
+        tuple(registered),
+    )
     return True
 
 
@@ -341,3 +352,43 @@ def apply_musa_mrope_dispatch_patch() -> bool:
     _installed = True
     logger.info("mrope registered as a dispatch operator (FlagGems backend)")
     return True
+
+
+def unapply_musa_mrope_dispatch_patch() -> bool:
+    """Restore the upstream MRoPE methods and unregister our implementations."""
+    global _installed, _registration_state
+    if not _installed or _registration_state is None:
+        _installed = False
+        _registration_state = None
+        return False
+
+    model_cls, original_forward, original_cache, manager, registered = (
+        _registration_state
+    )
+    restored = False
+    current_forward = getattr(model_cls, "forward_native", None)
+    if (
+        getattr(current_forward, "_vllm_fl_mrope", False)
+        and original_forward is not None
+    ):
+        model_cls.forward_native = original_forward
+        restored = True
+    current_cache = getattr(model_cls, "_compute_cos_sin_cache", None)
+    if (
+        getattr(current_cache, "_vllm_fl_mrope_cpu_cache", False)
+        and original_cache is not None
+    ):
+        model_cls._compute_cos_sin_cache = original_cache
+        restored = True
+    for op_impl in reversed(registered):
+        try:
+            manager.registry.unregister_impl(op_impl.op_name, op_impl.impl_id)
+            restored = True
+        except Exception:
+            logger.exception("Failed to unregister %s", op_impl.impl_id)
+
+    _registration_state = None
+    _installed = False
+    if restored:
+        logger.info("Restored the upstream MRoPE implementation on MUSA")
+    return restored

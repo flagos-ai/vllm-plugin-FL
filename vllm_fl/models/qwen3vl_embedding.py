@@ -175,6 +175,12 @@ def apply_worker_defaults(config, platform, rank):
         set_profile_flaggems_attention(False)
         set_profile_vendor_attention(False)
         set_profile_flaggems_kvcache(False)
+        from vllm_fl.patches import musa_mrope_dispatch, musa_unquantized_gemm
+
+        if musa_mrope_dispatch._installed:
+            musa_mrope_dispatch.unapply_musa_mrope_dispatch_patch()
+        if musa_unquantized_gemm._installed:
+            musa_unquantized_gemm.unapply_musa_unquantized_gemm_patch()
         return False
 
     from vllm_fl.patches.musa_mrope_dispatch import (
