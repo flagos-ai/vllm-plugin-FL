@@ -18,7 +18,7 @@ export PYTHONPATH="${PYTHONPATH:-/opt/triton}"
 # predates them. Pin the archive and its digest instead of following a PR ref.
 # GitHub source archives lack SCM metadata; the local version identifies the
 # pinned source, while pip's direct_url.json records the archive and SHA256.
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS=5.5.0.dev0+g51157f2 \
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS=5.5.0.dev0+gf3d72ae \
     python -m pip install --no-build-isolation --no-deps \
     -r requirements/iluvatar-optimizations.txt
 python -m pip install --no-build-isolation --no-deps -e .
