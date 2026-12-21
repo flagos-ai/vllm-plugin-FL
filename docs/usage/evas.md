@@ -654,11 +654,40 @@ configuration used for the 35B TP4 gate readings above. Eager arms add
 `--enforce-eager`. Graph arms omit it and capture on TP4. The FP8 35B
 checkpoint requires `fused_moe` to remain enabled in FlagGems.
 
+## Fallback and failure policy
+
+- **Default policy.** `vllm_fl/dispatch/config/evas.yaml` ships `prefer: flagos`
+  with `strict: false`. `VLLM_FL_STRICT=1` enables strict mode for the
+  dispatch manager; the default `0` allows fallback between dispatch
+  candidates.
+- **Before execution.** Selector and availability decisions choose the EVAS
+  override, a FlagGems implementation or the reference implementation before
+  any kernel writes. These pre-execution fallbacks (including ops on the
+  blacklist or providers missing from the installed stack) are independent of
+  `strict` and are part of the supported routing.
+- **During execution.** With `strict: false`, a dispatch-level implementation
+  failure is recorded and the next candidate is tried; with `strict: true`,
+  the first failure propagates and no retry is attempted. A failed
+  implementation is skipped on later calls.
+- **In-place operators.** Dispatch retry of a failed `rms_norm` or rotary
+  embedding is suppressed only on AMD today; LPU does not carry that
+  in-place guard. Treat an LPU in-place failure as terminal (run with
+  `VLLM_FL_STRICT=1` to make this explicit) and do not rely on a second
+  implementation retrying the same input buffer.
+- **Patch-local fallbacks.** Patches that resolve providers or reference
+  implementations outside the dispatch manager (for example GDN, causal
+  convolution and RMSNorm/RoPE layout repair) are not governed by `strict`.
+  Unsupported features fail fast instead of falling through silently.
+
 ## Compatibility boundaries
 
 | Scope item | Boundary |
 |---|---|
 | Container path | See [Prepare the host](#3-prepare-the-host): the image provides the device stack and the shared source installs run inside it. The image itself is owned outside this repository (see the stack table). |
+| Attention types | Decoder-only GQA through `EvasAttentionBackend` is the supported set. MLA and cross/encoder-decoder attention combinations are not validated on this branch. |
+| Prefix caching | Not validated across the GDN recurrent state; disabled in every recorded run (`--no-enable-prefix-caching`). Enabling it is unvalidated rather than rejected. |
+| Speculative decoding | Not supported on GDN layers: the causal convolution path rejects speculative rotation and APC arguments (`num_accepted_tokens` and block-alignment pointers). |
+| FP8 | `Qwen3.6-27B-FP8` and `Qwen3.6-35B-A3B-FP8` are validated at TP1 and TP4; shapes the FP8 Triton kernel declines use the dequantized W8A8 reference. |
 | Vision attention | ViT attention routes through the Evas flash kernel first (non-causal BSHD fp16/bf16). The FlagGems `_attn_fwd_kernel` and native SDPA are outside the supported set for ViT, so the explicit matmul/softmax fallback is the supported path, chunked over heads so the fp32 score matrix stays within 256 MiB per chunk; the multimodal pixel cap keeps each call small as well. |
 | Vision position-embedding | Runs device-side via substitutions: `math.floor` and `int64` clamps are outside the Evas EmitC path, so the patch uses `linspace` float indices and float-domain clamps; the interpolation runs fully on the device, probed bitwise-identical to the host reference. Restore the plain upstream path once EmitC supports `math.floor` and `int64` clamps. |
 | Parallel topology for graph capture | TP1 or TP4 with PP=DP=1. Other parallel topologies run eager automatically. |

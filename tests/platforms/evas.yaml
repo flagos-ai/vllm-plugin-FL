@@ -111,10 +111,11 @@ e100:
       include: "*"
       exclude: []
       # graph.py gained its lpu branch (torch.lpu.LPUGraph selection, capture
-      # stream hook, pinned-module release); the three files excluded until
+      # stream hook, pinned-module release), so the three files excluded until
       # then collect and run green, including test_graph.py (17 passed, 8
-      # platform-gated skips). Graph capture itself stays off: the evas backend
-      # still reports no static-graph support.
+      # platform-gated skips). EVAS supports static graph capture on the
+      # validated TP1/TP4 PP=DP=1 topologies; graph-backed unit cases run in
+      # the functional suite where a device is available.
     benchmark:
       pr:
         enabled: false

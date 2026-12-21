@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, record_binding, undo_mark, undo_to
+from ._flag_gems_guard import install_flag_gems_guard
+from ._patch_utils import is_patched, mark_patched
 
 _GATED = {"cat", "cat.out", "tril", "tril.out", "tril_"}
 _APPLIED = False
@@ -115,41 +116,7 @@ def install_evas_triton_dense_guard() -> bool:
     """Wrap the evas cat/tril entries wherever ``only_enable`` can find them."""
     if _APPLIED:
         return True
-    try:
-        import flag_gems
-    except ModuleNotFoundError:
+    if not install_flag_gems_guard(_rewrap_entry, "_lpu_dense_guard"):
         return False
-    cache: dict[int, object] = {}
-    mark = undo_mark()
-    try:
-        config = getattr(flag_gems, "_FULL_CONFIG", None)
-        if not config:
-            return False
-        entries = [_rewrap_entry(entry, cache) for entry in config]
-        if any(new is not old for new, old in zip(entries, config)):
-            record_binding(flag_gems, "_FULL_CONFIG")
-            flag_gems._FULL_CONFIG = tuple(entries)
-
-        by_func = getattr(flag_gems, "FULL_CONFIG_BY_FUNC", None)
-        if by_func:
-            record_binding(flag_gems, "FULL_CONFIG_BY_FUNC")
-            flag_gems.FULL_CONFIG_BY_FUNC = {
-                name: [_rewrap_entry(entry, cache) for entry in items]
-                for name, items in by_func.items()
-            }
-
-        # ``_resolve_live_override`` prefers ``getattr(flag_gems, func_name)`` when
-        # it differs from the config entry; bind the wrapper there as well so the
-        # resolution cannot fall back to the unwrapped original.
-        for wrapped in cache.values():
-            name = wrapped.__name__
-            current = getattr(flag_gems, name, None)
-            if callable(current) and not is_patched(current, "_lpu_dense_guard"):
-                record_binding(flag_gems, name)
-                setattr(flag_gems, name, wrapped)
-    except Exception:
-        undo_to(mark)
-        raise
-
     globals()["_APPLIED"] = True
     return True
