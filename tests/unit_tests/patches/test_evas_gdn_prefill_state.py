@@ -15,6 +15,10 @@ import pytest
 import torch
 
 from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_prefill_state import (
+    _GATHER_CALL,
+    _GATHER_STATEMENT,
+    _SCATTER_CALL,
+    _SCATTER_STATEMENT,
     _ZERO_CALL,
     _ZERO_STATEMENT,
     _evas_zero_initial_state_rows,
@@ -24,9 +28,10 @@ from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_prefill_state import (
 SAMPLE = (
     "    def _forward_core(self, mixed_qkv, b, a, core_attn_out):\n"
     "        if True:\n"
-    "            initial_state = ssm_state[prefill_state_indices]\n"
+    f"            {_GATHER_STATEMENT}\n"
     f"            {_ZERO_STATEMENT}\n"
     "            out = self.chunk_gated_delta_rule(initial_state=initial_state)\n"
+    f"            {_SCATTER_STATEMENT}\n"
 )
 
 
@@ -49,17 +54,25 @@ def _row_of(dtype, n=16):
 
 def test_rewrite_requires_exactly_one_statement():
     patched = _rewrite_forward_core(SAMPLE)
-    assert _ZERO_STATEMENT not in patched
-    assert _ZERO_CALL in patched
-    assert patched.count(_ZERO_CALL) == 1
+    for statement, call in (
+        (_ZERO_STATEMENT, _ZERO_CALL),
+        (_GATHER_STATEMENT, _GATHER_CALL),
+        (_SCATTER_STATEMENT, _SCATTER_CALL),
+    ):
+        assert statement not in patched
+        assert patched.count(call) == 1
 
 
 def test_rewrite_rejects_missing_or_duplicated_statement():
     with pytest.raises(RuntimeError):
         _rewrite_forward_core("def _forward_core(self):\n    return 0\n")
-    doubled = SAMPLE + f"            {_ZERO_STATEMENT}\n"
-    with pytest.raises(RuntimeError):
-        _rewrite_forward_core(doubled)
+    for statement in (_ZERO_STATEMENT, _GATHER_STATEMENT, _SCATTER_STATEMENT):
+        doubled = SAMPLE + f"            {statement}\n"
+        with pytest.raises(RuntimeError):
+            _rewrite_forward_core(doubled)
+        missing = SAMPLE.replace(f"            {statement}\n", "")
+        with pytest.raises(RuntimeError):
+            _rewrite_forward_core(missing)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

@@ -34,7 +34,12 @@ def _is_lpu_stream_capturing(torch_mod) -> bool:
         return False
 
 
-def _should_verify_metadata_copy(dst, src, torch_mod) -> bool:
+def _is_verifiable_metadata_copy(dst, src, torch_mod) -> bool:
+    """Return whether ``dst`` is a small metadata copy readable back on the host.
+
+    Graph capture is excluded because read-back issues a D2H copy, which is
+    not allowed while a capture is open.
+    """
     return (
         dst.dtype in (torch_mod.int32, torch_mod.int64, torch_mod.bool)
         and 0 < dst.numel() <= _VERIFIED_METADATA_MAX_NUMEL
@@ -125,7 +130,7 @@ def patch_nonblocking_copy() -> None:
                 else:
                     kwargs["non_blocking"] = False
             res = _orig_copy_(self, *args, **kwargs)
-            if is_h2d and _should_verify_metadata_copy(self, src, torch):
+            if is_h2d and _is_verifiable_metadata_copy(self, src, torch):
                 _verify_h2d_metadata(self, src, "Tensor.copy_")
             return res
 
@@ -140,7 +145,7 @@ def patch_nonblocking_copy() -> None:
             elif len(args) >= 3 and isinstance(args[2], bool) and args[2]:
                 args = args[:2] + (False,) + args[3:]
             res = _orig_to(self, *args, **kwargs)
-            if res.device.type == "lpu" and _should_verify_metadata_copy(
+            if res.device.type == "lpu" and _is_verifiable_metadata_copy(
                 res, self, torch
             ):
                 _verify_h2d_metadata(res, self, "Tensor.to")
@@ -163,11 +168,15 @@ def patch_nonblocking_copy() -> None:
             res = _orig_copy_to_gpu(self, n)
             if self.gpu.device.type != "lpu":
                 return res
+            if _is_lpu_stream_capturing(torch):
+                # Read-back issues a D2H copy, forbidden during graph capture.
+                return res
             cpu_view = self.cpu if n is None else self.cpu[:n]
             gpu_view = self.gpu if n is None else self.gpu[:n]
             if is_patched(
                 torch, "_lpu_nonblocking_copy_patched"
-            ) and _should_verify_metadata_copy(gpu_view, cpu_view, torch):
+            ) and _is_verifiable_metadata_copy(gpu_view, cpu_view, torch):
+                # Tensor.copy_ already read back and verified this transfer.
                 return res
             for attempt in range(_COPY_VERIFY_ATTEMPTS + 1):
                 if torch.equal(gpu_view.cpu(), cpu_view):

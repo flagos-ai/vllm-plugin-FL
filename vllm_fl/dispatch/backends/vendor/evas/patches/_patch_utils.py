@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from collections.abc import Callable, MutableMapping
-from contextlib import suppress
 from functools import partial
 from typing import Any
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # Undo attribute and registry writes in reverse order when an install fails.
 _UNDO_LOG: list[Callable[[], None]] = []
@@ -36,8 +38,10 @@ def undo_to(mark: int) -> None:
     """Restore every write recorded after ``mark``."""
     while len(_UNDO_LOG) > mark:
         undo = _UNDO_LOG.pop()
-        with suppress(Exception):  # a dead module cannot be restored
+        try:
             undo()
+        except Exception:  # a dead module cannot be restored
+            logger.exception("evas patch rollback step failed")
 
 
 def record_binding(module: Any, attr: str) -> None:

@@ -478,6 +478,40 @@ def test_evas_runtime_guard_group_rolls_back_flag_gems_writes(
     assert "sum_dtype_guard" in patches.PATCH_ERRORS
 
 
+def test_evas_runtime_guard_group_rejects_uninstalled_guard(monkeypatch, lpu_platform):
+    from vllm_fl.dispatch.backends.vendor.evas.patches import evas_triton_guard
+
+    monkeypatch.setattr(patches, "_runtime_applied", False)
+    monkeypatch.setattr(patches, "PATCH_ERRORS", {})
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+    monkeypatch.setattr(
+        evas_triton_guard, "install_evas_triton_dense_guard", lambda: False
+    )
+    with pytest.raises(RuntimeError, match="aborted at evas_triton_guard"):
+        patches.apply_evas_runtime_patches()
+    assert patches._runtime_applied is False
+    assert "evas_triton_guard" in patches.PATCH_ERRORS
+
+
+def test_undo_to_logs_rollback_failures(monkeypatch):
+    calls = []
+    logged = []
+
+    def broken():
+        raise RuntimeError("rollback boom")
+
+    def healthy():
+        calls.append("restored")
+
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [broken, healthy])
+    monkeypatch.setattr(
+        _patch_utils, "logger", types.SimpleNamespace(exception=logged.append)
+    )
+    _patch_utils.undo_to(0)
+    assert calls == ["restored"]
+    assert logged == ["evas patch rollback step failed"]
+
+
 def test_nonblocking_copy_markers_are_rolled_back(monkeypatch):
     import torch
 

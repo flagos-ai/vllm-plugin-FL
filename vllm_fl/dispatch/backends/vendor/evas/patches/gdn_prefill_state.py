@@ -129,17 +129,16 @@ def _evas_zero_initial_state_rows(initial_state, keep_mask) -> None:
 
 def _rewrite_forward_core(source: str) -> str:
     """Replace the upstream zeroing and state gather/scatter with row-wise helpers."""
-    count = source.count(_ZERO_STATEMENT)
-    if count != 1:
-        raise RuntimeError(
-            "unexpected vLLM GDN prefill initial-state zeroing: expected "
-            f"exactly one {_ZERO_STATEMENT!r} site, found {count}"
-        )
+    for statement in (_ZERO_STATEMENT, _GATHER_STATEMENT, _SCATTER_STATEMENT):
+        count = source.count(statement)
+        if count != 1:
+            raise RuntimeError(
+                "unexpected vLLM GDN prefill initial-state rewrite anchor: "
+                f"expected exactly one {statement!r} site, found {count}"
+            )
     patched = source.replace(_ZERO_STATEMENT, _ZERO_CALL)
-    if patched.count(_GATHER_STATEMENT) == 1:
-        patched = patched.replace(_GATHER_STATEMENT, _GATHER_CALL)
-    if patched.count(_SCATTER_STATEMENT) == 1:
-        patched = patched.replace(_SCATTER_STATEMENT, _SCATTER_CALL)
+    patched = patched.replace(_GATHER_STATEMENT, _GATHER_CALL)
+    patched = patched.replace(_SCATTER_STATEMENT, _SCATTER_CALL)
     return patched
 
 
@@ -158,9 +157,13 @@ def patch_gdn_prefill_state() -> None:
     # Exec against the live module globals so later rebinds (e.g. the FLA
     # chunk entry) stay visible to the restored method.
     namespace = vars(gdn)
-    namespace["_evas_zero_initial_state_rows"] = _evas_zero_initial_state_rows
-    namespace["_evas_gather_ssm_rows"] = _evas_gather_ssm_rows
-    namespace["_evas_scatter_ssm_rows"] = _evas_scatter_ssm_rows
+    for name, helper in (
+        ("_evas_zero_initial_state_rows", _evas_zero_initial_state_rows),
+        ("_evas_gather_ssm_rows", _evas_gather_ssm_rows),
+        ("_evas_scatter_ssm_rows", _evas_scatter_ssm_rows),
+    ):
+        record_binding(gdn, name)
+        namespace[name] = helper
     exec(compile(patched, "<evas-gdn-forward-core>", "exec"), namespace)
     forward_core = namespace.pop("_forward_core")
     mark_patched(forward_core, "_evas_zero_rows")

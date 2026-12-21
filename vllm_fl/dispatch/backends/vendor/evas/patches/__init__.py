@@ -152,7 +152,10 @@ def apply_evas_runtime_patches() -> None:
         ):
             mod = importlib.import_module(f"{__name__}.{module_name}")
             _patch_utils.record_binding(mod, "_APPLIED")
-            getattr(mod, fn_name)()
+            if not getattr(mod, fn_name)():
+                raise RuntimeError(
+                    f"{module_name}.{fn_name} did not install its FlagGems guard"
+                )
     except Exception as exc:  # noqa: BLE001 -- restore and abort the group
         _patch_utils.undo_to(mark)
         PATCH_ERRORS[current] = exc

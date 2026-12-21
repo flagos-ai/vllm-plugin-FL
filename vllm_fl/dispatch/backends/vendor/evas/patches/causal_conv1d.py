@@ -210,14 +210,20 @@ def _wrap():
         metadata=None,
         validate_data=False,
     ):
-        dtype = x.dtype
         if (
-            x.device.type == "lpu"
-            and block_idx_first_scheduled_token is None
-            and block_idx_last_scheduled_token is None
-            and initial_state_idx is None
-            and num_computed_tokens is None
+            block_idx_first_scheduled_token is not None
+            or block_idx_last_scheduled_token is not None
+            or initial_state_idx is not None
+            or num_computed_tokens is not None
+            or block_size_to_align not in (0, None)
         ):
+            # The fallback path below has no APC block-alignment semantics;
+            # fail fast instead of silently computing with unrotated state.
+            raise NotImplementedError(
+                "Causal convolution block-aligned prefill rotation is unsupported"
+            )
+        dtype = x.dtype
+        if x.device.type == "lpu":
             evas_fn, _ = _evas_conv_ops()
             if evas_fn is not None:
                 # Upstream causal_conv1d_fn preserves the caller's (1, D)
@@ -294,12 +300,17 @@ def _wrap():
             raise NotImplementedError(
                 "Causal convolution speculative rotation is unsupported"
             )
-        dtype = x.dtype
         if (
-            x.device.type == "lpu"
-            and block_idx_last_scheduled_token is None
-            and initial_state_idx is None
+            block_idx_last_scheduled_token is not None
+            or initial_state_idx is not None
         ):
+            # The fallback path below ignores block-aligned state rotation;
+            # fail fast instead of silently writing an unrotated state.
+            raise NotImplementedError(
+                "Causal convolution block-aligned state rotation is unsupported"
+            )
+        dtype = x.dtype
+        if x.device.type == "lpu":
             _, evas_update = _evas_conv_ops()
             if evas_update is not None:
                 x_in = x if dtype == conv_state.dtype else x.to(conv_state.dtype)

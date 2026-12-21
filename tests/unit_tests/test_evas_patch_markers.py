@@ -427,12 +427,18 @@ def test_gdn_prefill_state_marker_rolls_back_and_retries(monkeypatch, transactio
     def restored():
         assert gdn.QwenGatedDeltaNetAttention._forward_core is original
         assert not hasattr(captured["replacement"], "_evas_zero_rows")
+        assert not hasattr(gdn, "_evas_zero_initial_state_rows")
+        assert not hasattr(gdn, "_evas_gather_ssm_rows")
+        assert not hasattr(gdn, "_evas_scatter_ssm_rows")
         assert gdn_prefill_state._PATCHED is False
 
     def installed():
         replacement = gdn.QwenGatedDeltaNetAttention._forward_core
         assert replacement is not original
         assert _patch_utils.is_patched(replacement, "_evas_zero_rows")
+        assert hasattr(gdn, "_evas_zero_initial_state_rows")
+        assert hasattr(gdn, "_evas_gather_ssm_rows")
+        assert hasattr(gdn, "_evas_scatter_ssm_rows")
         assert gdn_prefill_state._PATCHED is True
 
     _assert_group_aborted_and_retried(
