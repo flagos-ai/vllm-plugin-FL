@@ -35,19 +35,30 @@ def _require_lpu():
 def _sdpa_supports_kwarg(name):
     """Return whether this torch build accepts an optional SDPA keyword.
 
-    Builtin torch builds expose no inspectable signature, so after the
-    signature probe fall back to a tiny keyword call; a missing keyword
-    raises TypeError on builds that lack it.
+    A signature match is only a veto check: some vendor builds expose the
+    keyword while ignoring GQA broadcasting, so ``enable_gqa`` is confirmed
+    with unequal query/key head counts.  The ``scale`` probe keeps the
+    signature fast path and tiny runtime fallback for builtin builds.
     """
     try:
-        return name in inspect.signature(F.scaled_dot_product_attention).parameters
+        params = inspect.signature(F.scaled_dot_product_attention).parameters
     except (TypeError, ValueError):
-        pass
+        params = None
+    if params is not None and name not in params:
+        return False
+    if name == "enable_gqa":
+        q = torch.zeros(1, 2, 2, 2)
+        kv = torch.zeros(1, 1, 2, 2)
+        try:
+            F.scaled_dot_product_attention(q, kv, kv, enable_gqa=True)
+        except Exception:
+            return False
+        return True
+    if params is not None:
+        return True
     probe = torch.zeros(1, 1, 2, 2)
     try:
-        if name == "enable_gqa":
-            F.scaled_dot_product_attention(probe, probe, probe, enable_gqa=False)
-        elif name == "scale":
+        if name == "scale":
             F.scaled_dot_product_attention(probe, probe, probe, scale=0.5)
         else:
             return False
