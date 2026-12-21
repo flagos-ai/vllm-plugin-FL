@@ -512,6 +512,27 @@ def _metax_fused_moe_supports_invalid_route_masking() -> bool:
     return {"topk_ids", "num_experts"} <= set(parameters)
 
 
+def _fused_experts_impl_accepts_inplace(fused_experts_impl) -> bool:
+    """Whether the public ``fused_experts_impl`` accepts the ``inplace`` kwarg.
+
+    FlagGems-vllm main (#1982) removed ``inplace`` from the public
+    ``fused_experts_impl`` signature, while the release/v0.3.0 backport (#1995)
+    still accepts it with a default of ``False``. Probe the resolved public
+    entry so both builds are called with a compatible parameter set instead of
+    raising ``TypeError``.
+    """
+    import inspect
+
+    try:
+        parameters = inspect.signature(fused_experts_impl).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "inplace" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
 def _is_metax_fast_path_supported(
     quant_config, expert_map, activation, activation_config
 ) -> bool:
@@ -669,6 +690,14 @@ class TritonExpertsFL(TritonExperts):
         ):
             from flaggems_vllm import fused_experts_impl
 
+            # Forward ``inplace=False`` only when the resolved public entry
+            # still exposes it: main (#1982) dropped the argument while the
+            # release/v0.3.0 backport (#1995) keeps its ``False`` default.
+            inplace_kwargs = (
+                {"inplace": False}
+                if _fused_experts_impl_accepts_inplace(fused_experts_impl)
+                else {}
+            )
             output.copy_(
                 fused_experts_impl(
                     hidden_states,
@@ -676,7 +705,6 @@ class TritonExpertsFL(TritonExperts):
                     w2,
                     topk_weights,
                     topk_ids,
-                    inplace=False,
                     activation=activation.value,
                     apply_router_weight_on_input=apply_router_weight_on_input,
                     use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
@@ -693,6 +721,7 @@ class TritonExpertsFL(TritonExperts):
                     block_shape=self.block_shape,
                     w1_bias=self.w1_bias,
                     w2_bias=self.w2_bias,
+                    **inplace_kwargs,
                 )
             )
             return
