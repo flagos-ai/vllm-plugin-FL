@@ -1,7 +1,7 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 """Run a trusted, decoded MiMo-V2.6-Flash-RL text checkpoint on Ascend.
 
-Usage: python examples/mimo_v26_flash_rl_ascend.py /path/to/bf16-text
+Usage: python examples/mimo_v26_flash_rl_ascend.py /path/to/bf16-text [--graph]
 
 The checkpoint must have BF16 expert weights and separate Q/K/V projections.
 Its config must retain the MiMo AutoConfig mapping and omit quantization_config.
@@ -17,6 +17,11 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="Capture one- and two-request decode graphs",
+    )
     args = parser.parse_args()
     config = json.loads((args.model / "config.json").read_text())
     if (
@@ -38,16 +43,26 @@ def main():
     )
     from vllm import LLM, SamplingParams
 
+    options = {}
+    if args.graph:
+        options["compilation_config"] = {
+            "mode": "NONE",
+            "backend": "eager",
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1, 2],
+            "max_cudagraph_capture_size": 2,
+        }
     llm = LLM(
         model=str(args.model),
         trust_remote_code=True,
         tensor_parallel_size=16,
-        enforce_eager=True,
+        enforce_eager=not args.graph,
         max_model_len=2048,
         max_num_seqs=2,
         max_num_batched_tokens=512,
         gpu_memory_utilization=0.9,
         enable_prefix_caching=False,
+        **options,
     )
     tokenizer = llm.get_tokenizer()
     prompts = [

@@ -1,17 +1,24 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""MiMo BF16 DiffKV adapter for the Ascend eager runner."""
+"""MiMo BF16 DiffKV adapter for the Ascend runner."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from threading import Lock
 
 import torch
 import torch_npu
 from torch.nn.functional import pad
+
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from .attention import (
+    AscendAttentionBackend,
+    AscendAttentionBackendImpl,
+    AscendAttentionState,
+)
+from vllm_fl.compilation.graph_params import get_graph_params
 from vllm_fl.dispatch import BackendImplKind, get_default_manager
-
-from .attention import AscendAttentionBackend, AscendAttentionBackendImpl
 
 _NAME = "ASCEND_MIMO_DIFFKV"
 _LOCK = Lock()
@@ -26,11 +33,17 @@ def select_backend(config):
         or config.quant_config is not None
         or config.cache_config.cache_dtype not in ("auto", "bfloat16")
         or config.speculative_config is not None
-        or not config.model_config.enforce_eager
     ):
         raise ValueError(
-            "MiMo DiffKV requires eager BF16 weights and cache without speculation"
+            "MiMo DiffKV requires BF16 weights and cache without speculation"
         )
+    if not config.model_config.enforce_eager:
+        if (
+            not config.use_v2_model_runner
+            or config.compilation_config.cudagraph_mode
+            != CUDAGraphMode.FULL_DECODE_ONLY
+        ):
+            raise ValueError("MiMo requires eager execution or V2 FULL_DECODE_ONLY")
     if config.parallel_config.tensor_parallel_size not in (8, 16):
         raise ValueError("MiMo DiffKV requires TP8 or TP16 for uniform KV pages")
     if (
@@ -57,6 +70,28 @@ def select_backend(config):
     schema = torch.ops.npu.npu_fused_infer_attention_score_v2.default._schema
     if "learnable_sink" not in {arg.name for arg in schema.arguments}:
         raise RuntimeError("MiMo requires learnable_sink support")
+    if not config.model_config.enforce_eager:
+        workspace_op = "_npu_fused_infer_attention_score_v2_get_max_workspace"
+        if not callable(
+            getattr(torch_npu.npu_fused_infer_attention_score_v2, "out", None)
+        ) or not callable(getattr(torch_npu, workspace_op, None)):
+            raise RuntimeError(
+                "MiMo decode graphs require FIA v2 out and workspace APIs"
+            )
+        out_schema = torch.ops.npu.npu_fused_infer_attention_score_v2.out._schema
+        workspace_schema = getattr(torch.ops.npu, workspace_op).default._schema
+        required = {
+            "learnable_sink",
+            "actual_seq_qlen",
+            "actual_seq_kvlen",
+            "block_table",
+        }
+        if not required.issubset(
+            arg.name for arg in workspace_schema.arguments
+        ) or not (required | {"workspace", "out"}).issubset(
+            arg.name for arg in out_schema.arguments
+        ):
+            raise RuntimeError("Incompatible MiMo FIA v2 graph signatures")
     path = f"{__name__}.MiMoDiffKVBackend"
     with _LOCK:
         backend = getattr(AttentionBackendEnum, _NAME, None)
@@ -90,7 +125,75 @@ class MiMoDiffKVBackend(AscendAttentionBackend):
         return MiMoDiffKVImpl
 
 
+@dataclass
+class _DecodeTask:
+    layer_name: str
+    args: dict
+
+
 class MiMoDiffKVImpl(AscendAttentionBackendImpl):
+    @staticmethod
+    def update_graph_params(
+        update_stream, forward_context, batch_descriptor, vllm_config
+    ):
+        params = get_graph_params()
+        params.require_capture(batch_descriptor)
+        tasks = params.attn_params[batch_descriptor]
+        handles = params.handles[batch_descriptor]
+        events = params.events[batch_descriptor]
+        if not tasks or len(tasks) != len(handles) or len(tasks) != len(events):
+            raise RuntimeError("Incomplete MiMo graph capture")
+        metadata = [forward_context.attn_metadata[task.layer_name] for task in tasks]
+        if any(m.attn_state != AscendAttentionState.DecodeOnly for m in metadata):
+            raise ValueError("MiMo graph replay requires decode metadata")
+        with torch.npu.stream(update_stream):
+            for task, handle, event, live in zip(tasks, handles, events, metadata):
+                # The runner updates the captured block table in place. Only
+                # the host-side lengths need rebinding on each decode step.
+                torch.npu.graph_task_update_begin(update_stream, handle)
+                torch_npu.npu_fused_infer_attention_score_v2.out(
+                    **task.args,
+                    actual_seq_qlen=live.actual_seq_lengths_q,
+                    actual_seq_kvlen=live.seq_lens_list,
+                )
+                torch.npu.graph_task_update_end(update_stream)
+                event.record(update_stream)
+
+    def _capture_decode(self, layer, descriptor, args, lengths):
+        params = get_graph_params()
+        params.require_capture(descriptor)
+        # Global and windowed layers have different sparse modes and sinks.
+        # Share each maximum workspace only within its own capture bucket.
+        if params.workspaces[descriptor] is None:
+            params.workspaces[descriptor] = {}
+        workspaces = params.workspaces[descriptor]
+        mode = args["sparse_mode"]
+        if mode not in workspaces:
+            workspaces[mode] = (
+                torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
+                    **args, **lengths
+                )
+            )
+        query = args["query"]
+        output = torch.empty_like(query)
+        lse = query.new_empty(1)
+        args.update(workspace=workspaces[mode], out=[output, lse])
+        stream = torch.npu.current_stream()
+        event = torch.npu.ExternalEvent()
+        event.wait(stream)
+        event.reset(stream)
+        torch.npu.graph_task_group_begin(stream)
+        torch_npu.npu_fused_infer_attention_score_v2.out(**args, **lengths)
+        handle = torch.npu.graph_task_group_end(stream)
+        saved = {
+            k: self._weak_ref_tensor(v) if isinstance(v, (torch.Tensor, list)) else v
+            for k, v in args.items()
+        }
+        params.attn_params[descriptor].append(_DecodeTask(layer.layer_name, saved))
+        params.handles[descriptor].append(handle)
+        params.events[descriptor].append(event)
+        return output
+
     def forward(
         self,
         layer,
@@ -132,17 +235,26 @@ class MiMoDiffKVImpl(AscendAttentionBackendImpl):
             )
         n = attn_metadata.num_actual_tokens
         window = self.sliding_window
+        context = get_forward_context() if is_forward_context_available() else None
+        capturing = getattr(context, "capturing", False)
+        if capturing and (
+            attn_metadata.attn_state != AscendAttentionState.DecodeOnly
+            or not getattr(layer, "layer_name", None)
+        ):
+            raise ValueError("MiMo graph capture requires a named decode layer")
         self.reshape_and_cache(
             key.contiguous(), pad(value, (0, _QK_DIM - _V_DIM)), cache, attn_metadata
         )
         k, v = cache.unbind()
-        result, _ = torch_npu.npu_fused_infer_attention_score_v2(
-            query[:n].contiguous(),
-            k.flatten(2),
-            v.flatten(2),
-            input_layout="TND",
+        lengths = dict(
             actual_seq_qlen=attn_metadata.actual_seq_lengths_q,
             actual_seq_kvlen=attn_metadata.seq_lens_list,
+        )
+        args = dict(
+            query=query[:n].contiguous(),
+            key=k.flatten(2),
+            value=v.flatten(2),
+            input_layout="TND",
             num_query_heads=self.num_heads,
             num_key_value_heads=self.num_kv_heads,
             softmax_scale=self.scale,
@@ -154,5 +266,11 @@ class MiMoDiffKVImpl(AscendAttentionBackendImpl):
             pre_tokens=window - 1 if window else 2**31 - 1,
             next_tokens=0,
         )
+        if capturing:
+            result = self._capture_decode(
+                layer, context.batch_descriptor, args, lengths
+            )
+        else:
+            result, _ = torch_npu.npu_fused_infer_attention_score_v2(**args, **lengths)
         output[:n].copy_(result[..., :_V_DIM])
         return output

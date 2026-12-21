@@ -55,10 +55,30 @@ def test_backend_constraints(backend, monkeypatch, v2):
     selected = backend.select_backend(config)
     assert backend.select_backend(config) is selected
     assert selected.get_class() is backend.MiMoDiffKVBackend
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=backend.CUDAGraphMode.NONE
+    )
     config.model_config.enforce_eager = False
     with pytest.raises(ValueError, match="eager"):
         backend.select_backend(config)
+    if v2:
+        config.compilation_config.cudagraph_mode = (
+            backend.CUDAGraphMode.FULL_DECODE_ONLY
+        )
+        assert backend.select_backend(config) is selected
+        with monkeypatch.context() as m:
+            m.setattr(
+                backend.torch_npu,
+                "_npu_fused_infer_attention_score_v2_get_max_workspace",
+                None,
+            )
+            with pytest.raises(RuntimeError, match="workspace"):
+                backend.select_backend(config)
     config.model_config.enforce_eager = True
+    config.quant_config = SimpleNamespace(store_dtype="mxfp4")
+    with pytest.raises(ValueError, match="BF16 weights"):
+        backend.select_backend(config)
+    config.quant_config = None
     config.parallel_config.tensor_parallel_size = 4
     with pytest.raises(ValueError, match="TP8"):
         backend.select_backend(config)
@@ -236,3 +256,69 @@ def test_diffkv_rejects_invalid_layout_before_write_and_propagates_failure(
     with pytest.raises(RuntimeError, match="Attention launch failed"):
         impl.forward(None, q, k, v, cache, meta, out)
     assert writes == [cache.data_ptr()]
+
+
+@pytest.mark.parametrize("window", [None, 128])
+def test_mimo_graph_rebinds_lengths(backend, monkeypatch, window):
+    from vllm.forward_context import BatchDescriptor
+
+    from vllm_fl.compilation.graph_params import GraphParams
+
+    params = GraphParams()
+    descriptor = BatchDescriptor(num_tokens=1)
+    params.prepare_capture(descriptor)
+    monkeypatch.setattr(backend, "get_graph_params", lambda: params)
+    impl = object.__new__(backend.MiMoDiffKVImpl)
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 4, 1, 192
+    impl.scale, impl.sliding_window = 192**-0.5, window
+    impl.sinks = torch.zeros(4, device="npu", dtype=torch.bfloat16) if window else None
+    cache = torch.zeros((2, 1, 128, 1, 192), device="npu", dtype=torch.bfloat16)
+    q = cache.new_zeros(1, 4, 192)
+    k = cache.new_zeros(1, 1, 192)
+    v = cache.new_ones(1, 1, 128)
+    out = cache.new_empty(1, 4, 128)
+    meta = SimpleNamespace(
+        num_actual_tokens=1,
+        causal=True,
+        attn_state=backend.AscendAttentionState.DecodeOnly,
+        slot_mapping=torch.zeros(1, device="npu", dtype=torch.int32),
+        block_tables=torch.zeros(1, 1, device="npu", dtype=torch.int32),
+        actual_seq_lengths_q=[1],
+        seq_lens_list=[1],
+        attn_mask=torch.ones(2048, 2048, dtype=torch.bool).triu(1).npu(),
+    )
+    layer = SimpleNamespace(layer_name="attn")
+    ctx = SimpleNamespace(
+        capturing=False, batch_descriptor=descriptor, attn_metadata={"attn": meta}
+    )
+    monkeypatch.setattr(backend, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(backend, "get_forward_context", lambda: ctx)
+    stream = torch.npu.Stream()
+    update = torch.npu.Stream()
+    graph = torch.npu.NPUGraph()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        impl.forward(layer, q, k, v, cache, meta, out)
+        ctx.capturing = True
+        with torch.npu.graph(graph, stream=stream):
+            impl.forward(layer, q, k, v, cache, meta, out)
+        ctx.capturing = False
+        for length in (2, 4):
+            cache.zero_()
+            out.fill_(float("nan"))
+            meta.slot_mapping.fill_(length - 1)
+            meta.seq_lens_list = [length]
+            v.fill_(length + 2)
+            stream.synchronize()
+            graph.replay()
+            impl.update_graph_params(update, ctx, descriptor, None)
+            torch.npu.synchronize()
+            # Zero logits give equal weights, including the optional sink.
+            expected = (length + 2) / (length + int(window is not None))
+            torch.testing.assert_close(
+                out.cpu(), torch.full_like(out.cpu(), expected), atol=0.01, rtol=0.01
+            )
+            torch.testing.assert_close(
+                cache[1, 0, length - 1, :, :128].cpu(), v[0].cpu()
+            )
+            assert not cache[1, 0, : length - 1].count_nonzero()
