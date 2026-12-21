@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -272,6 +273,54 @@ class FlagOSEvidence:
     observed_kernels: frozenset[str] = frozenset()
     delegated_apis: frozenset[str] = frozenset()
     flagtree_kernels: frozenset[str] = frozenset()
+    flagtree_metadata: tuple[tuple[str, str], ...] = ()
+
+
+def _flagtree_version_supported(version: str) -> bool:
+    """Return whether compile metadata comes from a FlagTree 3.6+ runtime."""
+    try:
+        major, minor = (int(part) for part in version.split(".")[:2])
+    except (TypeError, ValueError):
+        return False
+    return (major, minor) >= (3, 6)
+
+
+def flagtree_kernels_from_metadata(directory: Path) -> dict[str, str]:
+    """Validate FlagTree compile metadata and return kernel -> metadata path.
+
+    A metadata file counts only when it names the kernel, records a FlagTree
+    3.6+ Triton version, targets the MUSA backend, and uses a FlagTree runtime
+    ``llc`` path. This prevents a manual ``--flagtree-kernels`` argument from
+    granting FlagTree coverage without auditable compile-time evidence.
+    """
+    found: dict[str, str] = {}
+    for path in sorted(directory.rglob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        name = payload.get("name")
+        version = str(payload.get("triton_version") or "")
+        target = payload.get("target")
+        backend = str(
+            payload.get("backend_name")
+            or (target.get("backend") if isinstance(target, dict) else "")
+            or ""
+        )
+        llc_path = str(payload.get("llc_path") or "")
+        if not name or not _flagtree_version_supported(version):
+            continue
+        if backend != "musa":
+            continue
+        if (
+            "ft_runtime" not in llc_path
+            and "/triton/backends/mthreads/" not in llc_path
+        ):
+            continue
+        found[str(name)] = str(path)
+    return found
 
 
 def registered_aten_apis(
@@ -504,10 +553,16 @@ def classify_coverage(
 
     for rule in FLAGTREE_TRITON_RULES:
         if _flagtree_rule_matches(rule, operator_names, kernel_names, evidence):
+            metadata = [
+                path
+                for name, path in evidence.flagtree_metadata
+                if name == rule.kernel_name
+            ]
+            suffix = f" [metadata={'|'.join(metadata)}]" if metadata else ""
             return CoverageDecision(
                 True,
                 "flagtree",
-                f"flagtree triton kernel: {rule.kernel_name} <- {rule.description}",
+                f"flagtree triton kernel: {rule.kernel_name} <- {rule.description}{suffix}",
             )
 
     for operator in sorted(operator_names & set(FLAGGEMS_TRACE_KERNEL_RULES)):

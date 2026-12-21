@@ -23,6 +23,7 @@ from tools.operator_profile.extract_operator_shapes import (
 from tools.operator_profile.rule.rule_coverage import (
     FlagOSEvidence,
     classify_coverage,
+    flagtree_kernels_from_metadata,
     read_flagos_evidence,
 )
 from tools.operator_profile.rule.rule_map import (
@@ -1001,6 +1002,66 @@ def test_flagtree_slot_mapping_requires_explicit_flagtree_evidence():
         ).covered
         is False
     )
+
+
+def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
+    valid = tmp_path / "cache" / "_compute_slot_mapping_kernel.json"
+    valid.parent.mkdir()
+    valid.write_text(
+        json.dumps(
+            {
+                "name": "_compute_slot_mapping_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_version = tmp_path / "bad_version.json"
+    bad_version.write_text(
+        json.dumps(
+            {
+                "name": "wrong_version_kernel",
+                "triton_version": "3.2.0",
+                "target": {"backend": "musa"},
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_backend = tmp_path / "bad_backend.json"
+    bad_backend.write_text(
+        json.dumps(
+            {
+                "name": "wrong_backend_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "cuda"},
+                "llc_path": "/usr/local/cuda/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    found = flagtree_kernels_from_metadata(tmp_path)
+    assert found == {"_compute_slot_mapping_kernel": str(valid)}
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=frozenset({"_compute_slot_mapping_kernel"}),
+        flagtree_kernels=frozenset(found),
+        flagtree_metadata=tuple(sorted(found.items())),
+    )
+    covered = classify_coverage(
+        operator_names={"_compute_slot_mapping_kernel"},
+        operator_kinds={"custom"},
+        kernel_names={"_compute_slot_mapping_kernel"},
+        evidence=evidence,
+    )
+    assert covered.covered is True
+    assert str(valid) in covered.evidence
 
 
 def test_musa_trace_kernel_rules_for_addmm_div_and_copy_from():
