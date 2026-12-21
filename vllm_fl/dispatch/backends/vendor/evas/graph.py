@@ -687,7 +687,7 @@ def _make_evas_model_graph_manager_cls():
                     and segmented._launched_segments == 0
                 )
                 return recoverable, exc
-            except BaseException as exc:
+            except Exception as exc:
                 return False, exc
             return False, None
 
@@ -962,7 +962,7 @@ def _make_evas_model_graph_manager_cls():
                     else:
                         warmup_fn(CUDAGraphMode.NONE)
                         current_platform.torch_device_fn.synchronize()
-                except BaseException as exc:
+                except Exception as exc:
                     warmup_exc = exc
                 counts = self._tp_vote(
                     _VOTE_FATAL if warmup_exc is not None else _VOTE_OK
@@ -979,7 +979,7 @@ def _make_evas_model_graph_manager_cls():
                         )
                     except _CaptureRetry as exc:
                         capture_exc = exc
-                    except BaseException as exc:
+                    except Exception as exc:
                         capture_exc = exc
 
                     if isinstance(capture_exc, _CaptureRetry):
@@ -1058,7 +1058,7 @@ def _make_evas_model_graph_manager_cls():
                 sync_exc: BaseException | None = None
                 try:
                     current_platform.torch_device_fn.synchronize()
-                except BaseException as exc:
+                except Exception as exc:
                     sync_exc = exc
                 counts = self._tp_vote(
                     _VOTE_FATAL if sync_exc is not None else _VOTE_OK
