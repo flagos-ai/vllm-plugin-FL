@@ -31,7 +31,6 @@ _PATCH_MODULES = (
     ("mamba_num_accepted", "patch_mamba_num_accepted"),
     ("mamba_precopy", "patch_mamba_precopy"),
     ("mamba_postprocess_align", "patch_mamba_postprocess_align"),
-    ("fla_cumsum", "patch_fla_cumsum"),
     ("gdn_prefill_evas", "patch_gdn_prefill_evas"),
     ("gdn_prefill_state", "patch_gdn_prefill_state"),
     ("vocab_embedding", "patch_vocab_embedding"),
