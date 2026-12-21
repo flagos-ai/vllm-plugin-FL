@@ -1,6 +1,7 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""MiMo BF16 DiffKV adapter for the Ascend V1 eager runner."""
+"""MiMo BF16 DiffKV adapter for the Ascend eager runner."""
 
+from dataclasses import replace
 from threading import Lock
 
 import torch
@@ -25,11 +26,10 @@ def select_backend(config):
         or config.quant_config is not None
         or config.cache_config.cache_dtype not in ("auto", "bfloat16")
         or config.speculative_config is not None
-        or config.use_v2_model_runner
         or not config.model_config.enforce_eager
     ):
         raise ValueError(
-            "MiMo DiffKV requires eager V1 BF16 weights and cache without speculation"
+            "MiMo DiffKV requires eager BF16 weights and cache without speculation"
         )
     if config.parallel_config.tensor_parallel_size not in (8, 16):
         raise ValueError("MiMo DiffKV requires TP8 or TP16 for uniform KV pages")
@@ -77,6 +77,14 @@ class MiMoDiffKVBackend(AscendAttentionBackend):
         if head_size_v != _V_DIM:
             raise ValueError("MiMo requires 128-dimensional values")
 
+    @classmethod
+    def customize_spec(cls, spec):
+        # V2 binds planar cache views using the physical value width. The
+        # attention layer retains its logical 128-wide output projection.
+        if spec.head_size != _QK_DIM or spec.head_size_v not in (_V_DIM, _QK_DIM):
+            raise ValueError("Unsupported MiMo KV cache head dimensions")
+        return super().customize_spec(replace(spec, head_size_v=_QK_DIM))
+
     @staticmethod
     def get_impl_cls():
         return MiMoDiffKVImpl
@@ -108,10 +116,17 @@ class MiMoDiffKVImpl(AscendAttentionBackendImpl):
                 "MiMo requires causal DiffKV attention with QK=192 and V=128"
             )
 
-        # LHBNC exposes a block-first manager view. Both planes have QK
-        # width so the existing cache writer can store zero-padded values.
-        cache = kv_cache.transpose(0, 1).unflatten(-1, (self.num_kv_heads, _QK_DIM))
-        if not cache.is_contiguous() or cache.shape[0] != 2 or cache.shape[2] != 128:
+        # V2 binds the planar kernel view directly. V1 exposes the
+        # block-first LHBNC manager view of the same storage.
+        cache = kv_cache
+        if cache.ndim == 4 and cache.shape[-1] == self.num_kv_heads * _QK_DIM:
+            cache = cache.transpose(0, 1).unflatten(-1, (self.num_kv_heads, _QK_DIM))
+        if (
+            cache.ndim != 5
+            or cache.shape[0] != 2
+            or cache.shape[2:] != (128, self.num_kv_heads, _QK_DIM)
+            or not cache.is_contiguous()
+        ):
             raise ValueError(
                 "MiMo requires planar Ascend KV storage with block size 128"
             )

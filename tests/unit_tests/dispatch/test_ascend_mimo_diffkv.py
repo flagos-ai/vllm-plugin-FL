@@ -38,8 +38,10 @@ def _config():
     )
 
 
-def test_backend_constraints(backend, monkeypatch):
+@pytest.mark.parametrize("v2", [False, True])
+def test_backend_constraints(backend, monkeypatch, v2):
     config = _config()
+    config.use_v2_model_runner = v2
     rotary = SimpleNamespace(kind=backend.BackendImplKind.VENDOR)
 
     def candidates(name):
@@ -68,7 +70,8 @@ def test_backend_constraints(backend, monkeypatch):
 
 @pytest.mark.parametrize("window", [None, 128])
 @pytest.mark.parametrize("length", [1, 9])
-def test_paged_diffkv(backend, window, length):
+@pytest.mark.parametrize("v2", [False, True])
+def test_paged_diffkv(backend, window, length, v2):
     # The first logical block is stored after the second one.
     generator = torch.Generator().manual_seed(123)
 
@@ -96,7 +99,28 @@ def test_paged_diffkv(backend, window, length):
     planes[1, 1, :, :128] = v[:128, 0]
     planes[0, 0, : 27 - length] = k[128:-length, 0]
     planes[1, 0, : 27 - length, :128] = v[128:-length, 0]
-    cache = planes.npu().transpose(0, 1)
+    manager = planes.npu().transpose(0, 1)
+    cache = manager
+    if v2:
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+        from vllm_fl.kv_cache.ascend.hybrid import _attention_kernel_view
+
+        spec_cls = SlidingWindowSpec if window else FullAttentionSpec
+        logical = spec_cls(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=192,
+            head_size_v=128,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+        )
+        physical = backend.MiMoDiffKVBackend.customize_spec(logical)
+        assert logical.head_size_v == 128
+        assert physical.head_size_v == 192
+        assert physical.page_size_bytes == 2 * 128 * 192 * 2
+        cache = _attention_kernel_view(manager, physical, 128)
+        assert cache.data_ptr() == manager.data_ptr()
     impl = object.__new__(backend.MiMoDiffKVImpl)
     impl.num_heads = 4
     impl.num_kv_heads = 1
@@ -123,9 +147,10 @@ def test_paged_diffkv(backend, window, length):
         is output
     )
     torch.testing.assert_close(output.cpu().double(), expected, atol=0.01, rtol=0.01)
-    torch.testing.assert_close(cache[0, 0, :27].cpu(), k[128:, 0])
-    torch.testing.assert_close(cache[0, 1, :27, :128].cpu(), v[128:, 0])
-    assert not cache[2].cpu().count_nonzero()
+    torch.testing.assert_close(manager[0, 0, :27].cpu(), k[128:, 0])
+    torch.testing.assert_close(manager[0, 1, :27, :128].cpu(), v[128:, 0])
+    assert not manager[0, 1, :27, 128:].cpu().count_nonzero()
+    assert not manager[2].cpu().count_nonzero()
 
 
 def test_grouped_topk_without_fused_provider(backend, monkeypatch):

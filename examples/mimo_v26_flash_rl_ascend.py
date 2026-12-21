@@ -29,7 +29,7 @@ def main():
     os.environ.update(
         VLLM_PLUGINS="fl",
         VLLM_FL_PLATFORM="ascend",
-        VLLM_USE_V2_MODEL_RUNNER="0",
+        VLLM_USE_V2_MODEL_RUNNER="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
         VLLM_ENABLE_V1_MULTIPROCESSING="0",
         VLLM_FL_PER_OP="moe_sum=reference;rotary_embedding=reference",
