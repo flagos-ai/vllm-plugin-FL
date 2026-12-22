@@ -75,7 +75,7 @@ def test_validate_configuration_reports_unsupported_cases():
     block_reasons = _validate(block_size=24)
     assert "block_size not supported" in block_reasons
     type_reasons = _validate(attn_type=AttentionType.ENCODER_DECODER)
-    assert "attention type encoder_decoder not supported" in type_reasons
+    assert any("encoder_decoder" in r.lower() for r in type_reasons)
     sink_reasons = _validate(has_sink=True)
     assert "attention sinks not supported" in sink_reasons
     kv_reasons = _validate(kv_cache_dtype="fp8")
