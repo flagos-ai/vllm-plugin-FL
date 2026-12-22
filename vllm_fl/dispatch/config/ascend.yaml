@@ -86,6 +86,10 @@ flagos_blacklist:
   # 5120 groups, T=15, K=4, padding=3. Keep conv2d enabled: the
   # native conv1d path passes text/image serving with that override active.
   - conv1d
+  # Generic FlagGems convolution (_conv_kernel, src/flag_gems/ops/convolution.py:472)
+  # launches with coreDim=69632 > 65535 (EE1003) on 910C Qwen3.6 multimodal image
+  # requests. Keep conv2d enabled; track upstream fix in flagos-ai/FlagGems#12255.
+  - convolution
   # Qwen3.6-27B TP2 r2 plog identifies FlagGems 5.4's shared pad
   # kernel _pad_jit_function_1 (hash 17118823940470532360) as the
   # vector-core fault. Both registered entries use that implementation.

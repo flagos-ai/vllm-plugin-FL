@@ -409,19 +409,33 @@ def register_model():
 
     vendor_name = DeviceInfo().vendor_name
     if vendor_name == "hygon":
-        # vLLM 0.32 serves sparse MLA through the native FlashMLA extension,
-        # which the HCU empty build does not ship. Rebind its kernels to the
-        # FlagGems Triton implementations before the model is built.
-        try:
-            from vllm_fl.dispatch.backends.vendor.hygon.patches.sparse_mla import (
-                install_sparse_mla_patches,
-            )
-
-            install_sparse_mla_patches()
-        except Exception as exc:
-            logger.warning(
-                "[vllm_fl] Hygon sparse MLA patch not installed: %s", exc
-            )
+        # DeepSeek-V3.2 prerequisite patches for the HCU empty build: DSA
+        # indexer, MLA cache/query ops, and the sparse MLA prefill kernel.
+        # Install each independently so one missing optional dependency cannot
+        # disable the others or pin the platform; failures stay retryable.
+        for patch_module, patch_fn in (
+            (
+                "vllm_fl.dispatch.backends.vendor.hygon.patches.dsa_indexer",
+                "install_dsa_indexer_patches",
+            ),
+            (
+                "vllm_fl.dispatch.backends.vendor.hygon.patches.mla_cache_ops",
+                "register_mla_cache_ops",
+            ),
+            (
+                "vllm_fl.dispatch.backends.vendor.hygon.patches.sparse_mla",
+                "install_sparse_mla_patches",
+            ),
+        ):
+            try:
+                module = importlib.import_module(patch_module)
+                getattr(module, patch_fn)()
+            except Exception as exc:
+                logger.warning(
+                    "[vllm_fl] Hygon patch %s not installed: %s",
+                    patch_fn,
+                    exc,
+                )
 
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (

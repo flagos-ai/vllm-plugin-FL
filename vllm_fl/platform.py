@@ -644,6 +644,29 @@ class PlatformFL(Platform):
             cache_config.block_size = 64
             logger.info("Forcing kv cache block size to 64 for FlagOSMLA backend.")
 
+        if (
+            cls.vendor_name == "hygon"
+            and model_config is not None
+            and cache_config is not None
+            and getattr(model_config, "use_mla", False)
+            and any(
+                getattr(config, "index_topk", None) is not None
+                for config in (
+                    getattr(model_config, "hf_text_config", None),
+                    getattr(model_config, "hf_config", None),
+                )
+                if config is not None
+            )
+        ):
+            from vllm_fl.dispatch.backends.vendor.hygon.patches.sparse_mla import (
+                validate_sparse_mla_kv_cache_dtype,
+            )
+
+            validate_sparse_mla_kv_cache_dtype(
+                getattr(cache_config, "cache_dtype", None),
+                getattr(model_config, "dtype", None),
+            )
+
         # lazy import to avoid circular import
         from vllm.config import CUDAGraphMode
         from vllm.config.compilation import CompilationMode
@@ -882,6 +905,15 @@ class PlatformFL(Platform):
         use_sparse = attn_selector_config.use_sparse
         if cls.vendor_name == "amd" and use_sparse:
             raise NotImplementedError("Sparse MLA is unsupported by the AMD backend")
+        if cls.vendor_name == "hygon" and use_sparse:
+            from vllm_fl.dispatch.backends.vendor.hygon.patches.sparse_mla import (
+                validate_sparse_mla_kv_cache_dtype,
+            )
+
+            validate_sparse_mla_kv_cache_dtype(
+                getattr(attn_selector_config, "kv_cache_dtype", None),
+                getattr(attn_selector_config, "dtype", None),
+            )
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
