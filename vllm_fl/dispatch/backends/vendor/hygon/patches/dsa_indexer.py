@@ -36,7 +36,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-_INSTALLED = False
+_STATE = {"installed": False}
 
 
 def _paged_mqa_logits(
@@ -79,9 +79,7 @@ def _paged_mqa_logits(
                 clean_logits=clean_logits,
             )
         except ValueError as exc:
-            logger.debug(
-                "Falling back to the generic paged MQA kernel: %s", exc
-            )
+            logger.debug("Falling back to the generic paged MQA kernel: %s", exc)
 
     return fp8_fp4_paged_mqa_logits(
         q,
@@ -102,8 +100,7 @@ def install_dsa_indexer_patches() -> bool:
     unavailable, in which case upstream behaviour is left untouched and
     DeepSeek-V3.2 reports the missing platform support as before. Idempotent.
     """
-    global _INSTALLED
-    if _INSTALLED:
+    if _STATE["installed"]:
         return True
 
     try:
@@ -147,7 +144,7 @@ def install_dsa_indexer_patches() -> bool:
     sparse_attn_indexer.fp8_fp4_mqa_logits = fp8_fp4_mqa_logits
     sparse_attn_indexer.fp8_fp4_paged_mqa_logits = _paged_mqa_logits
 
-    _INSTALLED = True
+    _STATE["installed"] = True
     logger.info(
         "Hygon: the DSA sparse attention indexer now runs on FlagGems' Triton "
         "kernels (%s)",

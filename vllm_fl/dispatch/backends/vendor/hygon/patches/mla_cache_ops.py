@@ -33,7 +33,7 @@ _KERNELS = (
     "concat_mla_q",
 )
 
-_library = None
+_STATE = {"library": None}
 
 
 def _needs_cuda_kernel(op_name: str) -> bool:
@@ -51,8 +51,7 @@ def register_mla_cache_ops() -> bool:
     and False when FlagGems is unavailable so upstream behaviour stays
     untouched. Idempotent.
     """
-    global _library
-    if _library is not None:
+    if _STATE["library"] is not None:
         return True
 
     try:
@@ -81,7 +80,7 @@ def register_mla_cache_ops() -> bool:
             registered.append(op_name)
 
     # Keep the Library object alive; dropping it removes the registrations.
-    _library = lib
+    _STATE["library"] = lib
 
     logger.info(
         "Hygon: _C_cache_ops MLA operators now run on FlagGems' Triton "
