@@ -47,7 +47,9 @@ def pytest_configure(config):
     index = worker_input.get("fl_device_index")
     if index is None:
         return
-    env_var = get_visible_device_env_var()
+    env_var = get_visible_device_env_var(process_local=True)
+    if env_var == "MUSA_VISIBLE_DEVICES" and (mask := os.environ.get(env_var)):
+        index = mask.split(",")[int(index)].strip()
     os.environ[env_var] = index
     worker_id = worker_input.get("workerid", "?")
     print(f"\n[functional] {worker_id}: {env_var}={index}", flush=True)
