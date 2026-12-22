@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import logging
 import threading
 
-logger = logging.getLogger(__name__)
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 _TARGET_MODULES = (
     "vllm_musa.v1.attention.backends.fa_utils",

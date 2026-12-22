@@ -20,6 +20,7 @@ import sys
 import types
 
 import pytest
+import torch
 
 from vllm_fl import platform as platform_fl
 
@@ -191,18 +192,55 @@ def test_musa_non_vendor_explicit_attention_keeps_dispatch(monkeypatch, musa_pla
     assert calls == [("attention_backend", False, False)]
 
 
-def test_musa_ir_priority_keeps_gated_qkv_rms_norm_rope_native(monkeypatch):
+def test_musa_ir_priority_native_only_for_reranker_profile(monkeypatch):
     from vllm.config.compilation import CompilationMode
 
-    config = types.SimpleNamespace(
-        compilation_config=types.SimpleNamespace(
-            backend="eager", mode=CompilationMode.VLLM_COMPILE
+    def _config(*, architecture="Qwen3ForSequenceClassification", is_reranker=True):
+        hf = types.SimpleNamespace(
+            model_type="qwen3",
+            architectures=[architecture],
+            hidden_size=4096,
+            head_dim=128,
+            num_attention_heads=32,
+            is_original_qwen3_reranker=is_reranker,
         )
-    )
+        model = types.SimpleNamespace(
+            hf_config=hf,
+            dtype=torch.bfloat16,
+            runner_type="pooling",
+            quantization=None,
+        )
+        return types.SimpleNamespace(
+            model_config=model,
+            parallel_config=types.SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
+            ),
+            compilation_config=types.SimpleNamespace(
+                backend="eager", mode=CompilationMode.VLLM_COMPILE
+            ),
+        )
+
     monkeypatch.setattr(platform_fl.PlatformFL, "device_type", "musa")
-    musa_cfg = platform_fl.PlatformFL.get_default_ir_op_priority(config)
+    monkeypatch.setattr(platform_fl.PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(
+        platform_fl.PlatformFL, "_use_upstream_musa_graph_runtime", True
+    )
+    monkeypatch.setattr(
+        platform_fl.PlatformFL,
+        "torch_device_fn",
+        types.SimpleNamespace(get_device_name=lambda _: "MTT S5000"),
+    )
+
+    musa_cfg = platform_fl.PlatformFL.get_default_ir_op_priority(_config())
     assert musa_cfg.gated_qkv_rms_norm_rope == ["native"]
 
+    other_cfg = platform_fl.PlatformFL.get_default_ir_op_priority(
+        _config(architecture="Qwen3ForCausalLM", is_reranker=False)
+    )
+    assert other_cfg.gated_qkv_rms_norm_rope == ["vllm_c", "native"]
+
     monkeypatch.setattr(platform_fl.PlatformFL, "device_type", "cuda")
-    cuda_cfg = platform_fl.PlatformFL.get_default_ir_op_priority(config)
+    cuda_cfg = platform_fl.PlatformFL.get_default_ir_op_priority(_config())
     assert cuda_cfg.gated_qkv_rms_norm_rope == ["vllm_c", "native"]

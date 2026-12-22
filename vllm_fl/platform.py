@@ -679,16 +679,18 @@ class PlatformFL(Platform):
             compilation_config.compile_sizes = []
 
         if cls.device_type == "musa":
-            # Keep the upstream combo-kernel graph shape on the TorchMUSA 2.11
-            # Inductor/CUDAGraph runtime so horizontally fused native kernels
-            # (for example the D=128 Q/K RMSNorm) retain their original symbol
-            # and can be executed by FlagTree. Older TorchMUSA stacks keep
-            # combo kernels disabled. MUSA combo autotuning remains disabled
-            # because it can exhaust device memory during warmup.
-            compilation_config.inductor_compile_config["combo_kernels"] = getattr(
-                cls, "_use_upstream_musa_graph_runtime", False
-            )
+            # Keep the conservative MUSA guard as the default for every model:
+            # combo-kernel autotuning can exhaust device memory during warmup.
+            # A validated model profile may restore the native fused-kernel
+            # shape after this global guard.
+            compilation_config.inductor_compile_config["combo_kernels"] = False
             compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
+            try:
+                from vllm_fl.models.qwen3_reranker import apply_compilation_overrides
+
+                apply_compilation_overrides(vllm_config, cls)
+            except ImportError:
+                pass
 
         if cls.device_type == "txda":
             if compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
@@ -1208,9 +1210,13 @@ class PlatformFL(Platform):
             "fused_add_rms_norm": default,
         }
         if cls.device_type == "musa":
-            # Match vLLM v0.28 CUDA defaults on MUSA while leaving other
-            # platforms' IR priorities unchanged.
-            kwargs["gated_qkv_rms_norm_rope"] = ["native"]
+            try:
+                from vllm_fl.models.qwen3_reranker import supports_ir_priority_profile
+
+                if supports_ir_priority_profile(vllm_config, cls):
+                    kwargs["gated_qkv_rms_norm_rope"] = ["native"]
+            except ImportError:
+                pass
         return IrOpPriorityConfig.with_default(default, **kwargs)
 
     @classmethod

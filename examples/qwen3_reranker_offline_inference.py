@@ -11,6 +11,9 @@ Validated environment:
   provider installed, and the FlagTree MUSA runtime available
 - Graph mode (``enforce_eager=False``) with the FlagGems-vllm TLE attention
   backend
+- Requires matching FlagGems, FlagGems-vllm and FlagTree 3.6 TLE builds; the
+  stock MUSA vLLM 0.28 image does not ship them. See ``docs/usage/musa.md``
+  for the dependency requirements and release pinning policy.
 
 Environment variables:
 - ``MODEL_PATH``: local Qwen3-Reranker-8B directory or Hugging Face model id.
@@ -29,12 +32,12 @@ Example:
 
 from __future__ import annotations
 
-import logging
 import os
 
 from vllm import LLM
+from vllm.logger import init_logger
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 _QWEN3_RERANKER_CHAT_TEMPLATE = (
     """{%- set instruction = messages
@@ -70,7 +73,6 @@ _QWEN3_RERANKER_CHAT_TEMPLATE = (
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
     model = os.environ.get("MODEL_PATH", "Qwen/Qwen3-Reranker-8B")
     gpu_memory_utilization = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.85"))
 

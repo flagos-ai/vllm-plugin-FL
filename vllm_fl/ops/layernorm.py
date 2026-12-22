@@ -3,11 +3,22 @@
 from typing import Optional, Union
 import torch
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.platforms import current_platform
 
 from vllm_fl.dispatch import CachedOp
 
 _rms_norm = CachedOp("rms_norm")
+_NATIVE_RMSNORM_HIDDEN_SIZES: frozenset[int] = frozenset()
+
+
+def set_native_rmsnorm_hidden_sizes(hidden_sizes=()) -> None:
+    """Route selected RMSNorm hidden sizes through vLLM's native IR op.
+
+    This lets a validated model profile keep an upstream torch.compile fusion
+    shape (for example, head-wise q/k RMSNorm fused with RoPE) while other
+    RMSNorm shapes continue through the FlagGems dispatch route.
+    """
+    global _NATIVE_RMSNORM_HIDDEN_SIZES
+    _NATIVE_RMSNORM_HIDDEN_SIZES = frozenset(int(size) for size in hidden_sizes)
 
 
 class RMSNormFL(RMSNorm):
@@ -26,12 +37,8 @@ class RMSNormFL(RMSNorm):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        # On MUSA, the D=128 per-head Q/K RMSNorm is horizontally fused with
-        # neighbouring views by Inductor. Keep that validated shape native so
-        # the fused kernel remains visible to FlagTree; route all other norms
-        # through FlagGems rather than widening the native bypass.
-        if current_platform.device_type == "musa" and self.hidden_size == 128:
-            return self.forward_native(x, residual)
+        if self.hidden_size in _NATIVE_RMSNORM_HIDDEN_SIZES:
+            return RMSNorm.forward_native(self, x, residual)
         return _rms_norm(self, x, residual)
 
     def forward_cuda(
@@ -42,4 +49,4 @@ class RMSNormFL(RMSNorm):
         return self.forward_oot(x, residual)
 
 
-__all__ = ["RMSNormFL"]
+__all__ = ["RMSNormFL", "set_native_rmsnorm_hidden_sizes"]

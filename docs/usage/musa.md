@@ -36,7 +36,11 @@ the plugin installed on top. On that stack the plugin selects Inductor and
 vLLM's upstream `CUDAGraphWrapper`, matching the native vendor graph path. The
 TorchMUSA 2.9 image above keeps the FX/eager compatibility path. The CI image
 pin has not been moved to the 2.11 image yet; update it only after the runner
-has been validated with the same dependency policy.
+has been validated with the same dependency policy. The official image does
+not include FlagGems, FlagTree or FlagGems-vllm; the Qwen3-Reranker profile
+requires the matching companion operator builds and FlagTree 3.6 TLE runtime.
+Install the public dependencies only after the companion operator PRs merge
+and are pinned to public commits (D3).
 
 ## Required dependencies and issue handling
 
@@ -221,10 +225,18 @@ from `--enforce-eager`, which disables graph execution. On TorchMUSA 2.11 the
 plugin detects the concrete graph APIs and selects `inductor` plus the upstream
 `CUDAGraphWrapper` automatically; no plugin-specific graph wrapper is needed.
 
-Compiled inference with gradients disabled uses MUSA-specific RMSNorm, SiLU and
-rotary operator boundaries. Their fake metadata and mutation schemas keep
-Python device helpers outside the traced graph. Eager, gradient-enabled and
-other-platform paths retain their own operator dispatch.
+Compiled inference with gradients disabled uses the MUSA SiLU and rotary
+operator boundaries and the FlagGems dispatch route for layer-wide RMSNorm.
+Their fake metadata and mutation schemas keep Python device helpers outside the
+traced graph. The validated Qwen3-Reranker-8B profile opts head-wise D=128 Q/K
+RMSNorm into vLLM's native IR op so Inductor keeps the native fused kernel
+shape; the profile clears that override for every other model and platform.
+
+For that same Qwen3-Reranker profile on MUSA TorchMUSA 2.11, the plugin restores
+Inductor horizontal fusion (`combo_kernels=True`) after the conservative global
+MUSA guard while keeping combo-kernel autotuning disabled to avoid warmup OOM.
+Other MUSA models keep the global guard and the platform's default IR
+priorities.
 
 ## Graph behavior and limitations
 

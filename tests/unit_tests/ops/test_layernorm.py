@@ -17,10 +17,14 @@ class TestRMSNormFL:
     def current_vllm_config(self):
         from vllm.config import VllmConfig, set_current_vllm_config
 
+        from vllm_fl.ops import layernorm
+
         config = VllmConfig()
         config.compilation_config.custom_ops = ["all"]
+        layernorm.set_native_rmsnorm_hidden_sizes(())
         with set_current_vllm_config(config):
             yield
+        layernorm.set_native_rmsnorm_hidden_sizes(())
 
     @pytest.fixture
     def mock_cached_op(self):
@@ -100,60 +104,29 @@ class TestRMSNormFL:
         mock_cached_op.assert_called_once_with(layer, x, None)
         assert result is expected
 
-    def test_forward_oot_keeps_per_head_norm_native_on_musa(
-        self, monkeypatch, mock_cached_op
-    ):
-        """Small MUSA per-head norms stay native so Inductor keeps them fused."""
-        from vllm.platforms import current_platform
+    def test_forward_oot_routes_selected_hidden_size_to_native(self, mock_cached_op):
+        from vllm.model_executor.layers.layernorm import RMSNorm
 
-        from vllm_fl.ops.layernorm import RMSNormFL
+        from vllm_fl.ops.layernorm import RMSNormFL, set_native_rmsnorm_hidden_sizes
 
-        monkeypatch.setattr(current_platform, "device_type", "musa")
+        set_native_rmsnorm_hidden_sizes((128,))
         layer = RMSNormFL(hidden_size=128)
-        x = torch.randn(2, 128)
-        expected = torch.randn(2, 128)
+        x = torch.randn(2, 4, 128)
 
-        with patch.object(layer, "forward_native", return_value=expected) as native:
+        with patch.object(RMSNorm, "forward_native", return_value="native") as native:
             result = layer.forward_oot(x)
 
-        native.assert_called_once_with(x, None)
+        assert result == "native"
+        native.assert_called_once_with(layer, x, None)
         mock_cached_op.assert_not_called()
-        assert result is expected
 
-    def test_forward_oot_keeps_dispatch_for_small_norm_on_non_musa(
-        self, monkeypatch, mock_cached_op
-    ):
-        """The MUSA fusion gate must not change other platforms."""
-        from vllm.platforms import current_platform
+    def test_forward_oot_keeps_unselected_hidden_size_on_dispatch(self, mock_cached_op):
+        from vllm_fl.ops.layernorm import RMSNormFL, set_native_rmsnorm_hidden_sizes
 
-        from vllm_fl.ops.layernorm import RMSNormFL
+        set_native_rmsnorm_hidden_sizes((128,))
+        layer = RMSNormFL(hidden_size=4096)
+        x = torch.randn(2, 4096)
+        mock_cached_op.return_value = "flagos"
 
-        monkeypatch.setattr(current_platform, "device_type", "cuda")
-        layer = RMSNormFL(hidden_size=128)
-        x = torch.randn(2, 128)
-        expected = torch.randn(2, 128)
-        mock_cached_op.return_value = expected
-
-        result = layer.forward_oot(x)
-
+        assert layer.forward_oot(x) == "flagos"
         mock_cached_op.assert_called_once_with(layer, x, None)
-        assert result is expected
-
-    def test_forward_oot_dispatches_unvalidated_small_norm_on_musa(
-        self, monkeypatch, mock_cached_op
-    ):
-        """The native bypass is limited to the validated D=128 per-head norm."""
-        from vllm.platforms import current_platform
-
-        from vllm_fl.ops.layernorm import RMSNormFL
-
-        monkeypatch.setattr(current_platform, "device_type", "musa")
-        layer = RMSNormFL(hidden_size=512)
-        x = torch.randn(2, 512)
-        expected = torch.randn(2, 512)
-        mock_cached_op.return_value = expected
-
-        result = layer.forward_oot(x)
-
-        mock_cached_op.assert_called_once_with(layer, x, None)
-        assert result is expected

@@ -240,7 +240,7 @@ def fixture(
         {"benchmark_combo_kernel": True},
     ],
 )
-def test_combo_kernels_enabled_without_autotuning_on_musa(
+def test_combo_kernels_stay_conservative_on_musa_without_profile(
     monkeypatch, device, initial_options
 ):
     platform, vconfig, _ = fixture(
@@ -282,13 +282,63 @@ def test_combo_kernels_enabled_without_autotuning_on_musa(
         config.set_splitting_ops_for_v1("allgather_reducescatter", 3)
         expected = before_platform.copy()
         if device == "musa":
-            expected.update(combo_kernels=True, benchmark_combo_kernel=False)
+            expected.update(combo_kernels=False, benchmark_combo_kernel=False)
         assert options == expected
         assert config.inductor_compile_config is options
         assert config.backend == "inductor"
         assert config.mode is Mode.VLLM_COMPILE
         assert config.cudagraph_mode is GraphMode.PIECEWISE
         assert config.cudagraph_capture_sizes is capture_sizes
+
+
+def test_combo_kernels_enabled_for_qwen3_reranker_profile(monkeypatch):
+    platform, vconfig, _ = fixture(
+        device="musa",
+        backend="mccl",
+        musa_inductor_runtime=True,
+        tp=1,
+        dp=1,
+    )
+    platform.torch_device_fn = SimpleNamespace(get_device_name=lambda _: "MTT S5000")
+    vconfig.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="qwen3",
+            architectures=["Qwen3ForSequenceClassification"],
+            hidden_size=4096,
+            head_dim=128,
+            num_attention_heads=32,
+            is_original_qwen3_reranker=True,
+        ),
+        dtype=torch.bfloat16,
+        runner_type="pooling",
+        quantization=None,
+        enforce_eager=False,
+        is_mm_prefix_lm=False,
+        is_moe=False,
+        use_mla=False,
+    )
+    config = vconfig.compilation_config
+    config.inductor_compile_config.update(
+        combo_kernels=False, benchmark_combo_kernel=False
+    )
+    config.backend = "inductor"
+    config.cudagraph_mm_encoder = False
+    config.encoder_cudagraph_token_budgets = []
+    config.cudagraph_capture_sizes = [1, 2, 4, 512]
+    monkeypatch.setitem(
+        CONFIG_NS, "is_torch_equal_or_newer", lambda version: version == "2.9.0.dev"
+    )
+    monkeypatch.setitem(CONFIG_NS, "envs", SimpleNamespace(VLLM_LOGGING_LEVEL="INFO"))
+    monkeypatch.setitem(
+        CONFIG_NS,
+        "current_platform",
+        SimpleNamespace(is_cpu=lambda: False, get_compile_backend=lambda: "inductor"),
+    )
+
+    platform.check_and_update_config(vconfig)
+
+    assert config.inductor_compile_config["combo_kernels"] is True
+    assert config.inductor_compile_config["benchmark_combo_kernel"] is False
 
 
 def test_combo_kernels_stay_disabled_on_older_musa_runtime(monkeypatch):
