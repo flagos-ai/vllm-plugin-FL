@@ -253,6 +253,37 @@ class TestCompileOrWarmUp:
         worker_mod.WorkerFL.compile_or_warm_up_model(w)
         assert captured == [1]
 
+    @pytest.mark.parametrize("enabled,expected", [(True, 1), (False, 0)])
+    def test_v2_kernel_warmup_follows_enable_jit_warmup(
+        self, monkeypatch, enabled, expected
+    ):
+        # enforce_eager clears enable_jit_warmup, and upstream's gpu_worker
+        # skips warmup_kernels in that case. A vendor compiler that cannot
+        # lower one of vllm's own warmup kernels must not be forced through
+        # it at startup.
+        compilation = _ns(
+            mode=CompilationMode.NONE,
+            backend="eager",
+            compile_sizes=None,
+            cudagraph_capture_sizes=None,
+            cudagraph_mode=CUDAGraphMode.NONE,
+            compilation_time=0.0,
+            encoder_compilation_time=0.0,
+            get_compile_ranges=lambda: [],
+        )
+        platform = _ns(device_type="cuda", vendor_name="nvidia")
+        self._pin_platform(monkeypatch, platform)
+        w, _ = self._worker(compilation, _ns(enforce_eager=True), platform)
+        w.use_v2_model_runner = True
+        w.vllm_config.kernel_config.enable_jit_warmup = enabled
+        calls = []
+        monkeypatch.setattr(worker_mod, "kernel_warmup", lambda w: None, raising=False)
+        monkeypatch.setattr(
+            worker_mod, "warmup_kernels", lambda *a: calls.append(a), raising=False
+        )
+        worker_mod.WorkerFL.compile_or_warm_up_model(w)
+        assert len(calls) == expected
+
 
 class TestSimpleWorkerDelegations:
     def _runner_worker(self):
