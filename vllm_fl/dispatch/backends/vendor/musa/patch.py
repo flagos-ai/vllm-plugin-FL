@@ -29,6 +29,14 @@ def apply_musa_patches():
     patch_triton_mtgpu_alias_for_musa()
     patch_device_config_for_musa()
     patch_musa_vision_rotary_layout()
+    patch_musa_kvcache()
+
+
+def patch_musa_kvcache():
+    """Route the vendor FA KV-cache write to FlagGems-vllm when available."""
+    from vllm_fl.patches.musa_kvcache import apply_musa_kvcache_patch
+
+    apply_musa_kvcache_patch()
 
 
 def patch_topk_topp_sampler():

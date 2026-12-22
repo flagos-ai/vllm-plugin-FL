@@ -55,6 +55,7 @@ def register_builtins(registry) -> None:
         "silu_and_mul",
         "gelu_and_mul",
         "rms_norm",
+        "embedding",
         "rotary_embedding",
         "attention_backend",
         "moe_align_block_size",

@@ -20,6 +20,9 @@ from vllm_fl.utils import get_op_config
 
 logger = logging.getLogger(__name__)
 
+_POLICY_EPOCH = 0
+_POLICY_EPOCH_LOCK = threading.Lock()
+
 
 # Valid preference values for VLLM_FL_PREFER
 PREFER_DEFAULT = "flagos"
@@ -154,11 +157,9 @@ class PolicyManager:
     _lock = threading.Lock()
 
     def __init__(self):
-        if hasattr(self, "_policy_epoch"):
+        if hasattr(self, "_global_policy_lock"):
             return
 
-        self._policy_epoch = 0
-        self._policy_epoch_lock = threading.Lock()
         self._global_policy = None
         self._global_policy_lock = threading.Lock()
 
@@ -179,13 +180,14 @@ class PolicyManager:
 
     def get_policy_epoch(self) -> int:
         """Get the current policy epoch."""
-        return self._policy_epoch
+        return _POLICY_EPOCH
 
     def bump_policy_epoch(self) -> int:
         """Bump the policy epoch and return the new value."""
-        with self._policy_epoch_lock:
-            self._policy_epoch += 1
-            return self._policy_epoch
+        global _POLICY_EPOCH
+        with _POLICY_EPOCH_LOCK:
+            _POLICY_EPOCH += 1
+            return _POLICY_EPOCH
 
     def get_policy(self) -> SelectionPolicy:
         """Get the current effective policy (context or global)."""
@@ -493,8 +495,8 @@ class _PolicyContext:
 
 # Convenience functions for easier access
 def get_policy_epoch() -> int:
-    """Get the current policy epoch."""
-    return PolicyManager.get_instance().get_policy_epoch()
+    """Return the process-wide policy epoch without tracing manager locks."""
+    return _POLICY_EPOCH
 
 
 def bump_policy_epoch() -> int:

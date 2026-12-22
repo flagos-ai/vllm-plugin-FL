@@ -103,6 +103,12 @@ class ReferenceBackend(Backend):
 
         return rms_norm_torch(obj, x, residual)
 
+    def embedding(self, obj, indices: torch.Tensor) -> torch.Tensor:
+        """Embed token indices using the PyTorch reference path."""
+        from .impl.embedding import embedding_torch
+
+        return embedding_torch(obj, indices)
+
     def rotary_embedding(
         self,
         obj,

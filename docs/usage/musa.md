@@ -28,6 +28,20 @@ MUSA dependency wheels. Preserve its Torch, TorchMUSA and SDK packages when
 installing the plugin. Generic PyPI Torch, CUDA wheels or an unpatched FlagTree
 build are not substitutes for this MUSA stack.
 
+The official Moore Threads vLLM 0.28 image
+`registry.mthreads.com/mcconline/vllm-openai:v0.28.0-amd64-ph1-musa5.2.0`
+(Torch/TorchMUSA `2.11.0.post2+musa5.2.0`, MUSA SDK 5.2.0, Triton 3.2.0) is
+also validated on MTT S5000 for Qwen3-Reranker-8B with `VLLM_PLUGINS=fl` and
+the plugin installed on top. On that stack the plugin selects Inductor and
+vLLM's upstream `CUDAGraphWrapper`, matching the native vendor graph path. The
+TorchMUSA 2.9 image above keeps the FX/eager compatibility path. The CI image
+pin has not been moved to the 2.11 image yet; update it only after the runner
+has been validated with the same dependency policy. The official image does
+not include FlagGems, FlagTree or FlagGems-vllm; the Qwen3-Reranker profile
+requires the matching companion operator builds and FlagTree 3.6 TLE runtime.
+Install the public dependencies only after the companion operator PRs merge
+and are pinned to public commits (D3).
+
 ## Required dependencies and issue handling
 
 **Use the pinned image above for this guide. Its corrected FlagGems and FlagTree
@@ -204,25 +218,37 @@ non-empty `choices[0].message.content`. Stop the server with Ctrl-C, then `exit`
 the container shell; `--rm` removes this container. If port 8000 is occupied,
 change the host side of `--publish` and the two curl URLs together.
 
-MUSA selects the V1 runner and MCCL communication. The default compiler adapter
-is FX/eager: Dynamo tracing, piecewise splitting and native graph replay remain
-enabled. This setting is different from `--enforce-eager`, which disables graph
-execution. Explicit Inductor selection remains experimental for this stack.
+MUSA selects the V1 runner and MCCL communication. On the TorchMUSA 2.9 CI
+stack the default compiler adapter is FX/eager: Dynamo tracing, piecewise
+splitting and native graph replay remain enabled. This setting is different
+from `--enforce-eager`, which disables graph execution. On TorchMUSA 2.11 the
+plugin detects the concrete graph APIs and selects `inductor` plus the upstream
+`CUDAGraphWrapper` automatically; no plugin-specific graph wrapper is needed.
 
-Compiled inference with gradients disabled uses MUSA-specific RMSNorm, SiLU and
-rotary operator boundaries. Their fake metadata and mutation schemas keep
-Python device helpers outside the traced graph. Eager, gradient-enabled and
-other-platform paths retain their own operator dispatch.
+Compiled inference with gradients disabled uses the MUSA SiLU and rotary
+operator boundaries and the FlagGems dispatch route for layer-wide RMSNorm.
+Their fake metadata and mutation schemas keep Python device helpers outside the
+traced graph. The validated Qwen3-Reranker-8B profile opts head-wise D=128 Q/K
+RMSNorm into vLLM's native IR op so Inductor keeps the native fused kernel
+shape; the profile clears that override for every other model and platform.
+
+For that same Qwen3-Reranker profile on MUSA TorchMUSA 2.11, the plugin restores
+Inductor horizontal fusion (`combo_kernels=True`) after the conservative global
+MUSA guard while keeping combo-kernel autotuning disabled to avoid warmup OOM.
+Other MUSA models keep the global guard and the platform's default IR
+priorities.
 
 ## Graph behavior and limitations
 
-MUSA graph handling lives in
+On TorchMUSA 2.11, graph capture and replay use vLLM's upstream
+`vllm.compilation.cuda_graph.CUDAGraphWrapper` with Inductor. The TorchMUSA 2.9
+compatibility path lives in
 [`dispatch/backends/vendor/musa/graph.py`](../../vllm_fl/dispatch/backends/vendor/musa/graph.py).
-Capture and replay use `torch.musa.MUSAGraph` directly. Captured inputs stay owned
-by the graph; output views are reconstructed from storage and tensor metadata.
-Stable captured buffers replay. Calls with replacement input allocations execute
-the original callable so mutations and output aliases remain visible to the
-caller.
+That compatibility path captures and replays with `torch.musa.MUSAGraph`
+directly. Captured inputs stay owned by the graph; output views are
+reconstructed from storage and tensor metadata. Stable captured buffers replay.
+Calls with replacement input allocations execute the original callable so
+mutations and output aliases remain visible to the caller.
 
 All configured capture sizes and their order are retained. A process-wide budget
 admits at most 1900 live native graphs, including reservations for pending
@@ -251,6 +277,11 @@ six inference and five serving configurations for PR validation, retaining the
 0.6B smoke cases alongside all four 27B/35B modes. Nightly also includes
 concurrent cases; MUSA E2E cases run serially to avoid overlapping
 MCCL group initialization.
+
+The CI configuration still pins the TorchMUSA 2.9 image listed above. The
+TorchMUSA 2.11 / official vLLM 0.28 stack is validated separately on MTT S5000;
+update the CI image only after validating its vendor wheels and runner image
+under the same dependency policy.
 
 Use the repository's `ci.yml` platform selection. Runner labels and device
 environment settings come from the

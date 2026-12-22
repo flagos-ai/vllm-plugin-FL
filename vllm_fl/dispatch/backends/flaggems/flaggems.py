@@ -110,6 +110,12 @@ class FlagGemsBackend(Backend):
 
         return rms_norm_flaggems(obj, x, residual)
 
+    def embedding(self, obj, indices: torch.Tensor) -> torch.Tensor:
+        """Embed token indices using FlagGems."""
+        from .impl.embedding import embedding_flaggems
+
+        return embedding_flaggems(obj, indices)
+
     def rotary_embedding(
         self,
         obj,
@@ -163,8 +169,9 @@ class FlagGemsBackend(Backend):
         """
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        # TritonAttentionBackend requires CUDA, check if available
-        if not torch.cuda.is_available():
+        # TritonAttentionBackend requires a CUDA-compatible device.
+        musa_available = hasattr(torch, "musa") and torch.musa.is_available()
+        if not (torch.cuda.is_available() or musa_available):
             raise RuntimeError(
                 "TritonAttentionBackend requires CUDA but CUDA is not available. "
                 "Falling back to vendor implementation."

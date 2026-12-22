@@ -289,6 +289,7 @@ from vllm_fl.dispatch.io_dumper import (
     init_io_dump_from_env,
     register_io_module_hooks,
 )
+from vllm_fl.utils import get_torch_profiler_activities
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -7465,8 +7466,8 @@ class ModelRunnerFL(
             )
             profiler = torch.profiler.profile(
                 activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.CUDA,
+                    getattr(torch.profiler.ProfilerActivity, activity)
+                    for activity in get_torch_profiler_activities()
                 ],
                 record_shapes=True,
                 profile_memory=True,

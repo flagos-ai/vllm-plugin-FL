@@ -44,7 +44,13 @@ def _fused_add_rms_norm_fake(
 
 
 def _silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
-    from flag_gems.fused.silu_and_mul import silu_and_mul_out
+    try:
+        from flag_gems.fused.silu_and_mul import silu_and_mul_out
+    except ImportError:
+        # FlagGems moved vLLM-specific fused helpers out of ``fused`` on newer
+        # trees; older wheels still expose the fused module. ImportError also
+        # covers a present module that no longer exports the symbol.
+        from flag_gems.deprecated.silu_and_mul import silu_and_mul_out
 
     d = x.shape[-1] // 2
     # The out variant launches the same FlagGems pointwise kernel and gives
@@ -54,6 +60,20 @@ def _silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
 
 def _silu_and_mul_fake(out: torch.Tensor, x: torch.Tensor) -> None:
     return None
+
+
+def _embedding(weight: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    from flag_gems.ops.embedding import embedding as gems_embedding
+
+    return gems_embedding(weight, indices)
+
+
+def _embedding_fake(weight: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    return torch.empty(
+        (*indices.shape, weight.shape[-1]),
+        dtype=weight.dtype,
+        device=weight.device,
+    )
 
 
 def _rotary_embedding(
@@ -148,6 +168,13 @@ direct_register_custom_op(
     target_lib=_LIB,
     dispatch_key="PrivateUse1",
 )
+direct_register_custom_op(
+    "embedding",
+    _embedding,
+    fake_impl=_embedding_fake,
+    target_lib=_LIB,
+    dispatch_key="PrivateUse1",
+)
 
 
 direct_register_custom_op(
@@ -188,6 +215,10 @@ def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x[..., :d])
     torch.ops.vllm_fl_musa.silu_and_mul(out, x)
     return out
+
+
+def embedding(weight: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    return torch.ops.vllm_fl_musa.embedding(weight, indices)
 
 
 def rotary_embedding(

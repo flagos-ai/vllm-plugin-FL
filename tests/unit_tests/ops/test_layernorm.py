@@ -17,10 +17,14 @@ class TestRMSNormFL:
     def current_vllm_config(self):
         from vllm.config import VllmConfig, set_current_vllm_config
 
+        from vllm_fl.ops import layernorm
+
         config = VllmConfig()
         config.compilation_config.custom_ops = ["all"]
+        layernorm.set_native_rmsnorm_hidden_sizes(())
         with set_current_vllm_config(config):
             yield
+        layernorm.set_native_rmsnorm_hidden_sizes(())
 
     @pytest.fixture
     def mock_cached_op(self):
@@ -31,7 +35,7 @@ class TestRMSNormFL:
         """Test that initialization creates weight parameter with correct shape."""
         from vllm_fl.ops.layernorm import RMSNormFL
 
-        hidden_size = 128
+        hidden_size = 1024
         eps = 1e-5
         layer = RMSNormFL(hidden_size=hidden_size, eps=eps)
 
@@ -42,7 +46,7 @@ class TestRMSNormFL:
         """Test forward_oot calls dispatch system correctly without residual."""
         from vllm_fl.ops.layernorm import RMSNormFL
 
-        hidden_size = 128
+        hidden_size = 1024
         mock_cached_op.return_value = torch.randn(2, hidden_size)
 
         layer = RMSNormFL(hidden_size=hidden_size)
@@ -60,7 +64,7 @@ class TestRMSNormFL:
         """Test forward_oot passes residual to dispatch system."""
         from vllm_fl.ops.layernorm import RMSNormFL
 
-        hidden_size = 128
+        hidden_size = 1024
         mock_cached_op.return_value = (
             torch.randn(2, hidden_size),
             torch.randn(2, hidden_size),
@@ -87,7 +91,7 @@ class TestRMSNormFL:
         if not current_platform.is_cuda():
             pytest.skip("CUDA dispatch test requires the NVIDIA test environment")
 
-        hidden_size = 128
+        hidden_size = 1024
         expected = torch.randn(2, hidden_size)
         mock_cached_op.return_value = expected
 
@@ -99,3 +103,30 @@ class TestRMSNormFL:
 
         mock_cached_op.assert_called_once_with(layer, x, None)
         assert result is expected
+
+    def test_forward_oot_routes_selected_hidden_size_to_native(self, mock_cached_op):
+        from vllm.model_executor.layers.layernorm import RMSNorm
+
+        from vllm_fl.ops.layernorm import RMSNormFL, set_native_rmsnorm_hidden_sizes
+
+        set_native_rmsnorm_hidden_sizes((128,))
+        layer = RMSNormFL(hidden_size=128)
+        x = torch.randn(2, 4, 128)
+
+        with patch.object(RMSNorm, "forward_native", return_value="native") as native:
+            result = layer.forward_oot(x)
+
+        assert result == "native"
+        native.assert_called_once_with(layer, x, None)
+        mock_cached_op.assert_not_called()
+
+    def test_forward_oot_keeps_unselected_hidden_size_on_dispatch(self, mock_cached_op):
+        from vllm_fl.ops.layernorm import RMSNormFL, set_native_rmsnorm_hidden_sizes
+
+        set_native_rmsnorm_hidden_sizes((128,))
+        layer = RMSNormFL(hidden_size=4096)
+        x = torch.randn(2, 4096)
+        mock_cached_op.return_value = "flagos"
+
+        assert layer.forward_oot(x) == "flagos"
+        mock_cached_op.assert_called_once_with(layer, x, None)

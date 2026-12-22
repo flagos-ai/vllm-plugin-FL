@@ -345,6 +345,7 @@ OOT_OP_NAMES = [
     "silu_and_mul",
     "gelu_and_mul",
     "rms_norm",
+    "embedding",
     "rotary_embedding",
     "fused_moe",
     "unquantized_fused_moe_method",
@@ -418,6 +419,25 @@ def is_oot_enabled() -> bool:
         return False
     enabled_str = os.environ.get("VLLM_FL_OOT_ENABLED", "1")
     return enabled_str.lower() in ("1", "true")
+
+
+def get_torch_profiler_activities() -> list[str]:
+    """Return the ``torch.profiler`` activities for the active platform.
+
+    MUSA and other PrivateUse1 accelerators emit device kernel events through
+    ``ProfilerActivity.PrivateUse1``. Asking for ``CUDA`` there records CPU ops
+    and launch calls only, leaving operator inventories empty.
+    """
+    from vllm.platforms import current_platform
+
+    device_type = getattr(current_platform, "device_type", "")
+    if device_type == "musa":
+        return ["CPU", "PrivateUse1"]
+    if device_type == "xpu":
+        return ["CPU", "XPU"]
+    if device_type == "cpu":
+        return ["CPU"]
+    return ["CPU", "CUDA"]
 
 
 if __name__ == "__main__":

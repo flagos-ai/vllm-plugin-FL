@@ -100,6 +100,15 @@ def register_builtins(registry) -> None:
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
+        # Embedding
+        OpImpl(
+            op_name="embedding",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(backend.embedding, is_avail),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
         # Rotary Embedding
         OpImpl(
             op_name="rotary_embedding",

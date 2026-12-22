@@ -11,7 +11,7 @@ access -- ``from vllm_fl.ops import activation`` or
 
 import importlib
 
-__all__ = ["activation", "rotary_embedding"]
+__all__ = ["activation", "embedding", "rotary_embedding"]
 
 
 def __getattr__(name):
