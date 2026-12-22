@@ -1729,22 +1729,26 @@ def test_load_kunlunxin_flagcx_api_prefers_wrapper(load_communicator, tmp_path):
         'MARKER = "kunlunxin-wrapper"\n', encoding="utf-8"
     )
     saved = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == "plugin" or name.startswith("plugin.")
+        name: sys.modules.pop(name)
+        for name in (
+            "plugin",
+            "plugin.interservice",
+            "plugin.interservice.flagcx_wrapper",
+        )
+        if name in sys.modules
     }
-    for name in saved:
-        sys.modules.pop(name, None)
-    saved_path = list(sys.path)
     sys.path.insert(0, str(root))
     try:
         api = module._load_kunlunxin_flagcx_api(str(root))
         assert getattr(api, "MARKER", None) == "kunlunxin-wrapper"
     finally:
-        sys.path[:] = saved_path
-        for name in list(sys.modules):
-            if name == "plugin" or name.startswith("plugin."):
-                sys.modules.pop(name, None)
+        sys.path.remove(str(root))
+        for name in (
+            "plugin",
+            "plugin.interservice",
+            "plugin.interservice.flagcx_wrapper",
+        ):
+            sys.modules.pop(name, None)
         sys.modules.update(saved)
 
 
@@ -1866,23 +1870,26 @@ def test_plain_path_non_import_error_reraises(load_communicator, monkeypatch, tm
     (tmp / "plugin" / "interservice" / "flagcx_wrapper.py").write_text(
         "raise OSError('no such device')\n", encoding="utf-8"
     )
-    plugin_modules = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == "plugin" or name.startswith("plugin.")
-    }
-    for name in plugin_modules:
-        sys.modules.pop(name, None)
     monkeypatch.setenv("FLAGCX_PATH", str(tmp_path / "elsewhere"))
+    wrapper_modules = (
+        "plugin",
+        "plugin.interservice",
+        "plugin.interservice.flagcx_wrapper",
+    )
+    saved = {
+        name: sys.modules.pop(name) for name in wrapper_modules if name in sys.modules
+    }
     monkeypatch.syspath_prepend(str(tmp))
     try:
         with pytest.raises(OSError, match="no such device"):
             load_communicator()
     finally:
-        for name in list(sys.modules):
-            if name == "plugin" or name.startswith("plugin."):
-                sys.modules.pop(name, None)
-        sys.modules.update(plugin_modules)
+        # The failed import leaves the parent packages cached with __path__
+        # pointing at this temporary tree; drop them so later tests resolve
+        # the wrapper from their own environment.
+        for name in wrapper_modules:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def test_is_trace_tensor_variants(load_communicator):
