@@ -17,10 +17,14 @@ class TestRMSNormFL:
     def current_vllm_config(self):
         from vllm.config import VllmConfig, set_current_vllm_config
 
+        from vllm_fl.ops import layernorm
+
         config = VllmConfig()
         config.compilation_config.custom_ops = ["all"]
+        layernorm.set_native_rmsnorm_hidden_sizes(())
         with set_current_vllm_config(config):
             yield
+        layernorm.set_native_rmsnorm_hidden_sizes(())
 
     @pytest.fixture
     def mock_cached_op(self):
@@ -77,6 +81,33 @@ class TestRMSNormFL:
         assert call_args[0][0] is layer  # self
         assert torch.equal(call_args[0][1], x)
         assert torch.equal(call_args[0][2], residual)
+
+    def test_forward_oot_routes_selected_hidden_size_to_native(self, mock_cached_op):
+        from vllm.model_executor.layers.layernorm import RMSNorm
+
+        from vllm_fl.ops.layernorm import RMSNormFL, set_native_rmsnorm_hidden_sizes
+
+        set_native_rmsnorm_hidden_sizes((128,))
+        layer = RMSNormFL(hidden_size=128)
+        x = torch.randn(2, 4, 128)
+
+        with patch.object(RMSNorm, "forward_native", return_value="native") as native:
+            result = layer.forward_oot(x)
+
+        assert result == "native"
+        native.assert_called_once_with(layer, x, None)
+        mock_cached_op.assert_not_called()
+
+    def test_forward_oot_keeps_unselected_hidden_size_on_dispatch(self, mock_cached_op):
+        from vllm_fl.ops.layernorm import RMSNormFL, set_native_rmsnorm_hidden_sizes
+
+        set_native_rmsnorm_hidden_sizes((128,))
+        layer = RMSNormFL(hidden_size=4096)
+        x = torch.randn(2, 4096)
+        mock_cached_op.return_value = "flagos"
+
+        assert layer.forward_oot(x) == "flagos"
+        mock_cached_op.assert_called_once_with(layer, x, None)
 
     def test_cuda_layer_call_dispatches_to_cached_op(self, mock_cached_op):
         """The normal ``layer(...)`` path must use FL dispatch on CUDA."""

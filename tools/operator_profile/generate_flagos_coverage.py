@@ -7,10 +7,15 @@ import argparse
 import csv
 import json
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from rule.rule_coverage import classify_coverage, read_flagos_evidence
+from rule.rule_coverage import (
+    classify_coverage,
+    flagtree_kernels_from_metadata,
+    read_flagos_evidence,
+)
 
 COVERAGE_FIELDNAMES = [
     "operator_id",
@@ -62,12 +67,75 @@ def main() -> None:
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--plugin", required=True, type=Path)
     parser.add_argument("--flaggems-oplist", type=Path)
+    parser.add_argument(
+        "--flagtree-kernels",
+        default="",
+        help=(
+            "comma-separated Triton kernels whose compile metadata confirms "
+            "FlagTree execution (spec section 6 category 2)"
+        ),
+    )
+    parser.add_argument(
+        "--flagtree-metadata-dir",
+        type=Path,
+        help=(
+            "directory containing FlagTree compile metadata JSON files; valid "
+            "kernel names are derived from and validated against this metadata"
+        ),
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
 
     baseline = group_by_operator_id(read_rows(args.baseline))
     plugin = group_by_operator_id(read_rows(args.plugin))
     evidence = read_flagos_evidence(args.flaggems_oplist)
+    requested_flagtree = frozenset(
+        item.strip() for item in args.flagtree_kernels.split(",") if item.strip()
+    )
+    if requested_flagtree and args.flagtree_metadata_dir is None:
+        raise SystemExit(
+            "--flagtree-kernels requires --flagtree-metadata-dir so FlagTree "
+            "coverage is backed by validated compile metadata"
+        )
+    flagtree_metadata: dict[str, str] = {}
+    if args.flagtree_metadata_dir is not None:
+        flagtree_metadata = flagtree_kernels_from_metadata(args.flagtree_metadata_dir)
+        if not flagtree_metadata:
+            raise SystemExit(
+                f"no valid FlagTree 3.6 MUSA compile metadata under "
+                f"{args.flagtree_metadata_dir}"
+            )
+        if requested_flagtree:
+            missing = requested_flagtree - set(flagtree_metadata)
+            if missing:
+                raise SystemExit(
+                    "FlagTree kernels lack valid 3.6 MUSA compile metadata: "
+                    + ", ".join(sorted(missing))
+                )
+            flagtree_kernels = requested_flagtree
+        else:
+            flagtree_kernels = frozenset(flagtree_metadata)
+    else:
+        flagtree_kernels = requested_flagtree
+    observed_operators = frozenset(
+        name
+        for values in plugin.values()
+        for name in values["operator_names"]
+        if name.strip().lower() not in {"", "null"}
+    )
+    observed_kernels = frozenset(
+        kernel
+        for values in plugin.values()
+        for kernel in values["kernel_names"]
+        if kernel.strip()
+    )
+    evidence = replace(
+        evidence,
+        observed_operators=observed_operators,
+        observed_kernels=observed_kernels,
+        flagtree_kernels=flagtree_kernels,
+        flagtree_metadata=tuple(sorted(flagtree_metadata.items())),
+    )
 
     plugin_by_name: dict[str, set[int]] = defaultdict(set)
     for operator_id, values in plugin.items():

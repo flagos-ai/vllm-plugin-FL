@@ -25,13 +25,12 @@ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
     Returns:
         Output tensor of shape [..., d]
     """
-    if (
-        current_platform.device_type == "musa"
-        and x.device.type == "musa"
-        and torch.compiler.is_compiling()
-        and not torch.is_grad_enabled()
-    ):
-        return musa_silu_and_mul(x)
+    if current_platform.device_type == "musa" and x.device.type == "musa":
+        # Under torch.compile the opaque custom op keeps the Dynamo graph
+        # opaque and exposes an explicit mutation contract.  It still calls the
+        # FlagGems pointwise kernel, so no vendor kernel is reached here.
+        if torch.compiler.is_compiling() and not torch.is_grad_enabled():
+            return musa_silu_and_mul(x)
 
     from flaggems_vllm import silu_and_mul as gems_silu_and_mul
 

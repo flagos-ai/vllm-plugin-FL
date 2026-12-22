@@ -87,7 +87,6 @@ def test_accelerator_defaults_to_fl_runner(monkeypatch, vendor, requested, expec
     "device_type,vendor,error_pattern",
     [
         ("npu", "ascend", "Ascend.*VLLM_USE_V2_MODEL_RUNNER=0"),
-        ("musa", "mthreads", "MUSA.*VLLM_USE_V2_MODEL_RUNNER=0"),
         ("gcu", "enflame", "VLLM_USE_V2_MODEL_RUNNER=0"),
         ("gcu", "gcu", "VLLM_USE_V2_MODEL_RUNNER=0"),
         ("txda", "tsingmicro", "Tsingmicro TXDA.*VLLM_USE_V2_MODEL_RUNNER=0"),
@@ -453,3 +452,86 @@ def test_ascend_allows_layer_only_vllm_config(monkeypatch):
     assert config.model_config is None
     assert config.compilation_config.mode is CompilationMode.NONE
     assert config.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
+
+
+@pytest.mark.parametrize(
+    "torch_version,expected",
+    [
+        (
+            "2.9.0+musa4.3.5",
+            "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper",
+        ),
+        (
+            "2.11.0.post2+musa5.2.0",
+            "vllm.compilation.cuda_graph.CUDAGraphWrapper",
+        ),
+    ],
+)
+def test_musa_graph_wrapper_tracks_torch_runtime_contract(
+    monkeypatch, torch_version, expected
+):
+    import torch
+
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(torch, "__version__", torch_version)
+
+    assert PlatformFL.get_static_graph_wrapper_cls() == expected
+
+
+@pytest.mark.parametrize(
+    "torch_version,expected",
+    [("2.9.0+musa4.3.5", "eager"), ("2.11.0.post2+musa5.2.0", "inductor")],
+)
+def test_musa_compile_backend_follows_official_runtime_contract(
+    monkeypatch, torch_version, expected
+):
+    import torch
+
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(torch, "__version__", torch_version)
+
+    assert PlatformFL.get_compile_backend() == expected
+
+
+def test_musa_gated_qkv_priority_uses_available_native_provider():
+    from types import SimpleNamespace
+
+    from vllm.config.compilation import CompilationMode
+
+    from vllm_fl.platform import PlatformFL
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            backend="eager", mode=CompilationMode.VLLM_COMPILE
+        )
+    )
+    priority = PlatformFL.get_default_ir_op_priority(config)
+
+    assert priority.gated_qkv_rms_norm_rope == ["native"]
+    assert priority.rms_norm == ["vllm_c", "native"]
+
+
+def test_musa_platform_defaults_delegate_to_vendor(monkeypatch):
+    pytest.importorskip("vllm_musa.platform")
+    from vllm_musa.platform import MUSAPlatform
+
+    from vllm_fl.platform import PlatformFL
+
+    called = []
+    monkeypatch.setattr(PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(PlatformFL, "vendor_name", "mthreads")
+    monkeypatch.setattr(
+        MUSAPlatform,
+        "apply_config_platform_defaults",
+        classmethod(lambda cls, config: called.append(config)),
+    )
+    config = object()
+
+    PlatformFL.apply_config_platform_defaults(config)
+
+    assert called == [config]

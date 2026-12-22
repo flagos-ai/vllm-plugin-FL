@@ -23,6 +23,7 @@ from tools.operator_profile.extract_operator_shapes import (
 from tools.operator_profile.rule.rule_coverage import (
     FlagOSEvidence,
     classify_coverage,
+    flagtree_kernels_from_metadata,
     read_flagos_evidence,
 )
 from tools.operator_profile.rule.rule_map import (
@@ -328,6 +329,59 @@ def test_numbered_stages_share_a_generic_kernel_family():
     )
 
 
+def test_aten_and_runtime_operators_ignore_staged_kernel_suffixes():
+    mm = operator_descriptor(
+        "aten::mm",
+        "musa_asm_bf16bf16bf16bf16ssgemm_nt_tce_512_256x256B128_epilogue_persis_stage2",
+    )
+    addmm = operator_descriptor(
+        "aten::addmm",
+        "musa_asm_bf16bf16bf16bf16ssgemm_nt_tce_768_384x256B128_epilogue_mldz_persis_stage2",
+    )
+    runtime = operator_descriptor("FlashAttnVarlenFunc", "pipeline_stage2")
+
+    assert mm == ("aten::mm", "aten", ("operator", "aten", "aten::mm"))
+    assert addmm == (
+        "aten::addmm",
+        "aten",
+        ("operator", "aten", "aten::addmm"),
+    )
+    assert runtime == (
+        "FlashAttnVarlenFunc",
+        "runtime_operator",
+        ("operator", "runtime_operator", "FlashAttnVarlenFunc"),
+    )
+
+
+def test_operator_list_keeps_staged_aten_kernels_under_one_aten_id():
+    rows = operator_list_rows(
+        [
+            {
+                "operator_name": "aten::mm",
+                "kernel_name": "musa_asm_gemm_stage2",
+                "kernel_time_us": 2.0,
+            },
+            {
+                "operator_name": "aten::mm",
+                "kernel_name": "musa_asm_gemm",
+                "kernel_time_us": 3.0,
+            },
+            {
+                "operator_name": "extension::pipeline",
+                "kernel_name": "backend_pipeline_stage1",
+                "kernel_time_us": 1.0,
+            },
+        ]
+    )
+
+    aten_rows = [row for row in rows if row["operator_name"] == "aten::mm"]
+    assert len(aten_rows) == 2
+    assert {row["operator_id"] for row in aten_rows} == {1}
+    assert rows[0]["operator_name"] == "aten::mm"
+    assert rows[1]["operator_name"] == "aten::mm"
+    assert rows[2]["operator_name"] == "extension::pipeline"
+
+
 def test_collective_and_fused_collective_are_distinguished_by_semantics():
     pure = operator_descriptor(
         "extension::all_reduce",
@@ -365,6 +419,308 @@ def test_aten_coverage_uses_flaggems_enable_oplist():
     assert decision.covered is True
     assert decision.flagos_type == "flaggems"
     assert decision.evidence.startswith("flaggems_enable_oplist")
+
+
+def test_to_copy_does_not_count_as_copy_from_coverage(tmp_path, monkeypatch):
+    def to_copy():
+        pass
+
+    to_copy.__module__ = "flag_gems.ops.to"
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {"to_copy": [("_to_copy", to_copy)]}
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "[DEBUG] flag_gems.ops.to.to_copy: GEMS TO_COPY\n",
+        encoding="utf-8",
+    )
+
+    evidence = read_flagos_evidence(evidence_path)
+
+    assert evidence.aten_apis == {"aten::_to_copy"}
+    assert evidence.fused_apis == frozenset()
+    decision = classify_coverage(
+        operator_names={"aten::_copy_from"},
+        operator_kinds={"aten"},
+        kernel_names={"CastOp"},
+        evidence=evidence,
+    )
+    assert decision.covered is False
+    assert decision.flagos_type == "none"
+
+    other_path = tmp_path / "flaggems_enable_oplist_other.txt"
+    other_path.write_text(
+        "[DEBUG] flag_gems.ops.to.to_copy_extra: GEMS OTHER\n",
+        encoding="utf-8",
+    )
+    assert read_flagos_evidence(other_path).fused_apis == frozenset()
+
+
+def test_generic_triton_operator_is_not_covered_by_default():
+    decision = classify_coverage(
+        operator_names={"triton_poi_fused_unrelated_0"},
+        operator_kinds={"torch_compile"},
+        kernel_names={"triton_poi_fused_unrelated_0"},
+        evidence=FlagOSEvidence(
+            frozenset(),
+            frozenset(),
+            ("[DEBUG] flag_gems.ops.add.add: GEMS ADD",),
+        ),
+    )
+
+    assert decision.covered is False
+    assert decision.flagos_type == "none"
+    assert "Triton operator has no executed" in decision.evidence
+
+
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "triton_poi_fused_2",
+        "triton_poi_fused_clone_copy_index_select_slice_split_1",
+        "triton_red_fused_0",
+    ],
+)
+def test_native_torch_compile_kernels_require_flagtree_evidence(kernel_name):
+    observed = frozenset({kernel_name})
+    no_flagtree = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=observed,
+    )
+    complete = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=observed,
+        flagtree_kernels=observed,
+        flagtree_metadata=((kernel_name, "/tmp/metadata.json"),),
+    )
+
+    covered = classify_coverage(
+        operator_names={kernel_name},
+        operator_kinds={"torch_compile"},
+        kernel_names={kernel_name},
+        evidence=complete,
+    )
+    assert covered.covered is True
+    assert covered.flagos_type == "flagtree"
+    assert f"flagtree triton kernel: {kernel_name} <-" in covered.evidence
+
+    assert (
+        classify_coverage(
+            operator_names={kernel_name},
+            operator_kinds={"torch_compile"},
+            kernel_names={kernel_name},
+            evidence=no_flagtree,
+        ).covered
+        is False
+    )
+    missing_metadata = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=observed,
+        flagtree_kernels=observed,
+    )
+    assert (
+        classify_coverage(
+            operator_names={kernel_name},
+            operator_kinds={"torch_compile"},
+            kernel_names={kernel_name},
+            evidence=missing_metadata,
+        ).covered
+        is False
+    )
+    missing_trace = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        flagtree_kernels=observed,
+        flagtree_metadata=((kernel_name, "/tmp/metadata.json"),),
+    )
+    assert (
+        classify_coverage(
+            operator_names={kernel_name},
+            operator_kinds={"torch_compile"},
+            kernel_names={kernel_name},
+            evidence=missing_trace,
+        ).covered
+        is False
+    )
+
+
+def test_index_select_embedding_replacement_requires_plugin_observation():
+    lines = ("[DEBUG] flag_gems.ops.embedding.embedding: GEMS EMBEDDING_FORWARD",)
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        lines,
+        observed_operators=frozenset({"aten::embedding"}),
+    )
+    decision = classify_coverage(
+        operator_names={"aten::index_select"},
+        operator_kinds={"aten"},
+        kernel_names={"IndexSelectVectorKernel"},
+        evidence=evidence,
+    )
+    assert decision.covered is True
+    assert "aten::index_select <-" in decision.evidence
+
+    without_plugin = FlagOSEvidence(frozenset(), frozenset(), lines)
+    assert (
+        classify_coverage(
+            operator_names={"aten::index_select"},
+            operator_kinds={"aten"},
+            kernel_names={"IndexSelectVectorKernel"},
+            evidence=without_plugin,
+        ).covered
+        is False
+    )
+
+
+def test_custom_and_fused_replacements_require_observed_plugin_execution():
+    lines = (
+        "[DEBUG] flag_gems.fused.silu_and_mul.silu_and_mul_out: GEMS SILU_AND_MUL_OUT",
+        "[DEBUG] flag_gems.fused.fused_add_rms_norm.fused_add_rms_norm: "
+        "GEMS FUSED_ADD_RMS_NORM FORWARD",
+        "[DEBUG] flag_gems.ops.rms_norm.rms_norm_forward: GEMS RMS_NORM_FORWARD",
+    )
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        lines,
+        observed_operators=frozenset(
+            {
+                "vllm_fl_musa::silu_and_mul",
+                "vllm_fl_musa::fused_add_rms_norm",
+                "RmsNorm",
+                "vllm::unified_kv_cache_update",
+            }
+        ),
+        observed_kernels=frozenset({"reshape_and_cache_flash_kernel"}),
+    )
+    cases = {
+        "aten::_fused_swiglu_forward": "aten",
+        "_C_musa_ops::musa_fused_add_rms_norm": "custom",
+        "vllm::musa_csrc_rmsnorm": "custom",
+        "_C_musa_ops::musa_reshape_and_cache_flash_nhd": "custom",
+    }
+    for operator, kind in cases.items():
+        decision = classify_coverage(
+            operator_names={operator},
+            operator_kinds={kind},
+            kernel_names={"kernel"},
+            evidence=evidence,
+        )
+        assert decision.covered is True, operator
+        assert decision.flagos_type == "flaggems"
+        assert operator in decision.evidence
+
+    strided_evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        lines,
+        observed_operators=frozenset({"vllm::unified_kv_cache_update"}),
+        observed_kernels=frozenset({"_write_kv_cache"}),
+    )
+    strided = classify_coverage(
+        operator_names={"_C_musa_ops::musa_reshape_and_cache_flash_nhd"},
+        operator_kinds={"custom"},
+        kernel_names={"void vllm_musa::reshape_and_cache_flash_nhd_kernel<>"},
+        evidence=strided_evidence,
+    )
+    assert strided.covered is True
+
+
+def test_musa_vendor_gemm_markers_map_to_aten(tmp_path, monkeypatch):
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {}
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "[DEBUG] flag_gems._mthreads.ops.mm_vendor.mm_out: "
+        "GEMS_MTHREADS MM_OUT, M=8192, N=6144, K=4096\n"
+        "[DEBUG] flag_gems._mthreads.ops.mm_vendor.addmm_out: "
+        "GEMS_MTHREADS ADDMM_OUT, M=8192, N=4096, K=12288\n",
+        encoding="utf-8",
+    )
+
+    evidence = read_flagos_evidence(evidence_path)
+
+    assert evidence.aten_apis == {"aten::mm", "aten::addmm"}
+    assert evidence.delegated_apis == {"aten::mm", "aten::addmm"}
+    for operator in ("aten::mm", "aten::addmm"):
+        decision = classify_coverage(
+            operator_names={operator},
+            operator_kinds={"aten"},
+            kernel_names={"musa_asm_bf16gemm"},
+            evidence=evidence,
+        )
+        assert decision.covered is True
+        assert decision.flagos_type == "flaggems"
+        assert decision.evidence == (
+            f"flaggems_enable_oplist (vendor delegation): {operator}"
+        )
+
+
+@pytest.mark.parametrize(
+    "marker, operator",
+    [
+        ("MM_FMA", "aten::mm"),
+        ("MM_SQMMA", "aten::mm"),
+        ("MM_SQMMA_WS", "aten::mm"),
+        ("ADDMM_FMA", "aten::addmm"),
+        ("ADDMM_SQMMA", "aten::addmm"),
+        ("ADDMM_SQMMA_WS", "aten::addmm"),
+    ],
+)
+def test_musa_flag_gems_gemm_kernel_markers_map_to_aten(
+    tmp_path, monkeypatch, marker, operator
+):
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {}
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(f"GEMS_MTHREADS {marker}\n", encoding="utf-8")
+
+    evidence = read_flagos_evidence(evidence_path)
+
+    assert evidence.aten_apis == {operator}
+    assert evidence.delegated_apis == frozenset()
+    decision = classify_coverage(
+        operator_names={operator},
+        operator_kinds={"aten"},
+        kernel_names={"vendor_kernel"},
+        evidence=evidence,
+    )
+    assert decision.covered is True
+    assert decision.evidence == f"flaggems_enable_oplist: {operator}"
+
+
+def test_musa_max_marker_maps_to_aten_without_delegation(tmp_path, monkeypatch):
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {}
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "[DEBUG] flag_gems._mthreads.ops.max.max: GEMS_MTHREADS MAX\n",
+        encoding="utf-8",
+    )
+
+    evidence = read_flagos_evidence(evidence_path)
+
+    assert evidence.aten_apis == {"aten::max"}
+    assert evidence.delegated_apis == frozenset()
+    decision = classify_coverage(
+        operator_names={"aten::max"},
+        operator_kinds={"aten"},
+        kernel_names={"max_kernel_1"},
+        evidence=evidence,
+    )
+    assert decision.covered is True
+    assert decision.evidence == "flaggems_enable_oplist: aten::max"
 
 
 def test_void_communication_kernel_uses_communication_policy():
@@ -432,6 +788,72 @@ def test_flaggems_registry_maps_callable_without_module_false_positive(
 
     assert evidence.aten_apis == {"aten::zero_", "aten::_softmax", "aten::div_"}
     assert "aten::zeros" not in evidence.aten_apis
+
+
+def test_flaggems_musa_backend_registry_maps_to_aten(tmp_path, monkeypatch):
+    def true_divide():
+        pass
+
+    def norm_scalaropt_dim():
+        pass
+
+    true_divide.__module__ = "_mthreads.ops.div"
+    norm_scalaropt_dim.__module__ = "flag_gems.runtime.backend._mthreads.ops.norm"
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {
+        "true_divide": [("div.Tensor", true_divide)],
+        "norm_scalaropt_dim": [("norm.ScalarOpt_dim", norm_scalaropt_dim)],
+    }
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "[DEBUG] flag_gems.ops.div.true_divide: GEMS TRUE_DIVIDE\n"
+        "[DEBUG] flag_gems.runtime.backend._mthreads.ops.norm."
+        "norm_scalaropt_dim: GEMS_MTHREADS NORM_SCALAR_OPT_DIM\n",
+        encoding="utf-8",
+    )
+
+    evidence = read_flagos_evidence(evidence_path)
+
+    assert evidence.aten_apis == {"aten::div", "aten::norm"}
+
+
+def test_flag_gems_registry_rejects_non_flaggems_modules(tmp_path, monkeypatch):
+    def true_divide():
+        pass
+
+    true_divide.__module__ = "vendor.ops.div"
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {
+        "true_divide": [("div.Tensor", true_divide)],
+    }
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "[DEBUG] flag_gems.ops.div.true_divide: GEMS TRUE_DIVIDE\n",
+        encoding="utf-8",
+    )
+
+    assert read_flagos_evidence(evidence_path).aten_apis == frozenset()
+
+
+def test_flaggems_musa_short_alias_oplist_maps_to_aten(tmp_path, monkeypatch):
+    def true_divide():
+        pass
+
+    true_divide.__module__ = "_mthreads.ops.div"
+    flag_gems = ModuleType("flag_gems")
+    flag_gems.FULL_CONFIG_BY_FUNC = {
+        "true_divide": [("div.Tensor", true_divide)],
+    }
+    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    evidence_path = tmp_path / "flaggems_enable_oplist.txt"
+    evidence_path.write_text(
+        "_mthreads.ops.div.true_divide: GEMS_MTHREADS TRUE_DIVIDE\n",
+        encoding="utf-8",
+    )
+
+    assert read_flagos_evidence(evidence_path).aten_apis == {"aten::div"}
 
 
 def test_missing_flaggems_evidence_leaves_aten_undetermined():
@@ -517,6 +939,348 @@ def test_operator_without_decisive_evidence_has_empty_coverage_fields():
     assert decision.covered is None
     assert decision.flagos_type == ""
     assert decision.evidence == "insufficient evidence to determine FlagOS coverage"
+
+
+def test_musa_flaggems_vllm_attention_rules_require_replacement_evidence():
+    native_kernel = "bf16tce_flash_atten_512_256x128x128_varlen_causal"
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_operators=frozenset({"vllm::unified_attention_with_output"}),
+        observed_kernels=frozenset({"warp_attention", "gather_cache_kernel"}),
+    )
+
+    decision = classify_coverage(
+        operator_names={"FlashAttnVarlenFunc"},
+        operator_kinds={"custom"},
+        kernel_names={native_kernel},
+        evidence=evidence,
+    )
+    assert decision.covered is True
+    assert decision.flagos_type == "flaggems_vllm"
+    assert "native_kernel_absent" in decision.evidence
+
+    native_still_runs = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_operators=frozenset({"vllm::unified_attention_with_output"}),
+        observed_kernels=frozenset({"warp_attention", native_kernel}),
+    )
+    assert (
+        classify_coverage(
+            operator_names={"FlashAttnVarlenFunc"},
+            operator_kinds={"custom"},
+            kernel_names={native_kernel},
+            evidence=native_still_runs,
+        ).covered
+        is False
+    )
+
+    mutlass_kernel = (
+        "void mutlass::device_kernel<mate::attention::fmha::"
+        "FmhaFwdKernelWarpSpecialized<...>>(Params)"
+    )
+    mutlass = classify_coverage(
+        operator_names={"FlashAttnVarlenFunc"},
+        operator_kinds={"custom"},
+        kernel_names={mutlass_kernel},
+        evidence=evidence,
+    )
+    assert mutlass.covered is True
+    assert mutlass.flagos_type == "flaggems_vllm"
+
+    # The generic direct-attention kernel alone is not TLE attention evidence.
+    generic_only = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_operators=frozenset({"vllm::unified_attention_with_output"}),
+        observed_kernels=frozenset({"attention_kernel"}),
+    )
+    assert (
+        classify_coverage(
+            operator_names={"FlashAttnVarlenFunc"},
+            operator_kinds={"custom"},
+            kernel_names={native_kernel},
+            evidence=generic_only,
+        ).covered
+        is False
+    )
+
+
+def test_flagtree_slot_mapping_requires_explicit_flagtree_evidence():
+    observed = frozenset({"_compute_slot_mapping_kernel"})
+    no_flagtree = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_operators=frozenset({"vllm::unified_kv_cache_update"}),
+        observed_kernels=observed,
+    )
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=observed,
+        flagtree_kernels=frozenset({"_compute_slot_mapping_kernel"}),
+        flagtree_metadata=(("_compute_slot_mapping_kernel", "/tmp/metadata.json"),),
+    )
+
+    covered = classify_coverage(
+        operator_names={"_compute_slot_mapping_kernel"},
+        operator_kinds={"custom"},
+        kernel_names={"_compute_slot_mapping_kernel"},
+        evidence=evidence,
+    )
+    assert covered.covered is True
+    assert covered.flagos_type == "flagtree"
+    assert (
+        classify_coverage(
+            operator_names={"_compute_slot_mapping_kernel"},
+            operator_kinds={"custom"},
+            kernel_names={"_compute_slot_mapping_kernel"},
+            evidence=no_flagtree,
+        ).covered
+        is False
+    )
+    no_metadata = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_operators=frozenset({"vllm::unified_kv_cache_update"}),
+        observed_kernels=observed,
+        flagtree_kernels=frozenset({"_compute_slot_mapping_kernel"}),
+    )
+    assert (
+        classify_coverage(
+            operator_names={"_compute_slot_mapping_kernel"},
+            operator_kinds={"custom"},
+            kernel_names={"_compute_slot_mapping_kernel"},
+            evidence=no_metadata,
+        ).covered
+        is False
+    )
+    # The FlagTree rule must never leak to unrelated baseline rows.
+    assert (
+        classify_coverage(
+            operator_names={"aten::max"},
+            operator_kinds={"aten"},
+            kernel_names={"max_kernel"},
+            evidence=evidence,
+        ).covered
+        is False
+    )
+
+
+def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
+    valid = tmp_path / "cache1" / "_compute_slot_mapping_kernel.json"
+    valid.parent.mkdir()
+    valid.write_text(
+        json.dumps(
+            {
+                "name": "_compute_slot_mapping_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+                "hash": "abc123",
+            }
+        ),
+        encoding="utf-8",
+    )
+    duplicate = tmp_path / "cache2" / "_compute_slot_mapping_kernel.json"
+    duplicate.parent.mkdir()
+    duplicate.write_text(
+        json.dumps(
+            {
+                "name": "_compute_slot_mapping_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+                "hash": "def456",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_version = tmp_path / "bad_version.json"
+    bad_version.write_text(
+        json.dumps(
+            {
+                "name": "wrong_version_kernel",
+                "triton_version": "3.2.0",
+                "target": {"backend": "musa"},
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_backend = tmp_path / "bad_backend.json"
+    bad_backend.write_text(
+        json.dumps(
+            {
+                "name": "wrong_backend_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "cuda"},
+                "llc_path": "/usr/local/cuda/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
+    vendor_llc = tmp_path / "vendor_llc.json"
+    vendor_llc.write_text(
+        json.dumps(
+            {
+                "name": "vendor_musa_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": (
+                    "/usr/local/lib/python3.10/dist-packages/triton/"
+                    "backends/mthreads/bin/llc"
+                ),
+                "hash": "vendor123",
+            }
+        ),
+        encoding="utf-8",
+    )
+    missing_hash = tmp_path / "missing_hash.json"
+    missing_hash.write_text(
+        json.dumps(
+            {
+                "name": "no_hash_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    found = flagtree_kernels_from_metadata(tmp_path)
+    assert found == {
+        "_compute_slot_mapping_kernel": (
+            f"{valid} (hash=abc123) | {duplicate} (hash=def456)"
+        )
+    }
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=frozenset({"_compute_slot_mapping_kernel"}),
+        flagtree_kernels=frozenset(found),
+        flagtree_metadata=tuple(sorted(found.items())),
+    )
+    covered = classify_coverage(
+        operator_names={"_compute_slot_mapping_kernel"},
+        operator_kinds={"custom"},
+        kernel_names={"_compute_slot_mapping_kernel"},
+        evidence=evidence,
+    )
+    assert covered.covered is True
+    assert str(valid) in covered.evidence
+    assert "hash=abc123" in covered.evidence
+    assert "hash=def456" in covered.evidence
+
+
+def test_flagtree_kernel_override_requires_metadata_directory(tmp_path):
+    baseline = tmp_path / "baseline.csv"
+    plugin = tmp_path / "plugin.csv"
+    for path in (baseline, plugin):
+        path.write_text(
+            "operator_id,operator_name,operator_kind,kernel_name\n",
+            encoding="utf-8",
+        )
+    report = tmp_path / "report.csv"
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "tools/operator_profile/generate_flagos_coverage.py"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--baseline",
+            str(baseline),
+            "--plugin",
+            str(plugin),
+            "--flagtree-kernels",
+            "_compute_slot_mapping_kernel",
+            "--output",
+            str(report),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "--flagtree-kernels requires --flagtree-metadata-dir" in result.stderr
+
+
+def test_musa_trace_kernel_rules_for_addmm_div_and_copy_from():
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=frozenset(
+            {"addmm_sqmma_kernel", "_td_div_strided", "_flat_copy_kernel"}
+        ),
+    )
+    for operator in ("aten::addmm", "aten::div"):
+        decision = classify_coverage(
+            operator_names={operator},
+            operator_kinds={"aten"},
+            kernel_names={"vendor_kernel"},
+            evidence=evidence,
+        )
+        assert decision.covered is True
+        assert decision.flagos_type == "flaggems"
+        assert "flaggems trace kernel ownership" in decision.evidence
+
+    copy_from = classify_coverage(
+        operator_names={"aten::_copy_from"},
+        operator_kinds={"aten"},
+        kernel_names={"vendor_copy_kernel"},
+        evidence=evidence,
+    )
+    assert copy_from.covered is True
+    assert "performance-gated vendor delegation disclosed" in copy_from.evidence
+
+    without_flag_gems_kernel = FlagOSEvidence(frozenset(), frozenset(), ())
+    assert (
+        classify_coverage(
+            operator_names={"aten::addmm"},
+            operator_kinds={"aten"},
+            kernel_names={"musa_asm_gemm"},
+            evidence=without_flag_gems_kernel,
+        ).covered
+        is False
+    )
+
+
+def test_deprecated_silu_path_still_matches_fused_swiglu_replacement():
+    evidence = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (
+            "[DEBUG] flag_gems.deprecated.silu_and_mul.silu_and_mul_out: "
+            "GEMS SILU_AND_MUL_OUT",
+        ),
+        observed_operators=frozenset({"vllm_fl_musa::silu_and_mul"}),
+    )
+    decision = classify_coverage(
+        operator_names={"aten::_fused_swiglu_forward"},
+        operator_kinds={"aten"},
+        kernel_names={"KernelSwiGlu"},
+        evidence=evidence,
+    )
+    assert decision.covered is True
+    assert decision.flagos_type == "flaggems"
 
 
 def eager_detail(kernel, operator, shapes, dtypes):

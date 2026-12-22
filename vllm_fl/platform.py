@@ -178,6 +178,20 @@ dist_backend_dict = {
 }
 
 
+def _apply_musa_flash_attn_patch(platform_cls, selected_backend) -> None:
+    """Install MUSA FA2 bindings when FLASH_ATTN is explicitly requested."""
+    requested = getattr(selected_backend, "name", None) or str(selected_backend)
+    if "FLASH_ATTN" not in str(requested):
+        return
+    if getattr(platform_cls, "device_type", "") != "musa":
+        return
+    try:
+        from vllm_fl.patches.musa_flash_attn import apply_musa_flash_attn_patch
+    except ImportError:
+        return
+    apply_musa_flash_attn_patch()
+
+
 class PlatformFL(Platform):
     _enum = PlatformEnum.OOT
     device_info = DeviceInfo()
@@ -324,6 +338,35 @@ class PlatformFL(Platform):
     def get_device_name(cls, device_id: int = 0) -> str:
         return cls.device_name
 
+    @classmethod
+    def _apply_musa_config_defaults(cls, vllm_config: "VllmConfig") -> None:
+        """Apply the vendor platform's pre-finalization defaults on MUSA.
+
+        The official MUSA image carries vllm-musa's platform policy (notably
+        custom-op registration and Qwen3-VL's torch>=2.11 Inductor tiling).
+        Selecting ``VLLM_PLUGINS=fl`` replaces that platform class, so the FL
+        platform must explicitly reuse the same defaults before vLLM finalizes
+        the compilation config.
+        """
+        if cls.device_type != "musa" or cls.vendor_name != "mthreads":
+            return
+        try:
+            from vllm_musa.platform import MUSAPlatform
+        except ImportError:
+            MUSAPlatform = None
+        if MUSAPlatform is not None:
+            apply_defaults = getattr(
+                MUSAPlatform, "apply_config_platform_defaults", None
+            )
+            if apply_defaults is not None:
+                apply_defaults(vllm_config)
+        try:
+            from vllm_fl.models.qwen3vl_embedding import apply_platform_defaults
+
+            apply_platform_defaults(vllm_config, cls)
+        except ImportError:
+            pass
+
     ### TODO(lms): change pin_memory depend device
     @classmethod
     def is_pin_memory_available(cls):
@@ -368,7 +411,7 @@ class PlatformFL(Platform):
         import vllm.kernels  # noqa: F401
 
     @classmethod
-    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
+    def _apply_metax_config_defaults(cls, vllm_config: "VllmConfig") -> None:
         """Install MetaX graph defaults before vLLM finalizes graph settings.
 
         vLLM calls this right after CLI parsing, before the cudagraph capture
@@ -419,6 +462,19 @@ class PlatformFL(Platform):
         pass_config = getattr(compilation_config, "pass_config", None)
         if pass_config is not None:
             pass_config.fuse_rope_kvcache_cat_mla = False
+
+    @classmethod
+    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
+        """Apply the vendor pre-finalization defaults for this platform.
+
+        vLLM calls this once after argument parsing, before the compilation
+        and graph settings are finalised.  Vendor policies live in the
+        per-vendor helpers; this method stays the single public entry point.
+        """
+        if cls.device_type == "musa" and cls.vendor_name == "mthreads":
+            cls._apply_musa_config_defaults(vllm_config)
+        elif cls.vendor_name == "metax":
+            cls._apply_metax_config_defaults(vllm_config)
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -579,6 +635,11 @@ class PlatformFL(Platform):
         # and doesn't need to be reinitialized here
         if (
             model_config is not None
+            # Nested multimodal text configs (for example Qwen3-VL's
+            # text_config) may legitimately have no architectures.  vLLM's
+            # ModelConfig.use_mla assumes architectures[0] exists, so avoid
+            # evaluating it for those configs.  Such configs are not MLA.
+            and bool(getattr(model_config, "architectures", None))
             and model_config.use_mla
             and cache_config.block_size is not None
             and cache_config.block_size % 64 != 0
@@ -614,6 +675,16 @@ class PlatformFL(Platform):
             # capture, but compile these nodes separately on MUSA.
             compilation_config.inductor_compile_config["combo_kernels"] = False
             compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
+            # A validated model profile may re-enable horizontal fusion after
+            # this global MUSA guard so its final config matches the baseline.
+            try:
+                from vllm_fl.models.qwen3vl_embedding import (
+                    apply_compilation_overrides,
+                )
+
+                apply_compilation_overrides(vllm_config, cls)
+            except ImportError:
+                pass
 
         if cls.device_type == "txda":
             if compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
@@ -770,11 +841,69 @@ class PlatformFL(Platform):
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
     ) -> str:
-        """Get the attention backend class path using the dispatch mechanism."""
+        """Get the attention backend class path using the dispatch mechanism.
+
+        An explicit CLI/API backend selection must remain authoritative.  The
+        vendor dispatch hook otherwise always returns TRITON_ATTN, which makes
+        controlled FLASH_ATTN experiments silently use the wrong backend.
+        """
         from vllm_fl.dispatch import call_op
 
         use_mla = attn_selector_config.use_mla
         use_sparse = attn_selector_config.use_sparse
+
+        from vllm_fl.patches.musa_flash_attn import prefer_flaggems_attention
+
+        if cls.device_type == "musa" and prefer_flaggems_attention():
+            requested = (
+                getattr(selected_backend, "name", None) or str(selected_backend)
+                if selected_backend is not None
+                else ""
+            )
+            if selected_backend is not None and "FLASH_ATTN" not in requested:
+                raise RuntimeError(
+                    "Qwen3-VL profile requires FLASH_ATTN or its profile-selected "
+                    f"FlagGems attention backend; explicit backend {requested!r} "
+                    "is not supported."
+                )
+            if selected_backend is None or "FLASH_ATTN" in requested:
+                if use_mla or use_sparse:
+                    raise RuntimeError(
+                        "Qwen3-VL profile requires dense FlagGems attention; "
+                        "MLA/sparse attention is not supported."
+                    )
+                from vllm_fl.patches.musa_flash_attn import (
+                    validate_flaggems_attention_stack,
+                )
+
+                validate_flaggems_attention_stack()
+                backend_path = (
+                    "vllm_fl.dispatch.backends.flaggems.impl.attention."
+                    "AttentionFLBackend"
+                )
+                logger.info(
+                    "Using FlagGems attention backend for Qwen3-VL profile "
+                    "(use_mla=%s, use_sparse=%s): %s",
+                    use_mla,
+                    use_sparse,
+                    backend_path,
+                )
+                return backend_path
+
+        # Must run before the backend class is resolved: vLLM's flash_attn
+        # module binds `flash_attn_varlen_func` from fa_utils at import time.
+        _apply_musa_flash_attn_patch(cls, selected_backend)
+
+        if selected_backend is not None and cls.device_type == "musa":
+            backend_path = selected_backend.get_path()
+            logger.info(
+                "Using explicitly selected attention backend "
+                "(use_mla=%s, use_sparse=%s): %s",
+                use_mla,
+                use_sparse,
+                backend_path,
+            )
+            return backend_path
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
@@ -880,12 +1009,37 @@ class PlatformFL(Platform):
     @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         if cls.device_type == "musa":
+            # TorchMUSA 2.11 natively implements vLLM's graph wrapper contract
+            # (including recognition-stable ternary address semantics). Reuse
+            # the upstream wrapper on that stack; the FL wrapper remains the
+            # compatibility path for TorchMUSA 2.9.
+            try:
+                import torch
+
+                base_version = torch.__version__.split("+", 1)[0].split(".")
+                version = tuple(int(part) for part in base_version[:2])
+                if version >= (2, 11):
+                    return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+            except (ImportError, ValueError):
+                pass
             return "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper"
         return "vllm_fl.compilation.graph.GraphWrapper"
 
     @classmethod
     def get_compile_backend(cls) -> str:
-        if cls.device_type in ("npu", "musa"):
+        if cls.device_type == "musa":
+            try:
+                import torch
+
+                base_version = torch.__version__.split("+", 1)[0].split(".")
+                if tuple(int(part) for part in base_version[:2]) >= (2, 11):
+                    # The official MUSA vLLM 0.28 image uses Inductor and
+                    # Triton 3.2. Match that vendor runtime contract.
+                    return "inductor"
+            except (ImportError, ValueError):
+                pass
+            return "eager"
+        if cls.device_type == "npu":
             # Trace and split through Dynamo, then capture the FX modules with
             # the platform graph wrapper. MUSA Inductor code generation can take
             # hours for a single range before native graph capture starts.
@@ -1077,10 +1231,17 @@ class PlatformFL(Platform):
         cc = vllm_config.compilation_config
         using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
         default = ["native"] if using_inductor else ["vllm_c", "native"]
+        extra = {}
+        if cls.device_type == "musa":
+            # The upstream vLLM 0.28 stable-ABI wheel used by the MUSA native
+            # image does not register a vllm_c implementation for this op.
+            # Declaring an absent provider fails KernelConfig.set_default().
+            extra["gated_qkv_rms_norm_rope"] = ["native"]
         return IrOpPriorityConfig.with_default(
             default,
             rms_norm=default,
             fused_add_rms_norm=default,
+            **extra,
         )
 
     @classmethod

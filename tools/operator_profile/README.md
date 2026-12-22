@@ -264,6 +264,15 @@ python3 tools/operator_profile/generate_flagos_coverage.py \
   --output /workspace/op_profile/qwen3.6_35b_a3b_flagos_coverage/operator_flagos_coverage.csv
 ```
 
+When framework Triton kernels are credited to FlagTree, pass both
+`--flagtree-kernels KERNEL[,KERNEL...]` and
+`--flagtree-metadata-dir DIR`. The kernel list is rejected without the metadata
+directory. The tool validates each compile metadata file's kernel name, FlagTree
+runtime Triton version (3.6+), MUSA backend, and `llc` path under the configured
+FlagTree runtime root (`FLAGTREE_ROOT`, default `/ft_runtime`). It requires a
+non-empty compile hash and retains every valid metadata entry for a kernel in
+the coverage evidence.
+
 The command also writes `operator_flagos_coverage_summary.csv` beside the
 detailed `operator_flagos_coverage.csv` report. It contains `covered_operator_count`,
 `undetermined_operator_count`, `total_operator_count`, and
@@ -272,13 +281,15 @@ Operators without enough evidence to make a coverage decision have empty
 `flagos_covered` and `flagos_type` fields; they remain in the total operator
 count.
 
-The current policy counts every observed Triton operation in the numerator.
-Other operations require auditable FlagGems evidence. An ATen API is covered
-when a recorded FlagGems callable maps to that API through the installed
-FlagGems ATen registration table. Without an enable-op list, ATen coverage is
-undetermined rather than false. Kernel names are not used as secondary ATen
-replacement evidence. Communication remains in the
-denominator and requires FlagCX evidence to enter the numerator. Coverage is
-based on operator kinds and is not weighted by calls or execution time. The
-report writes Boolean `flagos_covered` values and a `flagos_type`
-classification before the `kernel_name` column.
+Operator coverage requires executed FlagOS evidence, not merely a Triton
+kernel. An ATen API is covered when a recorded FlagGems callable maps to that
+API through the installed FlagGems ATen registration table. A Triton, custom,
+or cross-API replacement is covered only by an explicit rule in
+`rule/rule_coverage.py` whose required enable-op markers are present in the
+oplist and whose replacement operator/kernel is present in the plugin trace.
+Without an enable-op list, ATen coverage is undetermined rather than false.
+Kernel names are not used as secondary ATen replacement evidence.
+Communication remains in the denominator and requires FlagCX evidence to enter
+the numerator. Coverage is based on operator kinds and is not weighted by calls
+or execution time. The report writes Boolean `flagos_covered` values and a
+`flagos_type` classification before the `kernel_name` column.

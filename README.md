@@ -31,6 +31,7 @@ In theory, vllm-plugin-FL can support all models available in vLLM, as long as n
 | GLM-5 | Supported | [example](./examples/glm_5_offline_inference.py) |
 | Qwen3.5-35B-A3B | Supported | [example](./examples/qwen3_5_offline_inference.py)  |
 | BAAI/bge-m3 | Supported | [implementation](./vllm_fl/models/bge_m3.py) |
+| Qwen3-VL-Embedding-8B | Supported (Moore Threads S5000, BF16, single card) | [example](./examples/qwen3vl_embedding_offline_inference.py) |
 | MiniMax-M2.7 | Supported | [implementation](./examples/minimax_m27_offline_inference.py) |
 | DeepSeek-V4-Flash (ModelSlim W8A8, Ascend TP8) | Supported | [Ascend guide](./docker/ascend/README.md) |
 

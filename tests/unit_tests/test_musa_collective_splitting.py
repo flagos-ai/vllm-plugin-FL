@@ -123,6 +123,16 @@ class BasePlatformContract:
         return "inductor"
 
 
+def default_musa_backend() -> str:
+    """MUSA default follows the compiler adapter of the installed runtime."""
+    base_version = torch.__version__.split("+", 1)[0].split(".")
+    return (
+        "inductor"
+        if tuple(int(part) for part in base_version[:2]) >= (2, 11)
+        else "eager"
+    )
+
+
 PLATFORM_NS = {
     "BasePlatformContract": BasePlatformContract,
     "logger": LOGGER,
@@ -288,7 +298,7 @@ def test_combo_autotuning_is_disabled_only_on_musa(
 @pytest.mark.parametrize(
     "device,expected_backend,delegates",
     [
-        ("musa", "eager", False),
+        ("musa", None, False),
         ("npu", "eager", False),
         ("cuda", "inductor", True),
         ("gcu", "inductor", True),
@@ -298,6 +308,8 @@ def test_real_compile_backend_default_and_parent_delegation(
     device, expected_backend, delegates
 ):
     platform, _, _ = fixture(device=device)
+    if device == "musa":
+        expected_backend = default_musa_backend()
     before = len(BasePlatformContract.backend_calls)
     assert platform.get_compile_backend() == expected_backend
     assert BasePlatformContract.backend_calls[before:] == (
@@ -339,7 +351,7 @@ def test_real_compile_config_default_preserves_graph_contract(
     # The real config initializer selects a platform default only for an empty
     # backend. The real hook and repeated upstream initializer must preserve it.
     expected_backend = requested_backend or (
-        "eager" if device == "musa" else "inductor"
+        default_musa_backend() if device == "musa" else "inductor"
     )
     for _ in range(2):
         config.__post_init__()
@@ -373,7 +385,9 @@ def test_actual_eager_fx_compiler_keeps_piecewise_graph_wrapper():
     )
     platform, vconfig, _ = fixture()
     config = vconfig.compilation_config
-    config.backend = platform.get_compile_backend()
+    # This case pins the eager FX adaptor itself; the platform default is
+    # covered by test_real_compile_backend_default_and_parent_delegation.
+    config.backend = "eager"
     assert config.backend == "eager"
     platform.check_and_update_config(vconfig)
     compiled, handle = compiler_ns["EagerAdaptor"]().compile(graph, [sample], {}, None)

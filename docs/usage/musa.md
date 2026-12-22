@@ -1,23 +1,53 @@
 # MUSA deployment
 
-vLLM-Plugin-FL supports vLLM **0.28.0** on Moore Threads MUSA with the V1 model
-runner, native MCCL communication and piecewise MUSA graph capture.
+vLLM-Plugin-FL supports vLLM **0.28.0** on Moore Threads MUSA with native MCCL
+communication and piecewise MUSA graph capture. Two TorchMUSA runtimes are
+supported; the installed Torch version selects the matching graph wrapper and
+compiler adapter automatically.
 
 ## Runtime requirements
 
 Use Linux with the MUSA driver and container runtime installed. The supported
 runtime baseline is:
 
-| Component | Version |
-|---|---|
-| Python | 3.10 |
-| PyTorch / TorchMUSA | 2.9.0 |
-| MUSA SDK | 4.3.5 |
-| vLLM | 0.28.0 `empty` build |
-| FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` |
-| FlagTree | `0.7.0+mthreads3.6.git69148faf.profilefix1` |
+| Component | TorchMUSA 2.9 stack | TorchMUSA 2.11 stack |
+|---|---|---|
+| Python | 3.10 | 3.10 |
+| PyTorch / TorchMUSA | 2.9.0 | 2.11.0.post2+musa5.2.0 |
+| MUSA SDK | 4.3.5 | 5.2.0 |
+| vLLM | 0.28.0 `empty` build | 0.28.0 vendor image |
+| Model runner | V1 | V1 (default; matches the vendor image and the reference baselines) |
+| Graph wrapper | FL MUSA wrapper | vLLM `CUDAGraphWrapper` |
+| Compiler adapter | FX/eager | Inductor (Triton; see compiler stack) |
+| FlagGems | `5.4.0+archive.gbfc6c49d2c4d.pr6894.musafix2` | MUSA build from the FlagOS deployment flow (base `5.4.0`; not in the vendor image). The Qwen3-VL profile requires the release containing `copy_from` and the MUSA `mm`/`addmm` changes. |
+| Compiler stack | FlagTree `0.7.0+mthreads3.6.git69148faf.profilefix1` | Vendor Triton `3.2.0` by default; the Qwen3-VL profile runs with the FlagTree 3.6.0 TLE runtime ahead of vendor Triton on `PYTHONPATH`. |
 
-The default [CI configuration](../../.github/configs/musa.yml) pins this image:
+The Qwen3-VL-Embedding-8B profile additionally requires:
+
+- a FlagTree S5000 TLE runtime providing Triton 3.6.0
+  (`triton.experimental.tle`) ahead of the vendor Triton package on
+  `PYTHONPATH`; the vendor Triton 3.2 package alone does not provide the TLE
+  attention primitives;
+- a FlagGems release containing `aten::_copy_from` and the MUSA `mm`/`addmm`
+  changes;
+- a FlagGems-vllm release containing the MUSA TLE D=128 attention,
+  combined-view KV-cache stride fix, and KDA dispatch deduplication fix
+  (required by torchada's CUDA-to-PrivateUse1 registration aliasing).
+
+The FlagTree runtime and both operator libraries are delivered through the
+FlagOS deployment flow at pinned public releases; this plugin does not add a
+model-specific fork pin (D3).
+
+The two stacks are not interchangeable: keep the Torch, TorchMUSA, MUSA SDK and
+compiler packages that ship with the image you deploy. The official 0.28 vendor
+image does not include FlagGems or FlagGems-vllm; install them through the
+FlagOS deployment flow. On the 2.11 stack Inductor
+generates MUSA code and the upstream graph wrapper replays it; on the 2.9 stack
+the plugin keeps Dynamo tracing and piecewise splitting while running the FL
+MUSA wrapper, because Inductor code generation is not usable there.
+
+The default TorchMUSA 2.9 [CI configuration](../../.github/configs/musa.yml)
+pins this image:
 
 ```text
 harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.28.0-musa-ci@sha256:8f865d2e2ee21e62b1c0c56f06079c072f9c2023d82fe7e240af4919fc75ce06
@@ -204,15 +234,103 @@ non-empty `choices[0].message.content`. Stop the server with Ctrl-C, then `exit`
 the container shell; `--rm` removes this container. If port 8000 is occupied,
 change the host side of `--publish` and the two curl URLs together.
 
-MUSA selects the V1 runner and MCCL communication. The default compiler adapter
-is FX/eager: Dynamo tracing, piecewise splitting and native graph replay remain
-enabled. This setting is different from `--enforce-eager`, which disables graph
-execution. Explicit Inductor selection remains experimental for this stack.
+MUSA always uses MCCL communication. On TorchMUSA 2.9 the adapter is FX/eager:
+Dynamo tracing, piecewise splitting and native graph replay remain enabled. On
+TorchMUSA 2.11 the adapter is Inductor, matching the vendor vLLM 0.28 image.
+Neither setting is the same as `--enforce-eager`, which disables graph execution
+altogether; graph capture stays enabled on both stacks.
 
 Compiled inference with gradients disabled uses MUSA-specific RMSNorm, SiLU and
 rotary operator boundaries. Their fake metadata and mutation schemas keep
 Python device helpers outside the traced graph. Eager, gradient-enabled and
 other-platform paths retain their own operator dispatch.
+
+## Model profiles
+
+A model profile is an opt-in set of runtime defaults and operator routes for a
+model verified on this stack. Profiles only apply when the config selects them;
+other models keep the platform defaults.
+
+### Qwen3-VL-Embedding-8B
+
+Validated stack: MTT S5000, BF16, TP/PP/DP of one, pooling runner, vLLM 0.28.0
+and TorchMUSA 2.11 with MUSA SDK 5.2 on the official
+`registry.mthreads.com/mcconline/vllm-openai:v0.28.0-amd64-ph1-musa5.2.0`
+image. FlagGems and FlagGems-vllm are installed by the FlagOS deployment flow;
+the official vendor image does not provide them. Select the profile with:
+
+```bash
+vllm serve /models/Qwen3-VL-Embedding-8B \
+  --runner pooling --dtype bfloat16 --tensor-parallel-size 1 \
+  --convert embed --no-enable-prefix-caching \
+  --attention-backend FLASH_ATTN \
+  --additional-config '{"flagos_profile": "qwen3vl-embedding-8b"}'
+```
+
+The profile sets PIECEWISE graph capture and `triton.max_tiles=1`, restores
+native Inductor horizontal fusion (`combo_kernels=True`,
+`benchmark_combo_kernel=True`) to match the vendor vLLM 0.28 baseline, installs
+the MRoPE host-cache fix, KV-cache and unquantized-GEMM routes for that engine,
+and routes the attention backend to `AttentionFLBackend`. That backend uses
+FlagGems-vllm's MUSA TLE D=128 attention (`warp_attention` with D=128 tuning) and the
+stride-aware KV-cache writer. It requires a FlagTree runtime that provides
+Triton 3.6 and the `triton.experimental.tle` MUSA primitives; the official
+vendor image's Triton 3.2 stack is not sufficient for this attention path. If
+the profile is not selected or the runtime does not match the validated stack,
+the profile is skipped and the platform defaults stay in place. When the
+profile is active, startup fails if the FlagGems-vllm attention or
+stride-aware KV-cache capability is unavailable; the profile does not silently
+fall back to a different attention or KV-cache path.
+
+Environment for the validated configuration:
+
+```bash
+export VLLM_PLUGINS=fl
+export USE_FLAGGEMS=1
+export GEMS_VENDOR=mthreads
+export VLLM_FL_USE_FLAGGEMS_ATTN=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,silu_and_mul,add,alias,chunk,flatten,index,narrow,sigmoid,slice,split_with_sizes,sub,transpose,unbind,lift_fresh,fill_scalar_,fill_tensor_,to_copy,copy_from,max,sum,mm,mm_out,addmm,addmm_out,embedding,norm,norm_scalaropt_dim,true_divide,clamp_min,arange,zero_,reshape_and_cache_flash
+export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference'
+```
+
+Install the FlagGems-vllm release (TLE D=128 attention, combined-view stride
+fix, and the KDA dispatch deduplication fix), the FlagGems release containing
+`copy_from` and the MUSA `mm`/`addmm` changes, and the FlagTree 3.6 TLE runtime
+so that `flaggems_vllm`, `flag_gems` and the FlagTree `triton` package are
+importable before the vendor Triton package.
+
+The validated profile computes MRoPE cos/sin caches on CPU and moves the
+finished tensors to the model device. It intentionally leaves the upstream
+MRoPE forward and head-wise q/k RMSNorm in the Inductor graph: with horizontal
+fusion restored, FlagTree executes the same `triton_poi_fused_2`,
+`triton_poi_fused_clone_copy_index_select_slice_split_1`, and
+`triton_red_fused_0` kernels as the vendor 0.28 baseline. Hidden-size layer
+RMSNorm continues through the FlagGems `rms_norm` route. `to_copy` and
+`copy_from` are enabled:
+`aten::_copy_from` is owned by FlagGems, small and contiguous copies use its
+`_flat_copy_kernel`, and large strided MUSA copies use a performance-gated
+captured native primitive so the copy row keeps its original performance. This
+delegation is explicit in the coverage report and does not claim the vendor
+kernel as a FlagGems kernel.
+
+The `mm`, `mm.out`, `addmm`, and `addmm.out` registrations are owned by
+FlagGems' MUSA backend. On the validated FlagTree 3.6 stack the dense BF16/FP16
+shapes execute FlagGems TLE GEMM kernels; shapes without a TLE specialization
+use the existing performance-gated captured vendor GEMM fallback, and other
+contracts stay on the generic FlagGems implementations. The FlagGems-vllm TLE
+attention and the MUSA GEMM routes are validated only for the S5000 /
+TorchMUSA 2.11 stack described above.
+
+An offline example is in
+[`examples/qwen3vl_embedding_offline_inference.py`](../../examples/qwen3vl_embedding_offline_inference.py).
+The attention and KV-cache write paths require a `flaggems_vllm` build that
+contains the MUSA TLE D=128 attention, combined-view stride fix, and KDA
+dispatch deduplication fix; install a release that includes all three before
+using this profile. The profile also requires the FlagGems build containing
+`copy_from` and the MUSA `mm`/`addmm` changes.
 
 ## Graph behavior and limitations
 

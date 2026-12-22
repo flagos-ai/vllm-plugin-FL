@@ -6,6 +6,18 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm_fl.dispatch import CachedOp
 
 _rms_norm = CachedOp("rms_norm")
+_NATIVE_RMSNORM_HIDDEN_SIZES: frozenset[int] = frozenset()
+
+
+def set_native_rmsnorm_hidden_sizes(hidden_sizes=()) -> None:
+    """Route selected RMSNorm hidden sizes through vLLM's native IR op.
+
+    This lets a model profile keep an upstream torch.compile fusion shape
+    (for example, head-wise q/k RMSNorm fused with RoPE) while other RMSNorm
+    shapes continue through the FlagGems dispatch route.
+    """
+    global _NATIVE_RMSNORM_HIDDEN_SIZES
+    _NATIVE_RMSNORM_HIDDEN_SIZES = frozenset(int(size) for size in hidden_sizes)
 
 
 class RMSNormFL(RMSNorm):
@@ -24,6 +36,8 @@ class RMSNormFL(RMSNorm):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if self.hidden_size in _NATIVE_RMSNORM_HIDDEN_SIZES:
+            return RMSNorm.forward_native(self, x, residual)
         return _rms_norm(self, x, residual)
 
     def forward_cuda(
@@ -34,4 +48,4 @@ class RMSNormFL(RMSNorm):
         return self.forward_oot(x, residual)
 
 
-__all__ = ["RMSNormFL"]
+__all__ = ["RMSNormFL", "set_native_rmsnorm_hidden_sizes"]

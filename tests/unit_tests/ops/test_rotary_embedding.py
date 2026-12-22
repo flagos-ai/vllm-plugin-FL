@@ -4,6 +4,7 @@
 Tests for rotary embedding ops.
 """
 
+import types
 from unittest.mock import patch
 
 import pytest
@@ -35,6 +36,95 @@ def test_upstream_constructor_accepts_init_cache_false(monkeypatch):
 
     assert type(layer) is RotaryEmbeddingFL
     assert not hasattr(layer, "cos_sin_cache")
+
+
+def test_compute_rope_cache_on_host_only_switches_for_musa(monkeypatch):
+    import vllm_fl.ops.rotary_embedding as rotary_mod
+
+    real_device = torch.device
+    fake_musa = types.SimpleNamespace(type="musa")
+
+    def fake_device(spec):
+        if spec == "musa":
+            return fake_musa
+        return real_device(spec)
+
+    class FakeCache:
+        def __init__(self):
+            self.target = None
+
+        def to(self, target):
+            self.target = target
+            return self
+
+    cache = FakeCache()
+    seen = []
+
+    def compute():
+        seen.append(torch.get_default_device())
+        return cache
+
+    monkeypatch.setattr(torch, "device", fake_device)
+    monkeypatch.setattr(
+        rotary_mod, "current_platform", types.SimpleNamespace(device_type="musa")
+    )
+
+    result = rotary_mod.compute_rope_cache_on_host(compute)
+
+    assert seen == [real_device("cpu")]
+    assert result is cache
+    assert cache.target is fake_musa
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda", "npu"])
+def test_compute_rope_cache_on_host_leaves_non_musa_platforms_unchanged(
+    monkeypatch, device_type
+):
+    import vllm_fl.ops.rotary_embedding as rotary_mod
+
+    sentinel = object()
+    calls = []
+
+    def compute():
+        calls.append(device_type)
+        return sentinel
+
+    monkeypatch.setattr(
+        rotary_mod,
+        "current_platform",
+        types.SimpleNamespace(device_type=device_type),
+    )
+
+    assert rotary_mod.compute_rope_cache_on_host(compute) is sentinel
+    assert calls == [device_type]
+
+
+def test_rotary_cache_matches_upstream_on_cpu(monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    import vllm_fl.ops.rotary_embedding as rotary_mod
+
+    monkeypatch.setattr(
+        rotary_mod, "current_platform", types.SimpleNamespace(device_type="cpu")
+    )
+
+    config = VllmConfig()
+    config.compilation_config.custom_ops = ["all"]
+    kwargs = dict(
+        head_size=32,
+        rotary_dim=32,
+        max_position_embeddings=64,
+        base=10000.0,
+        is_neox_style=True,
+        dtype=torch.float32,
+    )
+    with set_current_vllm_config(config):
+        actual = rotary_mod.RotaryEmbeddingFL(**kwargs)
+        expected = RotaryEmbedding(**kwargs)
+
+    assert actual.cos_sin_cache.device.type == "cpu"
+    assert torch.equal(actual.cos_sin_cache, expected.cos_sin_cache)
 
 
 @pytest.fixture
