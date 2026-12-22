@@ -270,6 +270,11 @@ def test_synchronize_vendor_errors_are_not_hidden(
 def test_torch_profiler_cuda_activity_maps_to_musa_privateuse1(monkeypatch, musa_patch):
     """#616: CUDA profiler activity must map to MUSA/PrivateUse1 on MUSA."""
 
+    import torch as real_torch
+    import torch.profiler  # noqa: F401
+
+    real_profile_init = real_torch.profiler.profile.__init__
+
     class FakeActivity:
         CPU = "cpu"
         CUDA = "cuda"
@@ -293,16 +298,21 @@ def test_torch_profiler_cuda_activity_maps_to_musa_privateuse1(monkeypatch, musa
         imports.setitem(sys.modules, "torch.profiler", fake_profiler)
         musa_patch.patch_torch_profiler_activities_for_musa()
 
-    FakeProfile(activities=[FakeActivity.CPU, FakeActivity.CUDA], record_shapes=True)
-    assert recorded["activities"] == [FakeActivity.CPU, FakeActivity.PrivateUse1]
-    assert recorded["kwargs"]["record_shapes"] is True
+        FakeProfile(
+            activities=[FakeActivity.CPU, FakeActivity.CUDA], record_shapes=True
+        )
+        assert recorded["activities"] == [FakeActivity.CPU, FakeActivity.PrivateUse1]
+        assert recorded["kwargs"]["record_shapes"] is True
 
-    # Idempotent, and CPU-only call sites stay untouched.
-    patched_init = FakeProfile.__init__
-    musa_patch.patch_torch_profiler_activities_for_musa()
-    assert FakeProfile.__init__ is patched_init
-    FakeProfile(activities=[FakeActivity.CPU])
-    assert recorded["activities"] == [FakeActivity.CPU]
+        # Idempotent while the same fake Torch is active, and CPU-only call
+        # sites stay untouched.
+        patched_init = FakeProfile.__init__
+        musa_patch.patch_torch_profiler_activities_for_musa()
+        assert FakeProfile.__init__ is patched_init
+        FakeProfile(activities=[FakeActivity.CPU])
+        assert recorded["activities"] == [FakeActivity.CPU]
+
+    assert real_torch.profiler.profile.__init__ is real_profile_init
 
 
 def _fake_torch_with_device(*, accepts_bare_musa):

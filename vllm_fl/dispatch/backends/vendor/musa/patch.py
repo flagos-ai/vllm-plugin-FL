@@ -180,14 +180,19 @@ def patch_torch_profiler_activities_for_musa() -> None:
     """Map ``ProfilerActivity.CUDA`` to MUSA/``PrivateUse1`` on MUSA builds.
 
     torch_musa registers ``torch.profiler.ProfilerActivity.MUSA`` as an alias
-    of ``PrivateUse1`` but does not translate the ``CUDA`` activity, so every
-    caller that follows the standard CUDA profiling entry point (vLLM's
-    ``TorchProfilerWrapper`` behind ``VLLM_TORCH_PROFILER_DIR`` and the
-    graph-capture profiler in ``model_runner.py``) captures no MUSA kernels.
-    Normalising the activity list in ``torch.profiler.profile.__init__`` keeps
-    those call sites working unchanged.
+    of ``PrivateUse1`` but does not translate the ``CUDA`` activity, so callers
+    that follow the standard CUDA profiling entry point capture no MUSA kernels.
+    This covers the online profiler path (vLLM's ``TorchProfilerWrapper`` behind
+    ``VLLM_TORCH_PROFILER_DIR``) and the V1 ``ModelRunnerFL.capture_model()``
+    graph-capture profiler.
 
-    Remove this once torch_musa maps ``ProfilerActivity.CUDA`` itself.
+    Graph-capture traces (``profiler_config.capture_torch_profiler`` writing
+    ``capture_traces``) are currently V1-only on MUSA: the default upstream V2
+    ``GPUModelRunner.capture_model()`` does not create a Torch profiler. Use
+    ``VLLM_USE_V2_MODEL_RUNNER=0`` when capture traces are required, and extend
+    this note once V2 graph-capture profiling is wired up and verified on S5000.
+
+    Remove this patch once torch_musa maps ``ProfilerActivity.CUDA`` itself.
     """
     try:
         import torch
@@ -195,7 +200,9 @@ def patch_torch_profiler_activities_for_musa() -> None:
 
         profiler_mod = torch.profiler
         profile_cls = getattr(profiler_mod, "profile", None)
-        if profile_cls is None or getattr(profile_cls, "_musa_activities_patched", False):
+        if profile_cls is None or getattr(
+            profile_cls, "_musa_activities_patched", False
+        ):
             return
         activity = getattr(profiler_mod, "ProfilerActivity", None)
         cuda_activity = getattr(activity, "CUDA", None)
