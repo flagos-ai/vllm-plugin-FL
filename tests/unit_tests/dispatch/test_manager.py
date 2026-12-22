@@ -89,6 +89,96 @@ class TestOpManagerBasic:
         manager = OpManager(registry=registry)
         assert manager.registry is registry
 
+    def test_ensure_initialized_waits_for_registration(self, manager, monkeypatch):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_register(registry):
+            entered.set()
+            assert release.wait(5), "registration was not released"
+            registry.register_impl(
+                OpImpl(
+                    op_name="registered_after_wait",
+                    impl_id="default.test",
+                    kind=BackendImplKind.DEFAULT,
+                    fn=lambda x: x,
+                )
+            )
+
+        monkeypatch.setattr(
+            "vllm_fl.dispatch.builtin_ops.register_builtins", _slow_register
+        )
+        first = threading.Thread(target=manager.ensure_initialized)
+        second = threading.Thread(target=manager.ensure_initialized)
+        first.start()
+        assert entered.wait(5)
+        second.start()
+        assert second.is_alive()
+        assert manager._state.initialized is False
+
+        release.set()
+        first.join(5)
+        second.join(5)
+
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert manager._state.initialized is True
+        assert manager.resolve("registered_after_wait") is not None
+
+    def test_ensure_initialized_is_safe_for_same_thread_reentry(
+        self, manager, monkeypatch
+    ):
+        calls = []
+
+        def _reentrant_register(registry):
+            calls.append("enter")
+            manager.ensure_initialized()
+            calls.append("leave")
+
+        monkeypatch.setattr(
+            "vllm_fl.dispatch.builtin_ops.register_builtins", _reentrant_register
+        )
+
+        manager.ensure_initialized()
+
+        assert calls == ["enter", "leave"]
+        assert manager._state.initialized is True
+        assert manager._state.initializing is False
+
+    def test_reset_after_fork_does_not_wait_on_a_parent_thread_lock(self, manager):
+        held = threading.Event()
+        release = threading.Event()
+
+        def _hold_lock():
+            with manager._lock:
+                held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=_hold_lock)
+        holder.start()
+        assert held.wait(5)
+
+        manager._state.initialized = True
+        manager._state.init_pid = os.getpid()
+        reset_done = threading.Event()
+
+        def _reset():
+            manager._reset_after_fork()
+            reset_done.set()
+
+        resetter = threading.Thread(target=_reset)
+        resetter.start()
+        try:
+            assert reset_done.wait(2), "fork reset blocked on the old manager lock"
+        finally:
+            release.set()
+            holder.join(5)
+            resetter.join(5)
+
+        assert manager._state.initialized is False
+        assert manager._state.initializing is False
+        assert manager._state.init_pid == -1
+
     def test_init_creates_default_registry(self):
         manager = OpManager()
         assert manager.registry is not None

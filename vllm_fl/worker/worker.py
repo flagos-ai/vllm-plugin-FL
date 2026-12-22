@@ -103,7 +103,10 @@ from vllm.v1.worker.workspace import init_workspace_manager
 import vllm_fl.envs as fl_envs
 from vllm_fl.attention.utils import patch_mm_encoder_attention
 from vllm_fl.dispatch.io_common import managed_inference_mode
-from vllm_fl.utils import get_flag_gems_whitelist_blacklist
+from vllm_fl.utils import (
+    get_flag_gems_whitelist_blacklist,
+    get_torch_profiler_activities,
+)
 
 logger = init_logger(__name__)
 
@@ -188,6 +191,11 @@ def _initialize_fl_runtime(rank: int) -> None:
 
 
 _NATIVE_RUNNER_IO_METHODS = ("execute_model", "sample_tokens", "pool")
+
+
+def _torch_profiler_activities() -> list[str]:
+    """Return the profiler activities shared by worker trace collection."""
+    return get_torch_profiler_activities()
 
 
 def _install_native_runner_io_methods(model_runner: Any) -> None:
@@ -1532,7 +1540,7 @@ class WorkerFL(WorkerBase):
                         self.profiler_config,
                         worker_name=trace_name,
                         local_rank=self.local_rank,
-                        activities=["CPU", "CUDA"],
+                        activities=_torch_profiler_activities(),
                     )
                     logger.debug(
                         "Starting torch profiler with trace name: %s", trace_name

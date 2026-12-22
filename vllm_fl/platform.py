@@ -49,6 +49,39 @@ from vllm_fl.utils import (
 logger = init_logger(__name__)
 
 
+def _torch_runtime_at_least(major: int, minor: int) -> bool:
+    """Return whether the running PyTorch base version meets the minimum.
+
+    The official MUSA vLLM 0.28 image ships TorchMUSA 2.11 and uses Inductor
+    plus the upstream CUDAGraph wrapper.  Older TorchMUSA 2.9 stacks keep the
+    plugin's FX/eager compatibility path.  ``torch.__version__`` carries the
+    vendor suffix (for example ``2.11.0.post2+musa5.2.0``), so compare only
+    the numeric base version and fail closed on an unparseable string.
+    """
+    try:
+        base_version = torch.__version__.split("+", 1)[0].split(".")
+        version = tuple(int(part) for part in base_version[:2])
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return version >= (major, minor)
+
+
+def _supports_musa_inductor_graph_runtime() -> bool:
+    """Return whether the MUSA stack implements the upstream graph contract.
+
+    TorchMUSA 2.11 implements vLLM's CUDA-graph wrapper contract, while
+    TorchMUSA 2.9 needs the plugin's FX/eager compatibility path. There is no
+    public capability flag for that contract, so the numeric version gate is
+    combined with checks for the concrete PyTorch graph APIs it relies on.
+    """
+    if not _torch_runtime_at_least(2, 11):
+        return False
+    musa = getattr(torch, "musa", None)
+    if musa is None or not callable(getattr(musa, "graph", None)):
+        return False
+    return hasattr(musa, "MUSAGraph") and callable(getattr(torch, "compile", None))
+
+
 def _configure_ascend_compilation(vllm_config: "VllmConfig") -> None:
     """Configure eager FX execution with ordinary Ascend FULL decode graphs.
 
@@ -202,6 +235,10 @@ class PlatformFL(Platform):
     )
     # Keep small torch.compile helpers on the native NPU execution path.
     simple_compile_backend = "eager" if device_type == "npu" else "inductor"
+    # Probe once at import time.  The capability check needs torch.musa graph
+    # APIs and is not available in isolated AST contracts, so the methods below
+    # fall back to the 2.9 compatibility path when this attribute is absent.
+    _use_upstream_musa_graph_runtime = _supports_musa_inductor_graph_runtime()
     dispatch_key = device_info.dispatch_key
     torch_device_fn = device_info.torch_device_fn
     ray_device_key: str = "GPU"
@@ -368,7 +405,28 @@ class PlatformFL(Platform):
         import vllm.kernels  # noqa: F401
 
     @classmethod
-    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
+    def _apply_musa_config_defaults(cls, vllm_config: "VllmConfig") -> None:
+        """Reuse the vendor MUSA pre-finalization defaults.
+
+        The official MUSA vLLM image relies on its platform hook to enable
+        custom ops when Inductor is active and to apply vendor compile defaults.
+        Selecting ``VLLM_PLUGINS=fl`` replaces ``MUSAPlatform``, so delegate to
+        the vendor hook before vLLM finalizes the compilation config.  Missing
+        vendor helpers are non-fatal because this runs before model creation.
+        """
+        if cls.device_type != "musa" or cls.vendor_name != "mthreads":
+            return
+        try:
+            from vllm_musa.platform import MUSAPlatform
+        except ImportError as exc:
+            logger.debug("MUSA vendor platform defaults unavailable: %s", exc)
+            return
+        apply_defaults = getattr(MUSAPlatform, "apply_config_platform_defaults", None)
+        if apply_defaults is not None:
+            apply_defaults(vllm_config)
+
+    @classmethod
+    def _apply_metax_config_defaults(cls, vllm_config: "VllmConfig") -> None:
         """Install MetaX graph defaults before vLLM finalizes graph settings.
 
         vLLM calls this right after CLI parsing, before the cudagraph capture
@@ -419,6 +477,19 @@ class PlatformFL(Platform):
         pass_config = getattr(compilation_config, "pass_config", None)
         if pass_config is not None:
             pass_config.fuse_rope_kvcache_cat_mla = False
+
+    @classmethod
+    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
+        """Apply vendor pre-finalization defaults for the active platform.
+
+        vLLM calls this once after CLI parsing, before compilation and graph
+        settings are finalized.  Vendor policies stay in per-vendor helpers so
+        the MUSA and MetaX definitions cannot shadow each other.
+        """
+        if cls.device_type == "musa" and cls.vendor_name == "mthreads":
+            cls._apply_musa_config_defaults(vllm_config)
+        elif cls.vendor_name == "metax":
+            cls._apply_metax_config_defaults(vllm_config)
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -776,6 +847,44 @@ class PlatformFL(Platform):
         use_mla = attn_selector_config.use_mla
         use_sparse = attn_selector_config.use_sparse
 
+        # Preserve an explicit --attention-backend selection on MUSA.  The
+        # native MUSA image resolves FLASH_ATTN to its vendor backend; the
+        # generic FL dispatch otherwise forces TRITON_ATTN and makes native /
+        # FlagOS attention paths incomparable.  Scope this branch to MUSA so
+        # other platforms keep their existing dispatch behavior.
+        if cls.device_type == "musa" and selected_backend is not None:
+            try:
+                from vllm_musa.platform import register_attention_backends
+
+                register_attention_backends()
+                backend_path = selected_backend.get_path()
+            except (ImportError, AttributeError) as exc:
+                logger.warning(
+                    "MUSA vendor attention registry unavailable (%s); "
+                    "falling back to FL dispatch.",
+                    exc,
+                )
+            else:
+                if "vllm_musa" in backend_path:
+                    from vllm_fl.dispatch.backends.vendor.musa.patch import (
+                        patch_musa_kvcache,
+                    )
+
+                    patch_musa_kvcache()
+                    logger.info(
+                        "Using explicitly selected MUSA attention backend "
+                        "(use_mla=%s, use_sparse=%s): %s",
+                        use_mla,
+                        use_sparse,
+                        backend_path,
+                    )
+                    return backend_path
+                logger.debug(
+                    "Explicit attention backend %s is not a MUSA vendor backend; "
+                    "using FL dispatch.",
+                    backend_path,
+                )
+
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
         )
@@ -880,14 +989,27 @@ class PlatformFL(Platform):
     @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         if cls.device_type == "musa":
+            # TorchMUSA 2.11 implements vLLM's graph wrapper contract (including
+            # recognition-stable ternary address semantics).  Reuse the upstream
+            # wrapper on that stack; the FL wrapper remains the compatibility
+            # path for TorchMUSA 2.9.
+            if getattr(cls, "_use_upstream_musa_graph_runtime", False):
+                return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
             return "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper"
         return "vllm_fl.compilation.graph.GraphWrapper"
 
     @classmethod
     def get_compile_backend(cls) -> str:
-        if cls.device_type in ("npu", "musa"):
+        if cls.device_type == "musa":
+            # The official MUSA vLLM 0.28 image uses Inductor and Triton 3.2.
+            # Match that vendor runtime contract on TorchMUSA >= 2.11 while
+            # keeping the existing eager adapter for the 2.9 stack.
+            if getattr(cls, "_use_upstream_musa_graph_runtime", False):
+                return "inductor"
+            return "eager"
+        if cls.device_type == "npu":
             # Trace and split through Dynamo, then capture the FX modules with
-            # the platform graph wrapper. MUSA Inductor code generation can take
+            # the platform graph wrapper. Ascend Inductor code generation can take
             # hours for a single range before native graph capture starts.
             return "eager"
         return super().get_compile_backend()
@@ -1077,11 +1199,15 @@ class PlatformFL(Platform):
         cc = vllm_config.compilation_config
         using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
         default = ["native"] if using_inductor else ["vllm_c", "native"]
-        return IrOpPriorityConfig.with_default(
-            default,
-            rms_norm=default,
-            fused_add_rms_norm=default,
-        )
+        kwargs = {
+            "rms_norm": default,
+            "fused_add_rms_norm": default,
+        }
+        if cls.device_type == "musa":
+            # Match vLLM v0.28 CUDA defaults on MUSA while leaving other
+            # platforms' IR priorities unchanged.
+            kwargs["gated_qkv_rms_norm_rope"] = ["native"]
+        return IrOpPriorityConfig.with_default(default, **kwargs)
 
     @classmethod
     def is_arch_support_pdl(cls) -> bool:
