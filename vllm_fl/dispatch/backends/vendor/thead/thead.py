@@ -14,6 +14,31 @@ import torch
 
 from vllm_fl.dispatch.backends.base import Backend
 
+_SUPPORTED_MLA_KV_CACHE_DTYPES = {
+    None,
+    "",
+    "auto",
+    "fp16",
+    "float16",
+    "bf16",
+    "bfloat16",
+}
+
+
+def validate_mla_kv_cache_dtype(kv_cache_dtype: str | None) -> None:
+    """Reject quantized KV-cache dtypes before T-Head MLA backend selection.
+
+    Upstream ``TRITON_MLA`` declares ``fp8``/``fp8_e4m3`` support, while the
+    T-Head MLA cache read/write path only handles non-quantized caches. Fail
+    during selection instead of at the first cache write.
+    """
+    if kv_cache_dtype not in _SUPPORTED_MLA_KV_CACHE_DTYPES:
+        raise NotImplementedError(
+            "T-Head MLA supports only non-quantized KV cache dtypes "
+            f"(auto/fp16/bf16), got {kv_cache_dtype!r}. "
+            "Use --kv-cache-dtype auto."
+        )
+
 
 class TheadBackend(Backend):
     """
@@ -88,6 +113,14 @@ class TheadBackend(Backend):
             )
 
         if use_mla:
+            if self.is_available():
+                # Install MLA-only cache kernels and the MLA prefill backend
+                # here rather than during generic vendor registration, so an
+                # MLA import/registration failure cannot remove dense MHA's
+                # FA3 route.
+                from .patches.mla_compat import install_mla_compat
+
+                install_mla_compat()
             # Upstream Triton MLA is platform agnostic (no CUDA-only kernels
             # and no compute-capability gate), so it runs on PPU via FlagTree
             # Triton. FLASH_ATTN would mis-handle the MLA head layout.

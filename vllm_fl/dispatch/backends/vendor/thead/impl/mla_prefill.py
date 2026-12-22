@@ -108,8 +108,21 @@ class TheadMLAPrefillBackend(MLAPrefillBackend):
         )
         if return_softmax_lse:
             out, softmax_lse = result
-            return out[..., : self.v_head_dim], softmax_lse
-        return result[..., : self.v_head_dim]
+            return self._slice_v_dim(out), softmax_lse
+        return self._slice_v_dim(result)
+
+    def _slice_v_dim(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Slice the padded V head dim and keep a contiguous layout.
+
+        The PPU FA3 wheel returns ``[tokens, heads, qk_head_dim]``. Slicing the
+        last dimension to ``v_head_dim`` preserves the wider head stride, which
+        breaks upstream's ``merge_attn_states`` assertion that prefix/suffix
+        outputs share the accumulating buffer's head stride. Materialise the
+        sliced view so every MLA partial has ``stride(1) == v_head_dim``.
+        """
+        if tensor.shape[-1] != self.v_head_dim:
+            tensor = tensor[..., : self.v_head_dim]
+        return tensor.contiguous()
 
     def run_prefill_new_tokens(
         self,
