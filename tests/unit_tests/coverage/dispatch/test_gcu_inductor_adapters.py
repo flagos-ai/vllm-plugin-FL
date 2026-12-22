@@ -9,10 +9,9 @@ heuristics/provider doubles whose ABI mirrors the real ones (signature
 shapes are what the adapters validate):
 
 * ``_install_gcu_resource_errors`` — every ABI guard (missing precompile,
-  wrong precompile arity, unknown OutOfResources, unknown PTXASError) plus
-  the successful install: a register-allocation failure on a gcu device is
-  re-raised as OutOfResources, the ICALL relocation failure as
-  PTXASError, other gcu errors re-raise, and non-gcu devices pass through;
+  wrong precompile arity, unknown OutOfResources) plus the successful
+  install: GCU register-allocation and ICALL relocation failures are
+  re-raised as OutOfResources. Other errors propagate unchanged;
 * ``_install_gcu_i64_compile_options`` — missing/unknown-ABI raises, the
   enable_i64 flag injection for gcu devices, explicit meta passthrough,
   non-gcu passthrough and the already-present flag skip;
@@ -42,18 +41,12 @@ import pytest
 def _make_heuristics(
     precompile_params=("self", "cfg"),
     out_of_resources_params=("required", "limit", "name"),
-    ptxas_params=("error_message",),
-    include_ptxas=True,
 ):
     """A heuristics double with the real CachingAutotuner ABI shapes."""
 
     class OutOfResources(Exception):
         def __init__(self, required, limit, name):
             super().__init__(f"out of resource: {name}")
-
-    class PTXASError(Exception):
-        def __init__(self, error_message):
-            super().__init__(error_message)
 
     class CachingAutotuner:
         if precompile_params is not None:
@@ -67,9 +60,7 @@ def _make_heuristics(
     module = ModuleType("fake_heuristics")
     module.CachingAutotuner = CachingAutotuner
     module.OutOfResources = OutOfResources
-    if include_ptxas:
-        module.PTXASError = PTXASError
-    return module, CachingAutotuner, OutOfResources, PTXASError
+    return module, CachingAutotuner, OutOfResources
 
 
 @pytest.fixture
@@ -131,23 +122,12 @@ class TestResourceErrorAdapter:
             inductor_module._install_gcu_resource_errors(heuristics)
         assert any("OutOfResources ABI" in r.message for r in caplog.records)
 
-    def test_unknown_ptxas_abi_skips(self, inductor_module, caplog):
-        heuristics, tuner, oor, _ = _make_heuristics()
-
-        def wrong_signature(a, b):
-            raise RuntimeError(a)
-
-        heuristics.PTXASError = wrong_signature
-        with caplog.at_level("WARNING"):
-            inductor_module._install_gcu_resource_errors(heuristics)
-        assert any("PTXASError ABI" in r.message for r in caplog.records)
-
     def test_install_and_gcu_register_failure_maps_to_out_of_resources(
         self, inductor_module
     ):
         """A register-allocation error on a gcu device becomes
         OutOfResources chained from the original."""
-        heuristics, tuner, oor, ptxas = _make_heuristics()
+        heuristics, tuner, oor = _make_heuristics()
 
         def failing_precompile(self, cfg):
             raise Exception("error: ran out of registers during register allocation")
@@ -163,9 +143,8 @@ class TestResourceErrorAdapter:
             wrapped(autotuner, "cfg-1")
         assert isinstance(excinfo.value.__cause__, Exception)
 
-    def test_gcu_icall_relocation_maps_to_ptxas(self, inductor_module):
-        """The ICALL relocation/PIC linker failure becomes PTXASError."""
-        heuristics, tuner, oor, ptxas = _make_heuristics()
+    def test_gcu_icall_relocation_maps_to_out_of_resources(self, inductor_module):
+        heuristics, tuner, oor = _make_heuristics()
 
         linker_message = (
             "ld.lld: error: relocation R_DTU_ADDR16_LO_ICALL cannot be used "
@@ -179,12 +158,13 @@ class TestResourceErrorAdapter:
         inductor_module._install_gcu_resource_errors(heuristics)
         autotuner = tuner()
         autotuner.device_props = SimpleNamespace(type="gcu")
-        with pytest.raises(ptxas):
+        with pytest.raises(oor, match="GCU linker relocation") as excinfo:
             tuner._precompile_config(autotuner, "cfg")
+        assert str(excinfo.value.__cause__) == linker_message
 
     def test_other_gcu_errors_reraise(self, inductor_module):
         """Unrecognized gcu compiler errors propagate unchanged."""
-        heuristics, tuner, oor, ptxas = _make_heuristics()
+        heuristics, tuner, _ = _make_heuristics()
 
         def failing_precompile(self, cfg):
             raise Exception("some other compiler defect")
@@ -198,7 +178,7 @@ class TestResourceErrorAdapter:
 
     def test_non_gcu_device_errors_propagate(self, inductor_module):
         """Errors on other devices are never reinterpreted."""
-        heuristics, tuner, oor, ptxas = _make_heuristics()
+        heuristics, tuner, _ = _make_heuristics()
 
         def failing_precompile(self, cfg):
             raise ValueError("register issue on cuda")
@@ -212,7 +192,7 @@ class TestResourceErrorAdapter:
 
     def test_success_passthrough(self, inductor_module):
         """A clean precompile returns through the wrapper."""
-        heuristics, tuner, _, _ = _make_heuristics()
+        heuristics, tuner, _ = _make_heuristics()
         inductor_module._install_gcu_resource_errors(heuristics)
         autotuner = tuner()
         autotuner.device_props = SimpleNamespace(type="gcu")
@@ -691,9 +671,6 @@ class TestApplyInductorGcuPatch:
             (Exception,),
             {"__init__": lambda self, required, limit, name: None},
         )
-        heuristics.PTXASError = type(
-            "PTXASError", (Exception,), {"__init__": lambda self, error_message: None}
-        )
         monkeypatch.setitem(
             sys.modules, "torch._inductor.runtime.triton_heuristics", heuristics
         )
@@ -772,10 +749,6 @@ class TestInstallInductorHooks:
             def __init__(self, required, limit, name):
                 super().__init__(name)
 
-        class PTXASError(Exception):
-            def __init__(self, error_message):
-                super().__init__(error_message)
-
         class CachingAutotuner:
             def _precompile_config(self, cfg):
                 return cfg
@@ -786,7 +759,6 @@ class TestInstallInductorHooks:
         heuristics = ModuleType("h")
         heuristics.CachingAutotuner = CachingAutotuner
         heuristics.OutOfResources = OutOfResources
-        heuristics.PTXASError = PTXASError
         # The slot must hold a bound method of the vendor generator class
         # (the adapter's owner check requires inspect.ismethod).
         generator_instance = GCUTritonConfigGenerator()
@@ -880,28 +852,6 @@ class TestIdempotenceAndEdges:
 
 
 class TestRemainingGuards:
-    def test_ptxas_signature_raising_skips(self, inductor_module, caplog):
-        """A PTXASError with no inspectable signature reaches the
-        PTXASError signature TypeError arm (inspect.signature(None)
-        raises TypeError)."""
-
-        class OutOfResources(Exception):
-            def __init__(self, required, limit, name):
-                super().__init__(name)
-
-        heuristics = ModuleType("h")
-
-        class Tuner:
-            def _precompile_config(self, cfg):
-                return cfg
-
-        heuristics.CachingAutotuner = Tuner
-        heuristics.OutOfResources = OutOfResources
-        heuristics.PTXASError = None  # signature() raises TypeError
-        with caplog.at_level("WARNING"):
-            inductor_module._install_gcu_resource_errors(heuristics)
-        assert any("unknown PTXASError ABI" in r.message for r in caplog.records)
-
     def test_samefile_oserror_treated_as_different(
         self, inductor_module, monkeypatch, tmp_path
     ):

@@ -1286,9 +1286,13 @@ class WorkerFL(WorkerBase):
 
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
-        if self.use_v2_model_runner:  # noqa: SIM102
-            # V2: Run full execute_model + sample_tokens to JIT compile triton kernels.
+        if self.use_v2_model_runner:
             if self.vllm_config.kernel_config.enable_jit_warmup:
+                # V2: Run full execute_model + sample_tokens to JIT compile
+                # triton kernels. Gated the way upstream gates it: enforce_eager
+                # (and -cc.mode=none) clear this flag because runtime JIT is
+                # then expected, and a vendor compiler that cannot lower one of
+                # vllm's own warmup kernels would otherwise fail startup.
                 warmup_kernels(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )

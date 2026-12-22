@@ -113,7 +113,6 @@ class TestCompileOrWarmUp:
         )
 
     def test_none_mode_no_compile_sizes_runs_nothing(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -138,7 +137,6 @@ class TestCompileOrWarmUp:
         assert hasattr(result, "capture_time_s") or isinstance(result, object)
 
     def test_vllm_compile_mode_collects_sizes(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.VLLM_COMPILE,
             backend="eager",
@@ -159,7 +157,6 @@ class TestCompileOrWarmUp:
         assert runs == [256, 128]
 
     def test_compile_ranges_extend_warmup(self, monkeypatch):
-
         class _Range:
             def __init__(self, a, b):
                 self.start, self.end = a, b
@@ -185,7 +182,6 @@ class TestCompileOrWarmUp:
         assert runs == [64]  # range end appended, no overlap with any size
 
     def test_txda_skips_generic_kernel_warmup(self, monkeypatch, caplog):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -210,7 +206,6 @@ class TestCompileOrWarmUp:
         )
 
     def test_kernel_warmup_import_error_is_swallowed(self, monkeypatch, caplog):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -233,7 +228,6 @@ class TestCompileOrWarmUp:
         assert any("kernel_warmup skipped" in r.message for r in caplog.records)
 
     def test_capture_model_runs_when_not_eager(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -252,6 +246,37 @@ class TestCompileOrWarmUp:
         monkeypatch.setattr(worker_mod, "kernel_warmup", lambda w: None, raising=False)
         worker_mod.WorkerFL.compile_or_warm_up_model(w)
         assert captured == [1]
+
+    @pytest.mark.parametrize("enabled,expected", [(True, 1), (False, 0)])
+    def test_v2_kernel_warmup_follows_enable_jit_warmup(
+        self, monkeypatch, enabled, expected
+    ):
+        # enforce_eager clears enable_jit_warmup, and upstream's gpu_worker
+        # skips warmup_kernels in that case. A vendor compiler that cannot
+        # lower one of vllm's own warmup kernels must not be forced through
+        # it at startup.
+        compilation = _ns(
+            mode=CompilationMode.NONE,
+            backend="eager",
+            compile_sizes=None,
+            cudagraph_capture_sizes=None,
+            cudagraph_mode=CUDAGraphMode.NONE,
+            compilation_time=0.0,
+            encoder_compilation_time=0.0,
+            get_compile_ranges=lambda: [],
+        )
+        platform = _ns(device_type="cuda", vendor_name="nvidia")
+        self._pin_platform(monkeypatch, platform)
+        w, _ = self._worker(compilation, _ns(enforce_eager=True), platform)
+        w.use_v2_model_runner = True
+        w.vllm_config.kernel_config.enable_jit_warmup = enabled
+        calls = []
+        monkeypatch.setattr(worker_mod, "kernel_warmup", lambda w: None, raising=False)
+        monkeypatch.setattr(
+            worker_mod, "warmup_kernels", lambda *a: calls.append(a), raising=False
+        )
+        worker_mod.WorkerFL.compile_or_warm_up_model(w)
+        assert len(calls) == expected
 
 
 class TestSimpleWorkerDelegations:
