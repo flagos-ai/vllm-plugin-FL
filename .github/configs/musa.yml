@@ -17,7 +17,7 @@
 
 platform: musa
 
-ci_image: harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.24.0-musa-ci-20261222-1f7c12f-flagtree070@sha256:a1005a9d89a75f19152c495bacbf973a6fc863a8d0a6f24792cd6cad1cb7d250
+ci_image: harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.24.0-musa-ci-20261222-1f7c12f-flagtree070@sha256:97dcffda02c6c923d52077756d4d94731b68a46fc5704c7ff0330e069dd816ae
 
 runner_labels:
   - mt-cicd-vllm-plugin
