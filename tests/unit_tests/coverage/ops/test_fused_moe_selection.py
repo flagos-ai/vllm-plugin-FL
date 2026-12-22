@@ -1073,6 +1073,99 @@ class TestTritonExpertsFLWorkspace:
         torch.testing.assert_close(out, torch.full((2, 3), 2.0))
 
 
+def _metax_fused_experts_impl_main_1982(calls):
+    """Mirror the FlagGems-vllm main (#1982) public signature (no ``inplace``)."""
+
+    def fused_experts_impl(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        use_fp8_w8a8=False,
+        use_int8_w8a8=False,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        ocp_mx_scheme=None,
+        per_channel_quant=False,
+        global_num_experts=-1,
+        expert_map=None,
+        w1_scale=None,
+        w2_scale=None,
+        w1_zp=None,
+        w2_zp=None,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=None,
+        w1_bias=None,
+        w2_bias=None,
+    ):
+        calls.update(locals())
+        return hidden_states * 4.0
+
+    return fused_experts_impl
+
+
+def _metax_fused_experts_impl_release_1995(calls):
+    """Mirror the #1995 release/v0.3.0 backport signature (has ``inplace``)."""
+
+    def fused_experts_impl(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        inplace=False,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        use_fp8_w8a8=False,
+        use_int8_w8a8=False,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        ocp_mx_scheme=None,
+        per_channel_quant=False,
+        global_num_experts=-1,
+        expert_map=None,
+        w1_scale=None,
+        w2_scale=None,
+        w1_zp=None,
+        w2_zp=None,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=None,
+        w1_bias=None,
+        w2_bias=None,
+        out=None,
+        workspace13=None,
+        workspace2=None,
+    ):
+        calls.update(locals())
+        return hidden_states * 4.0
+
+    return fused_experts_impl
+
+
+def _install_fake_metax_flaggems(monkeypatch, fused_experts_impl):
+    """Expose ``fused_experts_impl`` through a fake MetaX FlagGems-vllm module."""
+
+    def fixed_moe_sum(
+        input, output, router_weights=None, topk_ids=None, num_experts=None
+    ):
+        pass
+
+    module = types.ModuleType("flaggems_vllm.runtime.backend._metax.ops.fused_moe")
+    fused_experts_impl.__module__ = module.__name__
+    module.fused_experts_impl = fused_experts_impl
+    module.moe_sum = fixed_moe_sum
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    fake_pkg = types.ModuleType("flaggems_vllm")
+    fake_pkg.fused_experts_impl = fused_experts_impl
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", fake_pkg)
+    return module
+
+
 class TestTritonExpertsFLApply:
     """TritonExpertsFL.apply routing across its vendor dispatch boundaries."""
 
@@ -1124,7 +1217,13 @@ class TestTritonExpertsFLApply:
         )
         experts = fmu.TritonExpertsFL(types.SimpleNamespace(), quant_config)
         experts._lora_context = None
-        experts.activation_config = types.SimpleNamespace(clamp_limit=None)
+        experts.activation_config = types.SimpleNamespace(
+            clamp_limit=None,
+            alpha=1.0,
+            beta=0.0,
+            activation_situ_beta=None,
+            activation_situ_linear_beta=None,
+        )
         experts._hash_indices_table = None
         experts.quantization_emulation = None
         # Property-backed names only apply where the class has no property
@@ -1422,3 +1521,276 @@ class TestTritonExpertsFLApply:
             False,
         )
         assert order == ["w13", "w2"]
+
+    def test_apply_metax_fast_path_uses_flaggems_vllm(self, monkeypatch):
+        """Unquantized MetaX without LoRA delegates to fused_experts_impl."""
+        out, hidden, w1, w2, tw, ti = self._apply_args()
+        experts = self._make_experts(monkeypatch)
+        monkeypatch.setattr(
+            fmu,
+            "current_platform",
+            _FakePlatform(device_type="cuda", vendor_name="metax", is_cuda=False),
+        )
+        monkeypatch.setattr(
+            fmu, "_metax_fused_moe_supports_invalid_route_masking", lambda: True
+        )
+        fake_pkg = types.ModuleType("flaggems_vllm")
+        calls = {}
+
+        def fake_impl(*args, **kwargs):
+            calls.update(kwargs)
+            return hidden * 4.0
+
+        fake_pkg.fused_experts_impl = fake_impl
+        monkeypatch.setitem(sys.modules, "flaggems_vllm", fake_pkg)
+        experts.apply(
+            out,
+            hidden,
+            w1,
+            w2,
+            tw,
+            ti,
+            _fl_enum("SILU"),
+            self.E,
+            None,
+            None,
+            None,
+            torch.zeros(1),
+            torch.zeros(1),
+            None,
+            False,
+        )
+        assert calls["activation"] == "silu"
+        torch.testing.assert_close(out, hidden * 4.0)
+
+    @pytest.mark.parametrize(
+        "build_impl,expects_inplace",
+        [
+            (_metax_fused_experts_impl_main_1982, False),
+            (_metax_fused_experts_impl_release_1995, True),
+        ],
+        ids=["main-1982", "release-1995"],
+    )
+    def test_apply_metax_fast_path_uses_compatible_public_signature(
+        self, monkeypatch, build_impl, expects_inplace
+    ):
+        """MetaX fast path works with both #1982 main and #1995 release entries."""
+        out, hidden, w1, w2, tw, ti = self._apply_args()
+        experts = self._make_experts(monkeypatch)
+        monkeypatch.setattr(
+            fmu,
+            "current_platform",
+            _FakePlatform(device_type="cuda", vendor_name="metax", is_cuda=False),
+        )
+        calls = {}
+        _install_fake_metax_flaggems(monkeypatch, build_impl(calls))
+        experts.apply(
+            out,
+            hidden,
+            w1,
+            w2,
+            tw,
+            ti,
+            _fl_enum("SILU"),
+            self.E,
+            None,
+            None,
+            None,
+            torch.zeros(1),
+            torch.zeros(1),
+            None,
+            False,
+        )
+        assert calls["activation"] == "silu"
+        assert calls["apply_router_weight_on_input"] is False
+        assert calls["global_num_experts"] == self.E
+        assert calls["expert_map"] is None
+        if expects_inplace:
+            assert calls["inplace"] is False
+        else:
+            assert "inplace" not in calls
+        torch.testing.assert_close(out, hidden * 4.0)
+
+    @pytest.mark.parametrize(
+        "overrides,activation_name,activation_overrides,expected",
+        [
+            ({}, "SILU", {}, True),
+            ({"expert_map": object()}, "SILU", {}, False),
+            ({"quant_dtype": torch.float8_e4m3fn}, "SILU", {}, False),
+            ({"weight_quant_dtype": torch.int8}, "SILU", {}, False),
+            ({"use_fp8_w8a8": True}, "SILU", {}, False),
+            ({"use_int8_w8a8": True}, "SILU", {}, False),
+            ({"use_int8_w8a16": True}, "SILU", {}, False),
+            ({"use_int4_w4a16": True}, "SILU", {}, False),
+            ({}, "GELU", {}, False),
+            ({}, "SWIGLUOAI", {}, False),
+            ({}, "SILU_NO_MUL", {}, False),
+            ({}, "SILU", {"clamp_limit": 7.0}, False),
+            ({}, "SILU", {"alpha": 1.5}, False),
+            ({}, "SILU", {"beta": 0.5}, False),
+            ({}, "SILU", {"activation_situ_beta": 1.0}, False),
+            ({}, "SILU", {"activation_situ_linear_beta": 1.0}, False),
+        ],
+    )
+    def test_metax_fast_path_gate(
+        self, overrides, activation_name, activation_overrides, expected
+    ):
+        quant = types.SimpleNamespace(
+            quant_dtype=None,
+            weight_quant_dtype=None,
+            use_fp8_w8a8=False,
+            use_int8_w8a8=False,
+            use_int8_w8a16=False,
+            use_int4_w4a16=False,
+        )
+        activation_config = types.SimpleNamespace(
+            clamp_limit=None,
+            alpha=1.0,
+            beta=0.0,
+            activation_situ_beta=None,
+            activation_situ_linear_beta=None,
+        )
+        expert_map = overrides.pop("expert_map", None)
+        for name, value in overrides.items():
+            setattr(quant, name, value)
+        for name, value in activation_overrides.items():
+            setattr(activation_config, name, value)
+        assert (
+            fmu._is_metax_fast_path_supported(
+                quant,
+                expert_map,
+                _fl_enum(activation_name),
+                activation_config,
+            )
+            is expected
+        )
+
+    def test_metax_fast_path_requires_invalid_route_masking_capability(
+        self, monkeypatch
+    ):
+        module = types.ModuleType("flaggems_vllm.runtime.backend._metax.ops.fused_moe")
+
+        def old_moe_sum(input, output, router_weights=None):
+            pass
+
+        def fixed_moe_sum(
+            input, output, router_weights=None, topk_ids=None, num_experts=None
+        ):
+            pass
+
+        module.moe_sum = old_moe_sum
+        monkeypatch.setattr(fmu, "_public_fused_moe_module", lambda: module)
+        assert fmu._metax_fused_moe_supports_invalid_route_masking() is False
+        module.moe_sum = fixed_moe_sum
+        assert fmu._metax_fused_moe_supports_invalid_route_masking() is True
+        module.__name__ = "flaggems_vllm.ops.fused_moe"
+        assert fmu._metax_fused_moe_supports_invalid_route_masking() is False
+        monkeypatch.setattr(fmu, "_public_fused_moe_module", lambda: None)
+        assert fmu._metax_fused_moe_supports_invalid_route_masking() is False
+
+    def test_fused_experts_impl_inplace_capability_probe(self):
+        """Probe distinguishes the #1982 main and #1995 release signatures."""
+
+        def main_impl(hidden_states, w1, w2, topk_weights, topk_ids, activation="silu"):
+            pass
+
+        def release_impl(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            inplace=False,
+            activation="silu",
+        ):
+            pass
+
+        def kwargs_fwd_impl(*args, **kwargs):
+            pass
+
+        assert fmu._fused_experts_impl_accepts_inplace(main_impl) is False
+        assert fmu._fused_experts_impl_accepts_inplace(release_impl) is True
+        assert fmu._fused_experts_impl_accepts_inplace(kwargs_fwd_impl) is True
+
+    def _patch_metax_generic_fallback(self, monkeypatch, experts):
+        kernels = []
+        self._patch_triton_pipeline(monkeypatch, experts)
+        monkeypatch.setattr(
+            fmu,
+            "_invoke_fused_moe_triton_kernel",
+            lambda *args, **kwargs: kernels.append((args, kwargs)),
+            raising=False,
+        )
+        _replace_cached_op(monkeypatch, fmu, "_moe_sum", lambda i, o: None)
+        monkeypatch.setattr(
+            fmu, "apply_moe_activation", lambda *a, **k: None, raising=False
+        )
+        fake_align = types.ModuleType(
+            "vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size"
+        )
+        fake_align.zero_invalid_expert_outputs = lambda *a, **k: None
+        for name in (
+            "vllm_fl.dispatch.backends",
+            "vllm_fl.dispatch.backends.vendor",
+            "vllm_fl.dispatch.backends.vendor.metax",
+            "vllm_fl.dispatch.backends.vendor.metax.impl",
+        ):
+            parent = types.ModuleType(name)
+            parent.__path__ = []
+            monkeypatch.setitem(sys.modules, name, parent)
+        impl_mod = sys.modules["vllm_fl.dispatch.backends.vendor.metax.impl"]
+        impl_mod.moe_align_block_size = fake_align
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size",
+            fake_align,
+        )
+        fake_pkg = types.ModuleType("flaggems_vllm")
+
+        def fail_fused(*args, **kwargs):
+            raise AssertionError("fused_experts_impl must not take this path")
+
+        fake_pkg.fused_experts_impl = fail_fused
+        monkeypatch.setitem(sys.modules, "flaggems_vllm", fake_pkg)
+        return kernels
+
+    def _assert_metax_apply_falls_back(self, monkeypatch, activation_name, capability):
+        out, hidden, w1, w2, tw, ti = self._apply_args()
+        experts = self._make_experts(monkeypatch)
+        monkeypatch.setattr(
+            fmu,
+            "current_platform",
+            _FakePlatform(device_type="cuda", vendor_name="metax", is_cuda=False),
+        )
+        monkeypatch.setattr(
+            fmu,
+            "_metax_fused_moe_supports_invalid_route_masking",
+            lambda: capability,
+        )
+        kernels = self._patch_metax_generic_fallback(monkeypatch, experts)
+        experts.apply(
+            out,
+            hidden,
+            w1,
+            w2,
+            tw,
+            ti,
+            _fl_enum(activation_name),
+            self.E,
+            None,
+            None,
+            None,
+            torch.zeros(4096),
+            torch.zeros(4096),
+            None,
+            False,
+        )
+        assert len(kernels) == 2
+
+    def test_apply_metax_gelu_falls_back_to_triton_pipeline(self, monkeypatch):
+        """MetaX GELU stays on the step-by-step pipeline (fused path is SiLU-only)."""
+        self._assert_metax_apply_falls_back(monkeypatch, "GELU", capability=True)
+
+    def test_apply_metax_old_flaggems_falls_back_to_triton_pipeline(self, monkeypatch):
+        """Older FlagGems-vllm builds without invalid-route masking keep fallback."""
+        self._assert_metax_apply_falls_back(monkeypatch, "SILU", capability=False)
