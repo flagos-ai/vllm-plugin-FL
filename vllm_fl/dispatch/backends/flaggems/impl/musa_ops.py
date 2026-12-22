@@ -46,9 +46,10 @@ def _fused_add_rms_norm_fake(
 def _silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
     try:
         from flag_gems.fused.silu_and_mul import silu_and_mul_out
-    except ModuleNotFoundError:
+    except ImportError:
         # FlagGems moved vLLM-specific fused helpers out of ``fused`` on newer
-        # trees; older wheels still expose the fused module.
+        # trees; older wheels still expose the fused module. ImportError also
+        # covers a present module that no longer exports the symbol.
         from flag_gems.deprecated.silu_and_mul import silu_and_mul_out
 
     d = x.shape[-1] // 2

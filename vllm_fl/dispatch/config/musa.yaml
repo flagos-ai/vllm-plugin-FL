@@ -28,8 +28,9 @@ strict: false
 #   - vendor      : Any available vendor backend (auto-detected)
 #   - vendor:musa : Musa-specific vendor backend
 op_backends:
-  # Prefer FlagGems attention on MUSA when enabled, then fall back to vendor
-  # MUSA FLASH_ATTN and reference. Other ops prefer FlagGems, then vendor.
+  # With VLLM_FL_USE_FLAGGEMS_ATTN=1, select FlagGems attention first; without
+  # it both flagos and vendor:musa resolve to TRITON_ATTN. An explicit
+  # --attention-backend FLASH_ATTN is preserved by PlatformFL before dispatch.
   attention_backend:
     - flagos
     - vendor:musa

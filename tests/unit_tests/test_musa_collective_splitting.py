@@ -158,6 +158,7 @@ def fixture(
     *,
     device="musa",
     backend="mccl",
+    musa_inductor_runtime=False,
     tp=4,
     split=None,
     graph_mode=None,
@@ -204,6 +205,9 @@ def fixture(
             "device_type": device,
             "vendor_name": "mthreads" if device == "musa" else "nvidia",
             "dist_backend": backend,
+            "_use_upstream_musa_graph_runtime": (
+                musa_inductor_runtime if device == "musa" else False
+            ),
         },
     )
     vconfig = SimpleNamespace(
@@ -240,7 +244,9 @@ def test_combo_kernels_enabled_without_autotuning_on_musa(
     monkeypatch, device, initial_options
 ):
     platform, vconfig, _ = fixture(
-        device=device, backend="mccl" if device == "musa" else "nccl"
+        device=device,
+        backend="mccl" if device == "musa" else "nccl",
+        musa_inductor_runtime=True,
     )
     config = vconfig.compilation_config
     config.inductor_compile_config.update(max_autotune=False, **initial_options)
@@ -283,6 +289,36 @@ def test_combo_kernels_enabled_without_autotuning_on_musa(
         assert config.mode is Mode.VLLM_COMPILE
         assert config.cudagraph_mode is GraphMode.PIECEWISE
         assert config.cudagraph_capture_sizes is capture_sizes
+
+
+def test_combo_kernels_stay_disabled_on_older_musa_runtime(monkeypatch):
+    platform, vconfig, _ = fixture(
+        device="musa",
+        backend="mccl",
+        musa_inductor_runtime=False,
+    )
+    config = vconfig.compilation_config
+    config.inductor_compile_config.update(
+        combo_kernels=True, benchmark_combo_kernel=True
+    )
+    config.backend = "inductor"
+    config.cudagraph_mm_encoder = False
+    config.encoder_cudagraph_token_budgets = []
+    config.cudagraph_capture_sizes = [1, 2, 4, 512]
+    monkeypatch.setitem(
+        CONFIG_NS, "is_torch_equal_or_newer", lambda version: version == "2.9.0.dev"
+    )
+    monkeypatch.setitem(CONFIG_NS, "envs", SimpleNamespace(VLLM_LOGGING_LEVEL="INFO"))
+    monkeypatch.setitem(
+        CONFIG_NS,
+        "current_platform",
+        SimpleNamespace(is_cpu=lambda: False, get_compile_backend=lambda: "inductor"),
+    )
+
+    platform.check_and_update_config(vconfig)
+
+    assert config.inductor_compile_config["combo_kernels"] is False
+    assert config.inductor_compile_config["benchmark_combo_kernel"] is False
 
 
 @pytest.mark.parametrize(

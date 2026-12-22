@@ -679,12 +679,15 @@ class PlatformFL(Platform):
             compilation_config.compile_sizes = []
 
         if cls.device_type == "musa":
-            # Keep the upstream combo-kernel graph shape so horizontally fused
-            # native kernels (for example Q/K RMSNorm) retain their original
-            # symbol and can be executed by FlagTree. Keep MUSA combo
-            # autotuning disabled because it can exhaust device memory during
-            # warmup.
-            compilation_config.inductor_compile_config["combo_kernels"] = True
+            # Keep the upstream combo-kernel graph shape on the TorchMUSA 2.11
+            # Inductor/CUDAGraph runtime so horizontally fused native kernels
+            # (for example the D=128 Q/K RMSNorm) retain their original symbol
+            # and can be executed by FlagTree. Older TorchMUSA stacks keep
+            # combo kernels disabled. MUSA combo autotuning remains disabled
+            # because it can exhaust device memory during warmup.
+            compilation_config.inductor_compile_config["combo_kernels"] = getattr(
+                cls, "_use_upstream_musa_graph_runtime", False
+            )
             compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
 
         if cls.device_type == "txda":

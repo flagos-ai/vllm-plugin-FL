@@ -549,8 +549,10 @@ class AttentionFLImpl(AttentionImpl):
         # performance to make sure it does not introduce any overhead.
 
         num_actual_tokens = attn_metadata.num_actual_tokens
-        # FA2 has no quantization descales; passing the default bf16/fp16 unit
-        # scales trips FlagGems-vllm's unsupported-feature guard.
+        # This implementation rejects quantized KV cache in __init__, so the
+        # admitted BF16/FP16 path has no quantization descales. Passing the
+        # default unit scales still trips FlagGems-vllm's unsupported-feature
+        # guard; only a non-BF16/FP16 query needs the scale tensors here.
         needs_descale = query.dtype not in (torch.bfloat16, torch.float16)
 
         # Handle encoder attention differently - no KV cache needed

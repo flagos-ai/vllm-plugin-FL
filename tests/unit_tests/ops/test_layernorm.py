@@ -138,3 +138,22 @@ class TestRMSNormFL:
 
         mock_cached_op.assert_called_once_with(layer, x, None)
         assert result is expected
+
+    def test_forward_oot_dispatches_unvalidated_small_norm_on_musa(
+        self, monkeypatch, mock_cached_op
+    ):
+        """The native bypass is limited to the validated D=128 per-head norm."""
+        from vllm.platforms import current_platform
+
+        from vllm_fl.ops.layernorm import RMSNormFL
+
+        monkeypatch.setattr(current_platform, "device_type", "musa")
+        layer = RMSNormFL(hidden_size=512)
+        x = torch.randn(2, 512)
+        expected = torch.randn(2, 512)
+        mock_cached_op.return_value = expected
+
+        result = layer.forward_oot(x)
+
+        mock_cached_op.assert_called_once_with(layer, x, None)
+        assert result is expected
