@@ -778,6 +778,7 @@ class AttentionFLImpl(AttentionImpl):
             cu_seqlens_q.shape[0] - 1,  # type: ignore[union-attr]
             self.num_kv_heads,
         )
+        needs_descale = query.dtype not in (torch.bfloat16, torch.float16)
 
         # Call flash attention directly on Q, K, V tensors
         flash_attn_varlen_func(
@@ -795,9 +796,9 @@ class AttentionFLImpl(AttentionImpl):
             window_size=self.sliding_window,
             softcap=self.logits_soft_cap,
             fa_version=self.vllm_flash_attn_version,
-            q_descale=layer._q_scale.expand(descale_shape),
-            k_descale=layer._k_scale.expand(descale_shape),
-            v_descale=layer._v_scale.expand(descale_shape),
+            q_descale=layer._q_scale.expand(descale_shape) if needs_descale else None,
+            k_descale=layer._k_scale.expand(descale_shape) if needs_descale else None,
+            v_descale=layer._v_scale.expand(descale_shape) if needs_descale else None,
             # num_splits=0,
         )
 

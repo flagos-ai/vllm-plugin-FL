@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Route the MUSA vendor FLASH_ATTN KV-cache write through FlagGems-vllm.
+"""Route contiguous MUSA vendor FLASH_ATTN KV-cache writes to FlagGems-vllm.
 
 The vendor MUSA FLASH_ATTN backend imports ``reshape_and_cache_flash`` into
-two modules at import time. The KV-cache write is a numerical operator
-(A1/A3) and belongs in FlagGems-vllm, while this plugin only installs the
-runtime route. The patch is platform- and capability-gated, idempotent, and
-atomic: target attributes and signatures are validated before any assignment,
-and a partial assignment failure restores the original bindings.
+two modules at import time. The contiguous KV-cache write is a numerical
+operator (A1/A3) and belongs in FlagGems-vllm, while this plugin only installs
+the runtime route. Combined/strided layouts keep the vendor writer because the
+FlagGems-vllm strided writer is not available on MUSA. The patch is platform-
+and capability-gated, idempotent, and atomic: target attributes and signatures
+are validated before any assignment, and a partial assignment failure restores
+the original bindings.
 """
 
 from __future__ import annotations
@@ -75,13 +77,8 @@ def _signature_compatible(original, replacement) -> bool:
     return original_params == replacement_params
 
 
-def _supports_strided_layouts(flaggems_module) -> bool:
-    """Whether the installed FlagGems-vllm writer handles combined K/V views."""
-    return hasattr(flaggems_module, "reshape_and_cache_flash_strided")
-
-
 def _make_contiguous_route(replacement, original):
-    """Keep the vendor writer for layouts unsupported by an older provider."""
+    """Route dense contiguous KV layouts to FlagGems; keep vendor for strided views."""
 
     def _route(
         key,
@@ -184,7 +181,6 @@ def apply_musa_kvcache_patch() -> bool:
                 )
                 return False
 
-        supports_strided = _supports_strided_layouts(flaggems_op)
         replacements = {}
         for module in modules:
             original = getattr(module, _OP_NAME, None)
@@ -202,16 +198,14 @@ def apply_musa_kvcache_patch() -> bool:
                     _OP_NAME,
                 )
                 return False
-            target = replacement
-            if not supports_strided:
-                target = _make_contiguous_route(replacement, original)
-                if not _signature_compatible(original, target):
-                    logger.warning(
-                        "Cannot install a signature-compatible route for %s.%s.",
-                        module.__name__,
-                        _OP_NAME,
-                    )
-                    return False
+            target = _make_contiguous_route(replacement, original)
+            if not _signature_compatible(original, target):
+                logger.warning(
+                    "Cannot install a signature-compatible route for %s.%s.",
+                    module.__name__,
+                    _OP_NAME,
+                )
+                return False
             replacements[module] = (original, target)
 
         try:
@@ -234,5 +228,8 @@ def apply_musa_kvcache_patch() -> bool:
             {module: original for module, (original, _) in replacements.items()}
         )
         _installed = True
-        logger.info("Routing vllm_musa reshape_and_cache_flash through FlagGems-vllm")
+        logger.info(
+            "Routing contiguous vllm_musa reshape_and_cache_flash writes "
+            "through FlagGems-vllm"
+        )
         return True

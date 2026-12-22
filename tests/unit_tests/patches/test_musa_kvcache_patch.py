@@ -62,13 +62,9 @@ def _reset_patch_state(monkeypatch):
     monkeypatch.setattr("vllm_fl.utils.use_flaggems_op", lambda op_name: True)
 
 
-def _install_fake_modules(
-    monkeypatch, *, fa_utils, vendor_flash_attn, gems=None, with_strided=True
-):
+def _install_fake_modules(monkeypatch, *, fa_utils, vendor_flash_attn, gems=None):
     gems_module = types.ModuleType("flaggems_vllm.ops.reshape_and_cache_flash")
     gems_module.reshape_and_cache_flash = gems or _gems_kernel
-    if with_strided:
-        gems_module.reshape_and_cache_flash_strided = object()
     modules = {
         "flaggems_vllm.ops.reshape_and_cache_flash": gems_module,
         "vllm_musa.v1.attention.backends.fa_utils": fa_utils,
@@ -94,10 +90,28 @@ def test_patch_routes_both_vendor_bindings_and_is_idempotent(monkeypatch):
     _install_fake_modules(monkeypatch, fa_utils=fa_utils, vendor_flash_attn=flash_attn)
 
     assert musa_kvcache.apply_musa_kvcache_patch() is True
-    assert fa_utils.reshape_and_cache_flash is _gems_kernel
-    assert flash_attn.reshape_and_cache_flash is _gems_kernel
+    routed_fa_utils = fa_utils.reshape_and_cache_flash
+    routed_flash_attn = flash_attn.reshape_and_cache_flash
+    assert routed_fa_utils is not _vendor_kernel
+    assert routed_flash_attn is not _vendor_kernel
+
+    key = torch.zeros(2, 2, 8)
+    value = torch.zeros_like(key)
+    key_cache = torch.zeros(2, 4, 2, 8)
+    value_cache = torch.zeros_like(key_cache)
+    slots = torch.zeros(2, dtype=torch.int32)
+    assert (
+        routed_fa_utils(key, value, key_cache, value_cache, slots, "auto", None, None)
+        == "gems"
+    )
+    assert (
+        routed_flash_attn(key, value, key_cache, value_cache, slots, "auto", None, None)
+        == "gems"
+    )
+
     assert musa_kvcache.apply_musa_kvcache_patch() is True
-    assert fa_utils.reshape_and_cache_flash is _gems_kernel
+    assert fa_utils.reshape_and_cache_flash is routed_fa_utils
+    assert flash_attn.reshape_and_cache_flash is routed_flash_attn
 
 
 def test_patch_rejects_signature_mismatch(monkeypatch):
@@ -164,9 +178,7 @@ def test_patch_declines_non_musa(monkeypatch):
     assert fa_utils.reshape_and_cache_flash is _vendor_kernel
 
 
-def test_patch_keeps_vendor_fallback_for_older_provider_on_combined_views(
-    monkeypatch,
-):
+def test_patch_routes_contiguous_and_keeps_vendor_for_combined_views(monkeypatch):
     fa_utils = types.ModuleType("vllm_musa.v1.attention.backends.fa_utils")
     flash_attn = types.ModuleType("vllm_musa.v1.attention.backends.flash_attn")
     fa_utils.reshape_and_cache_flash = _vendor_kernel
@@ -175,7 +187,6 @@ def test_patch_keeps_vendor_fallback_for_older_provider_on_combined_views(
         monkeypatch,
         fa_utils=fa_utils,
         vendor_flash_attn=flash_attn,
-        with_strided=False,
     )
 
     assert musa_kvcache.apply_musa_kvcache_patch() is True
