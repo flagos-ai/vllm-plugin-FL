@@ -268,8 +268,10 @@ When framework Triton kernels are credited to FlagTree, pass both
 `--flagtree-kernels KERNEL[,KERNEL...]` and
 `--flagtree-metadata-dir DIR`. The kernel list is rejected without the metadata
 directory. The tool validates each compile metadata file's kernel name, FlagTree
-runtime Triton version (3.6+), MUSA backend, and FlagTree `llc` path, and records
-the metadata hash in the coverage evidence when available.
+runtime Triton version (3.6+), MUSA backend, and `llc` path under the configured
+FlagTree runtime root (`FLAGTREE_ROOT`, default `/ft_runtime`). It requires a
+non-empty compile hash and retains every valid metadata entry for a kernel in
+the coverage evidence.
 
 The command also writes `operator_flagos_coverage_summary.csv` beside the
 detailed `operator_flagos_coverage.csv` report. It contains `covered_operator_count`,

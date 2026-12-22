@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -110,32 +111,6 @@ FLAGGEMS_REPLACEMENT_RULES = {
             "_write_kv_cache",
         ),
         absent_plugin_operators=("_C_musa_ops::musa_reshape_and_cache_flash_nhd",),
-    ),
-    "triton_poi_fused_2": ReplacementRule(
-        description=(
-            "FlagGems RMSNorm + FlagGems-vllm MRoPE replace the native fused "
-            "q/k norm and RoPE kernel"
-        ),
-        oplist_tokens=(
-            "flag_gems.ops.rms_norm.rms_norm_forward:",
-            "vllm_fl.dispatch.ops.mrope:",
-        ),
-        plugin_operators=("RmsNorm", "vllm_fl::mrope_flaggems"),
-        absent_plugin_kernels=("triton_poi_fused_2",),
-    ),
-    "triton_poi_fused_clone_copy_index_select_slice_split_1": ReplacementRule(
-        description="FlagGems-vllm MRoPE replaces the RoPE cache-indexing kernel",
-        oplist_tokens=("vllm_fl.dispatch.ops.mrope:",),
-        plugin_operators=("vllm_fl::mrope_flaggems",),
-        absent_plugin_kernels=(
-            "triton_poi_fused_clone_copy_index_select_slice_split_1",
-        ),
-    ),
-    "triton_red_fused_0": ReplacementRule(
-        description="FlagGems RMSNorm replaces the native q/k RMS reduction kernel",
-        oplist_tokens=("flag_gems.ops.rms_norm.rms_norm_forward:",),
-        plugin_operators=("RmsNorm",),
-        absent_plugin_kernels=("triton_red_fused_0",),
     ),
 }
 
@@ -260,6 +235,27 @@ FLAGTREE_TRITON_RULES = (
         ),
         kernel_name="_compute_slot_mapping_kernel",
     ),
+    FlagTreeTritonRule(
+        description=(
+            "Native q/k RMSNorm + MRoPE Inductor kernel; FlagTree 3.6 MUSA "
+            "compile metadata and the runtime trace both confirm execution"
+        ),
+        kernel_name="triton_poi_fused_2",
+    ),
+    FlagTreeTritonRule(
+        description=(
+            "Native MRoPE cache-indexing Inductor kernel; FlagTree 3.6 MUSA "
+            "compile metadata and the runtime trace both confirm execution"
+        ),
+        kernel_name="triton_poi_fused_clone_copy_index_select_slice_split_1",
+    ),
+    FlagTreeTritonRule(
+        description=(
+            "Native q/k RMS reduction Inductor kernel; FlagTree 3.6 MUSA "
+            "compile metadata and the runtime trace both confirm execution"
+        ),
+        kernel_name="triton_red_fused_0",
+    ),
 )
 
 
@@ -296,11 +292,15 @@ def flagtree_kernels_from_metadata(directory: Path) -> dict[str, str]:
     """Validate FlagTree compile metadata and return kernel -> metadata path.
 
     A metadata file counts only when it names the kernel, records a FlagTree
-    3.6+ Triton version, targets the MUSA backend, and uses a FlagTree runtime
-    ``llc`` path. This prevents a manual ``--flagtree-kernels`` argument from
-    granting FlagTree coverage without auditable compile-time evidence.
+    3.6+ Triton version, targets the MUSA backend, uses an ``llc`` path under the
+    configured FlagTree runtime root (``/ft_runtime`` by default), and records a
+    non-empty compile hash. Multiple valid metadata entries for the same kernel
+    are all retained in the evidence. This prevents a manual
+    ``--flagtree-kernels`` argument from granting FlagTree coverage without
+    auditable compile-time evidence.
     """
     found: dict[str, str] = {}
+    flagtree_root = os.environ.get("FLAGTREE_ROOT", "/ft_runtime").rstrip("/")
     for path in sorted(directory.rglob("*.json")):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -321,16 +321,18 @@ def flagtree_kernels_from_metadata(directory: Path) -> dict[str, str]:
             continue
         if backend != "musa":
             continue
-        if (
-            "ft_runtime" not in llc_path
-            and "/triton/backends/mthreads/" not in llc_path
+        if not flagtree_root or not (
+            llc_path == flagtree_root or llc_path.startswith(flagtree_root + "/")
         ):
             continue
-        evidence = str(path)
-        digest = payload.get("hash")
-        if digest:
-            evidence = f"{evidence} (hash={digest})"
-        found[str(name)] = evidence
+        digest = str(payload.get("hash") or "").strip()
+        if not digest:
+            continue
+        evidence = f"{path} (hash={digest})"
+        if str(name) in found:
+            found[str(name)] = f"{found[str(name)]} | {evidence}"
+        else:
+            found[str(name)] = evidence
     return found
 
 

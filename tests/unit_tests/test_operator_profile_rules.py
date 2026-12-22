@@ -458,9 +458,9 @@ def test_to_copy_does_not_count_as_copy_from_coverage(tmp_path, monkeypatch):
 
 def test_generic_triton_operator_is_not_covered_by_default():
     decision = classify_coverage(
-        operator_names={"triton_poi_fused_2"},
+        operator_names={"triton_poi_fused_unrelated_0"},
         operator_kinds={"torch_compile"},
-        kernel_names={"triton_poi_fused_2"},
+        kernel_names={"triton_poi_fused_unrelated_0"},
         evidence=FlagOSEvidence(
             frozenset(),
             frozenset(),
@@ -473,64 +473,82 @@ def test_generic_triton_operator_is_not_covered_by_default():
     assert "Triton operator has no executed" in decision.evidence
 
 
-def test_explicit_triton_replacement_requires_runtime_and_plugin_evidence():
-    lines = (
-        "[DEBUG] flag_gems.ops.rms_norm.rms_norm_forward: GEMS RMS_NORM_FORWARD",
-        "[DEBUG] vllm_fl.dispatch.ops.mrope: default.flagos",
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "triton_poi_fused_2",
+        "triton_poi_fused_clone_copy_index_select_slice_split_1",
+        "triton_red_fused_0",
+    ],
+)
+def test_native_torch_compile_kernels_require_flagtree_evidence(kernel_name):
+    observed = frozenset({kernel_name})
+    no_flagtree = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        observed_kernels=observed,
     )
     complete = FlagOSEvidence(
         frozenset(),
         frozenset(),
-        lines,
-        observed_operators=frozenset({"RmsNorm", "vllm_fl::mrope_flaggems"}),
+        (),
+        observed_kernels=observed,
+        flagtree_kernels=observed,
+        flagtree_metadata=((kernel_name, "/tmp/metadata.json"),),
     )
-    decision = classify_coverage(
-        operator_names={"triton_poi_fused_2"},
+
+    covered = classify_coverage(
+        operator_names={kernel_name},
         operator_kinds={"torch_compile"},
-        kernel_names={"triton_poi_fused_2"},
+        kernel_names={kernel_name},
         evidence=complete,
     )
-    assert decision.covered is True
-    assert decision.flagos_type == "flaggems"
-    assert "triton_poi_fused_2 <-" in decision.evidence
+    assert covered.covered is True
+    assert covered.flagos_type == "flagtree"
+    assert f"flagtree triton kernel: {kernel_name} <-" in covered.evidence
 
-    missing_plugin = FlagOSEvidence(
-        frozenset(),
-        frozenset(),
-        lines,
-        observed_operators=frozenset({"RmsNorm"}),
-    )
     assert (
         classify_coverage(
-            operator_names={"triton_poi_fused_2"},
+            operator_names={kernel_name},
             operator_kinds={"torch_compile"},
-            kernel_names={"triton_poi_fused_2"},
-            evidence=missing_plugin,
+            kernel_names={kernel_name},
+            evidence=no_flagtree,
         ).covered
         is False
     )
-
-
-def test_replacement_rejected_when_original_plugin_kernel_still_runs():
-    evidence = FlagOSEvidence(
+    missing_metadata = FlagOSEvidence(
         frozenset(),
         frozenset(),
-        (
-            "[DEBUG] flag_gems.ops.rms_norm.rms_norm_forward: GEMS RMS_NORM_FORWARD",
-            "[DEBUG] vllm_fl.dispatch.ops.mrope: default.flagos",
-        ),
-        observed_operators=frozenset({"RmsNorm", "vllm_fl::mrope_flaggems"}),
-        observed_kernels=frozenset({"triton_poi_fused_2"}),
+        (),
+        observed_kernels=observed,
+        flagtree_kernels=observed,
     )
-
-    decision = classify_coverage(
-        operator_names={"triton_poi_fused_2"},
-        operator_kinds={"torch_compile"},
-        kernel_names={"triton_poi_fused_2"},
-        evidence=evidence,
+    assert (
+        classify_coverage(
+            operator_names={kernel_name},
+            operator_kinds={"torch_compile"},
+            kernel_names={kernel_name},
+            evidence=missing_metadata,
+        ).covered
+        is False
     )
-
-    assert decision.covered is False
+    missing_trace = FlagOSEvidence(
+        frozenset(),
+        frozenset(),
+        (),
+        flagtree_kernels=observed,
+        flagtree_metadata=((kernel_name, "/tmp/metadata.json"),),
+    )
+    assert (
+        classify_coverage(
+            operator_names={kernel_name},
+            operator_kinds={"torch_compile"},
+            kernel_names={kernel_name},
+            evidence=missing_trace,
+        ).covered
+        is False
+    )
 
 
 def test_index_select_embedding_replacement_requires_plugin_observation():
@@ -1057,7 +1075,7 @@ def test_flagtree_slot_mapping_requires_explicit_flagtree_evidence():
 
 
 def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
-    valid = tmp_path / "cache" / "_compute_slot_mapping_kernel.json"
+    valid = tmp_path / "cache1" / "_compute_slot_mapping_kernel.json"
     valid.parent.mkdir()
     valid.write_text(
         json.dumps(
@@ -1068,6 +1086,21 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
                 "backend_name": "musa",
                 "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
                 "hash": "abc123",
+            }
+        ),
+        encoding="utf-8",
+    )
+    duplicate = tmp_path / "cache2" / "_compute_slot_mapping_kernel.json"
+    duplicate.parent.mkdir()
+    duplicate.write_text(
+        json.dumps(
+            {
+                "name": "_compute_slot_mapping_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+                "hash": "def456",
             }
         ),
         encoding="utf-8",
@@ -1096,9 +1129,43 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
         ),
         encoding="utf-8",
     )
+    vendor_llc = tmp_path / "vendor_llc.json"
+    vendor_llc.write_text(
+        json.dumps(
+            {
+                "name": "vendor_musa_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": (
+                    "/usr/local/lib/python3.10/dist-packages/triton/"
+                    "backends/mthreads/bin/llc"
+                ),
+                "hash": "vendor123",
+            }
+        ),
+        encoding="utf-8",
+    )
+    missing_hash = tmp_path / "missing_hash.json"
+    missing_hash.write_text(
+        json.dumps(
+            {
+                "name": "no_hash_kernel",
+                "triton_version": "3.6.0",
+                "target": {"backend": "musa"},
+                "backend_name": "musa",
+                "llc_path": "/ft_runtime/triton/backends/mthreads/bin/llc",
+            }
+        ),
+        encoding="utf-8",
+    )
 
     found = flagtree_kernels_from_metadata(tmp_path)
-    assert found == {"_compute_slot_mapping_kernel": f"{valid} (hash=abc123)"}
+    assert found == {
+        "_compute_slot_mapping_kernel": (
+            f"{valid} (hash=abc123) | {duplicate} (hash=def456)"
+        )
+    }
     evidence = FlagOSEvidence(
         frozenset(),
         frozenset(),
@@ -1116,6 +1183,7 @@ def test_flagtree_metadata_validation_and_evidence_path(tmp_path):
     assert covered.covered is True
     assert str(valid) in covered.evidence
     assert "hash=abc123" in covered.evidence
+    assert "hash=def456" in covered.evidence
 
 
 def test_flagtree_kernel_override_requires_metadata_directory(tmp_path):
