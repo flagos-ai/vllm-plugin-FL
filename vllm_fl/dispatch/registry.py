@@ -51,22 +51,6 @@ class OpRegistry:
                 )
             by_id[impl.impl_id] = impl
 
-    def unregister_impl(self, op_name: str, impl_id: str) -> bool:
-        """Remove one implementation if present.
-
-        Returns True when an implementation was removed and False when the
-        ``(op_name, impl_id)`` pair was not registered. Patch installers use
-        this to roll back a partially completed group registration.
-        """
-        with self._lock:
-            by_id = self._impls_by_op.get(op_name)
-            if by_id is None or impl_id not in by_id:
-                return False
-            del by_id[impl_id]
-            if not by_id:
-                del self._impls_by_op[op_name]
-            return True
-
     def register_many(self, impls: Sequence[OpImpl]) -> None:
         """
         Register multiple operator implementations.

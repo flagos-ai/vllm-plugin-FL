@@ -267,10 +267,12 @@ vllm serve /models/Qwen3-VL-Embedding-8B \
   --additional-config '{"flagos_profile": "qwen3vl-embedding-8b"}'
 ```
 
-The profile sets PIECEWISE graph capture and `triton.max_tiles=1`, installs the
-MRoPE, KV-cache and unquantized-GEMM routes for that engine, and routes the
-attention backend to `AttentionFLBackend`. That backend uses FlagGems-vllm's
-MUSA TLE D=128 attention (`warp_attention` with D=128 tuning) and the
+The profile sets PIECEWISE graph capture and `triton.max_tiles=1`, restores
+native Inductor horizontal fusion (`combo_kernels=True`,
+`benchmark_combo_kernel=True`) to match the vendor vLLM 0.28 baseline, installs
+the MRoPE host-cache fix, KV-cache and unquantized-GEMM routes for that engine,
+and routes the attention backend to `AttentionFLBackend`. That backend uses
+FlagGems-vllm's MUSA TLE D=128 attention (`warp_attention` with D=128 tuning) and the
 stride-aware KV-cache writer. It requires a FlagTree runtime that provides
 Triton 3.6 and the `triton.experimental.tle` MUSA primitives; the official
 vendor image's Triton 3.2 stack is not sufficient for this attention path. If
@@ -290,8 +292,8 @@ export VLLM_FL_USE_FLAGGEMS_ATTN=1
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
-export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,mrope,silu_and_mul,add,alias,chunk,flatten,index,narrow,sigmoid,slice,split_with_sizes,sub,transpose,unbind,lift_fresh,fill_scalar_,fill_tensor_,to_copy,copy_from,max,sum,mm,mm_out,addmm,addmm_out,embedding,norm,norm_scalaropt_dim,true_divide,clamp_min,arange,zero_,reshape_and_cache_flash
-export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference;mrope=flagos|vendor:musa|reference'
+export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,silu_and_mul,add,alias,chunk,flatten,index,narrow,sigmoid,slice,split_with_sizes,sub,transpose,unbind,lift_fresh,fill_scalar_,fill_tensor_,to_copy,copy_from,max,sum,mm,mm_out,addmm,addmm_out,embedding,norm,norm_scalaropt_dim,true_divide,clamp_min,arange,zero_,reshape_and_cache_flash
+export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference'
 ```
 
 Install the FlagGems-vllm release (TLE D=128 attention, combined-view stride
@@ -301,7 +303,13 @@ so that `flaggems_vllm`, `flag_gems` and the FlagTree `triton` package are
 importable before the vendor Triton package.
 
 The validated profile computes MRoPE cos/sin caches on CPU and moves the
-finished tensors to the model device. `to_copy` and `copy_from` are enabled:
+finished tensors to the model device. It intentionally leaves the upstream
+MRoPE forward and head-wise q/k RMSNorm in the Inductor graph: with horizontal
+fusion restored, FlagTree executes the same `triton_poi_fused_2`,
+`triton_poi_fused_clone_copy_index_select_slice_split_1`, and
+`triton_red_fused_0` kernels as the vendor 0.28 baseline. Hidden-size layer
+RMSNorm continues through the FlagGems `rms_norm` route. `to_copy` and
+`copy_from` are enabled:
 `aten::_copy_from` is owned by FlagGems, small and contiguous copies use its
 `_flat_copy_kernel`, and large strided MUSA copies use a performance-gated
 captured native primitive so the copy row keeps its original performance. This

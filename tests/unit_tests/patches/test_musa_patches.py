@@ -21,68 +21,17 @@ import types
 
 import pytest
 
-from vllm_fl.dispatch.registry import OpRegistry
-from vllm_fl.dispatch.types import BackendImplKind, OpImpl
-
 
 @pytest.fixture(autouse=True)
 def reset_flash_attn_patch_state(monkeypatch):
     import vllm_fl.patches.musa_flash_attn as patch
+    from vllm_fl.patches import musa_mrope_cache
 
     monkeypatch.setattr(patch, "_installed", False)
     monkeypatch.setattr(patch, "_installed_kvcache_route", None)
     monkeypatch.setattr(patch, "_fa_utils_patch_state", [])
-
-
-def _impl(op_name, impl_id):
-    return OpImpl(
-        op_name=op_name,
-        impl_id=impl_id,
-        kind=BackendImplKind.DEFAULT,
-        fn=lambda: None,
-    )
-
-
-class _Manager:
-    policy_epoch = 0
-
-    def __init__(self):
-        self.registry = OpRegistry()
-        self.first_use = []
-        self.failed = []
-
-    def _resolve_impl(self, op_name):
-        implementations = self.registry.get_implementations(op_name)
-        if not implementations:
-            raise KeyError(op_name)
-        return implementations[0]
-
-    def _record_first_use(self, op_name, impl):
-        self.first_use.append((op_name, impl.impl_id))
-
-    def _mark_failed_impl(self, op_name, impl_id):
-        self.failed.append((op_name, impl_id))
-
-    def _call_with_hooks(self, op_name, fn, args, kwargs):
-        return fn(*args, **kwargs)
-
-    def call(self, op_name, *args, **kwargs):
-        return self._resolve_impl(op_name).fn(*args, **kwargs)
-
-
-def test_registry_unregister_impl_removes_only_requested_entry():
-    registry = OpRegistry()
-    registry.register_impl(_impl("mrope", "default.flagos"))
-    registry.register_impl(_impl("mrope", "reference.torch"))
-
-    assert registry.unregister_impl("mrope", "default.flagos") is True
-    assert registry.get_implementation("mrope", "default.flagos") is None
-    assert registry.get_implementation("mrope", "reference.torch") is not None
-
-
-def test_registry_unregister_impl_is_idempotent():
-    registry = OpRegistry()
-    assert registry.unregister_impl("mrope", "default.flagos") is False
+    monkeypatch.setattr(musa_mrope_cache, "_installed", False)
+    monkeypatch.setattr(musa_mrope_cache, "_registration_state", None)
 
 
 class _FailingModule(types.ModuleType):
@@ -268,23 +217,11 @@ def test_flaggems_kvcache_route_follows_the_profile(monkeypatch):
     monkeypatch.setattr(
         patch, "_profile_flaggems_kvcache", patch._profile_flaggems_kvcache
     )
-    monkeypatch.setattr(patch, "_vendor_kvcache_installed", False)
-    monkeypatch.setattr(patch, "_vendor_kvcache_originals", [])
     patch.set_profile_flaggems_kvcache(True)
     assert patch._prefer_flaggems_kvcache() is True
 
     patch.set_profile_flaggems_kvcache(False)
     assert patch._prefer_flaggems_kvcache() is False
-
-
-def test_vendor_attention_route_follows_the_profile(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as patch
-
-    patch.set_profile_vendor_attention(True)
-    assert patch.prefer_vendor_attention() is True
-
-    patch.set_profile_vendor_attention(False)
-    assert patch.prefer_vendor_attention() is False
 
 
 def _install_module_chain(monkeypatch, name, module):
@@ -298,434 +235,72 @@ def _install_module_chain(monkeypatch, name, module):
     monkeypatch.setitem(sys.modules, name, module)
 
 
-def test_vendor_kvcache_patch_is_atomic_and_idempotent(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as patch
+def test_mrope_cache_patch_skips_non_musa(monkeypatch):
+    import vllm_fl.patches.musa_mrope_cache as patch
 
-    def gems_fn(*args, **kwargs):
-        return "gems"
-
-    def fa_original(*args, **kwargs):
-        return "fa"
-
-    def backend_original(*args, **kwargs):
-        return "backend"
-
-    gem_module = types.ModuleType("flaggems_vllm.ops.reshape_and_cache_flash")
-    gems_fn.SUPPORTS_COMBINED_VIEW_STRIDES = True
-    gem_module.reshape_and_cache_flash = gems_fn
-    _install_module_chain(
-        monkeypatch, "flaggems_vllm.ops.reshape_and_cache_flash", gem_module
-    )
-
-    fa_utils = types.ModuleType("vllm_musa.v1.attention.backends.fa_utils")
-    fa_utils.reshape_and_cache_flash = fa_original
-    _install_module_chain(
-        monkeypatch, "vllm_musa.v1.attention.backends.fa_utils", fa_utils
-    )
-
-    flash_attn = types.ModuleType("vllm_musa.v1.attention.backends.flash_attn")
-    flash_attn.reshape_and_cache_flash = backend_original
-    _install_module_chain(
-        monkeypatch, "vllm_musa.v1.attention.backends.flash_attn", flash_attn
-    )
-    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", True)
-    monkeypatch.setattr(patch, "_vendor_kvcache_installed", False)
-    monkeypatch.setattr(patch, "_vendor_kvcache_originals", [])
-
-    assert patch.apply_vendor_musa_kvcache_patch() is True
-    assert fa_utils.reshape_and_cache_flash is gems_fn
-    assert flash_attn.reshape_and_cache_flash is gems_fn
-    assert patch.apply_vendor_musa_kvcache_patch() is True
-
-    failing_backend = _FailingModule("vllm_musa.v1.attention.backends.flash_attn")
-    failing_backend.reshape_and_cache_flash = backend_original
-    failing_backend._fail_on = "reshape_and_cache_flash"
-    monkeypatch.setitem(
-        sys.modules, "vllm_musa.v1.attention.backends.flash_attn", failing_backend
-    )
-    fa_utils.reshape_and_cache_flash = fa_original
-    monkeypatch.setattr(patch, "_vendor_kvcache_installed", False)
-    monkeypatch.setattr(patch, "_vendor_kvcache_originals", [])
-
-    assert patch.apply_vendor_musa_kvcache_patch() is False
-    assert fa_utils.reshape_and_cache_flash is fa_original
-    assert failing_backend.reshape_and_cache_flash is backend_original
-    assert patch._vendor_kvcache_installed is False
-
-
-def test_disabling_profile_restores_vendor_kvcache_bindings(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as patch
-
-    def gems_fn(*args, **kwargs):
-        return "gems"
-
-    def fa_original(*args, **kwargs):
-        return "fa"
-
-    def backend_original(*args, **kwargs):
-        return "backend"
-
-    gems_fn.SUPPORTS_COMBINED_VIEW_STRIDES = True
-    gem_module = types.ModuleType("flaggems_vllm.ops.reshape_and_cache_flash")
-    gem_module.reshape_and_cache_flash = gems_fn
-    _install_module_chain(
-        monkeypatch, "flaggems_vllm.ops.reshape_and_cache_flash", gem_module
-    )
-    fa_utils = types.ModuleType("vllm_musa.v1.attention.backends.fa_utils")
-    fa_utils.reshape_and_cache_flash = fa_original
-    _install_module_chain(
-        monkeypatch, "vllm_musa.v1.attention.backends.fa_utils", fa_utils
-    )
-    flash_attn = types.ModuleType("vllm_musa.v1.attention.backends.flash_attn")
-    flash_attn.reshape_and_cache_flash = backend_original
-    _install_module_chain(
-        monkeypatch, "vllm_musa.v1.attention.backends.flash_attn", flash_attn
-    )
-    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", True)
-    monkeypatch.setattr(patch, "_vendor_kvcache_installed", False)
-    monkeypatch.setattr(patch, "_vendor_kvcache_originals", [])
-
-    assert patch.apply_vendor_musa_kvcache_patch() is True
-    patch.set_profile_flaggems_kvcache(False)
-
-    assert fa_utils.reshape_and_cache_flash is fa_original
-    assert flash_attn.reshape_and_cache_flash is backend_original
-    assert patch._vendor_kvcache_installed is False
-    assert patch._vendor_kvcache_originals == []
-    assert patch._prefer_flaggems_kvcache() is False
-
-
-def test_vendor_kvcache_patch_rejects_older_writer_without_stride_marker(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as patch
-
-    def gems_fn(*args, **kwargs):
-        return "gems"
-
-    def fa_original(*args, **kwargs):
-        return "fa"
-
-    def backend_original(*args, **kwargs):
-        return "backend"
-
-    gem_module = types.ModuleType("flaggems_vllm.ops.reshape_and_cache_flash")
-    gem_module.reshape_and_cache_flash = gems_fn
-    _install_module_chain(
-        monkeypatch, "flaggems_vllm.ops.reshape_and_cache_flash", gem_module
-    )
-
-    fa_utils = types.ModuleType("vllm_musa.v1.attention.backends.fa_utils")
-    fa_utils.reshape_and_cache_flash = fa_original
-    _install_module_chain(
-        monkeypatch, "vllm_musa.v1.attention.backends.fa_utils", fa_utils
-    )
-    flash_attn = types.ModuleType("vllm_musa.v1.attention.backends.flash_attn")
-    flash_attn.reshape_and_cache_flash = backend_original
-    _install_module_chain(
-        monkeypatch, "vllm_musa.v1.attention.backends.flash_attn", flash_attn
-    )
-    monkeypatch.setattr(patch, "_profile_flaggems_kvcache", True)
-    monkeypatch.setattr(patch, "_vendor_kvcache_installed", False)
-    monkeypatch.setattr(patch, "_vendor_kvcache_originals", [])
-
-    assert patch.apply_vendor_musa_kvcache_patch() is False
-    assert fa_utils.reshape_and_cache_flash is fa_original
-    assert flash_attn.reshape_and_cache_flash is backend_original
-    assert patch._vendor_kvcache_installed is False
-
-
-def test_mrope_patch_skips_non_musa(monkeypatch):
-    import vllm_fl.patches.musa_mrope_dispatch as patch
-
-    monkeypatch.setattr(patch, "_installed", False)
     monkeypatch.setattr(patch, "_musa", lambda: False)
-    assert patch.apply_musa_mrope_dispatch_patch() is False
+    assert patch.apply_musa_mrope_cache_patch() is False
     assert patch._installed is False
 
 
-def test_mrope_patch_rejects_unsupported_api_before_side_effects(monkeypatch):
+def test_mrope_cache_patch_rejects_missing_cache_builder(monkeypatch):
     import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
 
-    import vllm_fl.dispatch as dispatch
-    import vllm_fl.patches.musa_mrope_dispatch as patch
+    import vllm_fl.patches.musa_mrope_cache as patch
 
-    class UnsupportedMRotaryEmbedding:
-        def forward_native(self, positions, query):
-            return query, None
+    class MissingCacheMRotaryEmbedding:
+        pass
 
-        def _compute_cos_sin_cache(self):
-            return None
-
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-    fake.mrope = lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
-    monkeypatch.setattr(mrope_module, "MRotaryEmbedding", UnsupportedMRotaryEmbedding)
     monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
+    monkeypatch.setattr(mrope_module, "MRotaryEmbedding", MissingCacheMRotaryEmbedding)
 
-    assert patch.apply_musa_mrope_dispatch_patch() is False
-    assert manager.registry.get_implementations("mrope") == []
+    assert patch.apply_musa_mrope_cache_patch() is False
     assert patch._installed is False
 
 
-def test_mrope_wrapper_routes_through_dispatch(monkeypatch):
-    """The MRotaryEmbedding wrapper must reach the registered FlagGems kernel."""
-    import torch
+def test_mrope_cache_patch_wraps_and_restores(monkeypatch):
+    import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
 
-    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
-
-    import vllm_fl.dispatch as dispatch
-    import vllm_fl.patches.musa_mrope_dispatch as patch
-
-    calls = {}
-
-    def fake_mrope(
-        query,
-        key,
-        cos_sin_cache,
-        positions,
-        section_t,
-        section_h,
-        section_w,
-        head_size,
-        rotary_dim,
-        is_interleaved=False,
-        is_interleaved_glm=False,
-        is_neox_style=True,
-        axis_map=None,
-    ):
-        calls["sections"] = (section_t, section_h, section_w)
-        calls["head_size"] = head_size
-
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-    fake.mrope = fake_mrope
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
-    monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    monkeypatch.setattr(
-        MRotaryEmbedding, "forward_native", MRotaryEmbedding.forward_native
-    )
-    monkeypatch.setattr(
-        MRotaryEmbedding,
-        "_compute_cos_sin_cache",
-        MRotaryEmbedding._compute_cos_sin_cache,
-    )
-    assert patch.apply_musa_mrope_dispatch_patch() is True
-    assert manager.registry.get_implementation("mrope", "default.flagos") is not None
-    assert manager.registry.get_implementation("mrope", "reference.torch") is not None
-
-    cache = torch.zeros(8, 8, dtype=torch.bfloat16)
-    module = types.SimpleNamespace(
-        mrope_section=(2, 2, 2),
-        head_size=8,
-        rotary_dim=8,
-        mrope_interleaved=False,
-        is_neox_style=True,
-        _match_cos_sin_cache_dtype=lambda q: cache,
-    )
-    query = torch.zeros(2, 32, dtype=torch.bfloat16)
-    key = torch.zeros(2, 8, dtype=torch.bfloat16)
-    positions = torch.zeros(3, 2, dtype=torch.long)
-
-    q_out, k_out = MRotaryEmbedding.forward_native(module, positions, query, key)
-
-    assert calls["sections"] == (2, 2, 2)
-    assert calls["head_size"] == 8
-    assert q_out.shape == query.shape
-    assert k_out.shape == key.shape
-
-
-def test_mrope_patch_installs_host_cache_wrapper_and_is_idempotent(monkeypatch):
-    import torch
-
-    from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
-
-    import vllm_fl.dispatch as dispatch
     import vllm_fl.ops.rotary_embedding as rotary_mod
-    import vllm_fl.patches.musa_mrope_dispatch as patch
+    import vllm_fl.patches.musa_mrope_cache as patch
 
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-    fake.mrope = lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
+    class FakeMRotaryEmbedding:
+        def _compute_cos_sin_cache(self):
+            return "original"
+
     monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
+    monkeypatch.setattr(mrope_module, "MRotaryEmbedding", FakeMRotaryEmbedding)
     monkeypatch.setattr(
-        rotary_mod, "current_platform", types.SimpleNamespace(device_type="cpu")
-    )
-    monkeypatch.setattr(
-        MRotaryEmbedding, "forward_native", MRotaryEmbedding.forward_native
-    )
-    monkeypatch.setattr(
-        MRotaryEmbedding,
-        "_compute_cos_sin_cache",
-        MRotaryEmbedding._compute_cos_sin_cache,
+        rotary_mod,
+        "compute_rope_cache_on_host",
+        lambda compute: ("host", compute()),
     )
 
-    assert patch.apply_musa_mrope_dispatch_patch() is True
-    first_forward = MRotaryEmbedding.forward_native
-    first_cache = MRotaryEmbedding._compute_cos_sin_cache
-    first_default = manager.registry.get_implementation("mrope", "default.flagos")
-    assert getattr(first_cache, "_vllm_fl_mrope_cpu_cache", False)
-
-    assert patch.apply_musa_mrope_dispatch_patch() is True
-    assert MRotaryEmbedding.forward_native is first_forward
-    assert MRotaryEmbedding._compute_cos_sin_cache is first_cache
-    assert (
-        manager.registry.get_implementation("mrope", "default.flagos") is first_default
-    )
-
-    config = VllmConfig()
-    config.compilation_config.custom_ops = ["all"]
-    with set_current_vllm_config(config):
-        layer = MRotaryEmbedding(
-            head_size=8,
-            rotary_dim=8,
-            max_position_embeddings=8,
-            base=10000.0,
-            is_neox_style=True,
-            dtype=torch.bfloat16,
-            mrope_section=[2, 1, 1],
-            mrope_interleaved=True,
-        )
-    assert layer.cos_sin_cache.shape == (32, 8)
-    assert layer.cos_sin_cache.device.type == "cpu"
-
-
-def test_mrope_patch_installs_cache_when_forward_wrapper_already_present(monkeypatch):
-    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
-
-    import vllm_fl.dispatch as dispatch
-    import vllm_fl.patches.musa_mrope_dispatch as patch
-
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-    fake.mrope = lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
-    monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    monkeypatch.setattr(
-        MRotaryEmbedding,
-        "_compute_cos_sin_cache",
-        MRotaryEmbedding._compute_cos_sin_cache,
-    )
-
-    def existing_forward(self, positions, query, key=None, offsets=None):
-        return query, key
-
-    existing_forward._vllm_fl_mrope = True
-    monkeypatch.setattr(MRotaryEmbedding, "forward_native", existing_forward)
-
-    assert patch.apply_musa_mrope_dispatch_patch() is True
-    assert MRotaryEmbedding.forward_native is existing_forward
+    original_cache = FakeMRotaryEmbedding._compute_cos_sin_cache
+    assert patch.apply_musa_mrope_cache_patch() is True
+    assert patch._installed is True
     assert getattr(
-        MRotaryEmbedding._compute_cos_sin_cache,
+        FakeMRotaryEmbedding._compute_cos_sin_cache,
         "_vllm_fl_mrope_cpu_cache",
         False,
     )
+    assert FakeMRotaryEmbedding()._compute_cos_sin_cache() == ("host", "original")
+
+    wrapped_cache = FakeMRotaryEmbedding._compute_cos_sin_cache
+    assert patch.apply_musa_mrope_cache_patch() is True
+    assert FakeMRotaryEmbedding._compute_cos_sin_cache is wrapped_cache
+
+    assert patch.unapply_musa_mrope_cache_patch() is True
+    assert FakeMRotaryEmbedding._compute_cos_sin_cache is original_cache
+    assert patch._installed is False
+    assert patch.unapply_musa_mrope_cache_patch() is False
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "key_none",
-        "offsets",
-        "positions_1d",
-        "positions_wrong_axis",
-        "sections_none",
-        "sections_bad",
-        "dtype",
-        "partial_rotary",
-        "query_3d",
-    ],
-)
-def test_mrope_wrapper_falls_back_before_dispatch(monkeypatch, case):
-    import torch
-
-    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
-
-    import vllm_fl.dispatch as dispatch
-    import vllm_fl.patches.musa_mrope_dispatch as patch
-
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-
-    def fail_if_dispatched(*args, **kwargs):
-        raise AssertionError("unsupported input must not reach dispatch")
-
-    fake.mrope = fail_if_dispatched
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
-    monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    monkeypatch.setattr(
-        MRotaryEmbedding,
-        "_compute_cos_sin_cache",
-        MRotaryEmbedding._compute_cos_sin_cache,
-    )
-
-    calls = []
-
-    def original_forward(self, positions, query, key=None, offsets=None):
-        calls.append((positions, query, key, offsets))
-        return query, key
-
-    monkeypatch.setattr(MRotaryEmbedding, "forward_native", original_forward)
-    assert patch.apply_musa_mrope_dispatch_patch() is True
-
-    positions = torch.zeros(3, 2, dtype=torch.long)
-    query = torch.zeros(2, 32, dtype=torch.bfloat16)
-    key = torch.zeros(2, 8, dtype=torch.bfloat16)
-    offsets = None
-    module = types.SimpleNamespace(
-        mrope_section=(2, 2, 2),
-        head_size=8,
-        rotary_dim=8,
-        mrope_interleaved=False,
-        is_neox_style=True,
-        _match_cos_sin_cache_dtype=lambda value: value,
-    )
-    if case == "key_none":
-        key = None
-    elif case == "offsets":
-        offsets = torch.zeros(2, dtype=torch.long)
-    elif case == "positions_1d":
-        positions = torch.zeros(2, dtype=torch.long)
-    elif case == "positions_wrong_axis":
-        positions = torch.zeros(2, 3, dtype=torch.long)
-    elif case == "sections_none":
-        module.mrope_section = None
-    elif case == "sections_bad":
-        module.mrope_section = (4, 4)
-    elif case == "dtype":
-        query = query.float()
-        key = key.float()
-    elif case == "partial_rotary":
-        module.rotary_dim = 4
-    elif case == "query_3d":
-        query = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
-        key = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
-
-    result = MRotaryEmbedding.forward_native(
-        module, positions, query, key, offsets=offsets
-    )
-
-    assert result == (query, key)
-    assert len(calls) == 1
-
-
-def test_mrope_patch_rolls_back_forward_wrapper_on_cache_failure(monkeypatch):
+def test_mrope_cache_patch_rolls_back_on_assign_failure(monkeypatch):
     import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
     from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 
-    import vllm_fl.dispatch as dispatch
-    import vllm_fl.patches.musa_mrope_dispatch as patch
+    import vllm_fl.patches.musa_mrope_cache as patch
 
     class _FailOnCacheAssign(type):
         def __setattr__(cls, name, value):
@@ -736,61 +311,43 @@ def test_mrope_patch_rolls_back_forward_wrapper_on_cache_failure(monkeypatch):
     class FailingMRotaryEmbedding(MRotaryEmbedding, metaclass=_FailOnCacheAssign):
         pass
 
-    original_forward = FailingMRotaryEmbedding.forward_native
     original_cache = FailingMRotaryEmbedding._compute_cos_sin_cache
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-    fake.mrope = lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
+    monkeypatch.setattr(patch, "_musa", lambda: True)
     monkeypatch.setattr(mrope_module, "MRotaryEmbedding", FailingMRotaryEmbedding)
-    monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
 
-    assert patch.apply_musa_mrope_dispatch_patch() is False
-    assert FailingMRotaryEmbedding.forward_native is original_forward
+    assert patch.apply_musa_mrope_cache_patch() is False
     assert FailingMRotaryEmbedding._compute_cos_sin_cache is original_cache
-    assert manager.registry.get_implementation("mrope", "default.flagos") is None
-    assert manager.registry.get_implementation("mrope", "reference.torch") is None
     assert patch._installed is False
+    assert patch._registration_state is None
 
 
-def test_mrope_patch_unapply_restores_upstream_methods_and_registry(monkeypatch):
-    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+def test_mrope_cache_patch_preserves_external_wrapper(monkeypatch):
+    import vllm.model_executor.layers.rotary_embedding.mrope as mrope_module
 
-    import vllm_fl.dispatch as dispatch
-    import vllm_fl.patches.musa_mrope_dispatch as patch
+    import vllm_fl.ops.rotary_embedding as rotary_mod
+    import vllm_fl.patches.musa_mrope_cache as patch
 
-    fake = types.ModuleType("flaggems_vllm.ops.mrope")
-    fake.mrope = lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "flaggems_vllm.ops.mrope", fake)
+    class FakeMRotaryEmbedding:
+        def _compute_cos_sin_cache(self):
+            return "original"
+
     monkeypatch.setattr(patch, "_musa", lambda: True)
-    monkeypatch.setattr(patch, "_installed", False)
-    monkeypatch.setattr(patch, "_registration_state", None)
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
+    monkeypatch.setattr(mrope_module, "MRotaryEmbedding", FakeMRotaryEmbedding)
     monkeypatch.setattr(
-        MRotaryEmbedding, "forward_native", MRotaryEmbedding.forward_native
-    )
-    monkeypatch.setattr(
-        MRotaryEmbedding,
-        "_compute_cos_sin_cache",
-        MRotaryEmbedding._compute_cos_sin_cache,
+        rotary_mod,
+        "compute_rope_cache_on_host",
+        lambda compute: ("host", compute()),
     )
 
-    original_forward = MRotaryEmbedding.forward_native
-    original_cache = MRotaryEmbedding._compute_cos_sin_cache
-    assert patch.apply_musa_mrope_dispatch_patch() is True
+    assert patch.apply_musa_mrope_cache_patch() is True
+    external = lambda self: "external"
+    monkeypatch.setattr(FakeMRotaryEmbedding, "_compute_cos_sin_cache", external)
+
+    assert patch.unapply_musa_mrope_cache_patch() is False
+    assert FakeMRotaryEmbedding._compute_cos_sin_cache is external
     assert patch._installed is True
-    assert manager.registry.get_implementation("mrope", "default.flagos") is not None
-
-    assert patch.unapply_musa_mrope_dispatch_patch() is True
-    assert MRotaryEmbedding.forward_native is original_forward
-    assert MRotaryEmbedding._compute_cos_sin_cache is original_cache
-    assert manager.registry.get_implementation("mrope", "default.flagos") is None
-    assert manager.registry.get_implementation("mrope", "reference.torch") is None
-    assert patch._installed is False
-    assert patch.unapply_musa_mrope_dispatch_patch() is False
+    assert patch.apply_musa_mrope_cache_patch() is False
+    assert FakeMRotaryEmbedding._compute_cos_sin_cache is external
 
 
 def test_unquantized_gemm_patch_fallback_and_unapply(monkeypatch):
@@ -874,127 +431,10 @@ class _SelectedBackend:
         return f"fake.{self.name}"
 
 
-def test_profile_vendor_flash_attn_is_selected_when_enabled(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as flash_patch
-    import vllm_fl.platform as platform
-
-    monkeypatch.setattr(platform.PlatformFL, "device_type", "musa")
-    register_calls = []
-    kv_calls = []
-    vendor_platform = types.ModuleType("vllm_musa.platform")
-    vendor_platform.register_attention_backends = lambda: register_calls.append(True)
-    _install_module_chain(monkeypatch, "vllm_musa.platform", vendor_platform)
-    monkeypatch.setattr(flash_patch, "prefer_vendor_attention", lambda: True)
-    monkeypatch.setattr(
-        flash_patch,
-        "apply_vendor_musa_kvcache_patch",
-        lambda: kv_calls.append(True) or True,
-    )
-    monkeypatch.setattr(
-        platform,
-        "_apply_musa_flash_attn_patch",
-        lambda *args: register_calls.append("fallback"),
-    )
-
-    class _VendorBackend:
-        name = "FLASH_ATTN"
-
-        def get_path(self):
-            return (
-                "vllm_musa.v1.attention.backends.flash_attn.MUSAFlashAttentionBackend"
-            )
-
-    selector = types.SimpleNamespace(use_mla=False, use_sparse=False)
-    result = platform.PlatformFL.get_attn_backend_cls(_VendorBackend(), selector)
-    assert result == (
-        "vllm_musa.v1.attention.backends.flash_attn.MUSAFlashAttentionBackend"
-    )
-    assert register_calls == [True]
-    assert kv_calls == [True]
-
-
-def test_profile_vendor_flash_attn_fails_without_kvcache_route(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as flash_patch
-    import vllm_fl.platform as platform
-
-    monkeypatch.setattr(platform.PlatformFL, "device_type", "musa")
-    vendor_platform = types.ModuleType("vllm_musa.platform")
-    vendor_platform.register_attention_backends = lambda: None
-    _install_module_chain(monkeypatch, "vllm_musa.platform", vendor_platform)
-    monkeypatch.setattr(flash_patch, "prefer_vendor_attention", lambda: True)
-    monkeypatch.setattr(flash_patch, "apply_vendor_musa_kvcache_patch", lambda: False)
-
-    class _VendorBackend:
-        name = "FLASH_ATTN"
-
-        def get_path(self):
-            return (
-                "vllm_musa.v1.attention.backends.flash_attn.MUSAFlashAttentionBackend"
-            )
-
-    selector = types.SimpleNamespace(use_mla=False, use_sparse=False)
-    with pytest.raises(RuntimeError, match="FlagGems-vllm combined-view"):
-        platform.PlatformFL.get_attn_backend_cls(_VendorBackend(), selector)
-
-
-def test_profile_vendor_flash_attn_fails_when_registration_raises(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as flash_patch
-    import vllm_fl.platform as platform
-
-    monkeypatch.setattr(platform.PlatformFL, "device_type", "musa")
-    vendor_platform = types.ModuleType("vllm_musa.platform")
-
-    def fail_registration():
-        raise RuntimeError("vendor registration failed")
-
-    vendor_platform.register_attention_backends = fail_registration
-    _install_module_chain(monkeypatch, "vllm_musa.platform", vendor_platform)
-    monkeypatch.setattr(flash_patch, "prefer_vendor_attention", lambda: True)
-    fallback_calls = []
-    monkeypatch.setattr(
-        platform,
-        "_apply_musa_flash_attn_patch",
-        lambda *args: fallback_calls.append(True),
-    )
-
-    selector = types.SimpleNamespace(use_mla=False, use_sparse=False)
-    with pytest.raises(RuntimeError, match="registration failed"):
-        platform.PlatformFL.get_attn_backend_cls(
-            _SelectedBackend("FLASH_ATTN"), selector
-        )
-    assert fallback_calls == []
-
-
-def test_profile_vendor_flash_attn_fails_without_vendor_path(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as flash_patch
-    import vllm_fl.platform as platform
-
-    monkeypatch.setattr(platform.PlatformFL, "device_type", "musa")
-    vendor_platform = types.ModuleType("vllm_musa.platform")
-    vendor_platform.register_attention_backends = lambda: None
-    _install_module_chain(monkeypatch, "vllm_musa.platform", vendor_platform)
-    monkeypatch.setattr(flash_patch, "prefer_vendor_attention", lambda: True)
-    fallback_calls = []
-    monkeypatch.setattr(
-        platform,
-        "_apply_musa_flash_attn_patch",
-        lambda *args: fallback_calls.append(True),
-    )
-
-    selector = types.SimpleNamespace(use_mla=False, use_sparse=False)
-    with pytest.raises(RuntimeError, match="Refusing to fall back"):
-        platform.PlatformFL.get_attn_backend_cls(
-            _SelectedBackend("FLASH_ATTN"), selector
-        )
-    assert fallback_calls == []
-
-
 def test_non_profile_flash_attn_keeps_the_standard_route(monkeypatch):
-    import vllm_fl.patches.musa_flash_attn as flash_patch
     import vllm_fl.platform as platform
 
     monkeypatch.setattr(platform.PlatformFL, "device_type", "musa")
-    monkeypatch.setattr(flash_patch, "prefer_vendor_attention", lambda: False)
     calls = []
     monkeypatch.setattr(
         platform,
@@ -1058,6 +498,19 @@ def test_profile_flaggems_attention_fails_closed_when_stack_is_missing(monkeypat
     selector = types.SimpleNamespace(use_mla=False, use_sparse=False)
     with pytest.raises(RuntimeError, match="missing FlagTree 3.6"):
         platform.PlatformFL.get_attn_backend_cls(None, selector)
+
+
+def test_profile_flaggems_attention_rejects_other_explicit_backend(monkeypatch):
+    import vllm_fl.patches.musa_flash_attn as flash_patch
+    import vllm_fl.platform as platform
+
+    monkeypatch.setattr(platform.PlatformFL, "device_type", "musa")
+    monkeypatch.setattr(flash_patch, "prefer_flaggems_attention", lambda: True)
+    selector = types.SimpleNamespace(use_mla=False, use_sparse=False)
+    with pytest.raises(RuntimeError, match="explicit backend 'TRITON_ATTN'"):
+        platform.PlatformFL.get_attn_backend_cls(
+            _SelectedBackend("TRITON_ATTN"), selector
+        )
 
 
 def _install_fake_flaggems_attention_stack(
@@ -1157,82 +610,3 @@ def test_attention_backend_uses_dispatch_without_explicit_selection(monkeypatch)
     result = platform.PlatformFL.get_attn_backend_cls(None, selector)
     assert result == "fake.TRITON_ATTN"
     assert calls == [("attention_backend", {"use_mla": False, "use_sparse": False})]
-
-
-def test_cached_op_can_disable_post_execution_fallback(monkeypatch):
-    import vllm_fl.dispatch as dispatch
-
-    class _Manager:
-        policy_epoch = 0
-
-        def __init__(self):
-            self.calls = 0
-
-        def _resolve_impl(self, op_name):
-            self.calls += 1
-            return types.SimpleNamespace(
-                impl_id="default.test",
-                fn=lambda: (_ for _ in ()).throw(RuntimeError("kernel failed")),
-            )
-
-        def _record_first_use(self, op_name, impl):
-            pass
-
-        def call(self, op_name, *args, **kwargs):
-            self.calls += 1
-            return "fallback"
-
-        def _mark_failed_impl(self, op_name, impl_id):
-            pass
-
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    monkeypatch.setattr(dispatch, "get_policy_epoch", lambda: 0)
-    monkeypatch.setattr(
-        dispatch, "get_policy", lambda: types.SimpleNamespace(strict=False)
-    )
-
-    op = dispatch.CachedOp("mrope", allow_fallback=False)
-    with pytest.raises(RuntimeError, match="kernel failed"):
-        op()
-    assert manager.calls == 1
-
-
-@pytest.mark.parametrize("slow_path", ["fast_path_disabled", "io_dump"])
-def test_cached_op_disables_fallback_on_slow_paths(monkeypatch, slow_path):
-    import vllm_fl.dispatch as dispatch
-
-    class _Manager:
-        def __init__(self):
-            self.calls = 0
-            self.hook_calls = 0
-
-        def _resolve_impl(self, op_name):
-            return types.SimpleNamespace(
-                impl_id="default.test",
-                fn=lambda: (_ for _ in ()).throw(RuntimeError("kernel failed")),
-            )
-
-        def _record_first_use(self, op_name, impl):
-            pass
-
-        def call(self, op_name, *args, **kwargs):
-            self.calls += 1
-            return "fallback"
-
-        def _call_with_hooks(self, op_name, fn, args, kwargs):
-            self.hook_calls += 1
-            return fn(*args, **kwargs)
-
-    manager = _Manager()
-    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
-    monkeypatch.setattr(
-        dispatch, "_OP_FAST_PATH_ENABLED", slow_path != "fast_path_disabled"
-    )
-    monkeypatch.setattr(dispatch, "is_dump_enabled", lambda: slow_path == "io_dump")
-
-    op = dispatch.CachedOp("mrope", allow_fallback=False)
-    with pytest.raises(RuntimeError, match="kernel failed"):
-        op()
-    assert manager.calls == 0
-    assert manager.hook_calls == 1

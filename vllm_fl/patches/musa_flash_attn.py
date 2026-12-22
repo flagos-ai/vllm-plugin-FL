@@ -22,15 +22,11 @@ returns False, and selecting ``FLASH_ATTN`` fails with "FlashAttention version
 not detected". The remaining backend, ``TRITON_ATTN``, degrades badly with
 sequence length on S5000 (measured 13.3 s vs 1.0 s per 16k request).
 
-Three routes are supported:
+Two routes are supported:
 
 * A validated model profile can select the FlagGems-vllm attention backend
   (``AttentionFLBackend``). The profile validates the combined-view KV writer
   and the FlagTree TLE runtime before selecting it.
-* A validated model profile can alternatively select the vendor ``vllm_musa``
-  FLASH_ATTN backend. That backend keeps the vendor attention metadata path,
-  including its GPU reductions, and its KV-cache write must be routed to the
-  stride-aware FlagGems-vllm writer for combined K/V views.
 * Other MUSA FLASH_ATTN requests can wire the image's ``flash_attn_interface``
   into upstream ``fa_utils`` so the regular vLLM backend works.
 
@@ -58,16 +54,12 @@ _installed_kvcache_route: bool | None = None
 _fa_utils_patch_state: list[tuple[object, str, object, object]] = []
 _profile_flaggems_kvcache = False
 _profile_flaggems_attention = False
-_profile_vendor_attention = False
 
 
 def set_profile_flaggems_kvcache(enabled: bool) -> None:
     """Select the KV-cache route from a validated model profile."""
     global _profile_flaggems_kvcache
-    enabled = bool(enabled)
-    if not enabled:
-        _restore_vendor_musa_kvcache_patch()
-    _profile_flaggems_kvcache = enabled
+    _profile_flaggems_kvcache = bool(enabled)
 
 
 def _prefer_flaggems_kvcache() -> bool:
@@ -103,17 +95,6 @@ def _get_flag_gems_kvcache_writer():
         )
         return None
     return writer
-
-
-def set_profile_vendor_attention(enabled: bool) -> None:
-    """Select the vendor MUSA FLASH_ATTN backend from a model profile."""
-    global _profile_vendor_attention
-    _profile_vendor_attention = bool(enabled)
-
-
-def prefer_vendor_attention() -> bool:
-    """Return whether the active model profile validated the vendor backend."""
-    return _profile_vendor_attention
 
 
 def set_profile_flaggems_attention(enabled: bool) -> None:
@@ -364,100 +345,3 @@ def unapply_musa_flash_attn_patch() -> bool:
     if restored:
         logger.info("Restored upstream MUSA fa_utils bindings")
     return restored
-
-
-_vendor_kvcache_installed = False
-_vendor_kvcache_originals: list[tuple[object, str, object, object]] = []
-
-
-def apply_vendor_musa_kvcache_patch() -> bool:
-    """Route the vendor MUSA FLASH_ATTN KV write through FlagGems-vllm.
-
-    ``vllm_musa`` imports ``reshape_and_cache_flash`` from its attention
-    ``fa_utils`` module and binds it again in the backend module. Both bindings
-    must point at the stride-aware FlagGems-vllm writer for combined K/V views.
-    Validation happens before any mutation, and a partial assignment is rolled
-    back atomically.
-    """
-
-    global _vendor_kvcache_installed, _vendor_kvcache_originals
-    if not _prefer_flaggems_kvcache():
-        return False
-    if _vendor_kvcache_installed:
-        return True
-
-    gems_reshape_and_cache = _get_flag_gems_kvcache_writer()
-    if gems_reshape_and_cache is None:
-        return False
-    try:
-        import importlib
-
-        fa_utils = importlib.import_module("vllm_musa.v1.attention.backends.fa_utils")
-        flash_attn = importlib.import_module(
-            "vllm_musa.v1.attention.backends.flash_attn"
-        )
-    except Exception as exc:
-        logger.warning(
-            "The vllm_musa KV-cache modules are unavailable (%s); "
-            "keeping the vendor binding",
-            exc,
-        )
-        return False
-
-    original_fa_utils = getattr(fa_utils, "reshape_and_cache_flash", None)
-    original_flash_attn = getattr(flash_attn, "reshape_and_cache_flash", None)
-    if not callable(original_fa_utils) or not callable(original_flash_attn):
-        logger.warning(
-            "vllm_musa does not expose reshape_and_cache_flash on both its "
-            "fa_utils and FLASH_ATTN modules; keeping the vendor binding."
-        )
-        return False
-
-    applied: list[tuple[object, str, object, object]] = []
-    try:
-        for module, name in (
-            (fa_utils, "reshape_and_cache_flash"),
-            (flash_attn, "reshape_and_cache_flash"),
-        ):
-            original = getattr(module, name)
-            setattr(module, name, gems_reshape_and_cache)
-            applied.append((module, name, original, gems_reshape_and_cache))
-    except Exception:
-        for module, name, original, _ in reversed(applied):
-            try:
-                setattr(module, name, original)
-            except Exception:
-                logger.exception(
-                    "Failed to roll back vllm_musa KV-cache binding %s", name
-                )
-        logger.exception(
-            "Failed to route vllm_musa reshape_and_cache_flash through FlagGems-vllm"
-        )
-        return False
-
-    _vendor_kvcache_originals = applied
-    _vendor_kvcache_installed = True
-    logger.info("Routing vllm_musa reshape_and_cache_flash through FlagGems-vllm")
-    return True
-
-
-def _restore_vendor_musa_kvcache_patch() -> None:
-    """Undo the profile-owned vllm_musa binding before disabling the route."""
-    global _vendor_kvcache_installed, _vendor_kvcache_originals
-    originals = _vendor_kvcache_originals
-    if not originals:
-        _vendor_kvcache_installed = False
-        return
-    for index in range(len(originals) - 1, -1, -1):
-        module, name, original, patched = originals[index]
-        if getattr(module, name, None) is not patched:
-            logger.warning(
-                "Skipping restore of externally replaced %s.%s binding",
-                getattr(module, "__name__", module),
-                name,
-            )
-            continue
-        setattr(module, name, original)
-    _vendor_kvcache_originals = []
-    _vendor_kvcache_installed = False
-    logger.info("Restored the vendor vllm_musa reshape_and_cache_flash binding")

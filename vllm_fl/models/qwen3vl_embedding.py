@@ -14,6 +14,7 @@ logger = init_logger(__name__)
 
 PROFILE = "qwen3vl-embedding-8b"
 _TEXT_HIDDEN_SIZE = 4096
+_TEXT_HEAD_DIM = 128
 _VISION_HIDDEN_SIZE = 1152
 
 
@@ -94,6 +95,24 @@ def _runtime_supported(platform, device_id=0, *, log_skip=True):
     return True
 
 
+def _text_config_head_dim(text_config):
+    if text_config is None:
+        return None
+    head_dim = getattr(text_config, "head_dim", None)
+    if head_dim is not None:
+        return int(head_dim)
+    hidden_size = getattr(text_config, "hidden_size", None)
+    num_heads = getattr(text_config, "num_attention_heads", None)
+    if hidden_size is not None and num_heads:
+        return int(hidden_size) // int(num_heads)
+    return None
+
+
+def _text_head_dim(hf_config):
+    text_config = getattr(hf_config, "text_config", None)
+    return _text_config_head_dim(text_config)
+
+
 def _supports_profile(config, platform, device_id=0):
     """Check the exact export and runtime that were validated on S5000."""
     inputs = _profile_platform_inputs(config, platform)
@@ -109,6 +128,7 @@ def _supports_profile(config, platform, device_id=0):
         or tuple(getattr(hf_config, "architectures", None) or ())
         != ("Qwen3VLForConditionalGeneration",)
         or getattr(text_config, "hidden_size", None) != _TEXT_HIDDEN_SIZE
+        or _text_head_dim(hf_config) != _TEXT_HEAD_DIM
         or getattr(vision_config, "hidden_size", None) != _VISION_HIDDEN_SIZE
         or not _runtime_supported(platform, device_id)
     )
@@ -129,6 +149,7 @@ def _is_profile_text_config(config, platform, device_id=0):
     return (
         getattr(hf_config, "model_type", None) == "qwen3_vl_text"
         and getattr(hf_config, "hidden_size", None) == _TEXT_HIDDEN_SIZE
+        and _text_config_head_dim(hf_config) == _TEXT_HEAD_DIM
         and _runtime_supported(platform, device_id, log_skip=False)
     )
 
@@ -138,12 +159,10 @@ def apply_platform_defaults(config, platform):
     from vllm_fl.patches.musa_flash_attn import (
         set_profile_flaggems_attention,
         set_profile_flaggems_kvcache,
-        set_profile_vendor_attention,
     )
 
     if _supports_profile(config, platform):
         set_profile_flaggems_attention(True)
-        set_profile_vendor_attention(False)
         set_profile_flaggems_kvcache(True)
 
         compilation = config.compilation_config
@@ -158,49 +177,80 @@ def apply_platform_defaults(config, platform):
     # clears process-wide profile state so a later engine cannot inherit it.
     if not _is_profile_text_config(config, platform):
         set_profile_flaggems_attention(False)
-        set_profile_vendor_attention(False)
         set_profile_flaggems_kvcache(False)
     return False
 
 
+def apply_compilation_overrides(config, platform) -> bool:
+    """Preserve the native 0.28 Inductor fusion shape for this profile.
+
+    PlatformFL disables Inductor horizontal fusion on MUSA as a global
+    memory-safety guard. The validated Qwen3-VL profile matches the vendor
+    0.28 baseline, which keeps horizontal fusion enabled; restoring it here
+    preserves the native q/k RMSNorm + MRoPE Torch Compile kernels.
+    """
+    if not (
+        _supports_profile(config, platform)
+        or _is_profile_text_config(config, platform)
+    ):
+        return False
+    compilation = getattr(config, "compilation_config", None)
+    if (
+        compilation is None
+        or getattr(compilation, "mode", CompilationMode.NONE) == CompilationMode.NONE
+    ):
+        return True
+    compile_config = getattr(compilation, "inductor_compile_config", None)
+    if isinstance(compile_config, dict):
+        compile_config["triton.max_tiles"] = 1
+        compile_config["combo_kernels"] = True
+        compile_config["benchmark_combo_kernel"] = True
+    return True
+
+
 def apply_worker_defaults(config, platform, rank):
     """Install model-scoped MUSA patches before model construction."""
+    from vllm_fl.ops.layernorm import set_native_rmsnorm_hidden_sizes
     from vllm_fl.patches.musa_flash_attn import (
         set_profile_flaggems_attention,
         set_profile_flaggems_kvcache,
-        set_profile_vendor_attention,
     )
 
     if not _supports_profile(config, platform, rank):
+        set_native_rmsnorm_hidden_sizes(())
         set_profile_flaggems_attention(False)
-        set_profile_vendor_attention(False)
         set_profile_flaggems_kvcache(False)
-        from vllm_fl.patches import musa_mrope_dispatch, musa_unquantized_gemm
+        from vllm_fl.patches import musa_mrope_cache, musa_unquantized_gemm
 
-        if musa_mrope_dispatch._installed:
-            musa_mrope_dispatch.unapply_musa_mrope_dispatch_patch()
+        if musa_mrope_cache._installed:
+            musa_mrope_cache.unapply_musa_mrope_cache_patch()
         if musa_unquantized_gemm._installed:
             musa_unquantized_gemm.unapply_musa_unquantized_gemm_patch()
         return False
 
-    from vllm_fl.patches import musa_mrope_dispatch, musa_unquantized_gemm
+    from vllm_fl.patches import musa_mrope_cache, musa_unquantized_gemm
 
-    mrope_was_installed = musa_mrope_dispatch._installed
-    if not musa_mrope_dispatch.apply_musa_mrope_dispatch_patch():
-        raise RuntimeError("Qwen3-VL profile: MRoPE dispatch patch did not install")
+    mrope_cache_was_installed = musa_mrope_cache._installed
+    if not musa_mrope_cache.apply_musa_mrope_cache_patch():
+        raise RuntimeError("Qwen3-VL profile: MRoPE host-cache patch did not install")
     try:
         if not musa_unquantized_gemm.apply_musa_unquantized_gemm_patch():
             raise RuntimeError(
                 "Qwen3-VL profile: unquantized-GEMM patch did not install"
             )
     except Exception:
-        if not mrope_was_installed:
-            musa_mrope_dispatch.unapply_musa_mrope_dispatch_patch()
+        if not mrope_cache_was_installed:
+            musa_mrope_cache.unapply_musa_mrope_cache_patch()
         raise
+    set_native_rmsnorm_hidden_sizes((_TEXT_HEAD_DIM,))
     set_profile_flaggems_attention(True)
-    set_profile_vendor_attention(False)
     set_profile_flaggems_kvcache(True)
     return True
 
 
-__all__ = ["PROFILE", "apply_platform_defaults", "apply_worker_defaults"]
+__all__ = [
+    "PROFILE",
+    "apply_compilation_overrides",
+    "apply_platform_defaults",
+    "apply_worker_defaults",
+]

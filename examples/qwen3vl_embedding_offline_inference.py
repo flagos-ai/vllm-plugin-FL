@@ -16,7 +16,7 @@
 
 The model is text-and-image capable, but its embedding forward pass is the
 same for both modalities; this example only needs a text prompt to exercise
-the full network, the MRoPE dispatch path and the KV-cache writer.
+the full network, the native MRoPE Inductor path and the KV-cache writer.
 
 Tested configuration: Moore Threads S5000, BF16, tensor parallel 1,
 vLLM 0.28 with TorchMUSA 2.11, PIECEWISE graph capture and the Inductor
@@ -26,9 +26,9 @@ Qwen3-VL profile through ``additional_config``.  The profile selects the
 FlagGems-vllm MUSA TLE D=128 attention backend and the stride-aware KV-cache
 writer; other hardware keeps the default platform behaviour.
 
-Environment for the validated stack (the profile installs the MRoPE,
-FlagGems-attention and FlagGems KV-cache routes itself, so only the platform
-selection and FlagGems dispatch configuration are set here):
+Environment for the validated stack (the profile installs the MRoPE host-cache
+fix, FlagGems-attention and FlagGems KV-cache routes itself, so only the
+platform selection and FlagGems dispatch configuration are set here):
 
     export VLLM_PLUGINS=fl
     export USE_FLAGGEMS=1
@@ -37,8 +37,8 @@ selection and FlagGems dispatch configuration are set here):
     export OMP_NUM_THREADS=1
     export MKL_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
-    export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,mrope,silu_and_mul,add,alias,chunk,flatten,index,narrow,sigmoid,slice,split_with_sizes,sub,transpose,unbind,lift_fresh,fill_scalar_,fill_tensor_,to_copy,copy_from,max,sum,mm,mm_out,addmm,addmm_out,embedding,norm,norm_scalaropt_dim,true_divide,clamp_min,arange,zero_,reshape_and_cache_flash
-    export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference;mrope=flagos|vendor:musa|reference'
+    export VLLM_FL_FLAGOS_WHITELIST=attention_backend,rms_norm,rotary_embedding,silu_and_mul,add,alias,chunk,flatten,index,narrow,sigmoid,slice,split_with_sizes,sub,transpose,unbind,lift_fresh,fill_scalar_,fill_tensor_,to_copy,copy_from,max,sum,mm,mm_out,addmm,addmm_out,embedding,norm,norm_scalaropt_dim,true_divide,clamp_min,arange,zero_,reshape_and_cache_flash
+    export VLLM_FL_PER_OP='rms_norm=flagos|vendor:musa|reference;rotary_embedding=flagos|vendor:musa|reference;silu_and_mul=flagos|vendor:musa|reference'
 
 Install FlagGems (with ``copy_from`` and the MUSA ``mm``/``addmm`` changes),
 FlagGems-vllm (with MUSA TLE D=128 attention, the combined-view stride KV

@@ -192,15 +192,6 @@ def _apply_musa_flash_attn_patch(platform_cls, selected_backend) -> None:
     apply_musa_flash_attn_patch()
 
 
-def _is_musa_flash_attn_selected(platform_cls, selected_backend) -> bool:
-    requested = getattr(selected_backend, "name", None) or str(selected_backend)
-    return (
-        getattr(platform_cls, "device_type", "") == "musa"
-        and selected_backend is not None
-        and "FLASH_ATTN" in str(requested)
-    )
-
-
 class PlatformFL(Platform):
     _enum = PlatformEnum.OOT
     device_info = DeviceInfo()
@@ -362,12 +353,13 @@ class PlatformFL(Platform):
         try:
             from vllm_musa.platform import MUSAPlatform
         except ImportError:
-            return
-        apply_defaults = getattr(
-            MUSAPlatform, "apply_config_platform_defaults", None
-        )
-        if apply_defaults is not None:
-            apply_defaults(vllm_config)
+            MUSAPlatform = None
+        if MUSAPlatform is not None:
+            apply_defaults = getattr(
+                MUSAPlatform, "apply_config_platform_defaults", None
+            )
+            if apply_defaults is not None:
+                apply_defaults(vllm_config)
         try:
             from vllm_fl.models.qwen3vl_embedding import apply_platform_defaults
 
@@ -683,6 +675,16 @@ class PlatformFL(Platform):
             # capture, but compile these nodes separately on MUSA.
             compilation_config.inductor_compile_config["combo_kernels"] = False
             compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
+            # A validated model profile may re-enable horizontal fusion after
+            # this global MUSA guard so its final config matches the baseline.
+            try:
+                from vllm_fl.models.qwen3vl_embedding import (
+                    apply_compilation_overrides,
+                )
+
+                apply_compilation_overrides(vllm_config, cls)
+            except ImportError:
+                pass
 
         if cls.device_type == "txda":
             if compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
@@ -858,6 +860,12 @@ class PlatformFL(Platform):
                 if selected_backend is not None
                 else ""
             )
+            if selected_backend is not None and "FLASH_ATTN" not in requested:
+                raise RuntimeError(
+                    "Qwen3-VL profile requires FLASH_ATTN or its profile-selected "
+                    f"FlagGems attention backend; explicit backend {requested!r} "
+                    "is not supported."
+                )
             if selected_backend is None or "FLASH_ATTN" in requested:
                 if use_mla or use_sparse:
                     raise RuntimeError(
@@ -875,47 +883,6 @@ class PlatformFL(Platform):
                 )
                 logger.info(
                     "Using FlagGems attention backend for Qwen3-VL profile "
-                    "(use_mla=%s, use_sparse=%s): %s",
-                    use_mla,
-                    use_sparse,
-                    backend_path,
-                )
-                return backend_path
-
-        if _is_musa_flash_attn_selected(cls, selected_backend):
-            from vllm_fl.patches.musa_flash_attn import (
-                apply_vendor_musa_kvcache_patch,
-                prefer_vendor_attention,
-            )
-
-            if prefer_vendor_attention():
-                try:
-                    from vllm_musa.platform import register_attention_backends
-
-                    register_attention_backends()
-                    backend_path = selected_backend.get_path()
-                except Exception as exc:
-                    raise RuntimeError(
-                        "Qwen3-VL profile requires the MUSA vendor FLASH_ATTN "
-                        "backend, but its registration failed. Restore the "
-                        "validated vllm_musa runtime instead of falling back."
-                    ) from exc
-                if not isinstance(backend_path, str) or not backend_path.startswith(
-                    "vllm_musa."
-                ):
-                    raise RuntimeError(
-                        "Qwen3-VL profile requires the MUSA vendor FLASH_ATTN "
-                        f"backend, but registration resolved {backend_path!r}. "
-                        "Refusing to fall back to the standard FLASH_ATTN path."
-                    )
-                if not apply_vendor_musa_kvcache_patch():
-                    raise RuntimeError(
-                        "MUSA vendor FLASH_ATTN requires the FlagGems-vllm "
-                        "combined-view KV-cache route; install a FlagGems-vllm "
-                        "build that provides it."
-                    )
-                logger.info(
-                    "Using the MUSA vendor FLASH_ATTN backend "
                     "(use_mla=%s, use_sparse=%s): %s",
                     use_mla,
                     use_sparse,
