@@ -526,6 +526,10 @@ class KunlunxinAttentionBackend(AttentionBackend):
     supports_quant_query_input: bool = False
 
     @classmethod
+    def supports_sliding_window(cls) -> bool:
+        return True
+
+    @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         if spec.head_size != spec.head_size_v:
             raise ValueError("Kunlunxin attention requires equal K/V head sizes")
@@ -792,6 +796,8 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
     ) -> Optional[Tuple[int, int]]:
         if self.sliding_window is None or self.sliding_window <= 0:
             return None
+        # xtorch_ops prefill_attention requires the swa window to stay tile
+        # aligned (e.g. 4096); keep sliding_window unchanged.
         if attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
             return (self.sliding_window, self.sliding_window)
         return (self.sliding_window, 0)
@@ -952,27 +958,56 @@ class KunlunxinAttentionBackendImpl(AttentionImpl[KunlunxinMetadata]):
                 assert False, "speculative_attention_variable not implemented"
 
             else:
-                max_window_size = -1
-                if self.sliding_window is not None and self.sliding_window > 0:
-                    max_window_size = self.sliding_window
-                KunlunxinPagedAttention.forward_decode(
-                    query,
-                    key_cache,
-                    value_cache,
-                    block_tables,
-                    decode_meta.seq_lens_tensor,
-                    decode_meta.seq_lens_tensor_host,
-                    decode_meta.max_decode_seq_len,
-                    num_decode_tokens,
-                    self.kv_cache_dtype,
-                    self.num_kv_heads,
-                    self.scale,
-                    self.alibi_slopes,
-                    k_scale,
-                    v_scale,
-                    max_window_size=max_window_size,
-                    output=output
-                )
+                window_size = self._get_window_size(attn_type)
+                if window_size is not None:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise NotImplementedError(
+                            "Kunlunxin sliding-window decode is not supported "
+                            "during CUDA graph capture")
+                    decode_query = query[:num_decode_tokens]
+                    if not decode_query.is_contiguous():
+                        decode_query = decode_query.contiguous()
+                    decode_output = output[:num_decode_tokens]
+                    kv_lod_cpu = attn_metadata.kv_prefix_start_loc_host[
+                        :num_decode_tokens + 1]
+                    kv_lod_xpu = attn_metadata.kv_prefix_start_loc[
+                        :num_decode_tokens + 1]
+                    xtorch_ops.prefill_attention(
+                        decode_query,
+                        key_cache,
+                        value_cache,
+                        decode_output,
+                        is_causal=True,
+                        is_prefix_cache=True,
+                        alpha=self.adjusted_scale,
+                        context_qlen_lod_cpu=decode_meta.query_start_loc_host,
+                        context_qlen_lod_xpu=decode_meta.query_start_loc,
+                        context_kvlen_lod_cpu=kv_lod_cpu,
+                        context_kvlen_lod_xpu=kv_lod_xpu,
+                        block_table=block_tables,
+                        alibi_slopes=self.alibi_slopes,
+                        swa_left=window_size[0],
+                        swa_right=window_size[1],
+                    )
+                else:
+                    KunlunxinPagedAttention.forward_decode(
+                        query,
+                        key_cache,
+                        value_cache,
+                        block_tables,
+                        decode_meta.seq_lens_tensor,
+                        decode_meta.seq_lens_tensor_host,
+                        decode_meta.max_decode_seq_len,
+                        num_decode_tokens,
+                        self.kv_cache_dtype,
+                        self.num_kv_heads,
+                        self.scale,
+                        self.alibi_slopes,
+                        k_scale,
+                        v_scale,
+                        max_window_size=-1,
+                        output=output
+                    )
         # Reshape the output tensor.
         return output.view(-1, self.num_heads * self.head_size)
 
