@@ -12,7 +12,7 @@ that kunlunxin pattern and pin the thead rows:
   as fallbacks (``strict: false``);
 * the shared ops (rms_norm / silu_and_mul / rotary_embedding) route
   flagos -> reference, with no vendor attempt;
-* the prefer default is flagos and the FlagOS blacklist is empty;
+* the default is flagos, with only mm_out blacklisted;
 * the runner-side platform file ``tests/platforms/thead.yaml`` exports the
   container contract via ``env_defaults`` (GEMS_VENDOR=thead,
   VLLM_TARGET_DEVICE=empty, FLAGCX_PATH=...) that the gate recipes rely on.
@@ -68,18 +68,13 @@ class TestDispatchYaml:
         config = load_platform_config("thead")
         assert config["op_backends"][op] == ["flagos", "reference"]
 
-    def test_flagos_blacklist_is_empty(self):
-        """No FlagOS operator is blacklisted for thead.
-
-        The yaml key carries no entries (parses as None); both None and []
-        mean "no blacklist" — assert the loader's effective result too, which
-        is the value the dispatch policy actually consumes.
-        """
+    def test_flagos_blacklist_excludes_only_mm_out(self):
+        """Keep mm.out on the native path to avoid PPU graph-mode faults."""
         from vllm_fl.dispatch.config.utils import get_flagos_blacklist
 
         config = load_platform_config("thead")
-        assert config.get("flagos_blacklist") in (None, [])
-        assert get_flagos_blacklist(config) in (None, [])
+        assert config["flagos_blacklist"] == ["mm_out"]
+        assert get_flagos_blacklist(config) == ["mm_out"]
 
 
 class TestRunnerPlatformYaml:
