@@ -252,35 +252,49 @@ def _gather_inputs(
     block_size: int = 16,
     head_dim: int = 576,
     dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str | None = None,
 ):
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     batch = len(seq_lens)
-    starts_t = torch.tensor(starts, dtype=torch.int32) if starts is not None else None
+    starts_t = (
+        torch.tensor(starts, dtype=torch.int32, device=device)
+        if starts is not None
+        else None
+    )
     required_blocks = max(
         (s + (starts[i] if starts is not None else 0) + block_size - 1) // block_size
         for i, s in enumerate(seq_lens)
     )
     num_blocks = required_blocks + 8
     cache = (
-        torch.arange(num_blocks * block_size * head_dim, dtype=torch.float32)
+        torch.arange(
+            num_blocks * block_size * head_dim, dtype=torch.float32, device=device
+        )
         .reshape(num_blocks, block_size, head_dim)
         .to(dtype)
     )
     cu_seq_lens = torch.tensor(
         [0, *torch.tensor(seq_lens, dtype=torch.int32).cumsum(0).tolist()],
         dtype=torch.int32,
+        device=device,
     )
     token_to_seq = torch.repeat_interleave(
-        torch.arange(batch, dtype=torch.int32),
-        torch.tensor(seq_lens, dtype=torch.int32),
+        torch.arange(batch, dtype=torch.int32, device=device),
+        torch.tensor(seq_lens, dtype=torch.int32, device=device),
     )
-    block_table = torch.stack(
-        [
-            torch.randperm(num_blocks, generator=torch.Generator().manual_seed(i))[
-                :required_blocks
+    block_table = (
+        torch.stack(
+            [
+                torch.randperm(num_blocks, generator=torch.Generator().manual_seed(i))[
+                    :required_blocks
+                ]
+                for i in range(batch)
             ]
-            for i in range(batch)
-        ]
-    ).to(torch.int32)
+        )
+        .to(torch.int32)
+        .to(device)
+    )
     return cache, cu_seq_lens, token_to_seq, block_table, starts_t
 
 
@@ -292,7 +306,7 @@ def _expected_gather(
     starts: torch.Tensor | None,
 ) -> torch.Tensor:
     num_tokens = token_to_seq.numel()
-    token_idx = torch.arange(num_tokens, dtype=torch.long)
+    token_idx = torch.arange(num_tokens, dtype=torch.long, device=cache.device)
     req = token_to_seq.to(torch.long)
     source_token = token_idx - cu_seq_lens.to(torch.long)[req]
     if starts is not None:
@@ -313,7 +327,9 @@ def test_gather_reads_prefix_context_with_seq_starts():
         seq_lens, starts=starts
     )
     num_tokens = token_to_seq.numel()
-    dst = torch.zeros(num_tokens + 3, cache.shape[-1], dtype=cache.dtype)
+    dst = torch.zeros(
+        num_tokens + 3, cache.shape[-1], dtype=cache.dtype, device=cache.device
+    )
     gather_and_maybe_dequant_cache_thead(
         cache,
         dst,
@@ -341,7 +357,9 @@ def test_gather_long_chunked_prefill_request():
         seq_lens, block_size=64, head_dim=64, dtype=torch.bfloat16
     )
     num_tokens = token_to_seq.numel()
-    dst = torch.empty(num_tokens, cache.shape[-1], dtype=cache.dtype)
+    dst = torch.empty(
+        num_tokens, cache.shape[-1], dtype=cache.dtype, device=cache.device
+    )
     gather_and_maybe_dequant_cache_thead(
         cache,
         dst,
@@ -366,7 +384,7 @@ def test_gather_rejects_quantized_cache_dtype():
     with pytest.raises(NotImplementedError, match="cache dtype"):
         gather_and_maybe_dequant_cache_thead(
             cache,
-            torch.zeros(4, cache.shape[-1], dtype=cache.dtype),
+            torch.zeros(4, cache.shape[-1], dtype=cache.dtype, device=cache.device),
             block_table,
             cu_seq_lens,
             token_to_seq,
