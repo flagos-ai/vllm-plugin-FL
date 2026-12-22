@@ -5,6 +5,7 @@ import logging
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 
 from .activation import *  # noqa F403 F401
+from .embedding import *  # noqa F403 F401
 from .fused_moe import *  # noqa F403 F401
 from .layernorm import *  # noqa F403 F401
 from .rotary_embedding import *  # noqa F403 F401
@@ -21,6 +22,7 @@ OOT_OPS = {
     "silu_and_mul": (SiluAndMulFL, "SiluAndMul"),  # noqa F405
     "gelu_and_mul": (GeluAndMulFL, "GeluAndMul"),  # noqa F405
     "rms_norm": (RMSNormFL, "RMSNorm"),  # noqa F405
+    "embedding": (VocabParallelEmbeddingFL, "VocabParallelEmbedding"),  # noqa F405
     "rotary_embedding": (RotaryEmbeddingFL, "RotaryEmbedding"),  # noqa F405
     # NOTE: fused_moe is NOT registered via PluggableLayer/CustomOp.register_oot.
     # In vLLM 0.28.0, FusedMoEFactory is a function (not a class), so the

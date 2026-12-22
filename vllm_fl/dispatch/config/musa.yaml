@@ -37,6 +37,9 @@ op_backends:
     - flagos
     - vendor:musa
     - reference
+  embedding:
+    - flagos
+    - reference
   silu_and_mul:
     - flagos
     - vendor:musa

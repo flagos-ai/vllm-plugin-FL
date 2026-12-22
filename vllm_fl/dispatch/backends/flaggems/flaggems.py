@@ -110,6 +110,12 @@ class FlagGemsBackend(Backend):
 
         return rms_norm_flaggems(obj, x, residual)
 
+    def embedding(self, obj, indices: torch.Tensor) -> torch.Tensor:
+        """Embed token indices using FlagGems."""
+        from .impl.embedding import embedding_flaggems
+
+        return embedding_flaggems(obj, indices)
+
     def rotary_embedding(
         self,
         obj,

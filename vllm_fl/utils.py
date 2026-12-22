@@ -345,6 +345,7 @@ OOT_OP_NAMES = [
     "silu_and_mul",
     "gelu_and_mul",
     "rms_norm",
+    "embedding",
     "rotary_embedding",
     "fused_moe",
     "unquantized_fused_moe_method",
