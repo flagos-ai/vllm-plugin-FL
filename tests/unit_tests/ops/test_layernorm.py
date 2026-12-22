@@ -31,7 +31,7 @@ class TestRMSNormFL:
         """Test that initialization creates weight parameter with correct shape."""
         from vllm_fl.ops.layernorm import RMSNormFL
 
-        hidden_size = 128
+        hidden_size = 1024
         eps = 1e-5
         layer = RMSNormFL(hidden_size=hidden_size, eps=eps)
 
@@ -42,7 +42,7 @@ class TestRMSNormFL:
         """Test forward_oot calls dispatch system correctly without residual."""
         from vllm_fl.ops.layernorm import RMSNormFL
 
-        hidden_size = 128
+        hidden_size = 1024
         mock_cached_op.return_value = torch.randn(2, hidden_size)
 
         layer = RMSNormFL(hidden_size=hidden_size)
@@ -60,7 +60,7 @@ class TestRMSNormFL:
         """Test forward_oot passes residual to dispatch system."""
         from vllm_fl.ops.layernorm import RMSNormFL
 
-        hidden_size = 128
+        hidden_size = 1024
         mock_cached_op.return_value = (
             torch.randn(2, hidden_size),
             torch.randn(2, hidden_size),
@@ -87,7 +87,7 @@ class TestRMSNormFL:
         if not current_platform.is_cuda():
             pytest.skip("CUDA dispatch test requires the NVIDIA test environment")
 
-        hidden_size = 128
+        hidden_size = 1024
         expected = torch.randn(2, hidden_size)
         mock_cached_op.return_value = expected
 
@@ -96,6 +96,45 @@ class TestRMSNormFL:
 
         assert layer._forward_method.__func__ is RMSNormFL.forward_cuda
         result = layer(x)
+
+        mock_cached_op.assert_called_once_with(layer, x, None)
+        assert result is expected
+
+    def test_forward_oot_keeps_per_head_norm_native_on_musa(
+        self, monkeypatch, mock_cached_op
+    ):
+        """Small MUSA per-head norms stay native so Inductor keeps them fused."""
+        from vllm.platforms import current_platform
+
+        from vllm_fl.ops.layernorm import RMSNormFL
+
+        monkeypatch.setattr(current_platform, "device_type", "musa")
+        layer = RMSNormFL(hidden_size=128)
+        x = torch.randn(2, 128)
+        expected = torch.randn(2, 128)
+
+        with patch.object(layer, "forward_native", return_value=expected) as native:
+            result = layer.forward_oot(x)
+
+        native.assert_called_once_with(x, None)
+        mock_cached_op.assert_not_called()
+        assert result is expected
+
+    def test_forward_oot_keeps_dispatch_for_small_norm_on_non_musa(
+        self, monkeypatch, mock_cached_op
+    ):
+        """The MUSA fusion gate must not change other platforms."""
+        from vllm.platforms import current_platform
+
+        from vllm_fl.ops.layernorm import RMSNormFL
+
+        monkeypatch.setattr(current_platform, "device_type", "cuda")
+        layer = RMSNormFL(hidden_size=128)
+        x = torch.randn(2, 128)
+        expected = torch.randn(2, 128)
+        mock_cached_op.return_value = expected
+
+        result = layer.forward_oot(x)
 
         mock_cached_op.assert_called_once_with(layer, x, None)
         assert result is expected

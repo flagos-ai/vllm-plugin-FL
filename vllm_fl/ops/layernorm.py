@@ -3,6 +3,8 @@
 from typing import Optional, Union
 import torch
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.platforms import current_platform
+
 from vllm_fl.dispatch import CachedOp
 
 _rms_norm = CachedOp("rms_norm")
@@ -24,6 +26,12 @@ class RMSNormFL(RMSNorm):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        # On MUSA, per-head RMSNorm (for example Q/K norm with
+        # hidden_size=128) is horizontally fused with neighbouring views by
+        # Inductor. Keep that path native so the fused kernel remains visible
+        # to FlagTree; route larger norms through FlagGems.
+        if current_platform.device_type == "musa" and self.hidden_size < 1024:
+            return self.forward_native(x, residual)
         return _rms_norm(self, x, residual)
 
     def forward_cuda(

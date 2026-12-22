@@ -47,7 +47,7 @@ def _make_layer(tp_size=1, quant_method=None):
 def test_vocab_parallel_embedding_routes_through_unified_dispatch(monkeypatch):
     monkeypatch.setattr(embedding_ops.current_platform, "device_type", "musa")
     layer = _make_layer()
-    indices = torch.tensor([0, 3, 7], dtype=torch.int32)
+    indices = torch.tensor([0, 3, 7], dtype=torch.int64)
     sentinel = torch.empty(3, 8)
     calls = []
 
@@ -61,7 +61,7 @@ def test_vocab_parallel_embedding_routes_through_unified_dispatch(monkeypatch):
 
     assert result is sentinel
     assert calls == [(layer, indices)]
-    assert indices.dtype == torch.int32
+    assert indices.dtype == torch.int64
 
 
 def test_vocab_parallel_embedding_keeps_upstream_path_for_tp_and_quantized(
@@ -86,15 +86,17 @@ def test_vocab_parallel_embedding_keeps_upstream_path_for_tp_and_quantized(
     large_layer = _make_layer()
     large_layer.weight = types.SimpleNamespace(numel=lambda: 2**31)
     non_musa_layer = _make_layer()
+    int32_layer = _make_layer()
 
     assert tp_layer.forward(indices) is sentinel
     assert quant_layer.forward(indices) is sentinel
     assert float_layer.forward(indices.float()) is sentinel
     assert large_layer.forward(indices) is sentinel
+    assert int32_layer.forward(indices) is sentinel
 
     monkeypatch.setattr(embedding_ops.current_platform, "device_type", "cuda")
     assert non_musa_layer.forward(indices) is sentinel
-    assert len(calls) == 5
+    assert len(calls) == 6
 
 
 def test_flaggems_embedding_passes_int32_indices(monkeypatch):
@@ -146,7 +148,7 @@ def test_vocab_parallel_embedding_real_dispatch_reaches_flaggems(monkeypatch):
         manager = get_default_manager()
         manager.ensure_initialized()
         layer = _make_layer()
-        indices = torch.tensor([0, 3, 7], dtype=torch.int32)
+        indices = torch.tensor([0, 3, 7], dtype=torch.int64)
         sentinel = torch.empty(3, 8)
         calls = []
 

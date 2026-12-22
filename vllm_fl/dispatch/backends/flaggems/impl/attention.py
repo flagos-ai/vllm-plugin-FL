@@ -549,6 +549,9 @@ class AttentionFLImpl(AttentionImpl):
         # performance to make sure it does not introduce any overhead.
 
         num_actual_tokens = attn_metadata.num_actual_tokens
+        # FA2 has no quantization descales; passing the default bf16/fp16 unit
+        # scales trips FlagGems-vllm's unsupported-feature guard.
+        needs_descale = query.dtype not in (torch.bfloat16, torch.float16)
 
         # Handle encoder attention differently - no KV cache needed
         if attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
@@ -587,9 +590,15 @@ class AttentionFLImpl(AttentionImpl):
                     value_cache,
                     output[:num_actual_tokens],
                     attn_metadata,
-                    q_descale=layer._q_scale.expand(descale_shape),
-                    k_descale=layer._k_scale.expand(descale_shape),
-                    v_descale=layer._v_scale.expand(descale_shape),
+                    q_descale=layer._q_scale.expand(descale_shape)
+                    if needs_descale
+                    else None,
+                    k_descale=layer._k_scale.expand(descale_shape)
+                    if needs_descale
+                    else None,
+                    v_descale=layer._v_scale.expand(descale_shape)
+                    if needs_descale
+                    else None,
                 )
                 return output
             else:
@@ -610,9 +619,15 @@ class AttentionFLImpl(AttentionImpl):
                     softcap=self.logits_soft_cap,
                     scheduler_metadata=scheduler_metadata,
                     fa_version=self.vllm_flash_attn_version,
-                    q_descale=layer._q_scale.expand(descale_shape),
-                    k_descale=layer._k_scale.expand(descale_shape),
-                    v_descale=layer._v_scale.expand(descale_shape),
+                    q_descale=layer._q_scale.expand(descale_shape)
+                    if needs_descale
+                    else None,
+                    k_descale=layer._k_scale.expand(descale_shape)
+                    if needs_descale
+                    else None,
+                    v_descale=layer._v_scale.expand(descale_shape)
+                    if needs_descale
+                    else None,
                     num_splits=0,  # FlagGems does not support num_splits > 0
                     s_aux=None,
                 )
@@ -639,9 +654,9 @@ class AttentionFLImpl(AttentionImpl):
             fa_version=self.vllm_flash_attn_version,
             prefix_scheduler_metadata=attn_metadata.prefix_scheduler_metadata,
             suffix_scheduler_metadata=attn_metadata.scheduler_metadata,
-            q_descale=layer._q_scale,
-            k_descale=layer._k_scale,
-            v_descale=layer._v_scale,
+            q_descale=layer._q_scale if needs_descale else None,
+            k_descale=layer._k_scale if needs_descale else None,
+            v_descale=layer._v_scale if needs_descale else None,
             s_aux=None,  ## sink is None
         )
         return output

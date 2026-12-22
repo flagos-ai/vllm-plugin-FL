@@ -27,7 +27,10 @@ class VocabParallelEmbeddingFL(VocabParallelEmbedding):
             and self.tp_size == 1
             and isinstance(self.quant_method, UnquantizedEmbeddingMethod)
             and isinstance(input_, torch.Tensor)
-            and input_.dtype in (torch.int32, torch.int64)
+            # Keep int32 indices on the native fused cast+embedding path (the
+            # shape produced by Qwen3 on MUSA); int64 indices still use the
+            # unified FlagGems dispatcher.
+            and input_.dtype == torch.int64
             and self.weight.numel() <= 2**31 - 1
         ):
             return _embedding(self, input_)

@@ -6,18 +6,24 @@ Validated environment:
 - Moore Threads MTT S5000, single card (``tensor_parallel_size=1``)
 - Official MUSA vLLM 0.28 image
   ``registry.mthreads.com/mcconline/vllm-openai:v0.28.0-amd64-ph1-musa5.2.0``
-  (Torch/TorchMUSA 2.11, MUSA SDK 5.2, Triton 3.2) with ``vllm-plugin-FL``
-  loaded (``VLLM_PLUGINS=fl``), FlagGems installed, and the pinned
-  FlagGems-vllm provider installed
-- Graph mode (``enforce_eager=False``) with the vendor ``FLASH_ATTN`` backend
+  (Torch/TorchMUSA 2.11, MUSA SDK 5.2) with ``vllm-plugin-FL`` loaded
+  (``VLLM_PLUGINS=fl``), FlagGems installed, the pinned FlagGems-vllm
+  provider installed, and the FlagTree MUSA runtime available
+- Graph mode (``enforce_eager=False``) with the FlagGems-vllm TLE attention
+  backend
 
 Environment variables:
 - ``MODEL_PATH``: local Qwen3-Reranker-8B directory or Hugging Face model id.
   The default is ``Qwen/Qwen3-Reranker-8B``; download or mount the weights first.
 - ``GPU_MEMORY_UTILIZATION``: optional vLLM memory fraction (default ``0.85``).
+- ``VLLM_FL_USE_FLAGGEMS_ATTN=1`` enables the FlagGems-vllm attention backend.
+- ``VLLM_FL_PREFER_ENABLED=1`` and ``GEMS_VENDOR=mthreads`` select the FL MUSA
+  dispatch stack.
 
 Example:
-    VLLM_PLUGINS=fl USE_FLAGGEMS=1 MODEL_PATH=/models/Qwen3-Reranker-8B \
+    VLLM_PLUGINS=fl USE_FLAGGEMS=1 VLLM_FL_PREFER_ENABLED=1 \
+        GEMS_VENDOR=mthreads VLLM_FL_USE_FLAGGEMS_ATTN=1 \
+        MODEL_PATH=/models/Qwen3-Reranker-8B \
         python examples/qwen3_reranker_offline_inference.py
 """
 
@@ -85,7 +91,6 @@ def main() -> None:
             "classifier_from_token": ["no", "yes"],
             "is_original_qwen3_reranker": True,
         },
-        attention_config={"backend": "FLASH_ATTN"},
     )
 
     query = "What is the capital of France?"

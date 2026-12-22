@@ -236,7 +236,7 @@ def fixture(
         {"benchmark_combo_kernel": True},
     ],
 )
-def test_combo_autotuning_is_disabled_only_on_musa(
+def test_combo_kernels_enabled_without_autotuning_on_musa(
     monkeypatch, device, initial_options
 ):
     platform, vconfig, _ = fixture(
@@ -276,7 +276,7 @@ def test_combo_autotuning_is_disabled_only_on_musa(
         config.set_splitting_ops_for_v1("allgather_reducescatter", 3)
         expected = before_platform.copy()
         if device == "musa":
-            expected.update(combo_kernels=False, benchmark_combo_kernel=False)
+            expected.update(combo_kernels=True, benchmark_combo_kernel=False)
         assert options == expected
         assert config.inductor_compile_config is options
         assert config.backend == "inductor"

@@ -679,11 +679,12 @@ class PlatformFL(Platform):
             compilation_config.compile_sizes = []
 
         if cls.device_type == "musa":
-            # vLLM enables horizontal fusion on accelerator backends with Torch 2.9.
-            # MUSA combo-kernel autotuning can exhaust device memory before the
-            # model's normal profile forward executes. Keep Inductor and graph
-            # capture, but compile these nodes separately on MUSA.
-            compilation_config.inductor_compile_config["combo_kernels"] = False
+            # Keep the upstream combo-kernel graph shape so horizontally fused
+            # native kernels (for example Q/K RMSNorm) retain their original
+            # symbol and can be executed by FlagTree. Keep MUSA combo
+            # autotuning disabled because it can exhaust device memory during
+            # warmup.
+            compilation_config.inductor_compile_config["combo_kernels"] = True
             compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
 
         if cls.device_type == "txda":

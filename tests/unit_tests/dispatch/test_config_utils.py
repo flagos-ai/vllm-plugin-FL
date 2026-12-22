@@ -15,7 +15,7 @@ def test_mthreads_resolves_existing_musa_config():
     assert get_config_path("mthreads") == get_config_path("musa")
     config = load_platform_config("mthreads")
     assert config is not None
-    assert config["op_backends"]["attention_backend"][0] == "vendor:musa"
+    assert config["op_backends"]["attention_backend"][0] == "flagos"
     assert "scaled_dot_product_attention" in config["flagos_blacklist"]
 
 
@@ -30,7 +30,7 @@ def test_detected_mthreads_loads_musa_policy_and_operator_blacklist(monkeypatch)
     assert path is not None
     assert path.name == "musa.yaml"
     assert config["prefer"] == "flagos"
-    assert config["op_backends"]["attention_backend"][0] == "vendor:musa"
+    assert config["op_backends"]["attention_backend"][0] == "flagos"
     assert blacklist == ["scaled_dot_product_attention"]
 
 
