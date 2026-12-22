@@ -38,6 +38,19 @@ class RotaryEmbeddingFL(RotaryEmbedding):
 
             initialize_rotary_embedding_ascend()
 
+    def _compute_cos_sin_cache(self):
+        # Compute the RoPE cache on the host like the HuggingFace reference.
+        # On MUSA, ``base ** torch.arange(...)`` runs through aten::pow.Scalar,
+        # which breaks when a FlagGems Python kernel is registered for
+        # aten::_to_copy.  Moving the final cache to the accelerator preserves
+        # the upstream numeric result while allowing to_copy in the whitelist.
+        if current_platform.device_type != "musa":
+            return super()._compute_cos_sin_cache()
+        device = torch.device(current_platform.device_type)
+        with torch.device("cpu"):
+            cache = super()._compute_cos_sin_cache()
+        return cache.to(device)
+
     def forward_oot(
         self,
         positions: torch.Tensor,
