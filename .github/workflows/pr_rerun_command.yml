@@ -14,7 +14,7 @@
 
 # Handler for /rerun slash command.
 # Re-runs all failed CI jobs for the PR at the time the command was issued.
-# Authorized users: PR author or collaborators with write/maintain/admin.
+# Authorized users: PR author, collaborators with triage/write/maintain/admin, or lentil1016.
 name: PR /rerun Command
 
 on:
@@ -40,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           pr_author=$(gh api "$PR_URL" --jq '.user.login')
-          if [ "$COMMENTER" = "$pr_author" ]; then
+          if [ "$COMMENTER" = "$pr_author" ] || [ "${COMMENTER,,}" = "lentil1016" ]; then
             echo "authorized=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -49,7 +49,7 @@ jobs:
             echo "authorized=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "::error::$COMMENTER is not authorized (need PR author or write+)"
+          echo "::error::$COMMENTER is not authorized (need PR author, triage+, or allowlisted user)"
           echo "denied=true" >> "$GITHUB_OUTPUT"
           exit 1
 
@@ -123,7 +123,7 @@ jobs:
           COMMENTER: ${{ github.event.client_payload.github.actor }}
         run: |
           if [ "${{ steps.auth.outputs.denied }}" = "true" ]; then
-            body="⛔ @$COMMENTER is not authorized (PR author or collaborators with write access only)."
+            body="⛔ @$COMMENTER is not authorized (PR author, triage+, or allowlisted user)."
           elif [ "${{ job.status }}" = "success" ]; then
             body="🚀 Re-triggered failed/cancelled CI for this PR — ${rerun_count:-0} run(s)/job(s) (requested by @$COMMENTER). ci-gate re-evaluates with its dependencies."
           else

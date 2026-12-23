@@ -18,8 +18,8 @@
 # repository_dispatch events to the corresponding handler workflows.
 #
 # Supported commands:
-#   /rerun   — Re-run failed CI jobs (PR author or write+)
-#   /cancel  — Cancel in-progress CI runs (PR author or write+)
+#   /rerun   — Re-run failed CI jobs (PR author, triage+, or lentil1016)
+#   /cancel  — Cancel in-progress CI runs (PR author, triage+, or lentil1016)
 #   /nightly — Trigger nightly CI on this PR's branch (triage+)
 #   /weekly  — Trigger weekly CI on this PR's branch (triage+)
 #
