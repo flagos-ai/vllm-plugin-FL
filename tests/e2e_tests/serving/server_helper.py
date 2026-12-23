@@ -110,16 +110,7 @@ class VllmServer:
             delete=False,
             dir=self.log_dir,
         )
-        env = None
         if os.environ.get("FL_TEST_PLATFORM") == "musa":
-            env = os.environ.copy()
-            bundled_checkout = Path("/opt/vllm-plugin-FL")
-            paths = env.get("PYTHONPATH", "").split(os.pathsep)
-            env["PYTHONPATH"] = os.pathsep.join(
-                path
-                for path in paths
-                if path and Path(path).resolve() != bundled_checkout
-            )
             cmd = [
                 sys.executable,
                 str(Path(__file__).with_name("checked_vllm.py")),
@@ -130,7 +121,6 @@ class VllmServer:
             stdin=subprocess.DEVNULL,
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
-            env=env,
         )
         self._wait_ready()
 
