@@ -84,16 +84,24 @@ platforms:
       - vllm_fl/dispatch/config/nvidia.yaml
       - vllm_fl/dispatch/config/nvidia_hopper.yaml
       - vllm_fl/dispatch/backends/vendor/cuda/
+      - tests/platforms/nvidia.yaml
   # Enablement follows the 0.5.0-dev line's own compatibility matrix.
   # NVIDIA, Ascend and MetaX have completed their vLLM 0.32 runtime and CI
   # adaptations; other backends remain disabled until theirs are ready.
   ascend:
     enabled: true
     trigger_paths:
+      - .github/configs/ascend.yml
+      - .github/scripts/ascend/
+      - docker/ascend/
       - vllm_fl/dispatch/config/ascend.yaml
       - tests/platforms/ascend.yaml
     exempt_from_global:
+      - .github/configs/ascend.yml
+      - .github/scripts/ascend/
+      - docker/ascend/
       - vllm_fl/dispatch/config/ascend.yaml
+      - tests/platforms/ascend.yaml
   hygon:
     enabled: true
     trigger_paths:
@@ -109,6 +117,7 @@ platforms:
       - docker/hygon/
       - vllm_fl/dispatch/config/hygon.yaml
       - vllm_fl/dispatch/backends/vendor/hygon/
+      - tests/platforms/hygon.yaml
   metax:
     enabled: true
     trigger_paths:
@@ -118,15 +127,23 @@ platforms:
     exempt_from_global:
       - vllm_fl/dispatch/config/metax.yaml
       - vllm_fl/dispatch/backends/vendor/metax/
+      - tests/platforms/metax.yaml
   musa:
     enabled: true
     trigger_paths:
+      - .github/configs/musa.yml
+      - .github/scripts/musa/
+      - docker/musa/
       - vllm_fl/dispatch/config/musa.yaml
       - vllm_fl/dispatch/backends/vendor/musa/
       - tests/platforms/musa.yaml
     exempt_from_global:
+      - .github/configs/musa.yml
+      - .github/scripts/musa/
+      - docker/musa/
       - vllm_fl/dispatch/config/musa.yaml
       - vllm_fl/dispatch/backends/vendor/musa/
+      - tests/platforms/musa.yaml
   enflame:
     # setup.sh uses image-provided vLLM 0.32 and installs the plugin checkout.
     enabled: true
@@ -143,6 +160,7 @@ platforms:
       - docker/enflame/
       - vllm_fl/dispatch/config/enflame.yaml
       - vllm_fl/dispatch/backends/vendor/gcu/
+      - tests/platforms/enflame.yaml
   kunlunxin:
     enabled: true
     trigger_paths:
@@ -158,6 +176,7 @@ platforms:
       - docker/kunlunxin/
       - vllm_fl/dispatch/config/kunlunxin.yaml
       - vllm_fl/dispatch/backends/vendor/kunlunxin/
+      - tests/platforms/kunlunxin.yaml
   thead:
     enabled: true
     trigger_paths:
@@ -173,14 +192,18 @@ platforms:
       - docker/thead/
       - vllm_fl/dispatch/config/thead.yaml
       - vllm_fl/dispatch/backends/vendor/thead/
+      - tests/platforms/thead.yaml
   iluvatar:
     enabled: true
     trigger_paths:
+      - .github/configs/iluvatar.yml
       - docker/iluvatar/
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/
       - tests/platforms/iluvatar.yaml
     exempt_from_global:
+      - .github/configs/iluvatar.yml
       - docker/iluvatar/
+      - tests/platforms/iluvatar.yaml
       - vllm_fl/dispatch/config/iluvatar.yaml
       - vllm_fl/dispatch/backends/vendor/iluvatar/
