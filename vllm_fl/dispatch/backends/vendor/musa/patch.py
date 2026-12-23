@@ -235,10 +235,11 @@ def patch_cuda_stream_for_musa():
         _orig_current_stream = torch_cuda.current_stream
 
         def _current_stream_musa(device=None):
-            try:
+            if device is None or isinstance(device, int):
                 return musa_current_stream(device)
-            except Exception:
-                return _orig_current_stream(device)
+            if torch.device(device).type == "musa":
+                return musa_current_stream(device)
+            return _orig_current_stream(device)
 
         torch_cuda.current_stream = _current_stream_musa
 

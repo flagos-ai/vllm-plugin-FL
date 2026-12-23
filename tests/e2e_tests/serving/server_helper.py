@@ -24,6 +24,7 @@ import contextlib
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from tests.utils.device_utils import get_visible_device_env_var
 
 # Bypass HTTP proxies for local server connections.
 _NO_PROXY = {"http": None, "https": None}
+_PLUGIN_SOURCE_LOG = "vLLM-FL source: "
 
 
 def _get_free_port() -> int:
@@ -108,11 +110,27 @@ class VllmServer:
             delete=False,
             dir=self.log_dir,
         )
+        env = None
+        if os.environ.get("FL_TEST_PLATFORM") == "musa":
+            env = os.environ.copy()
+            bundled_checkout = Path("/opt/vllm-plugin-FL")
+            paths = env.get("PYTHONPATH", "").split(os.pathsep)
+            env["PYTHONPATH"] = os.pathsep.join(
+                path
+                for path in paths
+                if path and Path(path).resolve() != bundled_checkout
+            )
+            cmd = [
+                sys.executable,
+                str(Path(__file__).with_name("checked_vllm.py")),
+                *cmd[1:],
+            ]
         self._process = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
+            env=env,
         )
         self._wait_ready()
 
@@ -168,6 +186,8 @@ class VllmServer:
                     health_url, headers=headers, timeout=10, proxies=_NO_PROXY
                 )
                 if resp.status_code == 200:
+                    if os.environ.get("FL_TEST_PLATFORM") == "musa":
+                        self._log_plugin_source()
                     print(f"[Setup] vLLM service ready (port={self.port})")
                     return
                 detail = ""
@@ -195,6 +215,14 @@ class VllmServer:
             time.sleep(self.poll_interval)
 
         self._fail_with_logs("vLLM service startup timed out")
+
+    def _log_plugin_source(self) -> None:
+        with open(self._log_file.name) as log:
+            for line in log:
+                if line.startswith(_PLUGIN_SOURCE_LOG):
+                    print(line.rstrip())
+                    return
+        self._fail_with_logs("vLLM process did not report its plugin source")
 
     def _fail_with_logs(self, message: str) -> None:
         logs = ""

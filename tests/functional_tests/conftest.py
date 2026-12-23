@@ -15,10 +15,18 @@ import os
 import pytest
 
 from tests.utils.device_utils import get_backend, get_visible_device_env_var
+from tests.utils.xdist_devices import assign_visible_devices
 
 # ---------------------------------------------------------------------------
 # xdist: assign one physical device per worker (controller side)
 # ---------------------------------------------------------------------------
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_setupnodes(config, specs):
+    env_var = get_visible_device_env_var(process_local=True)
+    if env_var == "MUSA_VISIBLE_DEVICES":
+        assign_visible_devices(specs, env_var)
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -30,7 +38,8 @@ def pytest_configure_node(node):
     each worker process sees only one accelerator via the platform's
     VISIBLE_DEVICES env var.
     """
-    # node.workerinput is a dict forwarded to the worker's pytest_configure.
+    if get_visible_device_env_var(process_local=True) == "MUSA_VISIBLE_DEVICES":
+        return
     worker_id = node.workerinput.get("workerid", "gw0")
     try:
         index = int(worker_id.replace("gw", ""))
@@ -47,9 +56,7 @@ def pytest_configure(config):
     index = worker_input.get("fl_device_index")
     if index is None:
         return
-    env_var = get_visible_device_env_var(process_local=True)
-    if env_var == "MUSA_VISIBLE_DEVICES" and (mask := os.environ.get(env_var)):
-        index = mask.split(",")[int(index)].strip()
+    env_var = get_visible_device_env_var()
     os.environ[env_var] = index
     worker_id = worker_input.get("workerid", "?")
     print(f"\n[functional] {worker_id}: {env_var}={index}", flush=True)

@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import subprocess
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from tests import run as test_runner
-from tests.functional_tests import conftest as functional_tests
 from tests.utils import device_utils
 
 
@@ -43,14 +44,60 @@ def test_musa_functional_job_selects_native_backend(monkeypatch, device_count):
     assert case.extra_env == ({"FL_BACKEND": "musa"} if device_count else {})
 
 
-def test_musa_worker_pins_ordinal_within_visible_devices(monkeypatch):
-    monkeypatch.setenv("FL_TEST_PLATFORM", "musa")
-    monkeypatch.setenv("MTHREADS_VISIBLE_DEVICES", "4,5,6,7")
-    monkeypatch.setenv("MUSA_VISIBLE_DEVICES", "2,3")
+def test_musa_replacement_worker_reuses_device_slot(tmp_path):
+    pytest.importorskip("xdist")
+    checkout = Path(__file__).resolve().parents[2]
+    (tmp_path / "test_workers.py").write_text(
+        """import os
+from pathlib import Path
 
-    functional_tests.pytest_configure(
-        SimpleNamespace(workerinput={"workerid": "gw1", "fl_device_index": "1"})
-    )
+import pytest
 
-    assert os.environ["MUSA_VISIBLE_DEVICES"] == "3"
+
+@pytest.mark.parametrize("case", range(12))
+def test_device(case):
+    worker = os.environ["PYTEST_XDIST_WORKER"]
+    Path(worker).write_text(os.environ["MUSA_VISIBLE_DEVICES"])
     assert os.environ["MTHREADS_VISIBLE_DEVICES"] == "4,5,6,7"
+    if worker == "gw0":
+        os._exit(1)
+"""
+    )
+    env = dict(
+        os.environ,
+        FL_TEST_PLATFORM="musa",
+        FL_BACKEND="musa",
+        MTHREADS_VISIBLE_DEVICES="4,5,6,7",
+        MUSA_VISIBLE_DEVICES="2,3",
+        PYTHONPATH=os.pathsep.join(
+            filter(None, (str(checkout), os.environ.get("PYTHONPATH")))
+        ),
+        PYTEST_ADDOPTS="",
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "xdist.plugin",
+            "-p",
+            "tests.functional_tests.conftest",
+            "-n",
+            "2",
+            "--max-worker-restart=1",
+            "test_workers.py",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, (
+        result.stdout + result.stderr
+    )
+    assert (tmp_path / "gw0").read_text() == (tmp_path / "gw2").read_text() == "2"
+    assert (tmp_path / "gw1").read_text() == "3"

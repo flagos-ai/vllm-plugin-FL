@@ -830,7 +830,11 @@ class TestRunner:
                 )
 
         # Build subprocess env: process env → tc.extra_env → extra_env_override
-        env = {**os.environ}
+        env = dict(
+            os.environ,
+            FL_TEST_PLATFORM=self.config.platform,
+            FL_TEST_DEVICE=self.config.device,
+        )
         if tc.extra_env:
             env.update(tc.extra_env)
         if extra_env_override:

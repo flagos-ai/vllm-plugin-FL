@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model contracts and regression coverage."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -227,8 +228,12 @@ def test_sparse_checkpoint_alias_round_trips(tmp_path, nested):
     text_config = Glm5NextTextConfig(num_hidden_layers=2, layer_types=layers)
     config = Glm5NextConfig(text_config=text_config) if nested else text_config
 
+    config.validate_layer_type()
     config.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text())
+    assert (saved["text_config"] if nested else saved)["layer_types"] == layers
     restored = type(config).from_pretrained(tmp_path)
+    restored.validate_layer_type()
     restored_text = restored.text_config if nested else restored
 
     assert text_config.layer_types == layers

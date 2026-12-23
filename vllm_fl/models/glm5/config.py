@@ -281,6 +281,13 @@ class Glm5NextConfig(PretrainedConfig):
         self.video_start_token_id = video_start_token_id
         self.video_end_token_id = video_end_token_id
 
+    def validate_layer_type(self):
+        text_config = getattr(self, "text_config", None)
+        if isinstance(text_config, Glm5NextTextConfig):
+            text_config.validate_layer_type()
+        elif hasattr(PretrainedConfig, "validate_layer_type"):
+            super().validate_layer_type()
+
     def validate(self):
         validate = getattr(super(), "validate", None)
         if validate is None:

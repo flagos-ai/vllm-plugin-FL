@@ -29,7 +29,7 @@ without `PYTHONPATH`.
 Log in to Harbor if required, then pull and run the pinned CI image.
 
 ```bash
-IMAGE='harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.24.0-musa-ci-20261222-1f7c12f-flagtree070@sha256:97dcffda02c6c923d52077756d4d94731b68a46fc5704c7ff0330e069dd816ae'
+IMAGE='harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.24.0-musa-ci-20261222-1f7c12f-flagtree070@sha256:c435c958a3d0d468b208be12e195c9a72bb55e84491afc8e5f642345d7a4597e'
 docker pull "$IMAGE"
 docker run --rm -it --runtime=mthreads --privileged --ipc=host --shm-size=64g \
   -e MTHREADS_VISIBLE_DEVICES=all \
