@@ -1,63 +1,79 @@
-# MUSA CI image (vLLM 0.24)
+# MUSA CI image for vLLM 0.24
 
-The MUSA CI image for the vLLM 0.24 line wraps the FlagOS-packaged Moore
-Threads stack:
+Use the image pinned in [`.github/configs/musa.yml`](../../.github/configs/musa.yml)
+on a Linux x86-64 host with the Moore Threads driver and Docker runtime.
+The image was validated with the 5.2.0-server driver and MTT S5000 80 GB
+accelerators. The TP4 examples require at least four visible cards and the
+model files under `/data/models/`.
 
-```text
-harbor.baai.ac.cn/plugin/musa-ph1.4.3.5-tree0.6.1a2-triton3.6.0-cxnone-plugin0.3.0-vllm0.24.0-cp310-pt290-x64@sha256:6f7c2209c76166c4033bf7693bf5164ed6aee96c1020307b1bd358993c69ac87
-```
+| Component | Version |
+| --- | --- |
+| Base stack | FlagOS 2.3, Ubuntu 22.04.5 LTS, MUSA 5.2.0 |
+| Python | 3.10.20 in `/flagos` |
+| vLLM | Empty-device build `0.24.0+flagos` |
+| PyTorch / TorchMUSA | `2.9.1+musa5.2.0` / `2.9.1` |
+| TorchAda | `0.1.117` |
+| FlagTree / Triton | `0.7.0+mthreads3.6` / `3.6.0` |
+| FlagGems / FlagGems-vLLM | `5.5.0rc1.post20261216` / `0.3.0.dev1` |
+| Transformers | `5.19.0` |
 
-The base provides MUSA 4.3.5, torch 2.9.0 + torch_musa 2.9.0, vLLM 0.24.0
-(empty-device build), and FlagGems 5.3.2.post1.dev22 (`b1f939eb5`). `Dockerfile`
-installs `flagtree==0.6.1a2+mthreads3.6` (Triton 3.6.0) by default after removing
-conflicting compiler distributions, replaces the base's plugin with the
-repository's `vllm-plugin-fl` package, adds build
-tooling and CI test dependencies, and fails the build if the base does not
-carry the expected vendor stack. The resulting dev, CI, and release images
-work without mounting a source checkout. The v0.20.2 image that wrapped Moore
-Threads' own registry image directly is kept as `Dockerfile.v0.20.2`.
+The published image uses the FlagOS 2.3 MUSA development image
+`harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev` as its base and
+replaces the base's vLLM 0.32.0 with the empty-device 0.24.0 build.
+The bundled vLLM-FL plugin registers the MUSA platform. FlagTree supplies the
+MUSA build of Triton, which is importable from the `/flagos` environment
+without `PYTHONPATH`.
 
-## Build and push
+## Pull and run
 
-From the repository root:
-
-```bash
-IMAGE_TAG="v0.24.0-musa-ci-$(git rev-parse --short HEAD)"
-docker/build.sh --platform musa --target ci --image-tag "$IMAGE_TAG" \
-  --image-name harbor.baai.ac.cn/plugin/vllm-plugin-fl
-
-docker push "harbor.baai.ac.cn/plugin/vllm-plugin-fl:$IMAGE_TAG"
-```
-
-`.github/configs/musa.yml` pins the published CI image by tag and digest. The
-MUSA platform is enabled in `.github/configs/platforms.yml`.
-
-## Validate on a MUSA host before enabling CI
+Log in to Harbor if required, then pull and run the pinned CI image.
 
 ```bash
-# 1. Hardware check (mthreads-gmi must be on PATH inside the container).
+IMAGE='harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.24.0-musa-ci-20261222-1f7c12f-flagtree070@sha256:97dcffda02c6c923d52077756d4d94731b68a46fc5704c7ff0330e069dd816ae'
+docker pull "$IMAGE"
+docker run --rm -it --runtime=mthreads --privileged --ipc=host --shm-size=64g \
+  -e MTHREADS_VISIBLE_DEVICES=all \
+  --mount type=bind,src=/data,dst=/data,readonly \
+  "$IMAGE" bash
+```
+
+Inside the container, check the device and Python imports. This uses the
+plugin bundled in the image.
+
+```bash
 bash .github/scripts/musa/check.sh
+env -u PYTHONPATH python -c 'import triton, flag_gems, vllm, vllm_fl; print(triton.__file__, vllm.__version__)'
+python -m pip check
+```
 
-# 2. Verify the preinstalled plugin and stack imports. In CI, setup.sh also
-#    installs the checkout editable so pull-request changes override it.
-GEMS_VENDOR=mthreads VLLM_PLUGINS=fl MTHREADS_VISIBLE_DEVICES=all \
-  bash .github/scripts/musa/setup.sh
+## Run the CI suites
 
-# 3. Run the same suites CI would run.
+To verify changes in a checkout, run from the repository root and add
+`--mount "type=bind,src=$PWD,dst=/workspace/vllm-plugin-FL"`
+before `"$IMAGE" bash` in the container command above. The setup script
+installs the checkout in editable mode and checks the compiler and MUSA
+runtime, as it does in GitHub CI.
+
+```bash
+cd /workspace/vllm-plugin-FL
+bash .github/scripts/musa/setup.sh
 python tests/run.py --platform musa --scope unit
 python tests/run.py --platform musa --scope functional
-python tests/run.py --platform musa --scope e2e
+python tests/run.py --platform musa --scope e2e --stage pr
 ```
 
-E2E cases (`tests/platforms/musa.yaml`, device `s5000`) expect model files
-under `/data/models/` (e.g. the Qwen3.6 cases used by the 0.24 line).
+The [S5000 test configuration](../../tests/platforms/musa.yaml) runs Qwen3.6-27B
+and Qwen3.6-35B-A3B with TP4 in eager and graph modes for both inference and
+serving.
 
-## Switching the vendor stack
+## Build and publish
 
-When Moore Threads publishes a refreshed stack, rebuild without touching the
-Dockerfile:
+The checked-in [Dockerfile](Dockerfile) and `docker/build.sh --platform musa`
+use a FlagOS base that already provides an empty-device vLLM 0.24.x. The
+published MUSA 5.2 image was assembled separately from the vLLM 0.32.0 base,
+the empty vLLM 0.24.0 wheel, and the adapted plugin checkout. Its build recipe
+is currently outside the repository.
 
-```bash
-MUSA_BASE_IMAGE=harbor.baai.ac.cn/<project>/<new-stack-image>:<tag> \
-  docker/build.sh --platform musa --target ci --image-tag v0.24.0-musa-ci
-```
+After publishing a rebuilt CI image, use its Harbor manifest digest in
+[`.github/configs/musa.yml`](../../.github/configs/musa.yml). If you reuse the
+tag, update the digest to the value returned by `docker push`.
