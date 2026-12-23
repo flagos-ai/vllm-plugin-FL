@@ -55,6 +55,7 @@ flagos_blacklist:
   - ones_like
   - isclose
   - allclose
+  # - mean_dim  # performance loss: https://github.com/flagos-ai/vllm-plugin-FL/pull/817
   - chunk_gated_delta_rule_fwd
   - rsqrt # performance loss
   - index_select
@@ -66,6 +67,8 @@ flagos_blacklist:
   - zeros
   - acos
   - copy_
+  # - fill_scalar_  # performance loss: https://github.com/flagos-ai/vllm-plugin-FL/pull/817
+  # - sum_dim  # performance loss: https://github.com/flagos-ai/vllm-plugin-FL/pull/817
   - exponential_
   - mm
   - resolve_neg
@@ -84,12 +87,14 @@ flagos_blacklist:
   - bitwise_and
   - bitwise_not
   - slice_scatter
+  # - fill_tensor_  # performance loss: https://github.com/flagos-ai/vllm-plugin-FL/pull/817
   - conv1d
   - conv2d
   - uniform_
   - prod
   - max
   - amax
+  # - cat  # performance loss: https://github.com/flagos-ai/vllm-plugin-FL/pull/817
   - stack
   - flatten
   - reshape
