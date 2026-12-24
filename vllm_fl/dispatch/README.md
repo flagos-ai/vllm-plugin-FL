@@ -530,11 +530,56 @@ with with_allowed_vendors("vendor_a"):
 
 ## Supported Operators
 
+On MetaX C550, `sparse_mla.tp8_head_padding: staged` selects the GLM5Next
+TP8/PP1 BF16 NoPE schedule for eight local heads. The existing attention backend
+owns its scratch through vLLM's workspace manager; other models, head counts,
+cache formats and context-parallel layouts retain the SDK path. To compare or
+restore the SDK, copy the full platform configuration and set this value to
+`sdk` through `VLLM_FL_CONFIG`; that variable replaces the complete file.
+
+The graph example selects `sparse_mla.query_cp: {min_tokens: 256}` for
+full-head SDK execution on large queries. Small batches use staged MLA.
+Keep the eight-head workspace and transport under the vLLM workspace manager.
+The SDK profile omits query partitioning and uses `tp8_head_padding: sdk`.
+
+For the GLM5Next C550 TP8 sparse indexer, the optional configuration below
+partitions large prefill query rows in paired early/late (zigzag) intervals.
+Merge this entry into a complete platform configuration:
+
+```yaml
+sparse_mla:
+  indexer_query_cp: {min_tokens: 256, min_score_elements: 12582912}
+```
+
+Both positive integer thresholds must be met. Score elements are the sum of
+each native chunk's query rows times its gathered pool count, computed from
+host metadata. Each rank retains all 32 indexer heads; the native score, TopK
+and pool expansion APIs are reused, followed by one compact integer-index
+AllGather. Projections, cache/tail writes and decode remain native. Persistent
+KV remains replicated. This policy is independent of MLA's `query_cp` entry.
+Omitting `indexer_query_cp` or setting it to `false` preserves native row-shard
+selection. Explicitly enabling it requires BF16, head dimension 128, pool size 4,
+TopK 2048, TP8/PP1/PCP1/DCP1, eager mixed prefill and no ubatching; unsupported
+configurations fail before model construction. Transport workspace is owned
+by the vLLM manager and reserved before memory profiling (about 10 MiB at
+MBT 4096). K1, asynchronous scheduling and decode Graph may remain enabled.
+
+For GLM5Next on C550, retain `kda_wy: {num_warps: 4, num_stages: 1}` under
+`kernel_launch_configs` in custom platform configurations to select the
+qualified native WY launch. This selects upstream
+autotuner candidates before the first launch and preserves the native equations.
+Omitting this entry or setting it to `null` leaves the native candidate set;
+other configured schedules are rejected on C550. Other devices are unchanged.
+
 Currently supported operators:
 
 | Operator | Description | FlagGems | Reference | Vendor |
 |----------|-------------|----------|-----------|--------|
 | `dynamic_per_token_quant_int8` | vLLM-compatible symmetric dynamic per-token INT8 quantization | ✓ | ✓ | - |
+| `w8a8_scaled_mm` | INT8 matrix product with per-token and per-channel scales | `scaled_mm` where INT8 is supported | - | MetaX `mm_w8a8_int8` |
+| `fp8_fp4_mqa_logits` | Weighted sparse-indexer logits over bounded key rows | FGV FP8/FP4 | - | - |
+| `fp8_fp4_paged_mqa_logits` | Sparse-indexer logits over quantized physical pages | FGV graph API | - | MetaX FGV `paged_mqa_logits` |
+| `indexer_topk_prefill` / `indexer_topk_decode` | Write top-k indices into caller-owned output with row bounds | FGV per-row TopK | - | - |
 | `silu_and_mul` | SiLU activation + element-wise multiplication | ✓ | ✓ | ✓ |
 | `rms_norm` | RMS normalization | ✓ | ✓ | ✓ |
 | `rotary_embedding` | Rotary position embedding | ✓ | ✓ | ✓ |

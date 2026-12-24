@@ -29,6 +29,11 @@ op_backends:
   # attention_backend: prioritize vendor (MACA attention)
   attention_backend:
     - vendor:metax
+  w8a8_scaled_mm:
+    - vendor:metax
+  # The FGV provider applies the configured clamp before requantization.
+  w8a8_moe_experts:
+    - flagos
   # The generic alignment kernel does not handle MACA's invalid expert routes.
   moe_align_block_size:
     - vendor:metax
@@ -48,6 +53,9 @@ op_backends:
 
 # FlagOS operator blacklist
 flagos_blacklist:
+  # FG scaled_mm in the 3.8.1 release accepts FP8 only. Use the public
+  # MetaX INT8 A[M,K] x B[K,N] provider for W8A8 scaled linear layers.
+  - w8a8_scaled_mm
   - masked_fill
   - masked_fill_
 

@@ -38,6 +38,26 @@ _RECORDED_FLAGOS_OPS: Set[Tuple[str, str]] = set()  # (op_name, impl_id)
 def _can_retry_failed_op(op_name: str) -> bool:
     if get_policy().strict:
         return False
+    if op_name in (
+        "w8a8_scaled_mm",
+        "w8a8_moe_experts",
+        "fp8_fp4_mqa_logits",
+        "paged_mqa_logits",
+        "indexer_topk_prefill",
+        "indexer_topk_decode",
+        "cp_gather_indexer_k_quant_cache",
+        "staged_sparse_mla_fwd",
+        "mhc_post",
+        "mhc_pre",
+        "mhc_pre_from_projection",
+        "mhc_rms_norm",
+        "mhc_fp32_projection",
+        "rms_norm_sigmoid_gate",
+        "silu_and_mul_with_clamp",
+        "prepare_w8a8_linear_weight",
+    ):
+        # These operators may have launched work or modified caller-owned buffers.
+        return False
     if op_name not in ("rms_norm", "rotary_embedding"):
         return True
     try:

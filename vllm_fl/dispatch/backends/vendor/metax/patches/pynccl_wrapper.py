@@ -3,12 +3,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # MetaX compatibility patch: replace NCCLLibrary with MCCLLibrary (maca backend)
-# and patch CudaCommunicator.all_reduce to use torch.distributed for torch.compile
-# compatibility (ctypes paths are not traceable by TorchDynamo).
+# and retain a torch.distributed path for TorchDynamo tracing.
 
 import ctypes
 import platform
 from typing import Any
+
+import torch
 
 from vllm.distributed.device_communicators.pynccl_wrapper import (
     Function,
@@ -19,8 +20,8 @@ from vllm.distributed.device_communicators.pynccl_wrapper import (
     ncclDataType_t,
     ncclRedOp_t,
     ncclResult_t,
-    ncclWindow_t,
     ncclUniqueId,
+    ncclWindow_t,
 )
 
 from .utils_patch import find_mccl_library, replace_loaded_vllm_aliases
@@ -457,18 +458,43 @@ replace_loaded_vllm_aliases(
 )
 
 
-# Patch: pynccl uses ctypes to pass tensor pointers to MCCL; TorchDynamo
-# cannot trace ctypes calls. Replace CudaCommunicator.all_reduce with a
-# torch.distributed call which Dynamo can trace natively.
+# PyNccl accepts independent input/output buffers and the current stream.
+# Keep vLLM's native backend selection outside TorchDynamo; tracing still
+# uses the existing torch.distributed implementation.
 import torch.distributed as dist
+
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+
+_use_native_eager = False
+
+
+def enable_native_eager():
+    """Enable direct eager reductions for this qualified worker process."""
+    global _use_native_eager
+    _use_native_eager = True
+
+
+_native_all_reduce = getattr(
+    CudaCommunicator.all_reduce,
+    "_fl_metax_native_all_reduce",
+    CudaCommunicator.all_reduce,
+)
 
 
 def _compile_friendly_all_reduce(self, input_):
-    """Traceable all-reduce with CudaCommunicator's out-of-place contract."""
+    """Preserve native eager selection and the traceable out-of-place fallback."""
+    if (
+        _use_native_eager
+        and not torch.compiler.is_compiling()
+        and input_.device.type == "cuda"
+        and input_.is_contiguous()
+        and input_.dtype in (torch.bfloat16, torch.float32, torch.int32, torch.int64)
+    ):
+        return _native_all_reduce(self, input_)
     output = input_.clone()
     dist.all_reduce(output, op=dist.ReduceOp.SUM, group=self.device_group)
     return output
 
 
+_compile_friendly_all_reduce._fl_metax_native_all_reduce = _native_all_reduce
 CudaCommunicator.all_reduce = _compile_friendly_all_reduce
