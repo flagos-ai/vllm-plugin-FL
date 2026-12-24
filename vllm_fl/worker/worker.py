@@ -288,18 +288,27 @@ def _is_hybrid_kv_model(vllm_config: VllmConfig) -> bool:
 
 def _apply_worker_vendor_patches() -> None:
     """Apply patches that must execute inside every worker process."""
-    if getattr(current_platform, "vendor_name", "") != "iluvatar":
-        return
-    try:
-        from vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar import (
-            patch_sampler_compile_for_iluvatar,
-            patch_torch_inductor_for_iluvatar,
-        )
+    vendor_name = getattr(current_platform, "vendor_name", "")
+    if vendor_name == "iluvatar":
+        try:
+            from vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar import (
+                patch_sampler_compile_for_iluvatar,
+                patch_torch_inductor_for_iluvatar,
+            )
 
-        patch_torch_inductor_for_iluvatar()
-        patch_sampler_compile_for_iluvatar()
-    except Exception as exc:
-        logger.warning("Iluvatar worker patch failed: %s", exc)
+            patch_torch_inductor_for_iluvatar()
+            patch_sampler_compile_for_iluvatar()
+        except Exception as exc:
+            logger.warning("Iluvatar worker patch failed: %s", exc)
+    elif vendor_name == "thead":
+        try:
+            from vllm_fl.dispatch.backends.vendor.thead.patches.mamba_scan import (
+                install_thead_mamba_scan,
+            )
+
+            install_thead_mamba_scan()
+        except Exception as exc:
+            logger.warning("T-Head mamba scan patch failed: %s", exc)
 
 
 class AsyncIntermediateTensors(IntermediateTensors):
