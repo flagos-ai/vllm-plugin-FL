@@ -25,8 +25,11 @@ logger = logging.getLogger(__name__)
 PREFER_DEFAULT = "flagos"
 PREFER_VENDOR = "vendor"
 PREFER_REFERENCE = "reference"
+PREFER_REFERENCE_ONLY = "reference_only"
 
-VALID_PREFER_VALUES = frozenset({PREFER_DEFAULT, PREFER_VENDOR, PREFER_REFERENCE})
+VALID_PREFER_VALUES = frozenset(
+    {PREFER_DEFAULT, PREFER_VENDOR, PREFER_REFERENCE, PREFER_REFERENCE_ONLY}
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,7 @@ class SelectionPolicy:
             - "flagos": Prefer DEFAULT (FlagOS) implementations
             - "vendor": Prefer VENDOR (CUDA) implementations
             - "reference": Prefer REFERENCE (PyTorch) implementations
+            - "reference_only": Pure REFERENCE (PyTorch) dispatch path only
         strict: If True, raise error when primary implementation fails
         per_op_order: Per-operator custom selection order
         deny_vendors: Set of vendor names to deny
@@ -94,7 +98,9 @@ class SelectionPolicy:
 
     def get_default_order(self) -> List[str]:
         """Get the default selection order based on preference setting."""
-        if self.prefer == PREFER_REFERENCE:
+        if self.prefer == PREFER_REFERENCE_ONLY:
+            return ["reference"]
+        elif self.prefer == PREFER_REFERENCE:
             return ["reference", "flagos", "vendor"]
         elif self.prefer == PREFER_VENDOR:
             return ["vendor", "flagos", "reference"]
@@ -544,7 +550,11 @@ class PolicyManager:
             explicit_per_op = self._parse_per_op(env_per_op_str)
 
         fallback_per_op = None
-        if platform_policy and platform_policy.per_op_order:
+        if (
+            prefer_str != PREFER_REFERENCE_ONLY
+            and platform_policy
+            and platform_policy.per_op_order
+        ):
             fallback_per_op = platform_policy.per_op_order_dict
 
         per_op_order = explicit_per_op or fallback_per_op
@@ -726,7 +736,7 @@ def with_preference(prefer: str) -> _PolicyContext:
     Context manager to set implementation preference.
 
     Args:
-        prefer: One of "flagos", "vendor", or "reference"
+        prefer: One of "flagos", "vendor", "reference", or "reference_only"
 
     Example:
         >>> with with_preference("vendor"):
@@ -740,6 +750,20 @@ def with_preference(prefer: str) -> _PolicyContext:
         per_op_order={k: list(v) for k, v in current.per_op_order},
         deny_vendors=set(current.deny_vendors),
         allow_vendors=set(current.allow_vendors) if current.allow_vendors else None,
+    )
+    return policy_context(policy)
+
+
+def with_pure_reference() -> _PolicyContext:
+    """
+    Context manager to route all dispatched operators exclusively through
+    REFERENCE (native PyTorch) implementations for Day-0 onboarding or
+    golden baseline validation.
+    """
+    policy = SelectionPolicy.from_dict(
+        prefer=PREFER_REFERENCE_ONLY,
+        strict=True,
+        per_op_order=None,
     )
     return policy_context(policy)
 
