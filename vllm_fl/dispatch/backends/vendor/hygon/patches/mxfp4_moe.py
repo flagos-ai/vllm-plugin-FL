@@ -38,8 +38,7 @@ import sys
 
 logger = logging.getLogger(__name__)
 
-_INSTALLED = False
-_EXPERTS_CLS = None
+_STATE: dict = {"installed": False}
 _KEEPALIVE: list = []
 _MXFP4_LUT_CACHE: dict = {}
 
@@ -440,8 +439,7 @@ def install_hygon_mxfp4_moe() -> bool:
     plugin MoE path does not provide the expected interfaces, leaving upstream
     behaviour untouched. Idempotent.
     """
-    global _INSTALLED, _EXPERTS_CLS
-    if _INSTALLED:
+    if _STATE["installed"]:
         return True
 
     try:
@@ -469,8 +467,7 @@ def install_hygon_mxfp4_moe() -> bool:
     _install_cuda_ops()
     _patch_backend_selection(oracle, quant, experts_cls)
 
-    _EXPERTS_CLS = experts_cls
-    _INSTALLED = True
+    _STATE["installed"] = True
     logger.info(
         "Hygon: MXFP4 MoE checkpoints now run through the EMULATION backend "
         "with pure-PyTorch dequantization and the FlagGems Triton MoE path"
