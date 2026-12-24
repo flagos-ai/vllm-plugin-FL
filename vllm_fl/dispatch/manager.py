@@ -20,7 +20,7 @@ from .io_dumper import (
     dump_cleanup,
     is_dump_enabled,
 )
-from .policy import SelectionPolicy, get_policy
+from .policy import PREFER_REFERENCE_ONLY, SelectionPolicy, get_policy
 from .registry import OpRegistry
 from .types import BackendImplKind, OpImpl, match_token
 
@@ -326,7 +326,13 @@ class OpManager:
             return cached
 
         candidates = self._compute_candidates(op_name, policy)
-        order = policy.per_op_order_dict.get(op_name) or self._default_order(policy)
+        if policy.prefer == PREFER_REFERENCE_ONLY:
+            candidates = [
+                c for c in candidates if c.kind == BackendImplKind.REFERENCE
+            ]
+            order = ["reference"]
+        else:
+            order = policy.per_op_order_dict.get(op_name) or self._default_order(policy)
 
         chosen: OpImpl | None = None
         for token in order:
@@ -339,6 +345,11 @@ class OpManager:
             break
 
         if chosen is None:
+            if policy.prefer == PREFER_REFERENCE_ONLY:
+                raise RuntimeError(
+                    f"No REFERENCE (PyTorch) implementation available for op='{op_name}' "
+                    f"under pure reference dispatch policy (VLLM_FL_PREFER=reference_only)."
+                )
             if policy.strict:
                 raise RuntimeError(
                     f"No implementation available for op='{op_name}' under strict policy. "
@@ -437,7 +448,13 @@ class OpManager:
             return cached
 
         candidates = self._compute_candidates(op_name, policy)
-        order = policy.per_op_order_dict.get(op_name) or self._default_order(policy)
+        if policy.prefer == PREFER_REFERENCE_ONLY:
+            candidates = [
+                c for c in candidates if c.kind == BackendImplKind.REFERENCE
+            ]
+            order = ["reference"]
+        else:
+            order = policy.per_op_order_dict.get(op_name) or self._default_order(policy)
 
         sorted_candidates: list[OpImpl] = []
         for token in order:
