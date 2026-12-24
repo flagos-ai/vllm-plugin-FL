@@ -1743,6 +1743,12 @@ def test_load_kunlunxin_flagcx_api_prefers_wrapper(load_communicator, tmp_path):
         assert getattr(api, "MARKER", None) == "kunlunxin-wrapper"
     finally:
         sys.path.remove(str(root))
+        for name in (
+            "plugin",
+            "plugin.interservice",
+            "plugin.interservice.flagcx_wrapper",
+        ):
+            sys.modules.pop(name, None)
         sys.modules.update(saved)
 
 
@@ -1865,11 +1871,25 @@ def test_plain_path_non_import_error_reraises(load_communicator, monkeypatch, tm
         "raise OSError('no such device')\n", encoding="utf-8"
     )
     monkeypatch.setenv("FLAGCX_PATH", str(tmp_path / "elsewhere"))
-    for name in ("plugin", "plugin.interservice", "plugin.interservice.flagcx_wrapper"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
+    wrapper_modules = (
+        "plugin",
+        "plugin.interservice",
+        "plugin.interservice.flagcx_wrapper",
+    )
+    saved = {
+        name: sys.modules.pop(name) for name in wrapper_modules if name in sys.modules
+    }
     monkeypatch.syspath_prepend(str(tmp))
-    with pytest.raises(OSError, match="no such device"):
-        load_communicator()
+    try:
+        with pytest.raises(OSError, match="no such device"):
+            load_communicator()
+    finally:
+        # The failed import leaves the parent packages cached with __path__
+        # pointing at this temporary tree; drop them so later tests resolve
+        # the wrapper from their own environment.
+        for name in wrapper_modules:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def test_is_trace_tensor_variants(load_communicator):
