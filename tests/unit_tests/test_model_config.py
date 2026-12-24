@@ -142,10 +142,15 @@ def test_load_without_matching_device_case_override_uses_base_config(
 
 
 @pytest.mark.parametrize(
-    "case",
-    ["27b_tp2_eager", "27b_tp2_graph", "35b_a3b_tp2_eager", "35b_a3b_tp2_graph"],
+    "case, utilization",
+    [
+        ("27b_tp2_eager", 0.80),
+        ("27b_tp2_graph", 0.90),
+        ("35b_a3b_tp2_eager", 0.90),
+        ("35b_a3b_tp2_graph", 0.90),
+    ],
 )
-def test_enflame_s60_compilation_config_reaches_engine_and_cli(case, monkeypatch):
+def test_enflame_s60_config_reaches_engine_and_cli(case, utilization, monkeypatch):
     monkeypatch.delenv("FL_TEST_PLATFORM", raising=False)
     monkeypatch.delenv("FL_TEST_DEVICE", raising=False)
     cfg = ModelConfig.load("qwen3_6", case, platform="enflame", device="s60")
@@ -155,6 +160,7 @@ def test_enflame_s60_compilation_config_reaches_engine_and_cli(case, monkeypatch
     }
     assert cfg.engine_kwargs()["compilation_config"] == expected
     assert cfg.engine_kwargs()["max_num_batched_tokens"] == 4096
+    assert cfg.engine_kwargs()["gpu_memory_utilization"] == utilization
     assert cfg.engine_kwargs()["max_model_len"] == 32768
     assert cfg.engine_kwargs()["tensor_parallel_size"] == 2
     assert cfg.engine_kwargs()["enforce_eager"] == case.endswith("_eager")
@@ -162,6 +168,7 @@ def test_enflame_s60_compilation_config_reaches_engine_and_cli(case, monkeypatch
     args = cfg.serve_args()
     assert json.loads(args[args.index("--compilation-config") + 1]) == expected
     assert args[args.index("--max-num-batched-tokens") + 1] == "4096"
+    assert args[args.index("--gpu-memory-utilization") + 1] == str(utilization)
     baseline = ModelConfig.load("qwen3_6", case)
     assert "compilation_config" not in baseline.engine_kwargs()
     assert "max_num_batched_tokens" not in baseline.engine_kwargs()
