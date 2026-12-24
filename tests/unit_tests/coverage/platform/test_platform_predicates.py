@@ -646,4 +646,5 @@ def test_dist_backend_dict_values():
         "musa": "mccl",
         "gcu": "eccl",
         "txda": "tccl",
+        "lpu": "zccl",
     }
