@@ -47,19 +47,29 @@ def test_musa_functional_job_selects_native_backend(monkeypatch, device_count):
 def test_musa_replacement_worker_reuses_device_slot(tmp_path):
     pytest.importorskip("xdist")
     checkout = Path(__file__).resolve().parents[2]
-    (tmp_path / "test_workers.py").write_text(
+    (tmp_path / "conftest.py").write_text(
         """import os
 from pathlib import Path
+
+
+def pytest_configure(config):
+    worker_input = getattr(config, "workerinput", None)
+    if worker_input is not None:
+        # A replacement can start after the other worker has finished all tests.
+        worker = worker_input["workerid"]
+        assert os.environ["MTHREADS_VISIBLE_DEVICES"] == "4,5,6,7"
+        Path(f"{worker}.device").write_text(os.environ["MUSA_VISIBLE_DEVICES"])
+"""
+    )
+    (tmp_path / "test_workers.py").write_text(
+        """import os
 
 import pytest
 
 
 @pytest.mark.parametrize("case", range(12))
 def test_device(case):
-    worker = os.environ["PYTEST_XDIST_WORKER"]
-    Path(worker).write_text(os.environ["MUSA_VISIBLE_DEVICES"])
-    assert os.environ["MTHREADS_VISIBLE_DEVICES"] == "4,5,6,7"
-    if worker == "gw0":
+    if os.environ["PYTEST_XDIST_WORKER"] == "gw0":
         os._exit(1)
 """
     )
@@ -96,8 +106,8 @@ def test_device(case):
         text=True,
         timeout=120,
     )
-    assert result.returncode == pytest.ExitCode.TESTS_FAILED, (
-        result.stdout + result.stderr
-    )
-    assert (tmp_path / "gw0").read_text() == (tmp_path / "gw2").read_text() == "2"
-    assert (tmp_path / "gw1").read_text() == "3"
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, output
+    assert "worker 'gw0' crashed" in output, output
+    devices = {path.stem: path.read_text() for path in tmp_path.glob("*.device")}
+    assert devices == {"gw0": "2", "gw1": "3", "gw2": "2"}, output
