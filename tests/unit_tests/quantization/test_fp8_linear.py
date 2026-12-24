@@ -246,7 +246,7 @@ def test_dynamic_per_token_scaled_fp8_quant_matches_reference_with_ub():
 def test_install_quant_ops_registers_missing_kernels_once(monkeypatch):
     from vllm_fl.ops import _C_ops_registry
 
-    monkeypatch.setattr(fl_fp8, "_QUANT_OPS_LIB", None)
+    monkeypatch.setattr(fl_fp8, "_STATE", {"lib": None})
     monkeypatch.setattr(_C_ops_registry, "register_op_schemas", lambda: None)
     fake_ops = SimpleNamespace(
         static_scaled_fp8_quant=object(),
@@ -279,7 +279,7 @@ def test_install_quant_ops_registers_missing_kernels_once(monkeypatch):
 def test_install_quant_ops_keeps_existing_native_kernels(monkeypatch):
     from vllm_fl.ops import _C_ops_registry
 
-    monkeypatch.setattr(fl_fp8, "_QUANT_OPS_LIB", None)
+    monkeypatch.setattr(fl_fp8, "_STATE", {"lib": None})
     monkeypatch.setattr(_C_ops_registry, "register_op_schemas", lambda: None)
     fake_ops = SimpleNamespace(
         static_scaled_fp8_quant=object(),

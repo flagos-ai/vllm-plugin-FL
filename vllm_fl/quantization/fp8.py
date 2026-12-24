@@ -46,7 +46,7 @@ _FP8_QUANT_OP_NAMES = (
 )
 
 # Keeps the torch.library registrations alive for the process lifetime.
-_QUANT_OPS_LIB = None
+_STATE: dict = {"lib": None}
 
 
 def _platform_vendor() -> str | None:
@@ -58,6 +58,7 @@ def _platform_vendor() -> str | None:
         if vendor:
             return vendor
     except Exception:
+        # Platform lookup is optional; fall back to the plugin device probe.
         pass
     try:
         from vllm_fl.utils import DeviceInfo
@@ -139,6 +140,8 @@ def _has_registered_impl(name: str) -> bool:
         ):
             return True
     except Exception:
+        # Bulk dispatch query is unavailable on some torch builds; use the
+        # per-dispatch-key probe below instead.
         pass
     for key in (
         "CompositeImplicitAutograd",
@@ -161,8 +164,7 @@ def install_thead_fp8_quant_ops() -> bool:
     future wheel shipping native kernels keeps ownership automatically.
     Returns ``True`` when at least one fallback was installed.
     """
-    global _QUANT_OPS_LIB
-    if _QUANT_OPS_LIB is not None:
+    if _STATE["lib"] is not None:
         return False
 
     from vllm_fl.ops._C_ops_registry import register_op_schemas
@@ -190,7 +192,7 @@ def install_thead_fp8_quant_ops() -> bool:
             continue
         lib.impl(name, impls[name], "CompositeImplicitAutograd")
         registered = True
-    _QUANT_OPS_LIB = lib
+    _STATE["lib"] = lib
     return registered
 
 
