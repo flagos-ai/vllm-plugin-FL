@@ -8,10 +8,9 @@ This backend provides operator implementations using the FlagGems library.
 
 from __future__ import annotations
 
-from typing import Optional, Union
+import os
 
 import torch
-import os
 
 from vllm_fl.dispatch.backends.base import Backend
 
@@ -24,7 +23,7 @@ class FlagGemsBackend(Backend):
     operator implementations.
     """
 
-    _available: Optional[bool] = None
+    _available: bool | None = None
 
     @property
     def name(self) -> str:
@@ -42,6 +41,46 @@ class FlagGemsBackend(Backend):
         return FlagGemsBackend._available
 
     # ==================== Operator Implementations ====================
+
+    def fused_moe_wna16(
+        self,
+        A,
+        B,
+        C,
+        B_scale,
+        B_zp,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight,
+        top_k,
+        config,
+        compute_type,
+        use_int8_w8a16,
+        use_int4_w4a16,
+        block_shape,
+    ):
+        from .impl.quantization import fused_moe_wna16_flaggems
+
+        return fused_moe_wna16_flaggems(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type,
+            use_int8_w8a16,
+            use_int4_w4a16,
+            block_shape,
+        )
 
     def dynamic_per_token_quant_int8(
         self,
@@ -98,8 +137,8 @@ class FlagGemsBackend(Backend):
         self,
         obj,
         x: torch.Tensor,
-        residual: Optional[torch.Tensor] = None,
-    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         RMS normalization.
 
@@ -207,7 +246,7 @@ class FlagGemsBackend(Backend):
         topk_ids: torch.Tensor,
         block_size: int,
         num_experts: int,
-        expert_map: Optional[torch.Tensor] = None,
+        expert_map: torch.Tensor | None = None,
         pad_sorted_ids: bool = False,
         ignore_invalid_experts: bool = False,
     ):

@@ -77,8 +77,12 @@ def rotary_embedding_torch(
     if rotary_dim != head_dim:
         # cos/sin only covers half of head_dim, need to repeat
         # This handles the case where rotary is only applied to part of the dimensions
-        cos_selected = torch.cat([cos_selected, cos_selected], dim=-1)
-        sin_selected = torch.cat([sin_selected, sin_selected], dim=-1)
+        if rotary_interleaved:
+            cos_selected = cos_selected.repeat_interleave(2, dim=-1)
+            sin_selected = sin_selected.repeat_interleave(2, dim=-1)
+        else:
+            cos_selected = torch.cat([cos_selected, cos_selected], dim=-1)
+            sin_selected = torch.cat([sin_selected, sin_selected], dim=-1)
 
     def rotate_half(x):
         """Rotates half the hidden dims of the input."""
@@ -94,10 +98,18 @@ def rotary_embedding_torch(
             return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
         q_embed = (query * cos_selected) + (rotate_interleaved(query) * sin_selected)
-        k_embed = (key * cos_selected) + (rotate_interleaved(key) * sin_selected)
+        k_embed = (
+            None
+            if key is None
+            else (key * cos_selected) + (rotate_interleaved(key) * sin_selected)
+        )
     else:
         # Standard rotary (neox style)
         q_embed = (query * cos_selected) + (rotate_half(query) * sin_selected)
-        k_embed = (key * cos_selected) + (rotate_half(key) * sin_selected)
+        k_embed = (
+            None
+            if key is None
+            else (key * cos_selected) + (rotate_half(key) * sin_selected)
+        )
 
     return q_embed, k_embed

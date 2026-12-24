@@ -5,6 +5,7 @@
 # is not compiled for this platform.
 
 import logging
+from contextlib import suppress
 
 import torch
 
@@ -17,9 +18,26 @@ _QUERY_OP_IMPLS = [
     ("cutlass_scaled_mm_supports_block_fp8", lambda cap: cap >= 100),
     ("cutlass_group_gemm_supported", lambda cap: cap >= 90),
     ("cutlass_scaled_mm_supports_fp4", lambda cap: cap >= 100),
+    # Keep the identity fallback for devices without CUDA graph pools.
     ("weak_ref_tensor", lambda t: t),
     ("get_cuda_view_from_cpu_tensor", lambda t: t),
 ]
+
+
+def _weak_ref_tensor_cuda(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a non-owning view of a graph output, like vLLM's from_blob."""
+    if tensor.numel() == 0:
+        return tensor
+
+    # The graph pool owns the memory during replay. Keeping the original
+    # Storage alive here would pin every piece's output for every batch size.
+    storage = tensor.untyped_storage()
+    borrowed = torch._C._construct_storage_from_data_pointer(
+        storage.data_ptr(), tensor.device, storage.nbytes()
+    )
+    return tensor.new_empty(0).set_(
+        borrowed, tensor.storage_offset(), tensor.size(), tensor.stride()
+    )
 
 
 def _apply_repetition_penalties_impl(
@@ -50,6 +68,7 @@ def register_op_schemas():
 
     try:
         import vllm._C  # noqa: F401
+
         return
     except (ImportError, OSError):
         pass
@@ -58,6 +77,7 @@ def register_op_schemas():
     # before our FRAGMENT definitions.  The hasattr check below will then
     # skip any ops already registered by mcoplib, avoiding c10::Error.
     import importlib.util
+
     if importlib.util.find_spec("mcoplib") is not None:
         try:
             import mcoplib._C  # noqa: F401
@@ -86,15 +106,17 @@ def register_op_schemas():
             logger.debug("Failed to register _C op schema '%s': %s", full_name, e)
 
     for name, fn in _QUERY_OP_IMPLS:
-        try:
+        with suppress(Exception):
             lib.impl(name, fn, "CompositeImplicitAutograd")
-        except Exception:
-            pass
+
+    # Prefer the native kernel when vllm_fl._C or a vendor already provides it.
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(
+        "_C::weak_ref_tensor", "CUDA"
+    ):
+        lib.impl("weak_ref_tensor", _weak_ref_tensor_cuda, "CUDA")
 
     for name, fn in _CUDA_FALLBACK_IMPLS:
-        try:
+        with suppress(Exception):
             lib.impl(name, fn, "CUDA")
-        except Exception:
-            pass
 
     register_op_schemas._lib = lib
