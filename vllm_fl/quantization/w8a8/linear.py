@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FlagGems scaled-mm adapter for dynamic-token/per-channel W8A8."""
+"""FL linear adapter for dynamic-token/per-channel W8A8."""
 
 from __future__ import annotations
 
@@ -22,8 +22,9 @@ from vllm.model_executor.kernels.linear import (
     Int8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils import replace_parameter
+from vllm.platforms import current_platform
 
-from vllm_fl.dispatch import CachedOp
+from vllm_fl.dispatch import CachedOp, resolve_op
 from vllm_fl.utils import (
     is_oot_enabled,
     use_flaggems_op,
@@ -31,11 +32,12 @@ from vllm_fl.utils import (
 
 FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 
+_dynamic_linear = CachedOp(FLAGGEMS_W8A8_LINEAR_OP)
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
 
 
 class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
-    """Use FlagGems scaled-mm with the vLLM dynamic-W8A8 contract.
+    """Use FL kernels with the vLLM dynamic-W8A8 contract.
 
     Runtime operands are ``A=[M,K] int8``, ``B=[K,N] int8``,
     ``scale_a=[M,1] fp32`` and ``scale_b=[N] fp32``.
@@ -49,6 +51,12 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         del compute_capability
         if not is_oot_enabled():
             return False, "FL W8A8 kernels are disabled"
+        if current_platform.device_type == "npu":
+            try:
+                resolve_op(FLAGGEMS_W8A8_LINEAR_OP)
+            except RuntimeError as exc:
+                return False, str(exc)
+            return True, None
         if not use_flaggems_op(FLAGGEMS_W8A8_LINEAR_OP):
             return False, "FlagGems W8A8 linear is disabled by policy"
         return True, None
@@ -75,7 +83,7 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         if weight_scale.numel() != weight.shape[0]:
             raise ValueError("FL W8A8 requires one scale per output channel")
 
-        # FlagGems scaled_mm consumes B in [K, N] layout. Keep scales as [N].
+        # Both backends consume B in [K, N] layout. Keep scales as [N].
         replace_parameter(
             layer,
             w_q_name,
@@ -99,11 +107,15 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from flag_gems import scaled_mm
-
         weight, weight_scale, _, _, _ = self._get_layer_params(layer)
         original_shape = x.shape
         x_2d = x.reshape(-1, original_shape[-1]).contiguous()
+        if x.device.type == "npu":
+            output = _dynamic_linear(x_2d, weight, weight_scale, bias)
+            return output.reshape(*original_shape[:-1], weight.shape[1])
+
+        from flag_gems import scaled_mm
+
         x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
         output = scaled_mm(
             x_q,
@@ -117,7 +129,7 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
 
 
 def register_fl_w8a8_linear_kernel(registry: dict) -> bool:
-    """Prepend FlagGems while retaining native INT8 kernels as fallback."""
+    """Prepend FL while retaining native INT8 kernels as fallback."""
     from vllm.platforms import PlatformEnum
 
     # PlatformFL always selects through the OOT registry. On NVIDIA that list

@@ -237,3 +237,28 @@ def test_w8a8_moe_selector_nvidia_noncanonical_falls_back_without_flaggems(
 
     assert result == "nvidia-native"
     assert len(upstream_calls) == 1
+
+
+def test_ascend_w8a8_selector_uses_dispatch_with_restricted_aten_ops(monkeypatch):
+    import vllm_fl.utils as fl_utils
+    from vllm_fl.quantization.w8a8.moe_experts import FlagGemsW8A8Experts
+
+    oracle, _ = _install_with_fake_modules(
+        monkeypatch, lambda *a, **kw: "upstream", lambda **kw: kw
+    )
+    monkeypatch.setattr(
+        platforms,
+        "current_platform",
+        SimpleNamespace(
+            device_type="npu", is_out_of_tree=lambda: True, is_cuda=lambda: False
+        ),
+    )
+    monkeypatch.setattr(fl_utils, "use_flaggems_op", lambda name: name == "sigmoid")
+    monkeypatch.setattr(fl_utils, "is_oot_enabled", lambda: True)
+    moe_adapter.install_fl_w8a8_moe_selector()
+    config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_batched_activation_format=False),
+    )
+    assert oracle.select_int8_moe_backend(config) == ("triton", FlagGemsW8A8Experts)
+    monkeypatch.setattr(fl_utils, "is_oot_enabled", lambda: False)
+    assert oracle.select_int8_moe_backend(config) == "upstream"

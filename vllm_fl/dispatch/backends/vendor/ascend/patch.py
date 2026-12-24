@@ -267,6 +267,15 @@ def refresh_block_size(vllm_config, block_size=128):
     if model_config is not None and getattr(model_config, "is_hybrid", False):
         return
 
+    text_config = getattr(model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) == "deepseek_v4":
+        # The compressed MLA backend requires 256-token manager blocks.
+        from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
+
+        (block_size,) = DeepseekV4SparseMLABackend.get_supported_kernel_block_sizes()
+        cache_config.block_size = block_size
+        return
+
     if cache_config.block_size is None:
         cache_config.block_size = block_size
 

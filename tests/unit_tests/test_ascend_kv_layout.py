@@ -124,6 +124,55 @@ class AscendKVLayoutTests(unittest.TestCase):
         self.hybrid = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.hybrid)
 
+    def test_mla_preserves_single_plane_and_compressed_rows(self):
+        class LatentSpec(AttentionSpec):
+            head_size_v = 0
+            num_states = 2
+
+        spec = LatentSpec(block_size=8, tokens_per_state=4, num_kv_heads=1)
+        backing = torch.arange(48, dtype=torch.float32).view(4, 12)
+        manager = backing[:, 2:6].view(4, 1, 2, 2)
+        self.allocate.return_value = {"latent": manager}
+        config = cache_config(
+            4,
+            [tensor_config(backing.nbytes, ["latent"], backing.nbytes, 48)],
+            [metadata_group(spec, ["latent"])],
+        )
+        layout = SimpleNamespace(name="BLHNC")
+        bound, managers, planes = self.hybrid.allocate_ascend_kv_cache(
+            config, "cpu", layout, [8], [], False
+        )
+        self.assertIs(bound["latent"], manager)
+        self.assertIs(managers["latent"], manager)
+        self.assertEqual(len(planes), 1)
+        expected = backing.clone()
+        expected[1, 2:6] = expected[3, 2:6]
+        expected[3, 2:6] = 0
+        self.hybrid.copy_block_planes(planes, [(3, 1)])
+        self.hybrid.zero_block_planes(planes, [3])
+        torch.testing.assert_close(backing, expected)
+        with self.assertRaisesRegex(NotImplementedError, "MLA page layout"):
+            self.hybrid.allocate_ascend_kv_cache(config, "cpu", layout, [4], [], False)
+
+    def test_gather_mla_rows_with_padding_and_nonzero_storage_offset(self):
+        for dtype, width in (
+            (torch.uint8, 132),
+            (torch.bfloat16, 512),
+            (torch.float32, 2048),
+        ):
+            page_stride = width * 4 + 128
+            storage = torch.arange(page_stride * 5).remainder(251).to(dtype)
+            cache = storage.as_strided((5, 4, width), (page_stride, width, 1), 36)
+            slots = torch.tensor([[19, 2, 11], [0, 15, 2]])
+            expected = torch.stack(
+                [cache[i // 4, i % 4] for i in slots.flatten().tolist()]
+            ).view(2, 3, width)
+            torch.testing.assert_close(
+                self.hybrid.gather_mla_rows(cache, slots, 4), expected
+            )
+            with self.assertRaisesRegex(ValueError, "dense rows"):
+                self.hybrid.gather_mla_rows(cache[..., ::2], slots, 4)
+
     def dense_fixture(self, num_blocks=4, attention_only=False):
         # A 12-byte conv row and a 32-byte recurrent/K row intentionally differ.
         attention = AttentionSpec(dtype=torch.float16, page_size_padded=76)

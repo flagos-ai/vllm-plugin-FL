@@ -255,6 +255,8 @@ class _ArmW4A8Stubs:
         scheme_module.CompressedTensorsW4A8Int = _W4A8Int
         utils.replace_parameter = lambda layer, name, param: setattr(layer, name, param)
 
+        platforms = _make_module("vllm.platforms")
+        platforms.current_platform = types.SimpleNamespace(device_type="cpu")
         entries = {
             "compressed_tensors": ct_root,
             "compressed_tensors.config": ct_config,
@@ -267,6 +269,7 @@ class _ArmW4A8Stubs:
             ),
             "compressed_tensors.compressors.pack_quantized.helpers": helpers,
             "vllm": vllm,
+            "vllm.platforms": platforms,
             "vllm.model_executor": me,
             "vllm.model_executor.layers": layers,
             "vllm.model_executor.layers.quantization": quant,

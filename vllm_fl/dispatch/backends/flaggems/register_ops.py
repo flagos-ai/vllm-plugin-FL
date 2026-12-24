@@ -183,5 +183,18 @@ def register_builtins(registry) -> None:
         ),
     ]
 
+    scatter = getattr(flaggems_vllm, "paged_scatter_triton", None)
+    if callable(scatter):
+        impls.append(
+            OpImpl(
+                op_name="paged_scatter_triton",
+                impl_id="default.flagos",
+                kind=BackendImplKind.DEFAULT,
+                fn=_bind_is_available(scatter, is_avail),
+                vendor=None,
+                priority=BackendPriority.DEFAULT,
+            )
+        )
+
     filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
     registry.register_many(filtered)

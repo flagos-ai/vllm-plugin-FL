@@ -9,7 +9,7 @@ classes, ``vllm.platforms.current_platform`` and (on npu) the
 This module loads the *real* production source under stubbed external
 modules so the actual Python branches execute:
 
-* ``_validate_short_context_attention`` — every rejection branch plus the
+* ``_validate_attention`` — every rejection branch plus the
   valid-config passes, with expectations derived by hand;
 * the registry surface: backend names, builder classes, compute
   capability, supported kv dtypes, tile scheduler, padded heads;
@@ -120,6 +120,17 @@ def _install_stubs(monkeypatch):
             setattr(modules[name], key, value)
         return modules[name]
 
+    leaf("vllm.config", CUDAGraphMode=SimpleNamespace(NONE=0))
+    leaf("vllm_fl.dispatch", CachedOp=lambda name: None, resolve_op=lambda name: None)
+    leaf("vllm.model_executor.models", ModelRegistry=object)
+    leaf("vllm.utils.math_utils", cdiv=None)
+    leaf("vllm.utils.torch_utils", STR_DTYPE_TO_TORCH_DTYPE={}, get_dtype_size=None)
+    leaf(
+        "vllm.v1.kv_cache_interface",
+        AttentionSpec=object,
+        MambaSpec=object,
+        UniformTypeKVCacheSpecs=object,
+    )
     leaf("vllm.forward_context", get_forward_context=lambda: SimpleNamespace())
     leaf(
         "vllm.models.deepseek_v4.attention",
@@ -151,6 +162,13 @@ def _install_stubs(monkeypatch):
 
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location(
+        "vllm_fl.kv_cache.ascend.hybrid",
+        _SOURCE.parents[1] / "kv_cache/ascend/hybrid.py",
+    )
+    hybrid = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, hybrid)
+    spec.loader.exec_module(hybrid)
     return SimpleNamespace(hc_calls=hc_calls, xpu_model=xpu_model)
 
 
@@ -177,46 +195,40 @@ def deepseek_mod(monkeypatch):
 
 
 def _vllm_config(ratios, layers, sliding_window, max_model_len, index_topk):
-    """Build the config shape _validate_short_context_attention reads."""
+    """Build the config shape _validate_attention reads."""
     return SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=0),
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 compress_ratios=list(ratios),
                 num_hidden_layers=layers,
                 sliding_window=sliding_window,
                 index_topk=index_topk,
+                index_n_heads=64,
+                index_head_dim=128,
             ),
             max_model_len=max_model_len,
-        )
+        ),
     )
 
 
 def _valid_config():
-    """A config that passes every validation branch.
-
-    Derived by hand: all ratios in {0, 1, 4, 128}; max_model_len 128 equals
-    min(sliding_window 4096, 128); with ratio 4 present,
-    (128 + 3) // 4 = 32 <= index_topk 64.
-    """
+    """Short context with all supported compression ratios."""
     return _vllm_config([0, 1, 4, 128], 4, 4096, 128, 64)
 
 
 # ---------------------------------------------------------------------------
-# _validate_short_context_attention
+# _validate_attention
 # ---------------------------------------------------------------------------
 
 
 def test_validate_accepts_all_supported_ratios_and_boundary_len(deepseek_mod):
-    """Ratios {0,1,4,128} with max_model_len == min(window, 128) pass."""
-    deepseek_mod._validate_short_context_attention(_valid_config())
-    # The boundary itself: max_model_len == supported_context is allowed,
-    # including a sliding window smaller than the hard 128 cap.
-    deepseek_mod._validate_short_context_attention(_vllm_config([0], 1, 4096, 128, 64))
-    deepseek_mod._validate_short_context_attention(_vllm_config([0], 1, 64, 64, 64))
+    deepseek_mod._validate_attention(_valid_config())
+    deepseek_mod._validate_attention(_vllm_config([0], 1, 4096, 128, 64))
+    deepseek_mod._validate_attention(_vllm_config([0], 1, 64, 64, 64))
     # Ratios past num_hidden_layers are ignored (the slice guard).
-    deepseek_mod._validate_short_context_attention(
-        _vllm_config([0, 99], 1, 4096, 128, 64)
-    )
+    deepseek_mod._validate_attention(_vllm_config([0, 99], 1, 4096, 128, 64))
 
 
 @pytest.mark.parametrize(
@@ -232,29 +244,31 @@ def test_validate_rejects_unsupported_compress_ratio(deepseek_mod, bad_ratio, la
     ratios = [0] * 4
     ratios[layer_id] = bad_ratio
     with pytest.raises(NotImplementedError, match=f"layer {layer_id}"):
-        deepseek_mod._validate_short_context_attention(
-            _vllm_config(ratios, 4, 4096, 128, 64)
-        )
+        deepseek_mod._validate_attention(_vllm_config(ratios, 4, 4096, 128, 64))
 
 
-@pytest.mark.parametrize(
-    ("sliding_window", "max_model_len"),
-    [(4096, 129), (64, 65), (128, 200)],
-)
-def test_validate_rejects_context_longer_than_supported(
-    deepseek_mod, sliding_window, max_model_len
-):
-    """max_model_len above min(sliding_window, 128) raises ValueError.
+@pytest.mark.parametrize("length", [129, 2048, 2049, 4096])
+def test_validate_resolves_index_ops_only_for_long_context(deepseek_mod, length):
+    calls = []
+    deepseek_mod.resolve_op = calls.append
+    deepseek_mod._validate_attention(_vllm_config([4], 1, 128, length, 512))
+    assert calls == (
+        ["deepseek_v4_pack_index_key", "deepseek_v4_index_topk"]
+        if length > 2048
+        else []
+    )
 
-    supported_context = min(sliding_window, 128); the message must echo it
-    as the suggested --max-model-len.
-    """
-    with pytest.raises(ValueError) as excinfo:
-        deepseek_mod._validate_short_context_attention(
-            _vllm_config([0], 1, sliding_window, max_model_len, 64)
-        )
-    supported = min(sliding_window, 128)
-    assert f"--max-model-len {supported}" in str(excinfo.value)
+
+def test_graph_requires_paged_scatter_before_construction(deepseek_mod):
+    config = _valid_config()
+    config.compilation_config.cudagraph_mode = 1
+
+    def missing(name):
+        raise RuntimeError(name)
+
+    deepseek_mod.resolve_op = missing
+    with pytest.raises(RuntimeError, match="paged_scatter_triton"):
+        deepseek_mod.DeepseekV4ForCausalLM(vllm_config=config)
 
 
 @pytest.mark.parametrize(("max_model_len", "index_topk"), [(128, 31), (125, 31)])
@@ -267,8 +281,8 @@ def test_validate_rejects_c4a_candidates_exceeding_index_topk(
     candidates; index_topk 31 cannot hold them, so the C4A gate raises.
     """
     assert (max_model_len + 3) // 4 == 32
-    with pytest.raises(NotImplementedError, match="index_topk"):
-        deepseek_mod._validate_short_context_attention(
+    with pytest.raises(NotImplementedError, match="indexer dimensions"):
+        deepseek_mod._validate_attention(
             _vllm_config([4], 1, 4096, max_model_len, index_topk)
         )
 
@@ -276,15 +290,13 @@ def test_validate_rejects_c4a_candidates_exceeding_index_topk(
 def test_validate_c4a_boundary_passes_exactly(deepseek_mod):
     """(max_model_len + 3) // 4 == index_topk is the passing boundary."""
     assert (125 + 3) // 4 == 32
-    deepseek_mod._validate_short_context_attention(_vllm_config([4], 1, 4096, 125, 32))
-    deepseek_mod._validate_short_context_attention(_vllm_config([4], 1, 4096, 128, 32))
+    deepseek_mod._validate_attention(_vllm_config([4], 1, 4096, 125, 32))
+    deepseek_mod._validate_attention(_vllm_config([4], 1, 4096, 128, 32))
 
 
 def test_validate_ignores_ratio_4_when_beyond_hidden_layers(deepseek_mod):
     """The index_topk gate only fires when ratio 4 is within the slice."""
-    deepseek_mod._validate_short_context_attention(
-        _vllm_config([0, 0, 4], 2, 4096, 128, 1)
-    )
+    deepseek_mod._validate_attention(_vllm_config([0, 0, 4], 2, 4096, 128, 1))
 
 
 # ---------------------------------------------------------------------------
@@ -304,9 +316,15 @@ def test_cache_helpers_reject_non_page_shaped_cache(deepseek_mod):
     slots = torch.tensor([0, 3])
     for bad_cache in (cache_2d, cache_wrong_bs):
         with pytest.raises(ValueError, match="KV cache shape"):
-            deepseek_mod._cache_rows(bad_cache, slots, 8)
+            deepseek_mod.gather_mla_rows(bad_cache, slots, 8)
         with pytest.raises(ValueError, match="KV cache shape"):
-            deepseek_mod._store_cache_rows(bad_cache, slots, torch.zeros(2, 16), 8)
+            deepseek_mod.DeepseekV4FLAttention._store_cache_rows(
+                SimpleNamespace(use_paged_scatter=False),
+                bad_cache,
+                slots,
+                torch.zeros(2, 16),
+                8,
+            )
 
 
 def test_cache_helpers_round_trip_through_non_contiguous_pages(deepseek_mod):
@@ -320,8 +338,10 @@ def test_cache_helpers_round_trip_through_non_contiguous_pages(deepseek_mod):
     slots = torch.tensor([0, 3, 5])
     rows = torch.arange(12, dtype=torch.float32).reshape(3, 4)
 
-    deepseek_mod._store_cache_rows(cache, slots, rows, 2)
-    read_back = deepseek_mod._cache_rows(cache, slots, 2)
+    deepseek_mod.DeepseekV4FLAttention._store_cache_rows(
+        SimpleNamespace(use_paged_scatter=False), cache, slots, rows, 2
+    )
+    read_back = deepseek_mod.gather_mla_rows(cache, slots, 2)
 
     assert torch.equal(read_back, rows)
     # The exact page/row addressing the slot arithmetic must produce.
@@ -350,9 +370,11 @@ def test_store_then_read_round_trips_through_scrambled_slot_order(deepseek_mod):
     slots = torch.tensor([page * block_size + offset for page, offset in targets])
     rows = torch.arange(3 * width, dtype=torch.float32).reshape(3, width) + 1.0
 
-    deepseek_mod._store_cache_rows(cache, slots, rows, block_size)
+    deepseek_mod.DeepseekV4FLAttention._store_cache_rows(
+        SimpleNamespace(use_paged_scatter=False), cache, slots, rows, block_size
+    )
 
-    read_back = deepseek_mod._cache_rows(cache, slots, block_size)
+    read_back = deepseek_mod.gather_mla_rows(cache, slots, block_size)
     torch.testing.assert_close(read_back, rows, rtol=0, atol=0)
     # Nothing leaked into rows we did not write.
     expected_cache = torch.zeros_like(cache)
@@ -371,11 +393,13 @@ def test_store_cache_rows_casts_to_cache_dtype(deepseek_mod):
     slots = torch.tensor([1, 2])
     rows = torch.tensor([[0.5, 1.0], [1.0, 0.5]], dtype=torch.float32)
 
-    deepseek_mod._store_cache_rows(cache, slots, rows, 2)
+    deepseek_mod.DeepseekV4FLAttention._store_cache_rows(
+        SimpleNamespace(use_paged_scatter=False), cache, slots, rows, 2
+    )
 
     assert cache.dtype is torch.bfloat16
     assert torch.equal(
-        deepseek_mod._cache_rows(cache, slots, 2),
+        deepseek_mod.gather_mla_rows(cache, slots, 2),
         rows.to(torch.bfloat16),
     )
 
@@ -411,15 +435,14 @@ def test_mla_backend_registry_surface(deepseek_mod):
     assert deepseek_mod.DeepseekV4FLBackend.supported_kv_cache_dtypes == ["auto"]
 
 
-def test_tile_scheduler_disables_all_three_engines(deepseek_mod):
-    """build_tile_scheduler returns all-None for any decode token count."""
-    builder = object.__new__(deepseek_mod.DeepseekV4FLMetadataBuilder)
+def test_tile_scheduler_requests_upstream_empty_schedule(deepseek_mod, monkeypatch):
+    cls = deepseek_mod.DeepseekV4FLMetadataBuilder
+    builder = object.__new__(cls)
+    monkeypatch.setattr(
+        cls.__base__, "build_tile_scheduler", lambda self, n: {"c1a": n}, raising=False
+    )
     for num_decode_tokens in (0, 1, 128, 4096):
-        assert builder.build_tile_scheduler(num_decode_tokens) == {
-            "swaonly": None,
-            "c4a": None,
-            "c128a": None,
-        }
+        assert builder.build_tile_scheduler(num_decode_tokens) == {"c1a": 0}
 
 
 def test_get_padded_num_q_heads_is_identity(deepseek_mod):
@@ -625,8 +648,8 @@ def test_causal_lm_init_delegates_to_super(deepseek_mod):
 def test_causal_lm_validates_before_super(deepseek_mod):
     """An invalid config fails in validation, before the upstream super."""
     before = _XpuModelBase._constructions
-    with pytest.raises(ValueError, match="--max-model-len 128"):
+    with pytest.raises(NotImplementedError, match="compress_ratio=7"):
         deepseek_mod.DeepseekV4ForCausalLM(
-            vllm_config=_vllm_config([0], 1, 4096, 512, 64)
+            vllm_config=_vllm_config([7], 1, 4096, 512, 64)
         )
     assert _XpuModelBase._constructions == before
