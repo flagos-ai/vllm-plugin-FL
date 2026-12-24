@@ -547,7 +547,10 @@ class PlatformFL(Platform):
         dtype: torch.dtype,
         backend: "AttentionBackendEnum | None" = None,
     ) -> "AttentionBackendEnum":
-        from vllm_fl.attention.utils import patch_mm_encoder_attention
+        from vllm_fl.attention.utils import (
+            is_vit_flash_attn_available,
+            patch_mm_encoder_attention,
+        )
 
         patch_mm_encoder_attention()
         if backend is not None:
@@ -555,6 +558,18 @@ class PlatformFL(Platform):
                 f"Backend {backend} is not supported for vit attention. "
                 f"Supported backends are: {cls.get_supported_vit_attn_backends()}"
             )
+            if (
+                backend == AttentionBackendEnum.FLASH_ATTN
+                and cls.vendor_name != "kunlunxin"
+                and not is_vit_flash_attn_available()
+            ):
+                raise RuntimeError(
+                    "AttentionBackendEnum.FLASH_ATTN was requested for "
+                    "MMEncoderAttention, but no executable "
+                    "flash_attn_varlen_func implementation is available. "
+                    "Use --mm-encoder-attn-backend TORCH_SDPA or install "
+                    "flash-attn."
+                )
             logger.info_once(f"Using backend {backend} for vit attention")
             return backend
 
@@ -568,7 +583,11 @@ class PlatformFL(Platform):
                 return AttentionBackendEnum.FLASH_ATTN
             return AttentionBackendEnum.TORCH_SDPA
 
-        if (cc := cls.get_device_capability()) and cc.major >= 8:
+        if (
+            (cc := cls.get_device_capability())
+            and cc.major >= 8
+            and is_vit_flash_attn_available()
+        ):
             try:
                 backend_class = AttentionBackendEnum.FLASH_ATTN.get_class()
                 if backend_class.supports_head_size(
