@@ -609,6 +609,53 @@ class TestFlGroupedTopk:
 class TestFlGroupedTopkBiased:
     """The e_score_correction_bias path routed through the grouped_topk op."""
 
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_npu_missing_grouped_topk_uses_upstream_once(self, monkeypatch, fail):
+        from unittest.mock import Mock
+
+        import vllm_fl.dispatch as dispatch
+
+        module = "vllm.model_executor.layers.fused_moe.router.grouped_topk_router"
+        grouped_topk_router = types.ModuleType(module)
+        monkeypatch.setitem(sys.modules, module, grouped_topk_router)
+
+        registry = Mock()
+        registry.get_implementations.return_value = []
+        monkeypatch.setattr(
+            dispatch,
+            "get_default_manager",
+            lambda: types.SimpleNamespace(registry=registry),
+        )
+        upstream = Mock(
+            return_value=(torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.int32))
+        )
+        if fail:
+            upstream.side_effect = RuntimeError("routing failed")
+        monkeypatch.setattr(
+            grouped_topk_router, "grouped_topk", upstream, raising=False
+        )
+        logits = Mock()
+        logits.device.type = "npu"
+        logits.size.return_value = 1
+        args = dict(
+            hidden_states=torch.zeros(1, 3),
+            gating_output=logits,
+            topk=1,
+            renormalize=True,
+            num_expert_group=1,
+            topk_group=1,
+            scoring_func="sigmoid",
+            routed_scaling_factor=0.75,
+            e_score_correction_bias=torch.tensor([0.1, -0.1]),
+        )
+        if fail:
+            with pytest.raises(RuntimeError, match="routing failed"):
+                fl_router._fl_grouped_topk(**args)
+        else:
+            assert fl_router._fl_grouped_topk(**args) is upstream.return_value
+        registry.get_implementations.assert_called_once_with("grouped_topk")
+        upstream.assert_called_once_with(**args)
+
     def test_sigmoid_bias_forwards_to_grouped_topk_dispatch(self, monkeypatch):
         """sigmoid+bias hands the raw logits to grouped_topk with mode 1."""
         captured = {}
