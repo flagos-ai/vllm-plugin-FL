@@ -4,12 +4,45 @@
 FlagGems fused moe operator implementations.
 """
 
+import os
+
 import torch
 
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 
 import vllm_fl.envs as fl_envs
+
+# MetaX small-route alignment via the public FlagGems-vllm API.
+# Rollback: VLLM_FL_MOE_ALIGN_SMALL_FUSED=0 and restart the service.
+_MOE_ALIGN_SMALL_FUSED = os.environ.get(
+    "VLLM_FL_MOE_ALIGN_SMALL_FUSED", "1"
+).lower() not in ("0", "false", "no")
+
+
+def _is_metax_platform() -> bool:
+    try:
+        from vllm.platforms import current_platform
+    except Exception:
+        return False
+    return getattr(current_platform, "vendor_name", None) == "metax"
+
+
+def _use_metax_small_fused(
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+    pad_sorted_ids: bool,
+) -> bool:
+    return (
+        _MOE_ALIGN_SMALL_FUSED
+        and not pad_sorted_ids
+        and block_size == 16
+        and 0 < num_experts <= 64
+        and topk_ids.dtype == torch.int32
+        and 0 < topk_ids.numel() <= 32
+        and _is_metax_platform()
+    )
 
 
 def moe_align_block_size_flaggems(
@@ -20,6 +53,23 @@ def moe_align_block_size_flaggems(
     pad_sorted_ids: bool = False,
     ignore_invalid_experts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if _use_metax_small_fused(topk_ids, block_size, num_experts, pad_sorted_ids):
+        try:
+            from flaggems_vllm.extensions import moe_align_block_size_small_fused
+        except ImportError:
+            pass
+        else:
+            sorted_ids, expert_ids, num_tokens_post_pad = (
+                moe_align_block_size_small_fused(
+                    topk_ids,
+                    num_experts,
+                    block_size,
+                )
+            )
+            if expert_map is not None:
+                expert_ids = expert_map[expert_ids]
+            return sorted_ids, expert_ids, num_tokens_post_pad
+
     if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
         from flaggems_vllm import moe_align_block_size_triton
     else:
