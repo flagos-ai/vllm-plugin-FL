@@ -1,4 +1,4 @@
-# Copyright (c) 2025 BAAI. All rights reserved.
+# Copyright (c) 2026 BAAI. All rights reserved.
 
 """Supplementary CPU tests for ``vllm_fl.patches.worker_symbols_032``.
 
@@ -220,6 +220,15 @@ class TestXDRoPE:
         assert buffer[1, 1:4].tolist() == [7, 8, 9]
         # Outside the written window stays untouched.
         assert buffer[0, 0] == 0 and buffer[0, 4] == 0
+
+    def test_next_input_positions_dtype_follows_output(self):
+        """The write adapts to the caller's buffer dtype."""
+        buffer = np.zeros((1, 4), dtype=np.int32)
+        ws._XDRotaryEmbedding.get_next_input_positions_tensor(
+            buffer, out_offset=0, context_len=2, num_new_tokens=4
+        )
+        assert buffer[0].tolist() == [2, 3, 4, 5]
+        assert buffer.dtype == np.int32
 
 
 class TestRoutedExpertsCarriers:
