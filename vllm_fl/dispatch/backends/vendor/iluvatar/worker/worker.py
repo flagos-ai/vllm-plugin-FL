@@ -32,6 +32,20 @@ from vllm_fl.worker.worker import (
 
 
 class IluvatarWorkerFL(BaseWorkerFL):
+    def _set_worker_seed(self, seed: int | None) -> None:
+        # CoreX must not create contexts on every visible GPU in each TP rank.
+        # Match vLLM's Python/NumPy/CPU RNG seeds and seed this worker's GPU only.
+        if seed is None:
+            return
+        import random
+
+        import numpy as np
+
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.random.default_generator.manual_seed(seed)
+        torch.cuda.manual_seed(seed)
+
     def init_device(self):
         from vllm_fl.dispatch.backends.vendor.iluvatar.iluvatar import (
             apply_worker_patches,

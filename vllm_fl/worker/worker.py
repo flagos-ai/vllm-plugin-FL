@@ -557,6 +557,9 @@ class WorkerFL(WorkerBase):
             restore = original_value if original_value else str(_SIZE_MAX_MB)
             torch._C._accelerator_setAllocatorSettings(f"max_split_size_mb:{restore}")
 
+    def _set_worker_seed(self, seed: int | None) -> None:
+        set_random_seed(seed)
+
     @instrument(span_name="Init device")
     def init_device(self):
         _apply_worker_vendor_patches()
@@ -652,7 +655,7 @@ class WorkerFL(WorkerBase):
                 init_device_properties_triton()
 
             # Set random seed.
-            set_random_seed(self.model_config.seed)
+            self._set_worker_seed(self.model_config.seed)
 
             # Now take memory snapshot after NCCL is initialized
             gc.collect()
@@ -739,6 +742,26 @@ class WorkerFL(WorkerBase):
         else:
             from vllm_fl.worker.model_runner import ModelRunnerFL
 
+            vendor = getattr(current_platform, "vendor_name", None)
+            additional = getattr(self.vllm_config, "additional_config", None)
+            if (
+                vendor in ("iluvatar", "metax")
+                and isinstance(additional, dict)
+                and "_fl_compile_tag" in additional
+            ):
+                from vllm_fl.quantization.minicpm5 import minicpm5_enabled
+
+                if minicpm5_enabled(self.vllm_config, vendor):
+                    if vendor == "iluvatar":
+                        from vllm_fl.dispatch.backends.vendor.iluvatar.patches.runtime_hooks import (
+                            install_iluvatar_runtime_hooks as install_minicpm5_hooks,
+                        )
+                    else:
+                        from vllm_fl.dispatch.backends.vendor.metax.patches.runtime_hooks import (
+                            install_metax_runtime_hooks as install_minicpm5_hooks,
+                        )
+
+                    install_minicpm5_hooks()
             self.model_runner = ModelRunnerFL(self.vllm_config, self.device)
 
         if self.rank == 0:
@@ -1320,7 +1343,7 @@ class WorkerFL(WorkerBase):
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
-        set_random_seed(self.model_config.seed)
+        self._set_worker_seed(self.model_config.seed)
 
         # Eagerly trigger inductor's once-per-process lazy inits during
         # warmup (rather than on a later compile cache-miss at runtime).

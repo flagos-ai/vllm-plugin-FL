@@ -8,7 +8,7 @@ the config shapes come from the real vllm config classes.
 """
 
 from importlib import import_module
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -60,6 +60,7 @@ class TestCompileOrWarmUp:
             execute_model=lambda so: None,
             sample_tokens=lambda g: None,
         )
+        w._set_worker_seed = MethodType(worker_mod.WorkerFL._set_worker_seed, w)
         w._platform = platform
         # The V1 tail warms the sampler through the runner double.
         runner.is_pooling_model = True
@@ -113,7 +114,6 @@ class TestCompileOrWarmUp:
         )
 
     def test_none_mode_no_compile_sizes_runs_nothing(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -138,7 +138,6 @@ class TestCompileOrWarmUp:
         assert hasattr(result, "capture_time_s") or isinstance(result, object)
 
     def test_vllm_compile_mode_collects_sizes(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.VLLM_COMPILE,
             backend="eager",
@@ -159,7 +158,6 @@ class TestCompileOrWarmUp:
         assert runs == [256, 128]
 
     def test_compile_ranges_extend_warmup(self, monkeypatch):
-
         class _Range:
             def __init__(self, a, b):
                 self.start, self.end = a, b
@@ -185,7 +183,6 @@ class TestCompileOrWarmUp:
         assert runs == [64]  # range end appended, no overlap with any size
 
     def test_txda_skips_generic_kernel_warmup(self, monkeypatch, caplog):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -210,7 +207,6 @@ class TestCompileOrWarmUp:
         )
 
     def test_kernel_warmup_import_error_is_swallowed(self, monkeypatch, caplog):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -233,7 +229,6 @@ class TestCompileOrWarmUp:
         assert any("kernel_warmup skipped" in r.message for r in caplog.records)
 
     def test_capture_model_runs_when_not_eager(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -411,3 +406,10 @@ class TestProfileContract:
         monkeypatch.setattr(worker_mod, "ProtonProfilerWrapper", _FakeWrapper)
         worker_mod.WorkerFL.profile(w, is_start=True, profile_prefix="runA")
         assert "runA" in created.get("worker_name", "")  # wrapper engaged
+
+
+def test_default_worker_seed_delegates_to_vllm(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker_mod, "set_random_seed", calls.append)
+    worker_mod.WorkerFL._set_worker_seed(SimpleNamespace(), 123)
+    assert calls == [123]
