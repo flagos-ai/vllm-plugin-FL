@@ -9,11 +9,68 @@ Musa uses a CUDA-compatible architecture.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional, Union
 
 import torch
 
 from vllm_fl.dispatch.backends.base import Backend
+from vllm_fl.dispatch.ops import attention_selector
+
+logger = logging.getLogger(__name__)
+
+
+def _load_flash_backend():
+    from vllm.v1.attention.backends.registry import (
+        AttentionBackendEnum,
+        register_backend,
+    )
+
+    # Importing the vendor class registers it globally. FL selects per request,
+    # so restore any pre-existing override even when validation will fail.
+    flash = AttentionBackendEnum.FLASH_ATTN
+    previous = flash.get_path() if flash.is_overridden() else None
+    try:
+        from vllm_musa.v1.attention.backends.flash_attn import (
+            MUSAFlashAttentionBackend,
+            is_flash_attn_varlen_func_available,
+        )
+
+        if is_flash_attn_varlen_func_available():
+            return MUSAFlashAttentionBackend
+    finally:
+        if previous is None:
+            flash.clear_override()
+        else:
+            register_backend(flash, class_path=previous)
+    return None
+
+
+def _flash_backend_path(config) -> str | None:
+    from vllm.platforms.interface import DeviceCapability
+
+    try:
+        backend = _load_flash_backend()
+        if backend is None:
+            return None
+        reasons = backend.validate_configuration(
+            device_capability=DeviceCapability(*torch.musa.get_device_capability()),
+            **config._asdict(),
+        )
+    except (
+        ImportError,
+        OSError,
+        AttributeError,
+        TypeError,
+        RuntimeError,
+        ValueError,
+    ) as exc:
+        logger.debug("MUSA FlashAttention unavailable: %s", exc)
+        return None
+    if reasons:
+        logger.debug("MUSA FlashAttention unsupported: %s", reasons)
+        return None
+    return f"{backend.__module__}.{backend.__qualname__}"
 
 
 class MusaBackend(Backend):
@@ -140,5 +197,12 @@ class MusaBackend(Backend):
         if use_mla:
             return AttentionBackendEnum.TRITON_MLA.get_path()
 
-        return AttentionBackendEnum.TRITON_ATTN.get_path()
+        request = attention_selector.get()
+        if request is not None:
+            selected, config = request
+            if selected in (None, AttentionBackendEnum.FLASH_ATTN):
+                path = _flash_backend_path(config)
+                if path:
+                    return path
 
+        return AttentionBackendEnum.TRITON_ATTN.get_path()
