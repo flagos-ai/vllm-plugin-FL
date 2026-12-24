@@ -15,11 +15,11 @@ def installed(monkeypatch):
     from vllm_fl.dispatch.backends.vendor.thead.patches import compilation
 
     original = CompilationConfig.resolve_cudagraph_mode_and_sizes
-    monkeypatch.setattr(compilation, "_INSTALLED", False)
+    monkeypatch.setattr(compilation, "_STATE", {"installed": False})
     compilation.install_thead_compilation_patches()
     yield compilation
     CompilationConfig.resolve_cudagraph_mode_and_sizes = original
-    compilation._INSTALLED = False
+    compilation._STATE["installed"] = False
 
 
 def _resolve(
@@ -71,7 +71,7 @@ def test_mamba_full_graph_kept_while_profiling(installed):
 
 def test_install_is_idempotent(installed):
     current = CompilationConfig.resolve_cudagraph_mode_and_sizes
-    installed._INSTALLED = False
+    installed._STATE["installed"] = False
     installed.install_thead_compilation_patches()
 
     assert CompilationConfig.resolve_cudagraph_mode_and_sizes is current

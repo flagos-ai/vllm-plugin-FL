@@ -13,7 +13,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_INSTALLED = False
+_STATE: dict = {"installed": False}
 
 
 def install_thead_compilation_patches() -> None:
@@ -31,15 +31,14 @@ def install_thead_compilation_patches() -> None:
     graphs remain usable by lowering ``max_num_seqs`` or raising
     ``gpu_memory_utilization``.
     """
-    global _INSTALLED
-    if _INSTALLED:
+    if _STATE["installed"]:
         return
 
     from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 
     original = CompilationConfig.resolve_cudagraph_mode_and_sizes
     if getattr(original, "_vllm_fl_thead_mamba_fallback", False):
-        _INSTALLED = True
+        _STATE["installed"] = True
         return
 
     def resolve_cudagraph_mode_and_sizes(
@@ -98,7 +97,7 @@ def install_thead_compilation_patches() -> None:
     CompilationConfig.resolve_cudagraph_mode_and_sizes = (
         resolve_cudagraph_mode_and_sizes
     )
-    _INSTALLED = True
+    _STATE["installed"] = True
     logger.info(
         "T-Head: installed Mamba cudagraph fallback for Mamba cache block limits"
     )
