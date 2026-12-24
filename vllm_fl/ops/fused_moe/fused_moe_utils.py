@@ -464,6 +464,93 @@ def _prepare_expert_assignment(
     )
 
 
+def _is_metax_plain_silu(activation, activation_config) -> bool:
+    """Whether the call uses plain SiLU with default activation settings.
+
+    The fused FlagGems call does not forward ``activation_config``, so any
+    clamp/alpha/beta/situ setting must keep the step-by-step fallback.
+    """
+    if activation != MoEActivation.SILU:
+        return False
+    if activation_config is None:
+        return True
+    if getattr(activation_config, "clamp_limit", None) is not None:
+        return False
+    alpha = getattr(activation_config, "alpha", 1.0)
+    beta = getattr(activation_config, "beta", 0.0)
+    if alpha is not None and float(alpha) != 1.0:
+        return False
+    if beta is not None and float(beta) != 0.0:
+        return False
+    if getattr(activation_config, "activation_situ_beta", None) is not None:
+        return False
+    if getattr(activation_config, "activation_situ_linear_beta", None) is not None:
+        return False
+    return True
+
+
+def _metax_fused_moe_supports_invalid_route_masking() -> bool:
+    """Whether the installed FlagGems-vllm masks invalid routes in fused MoE.
+
+    FlagGems-vllm #1982 adds ``topk_ids``/``num_experts`` masking to the MetaX
+    fused ``moe_sum`` helper. Older builds leave skipped GEMM2 cache slots
+    unwritten and can feed them into the reduction, so keep the step-by-step
+    fallback until the provider exposes the masking parameters.
+    """
+    import inspect
+
+    module = _public_fused_moe_module()
+    if module is None or "_metax" not in getattr(module, "__name__", ""):
+        return False
+    moe_sum_fn = getattr(module, "moe_sum", None)
+    if moe_sum_fn is None:
+        return False
+    try:
+        parameters = inspect.signature(moe_sum_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"topk_ids", "num_experts"} <= set(parameters)
+
+
+def _fused_experts_impl_accepts_inplace(fused_experts_impl) -> bool:
+    """Whether the public ``fused_experts_impl`` accepts the ``inplace`` kwarg.
+
+    FlagGems-vllm main (#1982) removed ``inplace`` from the public
+    ``fused_experts_impl`` signature, while the release/v0.3.0 backport (#1995)
+    still accepts it with a default of ``False``. Probe the resolved public
+    entry so both builds are called with a compatible parameter set instead of
+    raising ``TypeError``.
+    """
+    import inspect
+
+    try:
+        parameters = inspect.signature(fused_experts_impl).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "inplace" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+def _is_metax_fast_path_supported(
+    quant_config, expert_map, activation, activation_config
+) -> bool:
+    """Whether an unquantized MetaX call can take the fused FlagGems MoE path."""
+    return (
+        _is_metax_plain_silu(activation, activation_config)
+        and quant_config.quant_dtype is None
+        and quant_config.weight_quant_dtype is None
+        and not (
+            quant_config.use_fp8_w8a8
+            or quant_config.use_int8_w8a8
+            or quant_config.use_int8_w8a16
+            or quant_config.use_int4_w4a16
+        )
+        and expert_map is None
+    )
+
+
 class TritonExpertsFL(TritonExperts):
     def workspace_shapes(
         self,
@@ -584,10 +671,33 @@ class TritonExpertsFL(TritonExperts):
             )
             return
 
-        # Fast path (no LoRA, NVIDIA only): single fused FlagGems call.
-        if self._lora_context is None and current_platform.is_cuda():
+        # Fast path (no LoRA): single fused FlagGems call. CUDA vendors use it
+        # directly; unquantized MetaX with plain SiLU and a fixed FlagGems-vllm
+        # build uses the MetaX fused backend, which also avoids the
+        # step-by-step unfused numerical trajectory.
+        metax_fast_path = (
+            getattr(current_platform, "vendor_name", None) == "metax"
+            and _is_metax_fast_path_supported(
+                self.quant_config,
+                expert_map,
+                activation,
+                self.activation_config,
+            )
+            and _metax_fused_moe_supports_invalid_route_masking()
+        )
+        if self._lora_context is None and (
+            current_platform.is_cuda() or metax_fast_path
+        ):
             from flaggems_vllm import fused_experts_impl
 
+            # Forward ``inplace=False`` only when the resolved public entry
+            # still exposes it: main (#1982) dropped the argument while the
+            # release/v0.3.0 backport (#1995) keeps its ``False`` default.
+            inplace_kwargs = (
+                {"inplace": False}
+                if _fused_experts_impl_accepts_inplace(fused_experts_impl)
+                else {}
+            )
             output.copy_(
                 fused_experts_impl(
                     hidden_states,
@@ -595,7 +705,6 @@ class TritonExpertsFL(TritonExperts):
                     w2,
                     topk_weights,
                     topk_ids,
-                    inplace=False,
                     activation=activation.value,
                     apply_router_weight_on_input=apply_router_weight_on_input,
                     use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
@@ -612,6 +721,7 @@ class TritonExpertsFL(TritonExperts):
                     block_shape=self.block_shape,
                     w1_bias=self.w1_bias,
                     w2_bias=self.w2_bias,
+                    **inplace_kwargs,
                 )
             )
             return

@@ -22,6 +22,10 @@ _I64_OPTIONS_MARKER = "_fl_gcu_i64_compile_options_adapter"
 _I64_SIGNATURES = frozenset({"i64", "u64", "*i64", "*u64"})
 _RESOURCE_ERROR_MARKER = "_fl_gcu_register_resource_error_adapter"
 _REGISTER_ERROR = "error: ran out of registers during register allocation"
+_ICALL_LINKER_ERROR = re.compile(
+    r"(?:[^:\n]*/)?ld\.lld: error: relocation R_DTU_ADDR16_(?:LO|HI)_ICALL "
+    r"cannot be used against symbol [^;\n]+; recompile with -fPIC"
+)
 
 
 def _install_gcu_resource_errors(heuristics) -> None:
@@ -57,22 +61,6 @@ def _install_gcu_resource_errors(heuristics) -> None:
         )
         return
 
-    compiler_error = getattr(heuristics, "PTXASError", None)
-    try:
-        compiler_parameters = tuple(inspect.signature(compiler_error).parameters)
-    except (TypeError, ValueError):
-        logger.warning("Skipping GCU resource-error adapter: unknown PTXASError ABI")
-        return
-    if (
-        not isinstance(compiler_error, type)
-        or not issubclass(compiler_error, Exception)
-        or compiler_parameters != ("error_message",)
-    ):
-        logger.warning(
-            "Skipping GCU resource-error adapter: Unknown Triton PTXASError ABI"
-        )
-        return
-
     @wraps(original)
     def precompile_gcu_config(self, cfg):
         try:
@@ -80,21 +68,21 @@ def _install_gcu_resource_errors(heuristics) -> None:
         except Exception as error:
             if self.device_props.type != "gcu" or type(error) is not Exception:
                 raise
-            first_line = str(error).splitlines()[:1]
-            if first_line == [_REGISTER_ERROR]:
+            lines = str(error).splitlines()
+            if lines[:1] == [_REGISTER_ERROR]:
                 logger.warning("Rejecting GCU autotune candidate %s: %s", cfg, error)
                 raise resource_error("unknown", "unknown", "GCU registers") from error
-            # The symbol and preceding diagnostic context vary by kernel.
-            # Only reject the known ICALL relocation/PIC failure; other linker
-            # errors must still propagate instead of hiding compiler defects.
-            linker_failure = re.search(
-                r"ld\.lld: error: relocation R_DTU_ADDR16_(?:LO|HI)_ICALL "
-                r"cannot be used against symbol [^;\n]+; recompile with -fPIC",
-                str(error),
-            )
-            if linker_failure is not None:
+            # ld.lld can emit several errors in one invocation. Reject the
+            # candidate only if every error is a known ICALL relocation.
+            diagnostics = [line.strip() for line in lines if "error:" in line.lower()]
+            if diagnostics and all(
+                _ICALL_LINKER_ERROR.fullmatch(line) for line in diagnostics
+            ):
                 logger.warning("Rejecting GCU autotune candidate %s: %s", cfg, error)
-                raise compiler_error(str(error)) from error
+                # TorchGCU's parallel worker only skips OutOfResources.
+                raise resource_error(
+                    "unknown", "unknown", "GCU linker relocation"
+                ) from error
             raise
 
     setattr(precompile_gcu_config, _RESOURCE_ERROR_MARKER, True)

@@ -190,8 +190,9 @@ class TestCOpsPresentProbe:
     compiled vllm._C / mcoplib._C) already registered ``torch.ops._C``
     entries, so the environment is pinned via ``torch.ops._C`` fakes rather
     than asserted on the host: optional native-only ops must NOT count as
-    "present" (the registration skip must not fire for them), while any
-    query/fallback probe name must.
+    "present" (the registration skip must not fire for them), the query ops
+    must not either (``vllm_fl._C`` registers ``weak_ref_tensor`` on every
+    backend with the native plugin), and only a CUDA-fallback name does.
     """
 
     def test_optional_native_only_ops_do_not_count(self, monkeypatch):
@@ -204,14 +205,24 @@ class TestCOpsPresentProbe:
         monkeypatch.setattr(torch.ops, "_C", _FakeOps(), raising=False)
         assert _C_ops_present() is False
 
-    def test_query_probe_name_counts_as_present(self, monkeypatch):
-        """A cutlass query name flips the probe to True."""
+    def test_query_probe_name_does_not_count(self, monkeypatch):
+        """A cutlass query name is not evidence of a native vllm._C."""
 
         class _FakeOps:
             cutlass_scaled_mm_supports_fp8 = staticmethod(lambda cap: False)
 
         monkeypatch.setattr(torch.ops, "_C", _FakeOps(), raising=False)
-        assert _C_ops_present() is True
+        assert _C_ops_present() is False
+
+    def test_weak_ref_tensor_from_plugin_does_not_count(self, monkeypatch):
+        """vllm_fl._C registers weak_ref_tensor; that must not suppress
+        schema registration (kunlunxin silu_and_mul AttributeError)."""
+
+        class _FakeOps:
+            weak_ref_tensor = staticmethod(lambda t: t)
+
+        monkeypatch.setattr(torch.ops, "_C", _FakeOps(), raising=False)
+        assert _C_ops_present() is False
 
     def test_fallback_probe_name_counts_as_present(self, monkeypatch):
         """The CUDA-fallback name flips the probe to True too."""
