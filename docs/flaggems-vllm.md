@@ -91,6 +91,14 @@ The operator library handles MetaX's optional TLE support itself and selects
 the portable `persistent_topk` implementation when TLE is unavailable. The plugin
 does not rewrite the library's imports or modify its installed files.
 
+On MetaX C550 the standard sparse FlashMLA backend can use the public
+`concat_mla_q` operator to pack 1–32 BF16 queries with four local heads and
+512 + 64 channels into vLLM's existing query buffer. Enable
+`VLLM_FL_USE_FLAGGEMS_VLLM=1` and keep FlagGems enabled and preferred for
+`concat_mla_q`. Explicit sparse backend overrides remain in effect. Unsupported
+inputs and packages without the public API keep vLLM's existing packing path.
+Errors from a selected writer propagate to the caller.
+
 NVIDIA compatibility exclusions are loaded automatically from `nvidia.yaml`.
 No deployment blacklist append or CUDA/NCCL workaround is required. Validate
 both modes with the original model gates when updating FlagGems or the fused
