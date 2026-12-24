@@ -119,6 +119,7 @@ class TestMetaxDetection:
         """Without the env var and without mcoplib the probe is False."""
         monkeypatch.delenv("GEMS_VENDOR", raising=False)
         monkeypatch.setitem(__import__("sys").modules, "vllm.platforms", None)
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
         assert _is_metax_backend() is False
 
     def test_resolved_platform_hook_wins(self, monkeypatch):
