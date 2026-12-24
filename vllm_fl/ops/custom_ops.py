@@ -148,6 +148,10 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
                 # The OOT lookup key is a class name; public controls use the
                 # upstream snake_case name. The replacement accepts both aliases.
                 op_cls.name = op_name
+            elif op_name == "rotary_embedding":
+                # OOT lookup is keyed by exact class name; cover RoPE variants
+                # such as Llama3RotaryEmbedding that inherit RotaryEmbedding.
+                patch_oot_rotary_embedding_subclasses()
 
     # Apply platform-specific monkey-patches unconditionally (outside the OOT
     # registration loop) so they run even when the whitelist is empty or all ops
