@@ -152,7 +152,14 @@ def _is_metax_backend() -> bool:
                 return bool(is_metax(resolved))
             except Exception:
                 pass
-    if os.environ.get("GEMS_VENDOR", "").strip().lower() == "metax":
+    vendor = os.environ.get("GEMS_VENDOR", "").strip().lower()
+    if not vendor:
+        # DeviceInfo has already run by schema registration, but FlagGems
+        # does not write its detected vendor back to the environment. Earlier
+        # compatibility hooks also call this probe, so avoid importing it here.
+        device = getattr(sys.modules.get("flag_gems.runtime"), "device", None)
+        vendor = getattr(device, "vendor_name", None)
+    if vendor == "metax":
         return True
     try:
         return importlib.util.find_spec("mcoplib") is not None

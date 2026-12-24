@@ -34,7 +34,10 @@ def _load_registry(monkeypatch, schemas, *, native=False):
     # exercise their explicit fake native extension and unique schema namespaces,
     # so the process-wide capability probe must not bypass either code path.
     monkeypatch.setattr(module, "_C_ops_present", lambda: False)
-    monkeypatch.setattr(module, "_is_metax_backend", lambda: False)
+    # Exercise the real backend probe independently of the host and earlier tests.
+    monkeypatch.delenv("GEMS_VENDOR", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", None)
+    monkeypatch.setitem(sys.modules, "flag_gems.runtime", None)
     return module
 
 

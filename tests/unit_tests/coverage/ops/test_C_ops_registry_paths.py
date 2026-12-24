@@ -205,6 +205,7 @@ class TestIsMetaxBackendProbe:
     """``_is_metax_backend`` resolved-hook and find_spec branches."""
 
     def _fresh_registry(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "flag_gems.runtime", None)
         spec = importlib.util.spec_from_file_location(
             "supp_metax_probe_" + uuid.uuid4().hex[:8], _REGISTRY_PATH
         )
