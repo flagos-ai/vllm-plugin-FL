@@ -114,6 +114,66 @@ def test_oot_quant_registry_inherits_mxfp8_candidates(monkeypatch):
     assert linear_kernels._POSSIBLE_MXFP8_KERNELS[PlatformEnum.OOT] == [candidate]
 
 
+@pytest.mark.parametrize(
+    ("platform", "is_cuda"),
+    [(PlatformEnum.OOT, True), (PlatformEnum.OOT, False), (PlatformEnum.CUDA, True)],
+    ids=["nvidia-oot", "other-cuda-like-oot", "native-cuda"],
+)
+def test_oot_quant_registry_inherits_nvfp4_only_on_nvidia(
+    monkeypatch, platform, is_cuda
+):
+    from vllm.model_executor.kernels import linear as linear_kernels
+
+    from vllm_fl.quantization import quant_linear
+    from vllm_fl.quantization.w8a8 import moe, packed
+
+    for name in (
+        "_POSSIBLE_KERNELS",
+        "_POSSIBLE_INT8_KERNELS",
+        "_POSSIBLE_FP8_KERNELS",
+        "_POSSIBLE_FP8_BLOCK_KERNELS",
+        "_POSSIBLE_MXFP8_KERNELS",
+    ):
+        monkeypatch.setattr(linear_kernels, name, {})
+
+    monkeypatch.setattr(
+        quant_linear,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: is_cuda,
+            is_cuda_alike=lambda: True,
+            is_out_of_tree=lambda: platform == PlatformEnum.OOT,
+            is_cpu=lambda: False,
+            is_rocm=lambda: False,
+        ),
+    )
+    monkeypatch.setattr(linear, "register_fl_w8a8_linear_kernel", lambda _: True)
+    monkeypatch.setattr(moe, "install_fl_w8a8_moe_selector", lambda: None)
+    monkeypatch.setattr(packed, "install_packed_w8a8_scheme", lambda: None)
+
+    cuda_candidates = [object(), object()]
+    registry = {PlatformEnum.CUDA: cuda_candidates}
+    monkeypatch.setattr(linear_kernels, "_POSSIBLE_NVFP4_KERNELS", registry)
+
+    quant_linear.add_oot_quant_kernel()
+
+    if platform == PlatformEnum.OOT and is_cuda:
+        oot_candidates = registry[PlatformEnum.OOT]
+        assert oot_candidates == cuda_candidates
+        assert oot_candidates is not cuda_candidates
+
+        third_party_candidate = object()
+        oot_candidates.append(third_party_candidate)
+        quant_linear.add_oot_quant_kernel()
+        assert registry[PlatformEnum.OOT] is oot_candidates
+        assert registry[PlatformEnum.OOT] == [*cuda_candidates, third_party_candidate]
+    else:
+        assert PlatformEnum.OOT not in registry
+
+    assert registry[PlatformEnum.CUDA] is cuda_candidates
+    assert len(cuda_candidates) == 2
+
+
 def test_w8a8_linear_uses_common_flaggems_policy(monkeypatch):
     monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
     policy_calls = []
