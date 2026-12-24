@@ -13,6 +13,7 @@ from tests.run import TestCase as Case, TestRunner as Runner
 
 @pytest.fixture
 def serving_runner(monkeypatch, tmp_path):
+    monkeypatch.setenv("FL_TEST_PLATFORM", "musa")
     # The child uses the real serving fixture/helper, with a Python log-writing
     # process in place of the model server. No accelerator or model is loaded.
     probe = tmp_path / "test_service_probe.py"
