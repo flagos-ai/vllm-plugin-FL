@@ -443,3 +443,8 @@ def register_model():
             "GlmMoeDsaForCausalLM",
             "vllm_fl.models.glm_moe_dsa:GlmMoeDsaForCausalLM",
         )
+
+    if vendor_name == "evas":
+        from vllm_fl.dispatch.backends.vendor.evas.patches import apply_evas_patches
+
+        apply_evas_patches()
