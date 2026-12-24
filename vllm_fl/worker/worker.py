@@ -522,6 +522,22 @@ class WorkerFL(WorkerBase):
 
         from vllm_fl.worker.model_runner import ModelRunnerFL
 
+        vendor = getattr(current_platform, "vendor_name", None)
+        if vendor in ("iluvatar", "metax"):
+            from vllm_fl.quantization.minicpm5 import minicpm5_enabled
+
+            if minicpm5_enabled(self.vllm_config, vendor):
+                if vendor == "iluvatar":
+                    from vllm_fl.dispatch.backends.vendor.iluvatar.patches.runtime_hooks import (
+                        install_iluvatar_runtime_hooks as install_minicpm5_hooks,
+                    )
+                else:
+                    from vllm_fl.dispatch.backends.vendor.metax.patches.runtime_hooks import (
+                        install_metax_runtime_hooks as install_minicpm5_hooks,
+                    )
+
+                install_minicpm5_hooks()
+
         # Construct the model runner
         self.model_runner = ModelRunnerFL(self.vllm_config, self.device)
 
