@@ -332,6 +332,7 @@ Environment variables can override specific items from platform config. If not s
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `USE_FLAGGEMS` | `true` | Enable/disable FlagGems |
+| `VLLM_FL_MUSA_FUSED_MOE` | `0` | Set to `1` with `VLLM_FL_USE_FLAGGEMS_VLLM=1` to call the MThreads fused experts implementation for unquantized, contiguous BF16 SiLU inputs. LoRA, bias, activation clamping, expert maps and input-side router weighting keep the staged path. Dense graph replay requires a FlagGems-vllm build with the tail expert index fix. |
 | `VLLM_FL_FLAGOS_WHITELIST` | (none) | FlagGems ops whitelist (mutually exclusive with blacklist) |
 | `VLLM_FL_FLAGOS_BLACKLIST` | (none) | FlagGems ops blacklist (mutually exclusive with whitelist) |
 | `VLLM_FL_FLAGOS_BLACKLIST_APPEND` | (none) | Add exclusions without replacing the platform blacklist; ignored when a whitelist is active |
