@@ -6,7 +6,7 @@
 
 import gc
 import os
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from types import NoneType
@@ -188,6 +188,38 @@ def memory_profiling_fl(
     )
 
 
+class AsyncIntermediateTensors(IntermediateTensors):
+    """IntermediateTensors with lazy PP communication synchronization."""
+
+    def __init__(
+        self,
+        tensors: dict[str, torch.Tensor],
+        comm_handles: list[Any] | None = None,
+        comm_postprocess: list[Callable[[], None]] | None = None,
+    ) -> None:
+        super().__init__(tensors)
+        self._comm_handles = comm_handles
+        self._comm_postprocess = comm_postprocess
+        self._comm_waited = False
+
+    def wait_for_comm(self) -> None:
+        if self._comm_waited:
+            return
+        if self._comm_handles:
+            for handle in self._comm_handles:
+                handle.wait()
+        if self._comm_postprocess:
+            for fn in self._comm_postprocess:
+                fn()
+        self._comm_waited = True
+
+    def __getattribute__(self, name: str):
+        # Ensure `.tensors` is ready before use.
+        if name == "tensors" and not object.__getattribute__(self, "_comm_waited"):
+            object.__getattribute__(self, "wait_for_comm")()
+        return object.__getattribute__(self, name)
+
+
 class WorkerFL(WorkerBase):
     def __init__(
         self,
@@ -226,6 +258,8 @@ class WorkerFL(WorkerBase):
 
         # Buffers saved before sleep
         self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
+        # Pending non-blocking PP send work from the previous iteration
+        self._pp_send_work: list[Any] = []
 
         # Torch/CUDA profiler. Enabled and configured through profiler_config.
         # Profiler wrapper is created lazily in profile() when start is called,
@@ -996,6 +1030,13 @@ class WorkerFL(WorkerBase):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> ModelRunnerOutput | None:
+        # Ensure any previous non-blocking PP sends are complete.
+        pp_send_work = getattr(self, "_pp_send_work", None)
+        if pp_send_work:
+            for handle in pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
+
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
@@ -1029,13 +1070,28 @@ class WorkerFL(WorkerBase):
                     self.vllm_config, batch_desc.num_tokens
                 )
             }
-        if forward_pass and not get_pp_group().is_first_rank:
-            tensor_dict = get_pp_group().recv_tensor_dict(
-                all_gather_group=get_tp_group(),
-                all_gather_tensors=all_gather_tensors,
-            )
-            assert tensor_dict is not None
-            intermediate_tensors = IntermediateTensors(tensor_dict)
+        pp_group = get_pp_group()
+        if forward_pass and not pp_group.is_first_rank:
+            if hasattr(pp_group, "irecv_tensor_dict"):
+                tensor_dict, comm_handles, comm_postprocess = (
+                    pp_group.irecv_tensor_dict(
+                        all_gather_group=get_tp_group(),
+                        all_gather_tensors=all_gather_tensors,
+                    )
+                )
+                assert tensor_dict is not None
+                intermediate_tensors = AsyncIntermediateTensors(
+                    tensor_dict,
+                    comm_handles=comm_handles,
+                    comm_postprocess=comm_postprocess,
+                )
+            else:
+                tensor_dict = pp_group.recv_tensor_dict(
+                    all_gather_group=get_tp_group(),
+                    all_gather_tensors=all_gather_tensors,
+                )
+                assert tensor_dict is not None
+                intermediate_tensors = IntermediateTensors(tensor_dict)
 
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
@@ -1048,14 +1104,22 @@ class WorkerFL(WorkerBase):
         parallel_config = self.vllm_config.parallel_config
         assert (
             parallel_config.distributed_executor_backend != ("external_launcher")
-            and not get_pp_group().is_last_rank
+            and not pp_group.is_last_rank
         )
 
-        get_pp_group().send_tensor_dict(
-            output.tensors,
-            all_gather_group=get_tp_group(),
-            all_gather_tensors=all_gather_tensors,
-        )
+        # Launch non-blocking send of intermediate tensors when supported.
+        if hasattr(pp_group, "isend_tensor_dict"):
+            self._pp_send_work = pp_group.isend_tensor_dict(
+                output.tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors=all_gather_tensors,
+            )
+        else:
+            pp_group.send_tensor_dict(
+                output.tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors=all_gather_tensors,
+            )
 
         return None
 
