@@ -364,6 +364,9 @@ class PlatformFL(Platform):
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
+        from vllm_fl.attention.selector import prepare_attention_backend
+
+        prepare_attention_backend(vllm_config)
         parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
 
         cache_config = vllm_config.cache_config
@@ -517,6 +520,11 @@ class PlatformFL(Platform):
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
+        )
+        from vllm_fl.attention.selector import resolve_attention_backend
+
+        backend_path = resolve_attention_backend(
+            selected_backend, backend_path, attn_selector_config
         )
 
         logger.info_once(
@@ -679,6 +687,9 @@ class PlatformFL(Platform):
 
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
+        from vllm_fl.attention.config import update_attention_parser
+
+        update_attention_parser(parser)
         if cls.device_name == "npu":
             import vllm_fl.dispatch.backends.vendor.ascend  # noqa: F401
         if cls.vendor_name == "iluvatar":

@@ -86,12 +86,20 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
     the upstream select_unquantized_moe_backend oracle is monkey-patched
     so it picks native CUDA backends instead of returning (OOT, None).
     """
+    import vllm_fl.envs as fl_envs
     from vllm_fl.utils import (
         get_oot_blacklist,
         get_oot_whitelist,
         is_oot_enabled,
         use_flaggems_op,
     )
+
+    if fl_envs.USE_FLAGGEMS:
+        from vllm_fl.patches.flaggems_autotune import patch_flaggems_autotune
+        from vllm_fl.patches.index_put import patch_flaggems_index_put
+
+        patch_flaggems_autotune()
+        patch_flaggems_index_put()
 
     # Check if OOT registration is enabled
     if not is_oot_enabled():

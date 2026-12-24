@@ -6,7 +6,6 @@
 
 import dataclasses
 import weakref
-from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from typing import Any, ClassVar
@@ -23,6 +22,7 @@ from vllm.forward_context import (
     BatchDescriptor,
     get_forward_context,
     is_forward_context_available,
+    override_forward_context,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -71,6 +71,8 @@ class GraphEntry:
     # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
     input_tensors: list[torch.Tensor] | None = None
+    uniform_descriptor: BatchDescriptor | None = None
+    uniform_layers: tuple[str, ...] = ()
 
 
 def _copy_graph_inputs(
@@ -186,6 +188,32 @@ class GraphWrapper:
     def clear_graphs(self) -> None:
         self.concrete_graph_entries.clear()
 
+    def _capture_uniform_decode(self, entry, context, args, kwargs):
+        """Capture an optional decode graph for a shared FULL bucket."""
+        metadata = context.attn_metadata
+        if self.graph_runtime is not None or not isinstance(metadata, dict):
+            return
+        overrides = {}
+        groups = {}
+        for name, layer in metadata.items():
+            prepare = getattr(layer, "prepare_uniform_decode", None)
+            if prepare is not None:
+                first = groups.setdefault(id(layer), name)
+                overrides[name] = prepare() if name == first else overrides[first]
+        if not overrides:
+            return
+
+        descriptor = dataclasses.replace(entry.batch_descriptor, uniform=True)
+        decode_context = dataclasses.replace(
+            context, batch_descriptor=descriptor, attn_metadata=metadata | overrides
+        )
+        with override_forward_context(dataclasses.replace(decode_context)):
+            self.runnable(*args, **kwargs)
+        with override_forward_context(decode_context):
+            self._run_graph(decode_context, descriptor, args, kwargs)
+        entry.uniform_descriptor = descriptor
+        entry.uniform_layers = tuple(groups.values())
+
     def __call__(self, *args, **kwargs):
         if not is_forward_context_available():
             # No forward context means we are outside the normal
@@ -203,6 +231,9 @@ class GraphWrapper:
             return self.runnable(*args, **kwargs)
 
         assert batch_descriptor is not None
+        return self._run_graph(forward_context, batch_descriptor, args, kwargs)
+
+    def _run_graph(self, forward_context, batch_descriptor, args, kwargs):
         if batch_descriptor not in self.concrete_graph_entries:
             # create a new entry for this batch descriptor
             self.concrete_graph_entries[batch_descriptor] = GraphEntry(
@@ -210,6 +241,16 @@ class GraphWrapper:
             )
 
         entry = self.concrete_graph_entries[batch_descriptor]
+
+        if entry.uniform_descriptor is not None:
+            metadata = forward_context.attn_metadata
+            choices = {
+                metadata[name].use_uniform_decode for name in entry.uniform_layers
+            }
+            if len(choices) != 1:
+                raise RuntimeError("Inconsistent FULL decode graph selection")
+            if choices.pop():
+                entry = self.concrete_graph_entries[entry.uniform_descriptor]
 
         if entry.graph is None:
             if self.cudagraph_options.debug_log_enable:
@@ -220,6 +261,8 @@ class GraphWrapper:
                 )
             # validate that cudagraph capturing is legal at this point.
             validate_cudagraph_capturing_enabled()
+            if self.runtime_mode == CUDAGraphMode.FULL and not batch_descriptor.uniform:
+                self._capture_uniform_decode(entry, forward_context, args, kwargs)
 
             # FL-specific: TXDA needs one eager warmup iteration before
             # capture so flaggems/triton kernels are compiled and their
