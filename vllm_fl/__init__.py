@@ -408,6 +408,35 @@ def register_model():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "hygon":
+        # DeepSeek-V3.2 prerequisite patches for the HCU empty build: DSA
+        # indexer, MLA cache/query ops, and the sparse MLA prefill kernel.
+        # Install each independently so one missing optional dependency cannot
+        # disable the others or pin the platform; failures stay retryable.
+        for patch_module, patch_fn in (
+            (
+                "vllm_fl.dispatch.backends.vendor.hygon.patches.dsa_indexer",
+                "install_dsa_indexer_patches",
+            ),
+            (
+                "vllm_fl.dispatch.backends.vendor.hygon.patches.mla_cache_ops",
+                "register_mla_cache_ops",
+            ),
+            (
+                "vllm_fl.dispatch.backends.vendor.hygon.patches.sparse_mla",
+                "install_sparse_mla_patches",
+            ),
+        ):
+            try:
+                module = importlib.import_module(patch_module)
+                getattr(module, patch_fn)()
+            except Exception as exc:
+                logger.warning(
+                    "[vllm_fl] Hygon patch %s not installed: %s",
+                    patch_fn,
+                    exc,
+                )
+
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
             install_worker_cleanup,

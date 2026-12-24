@@ -715,6 +715,12 @@ class WorkerFL(WorkerBase):
                     )
 
                     v2_runner_compat.install_v2_runner_compat()
+                elif vendor == "hygon":
+                    from vllm_fl.dispatch.backends.vendor.hygon.v2_runner_compat import (
+                        install_v2_runner_compat,
+                    )
+
+                    install_v2_runner_compat()
                 elif current_platform.device_type == "musa":
                     _install_v2_runner_compat()
                 from vllm.v1.worker.gpu.model_runner import (

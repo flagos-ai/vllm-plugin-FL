@@ -31,6 +31,87 @@ def test_amd_sparse_mla_rejected_before_dispatch(monkeypatch):
     )
 
 
+def test_hygon_sparse_mla_rejects_non_bf16_kv_cache_before_dispatch(monkeypatch):
+    import torch
+
+    import vllm_fl.dispatch as fl_dispatch
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "vendor_name", "hygon")
+    called = []
+
+    def fake_dispatch(op_name, *, use_mla, use_sparse):
+        called.append((op_name, use_mla, use_sparse))
+        return "sparse_backend"
+
+    monkeypatch.setattr(fl_dispatch, "call_op", fake_dispatch)
+
+    for kv_cache_dtype in ("fp8", "fp8_ds_mla", "nvfp4_ds_mla", "float16"):
+        with pytest.raises(NotImplementedError, match="BF16 KV cache"):
+            PlatformFL.get_attn_backend_cls(
+                None,
+                SimpleNamespace(
+                    use_mla=True,
+                    use_sparse=True,
+                    kv_cache_dtype=kv_cache_dtype,
+                    dtype=torch.bfloat16,
+                ),
+            )
+    with pytest.raises(NotImplementedError, match="BF16 KV cache"):
+        PlatformFL.get_attn_backend_cls(
+            None,
+            SimpleNamespace(
+                use_mla=True,
+                use_sparse=True,
+                kv_cache_dtype="auto",
+                dtype=torch.float16,
+            ),
+        )
+    assert called == []
+
+    assert (
+        PlatformFL.get_attn_backend_cls(
+            None,
+            SimpleNamespace(
+                use_mla=True,
+                use_sparse=True,
+                kv_cache_dtype="auto",
+                dtype=torch.bfloat16,
+            ),
+        )
+        == "sparse_backend"
+    )
+    assert called == [("attention_backend", True, True)]
+
+
+def test_hygon_config_rejects_sparse_mla_non_bf16_kv_cache(monkeypatch):
+    import torch
+
+    from vllm_fl.platform import PlatformFL
+
+    monkeypatch.setattr(PlatformFL, "vendor_name", "hygon")
+    monkeypatch.setattr(PlatformFL, "device_type", "cuda")
+    config = _make_ascend_vllm_config()
+    config.model_config.use_mla = True
+    config.model_config.dtype = torch.bfloat16
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="deepseek_v32", index_topk=2048
+    )
+
+    config.cache_config.cache_dtype = "fp8"
+    with pytest.raises(NotImplementedError, match="BF16 KV cache"):
+        PlatformFL.check_and_update_config(config)
+
+    config.cache_config.cache_dtype = "auto"
+    config.model_config.dtype = torch.float16
+    with pytest.raises(NotImplementedError, match="BF16 KV cache"):
+        PlatformFL.check_and_update_config(config)
+
+    config.model_config.dtype = torch.bfloat16
+    PlatformFL.check_and_update_config(config)
+    assert config.parallel_config.worker_cls == "vllm_fl.worker.worker.WorkerFL"
+
+
 def _make_ascend_vllm_config(
     *, backend="eager", compilation_mode=None, cudagraph_mode=None, enforce_eager=False
 ):
