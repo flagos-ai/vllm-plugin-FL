@@ -29,7 +29,7 @@ from vllm.triton_utils import tl
 import vllm_fl.envs as fl_envs
 from vllm_fl.dispatch import CachedOp
 from vllm_fl.ops.fused_moe.activation import apply_moe_activation
-from vllm_fl.utils import has_native_triton_moe, use_flaggems
+from vllm_fl.utils import has_native_triton_moe, use_flaggems, use_flaggems_op
 
 _moe_align_block_size = CachedOp("moe_align_block_size")
 _invoke_fused_moe_triton_kernel = CachedOp("invoke_fused_moe_triton_kernel")
@@ -96,6 +96,40 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
             UnquantizedMoeBackend.BATCHED_TRITON,
         ]
     return _AVAILABLE_BACKENDS
+
+
+def is_flaggems_fused_moe_supported(
+    moe_config: FusedMoEConfig,
+) -> tuple[bool, str | None]:
+    """Check whether TritonExpertsFL can safely execute ``moe_config``.
+
+    Returns ``(True, None)`` when supported, or ``(False, reason)`` so
+    ``select_unquantized_moe_backend_oot`` can fall back to a native vLLM
+    MoE backend instead of failing at model startup or forward time.
+    """
+    parallel = getattr(moe_config, "moe_parallel_config", None)
+    if parallel is not None and getattr(parallel, "use_batched_activation_format", False):
+        return (
+            False,
+            "batched activation format is not supported by TritonExpertsFL",
+        )
+
+    check_fn = getattr(TritonExpertsFL, "is_supported_config", None)
+    if callable(check_fn):
+        try:
+            supported, reason = check_fn(
+                TritonExpertsFL,
+                moe_config,
+                None,
+                None,
+                mk.FusedMoEActivationFormat.Standard,
+            )
+        except Exception as exc:
+            return False, f"config capability check raised {type(exc).__name__}: {exc}"
+        if not supported:
+            return False, reason or "unsupported by TritonExpertsFL.is_supported_config"
+
+    return True, None
 
 
 ## Adopt from select_unquantized_moe_backend
@@ -177,16 +211,30 @@ def select_unquantized_moe_backend_oot(
         and envs.VLLM_ROCM_USE_AITER
         and envs.VLLM_ROCM_USE_AITER_MOE
     )
-    if (
+    flaggems_backend_requested = (
         prefer_flaggems_experts
         and runtime_platform.is_out_of_tree()
-        and use_flaggems()
         and (
             moe_config.moe_backend == "triton"
             or (moe_config.moe_backend == "auto" and not rocm_aiter_requested)
         )
-    ):
-        return UnquantizedMoeBackend.TRITON, TritonExpertsFL
+    )
+    if flaggems_backend_requested:
+        if not use_flaggems_op("fused_moe"):
+            logger.info_once(
+                "FlagGems fused_moe disabled by operator policy "
+                "(VLLM_FL_FLAGOS_BLACKLIST/WHITELIST or USE_FLAGGEMS); "
+                "falling back to native vLLM MoE backend."
+            )
+        else:
+            supported, reason = is_flaggems_fused_moe_supported(moe_config)
+            if supported:
+                return UnquantizedMoeBackend.TRITON, TritonExpertsFL
+            logger.warning_once(
+                "FlagGems TritonExpertsFL does not support this MoE config (%s); "
+                "falling back to native vLLM MoE backend.",
+                reason,
+            )
 
     if moe_config.is_lora_enabled:
         return UnquantizedMoeBackend.TRITON, backend_to_kernel_cls(
