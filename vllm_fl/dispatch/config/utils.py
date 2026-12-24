@@ -31,6 +31,7 @@ Configuration files are stored in this directory as YAML files:
 from __future__ import annotations
 
 import os
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,6 +40,23 @@ from vllm_fl.utils import VENDOR_DEVICE_MAP
 
 # Directory containing config files (config/)
 _CONFIG_DIR = Path(__file__).parent
+
+
+def _hygon_cat_compiler_verified() -> bool:
+    """Allow cat only with the validated Hygon compiler package."""
+    try:
+        if metadata.version("flagtree") != "0.7.0+hcu3.6":
+            return False
+    except metadata.PackageNotFoundError:
+        return False
+
+    # A separate Triton installation can shadow FlagTree. In particular, the
+    # legacy Hygon Triton build crashes while compiling the cat pointer branches.
+    try:
+        metadata.version("triton")
+    except metadata.PackageNotFoundError:
+        return True
+    return False
 
 
 def _is_nvidia_hopper() -> bool:
@@ -136,6 +154,14 @@ def load_platform_config(platform: Optional[str] = None) -> Optional[dict[str, A
             config = yaml.safe_load(f)
         if not isinstance(config, dict):
             return None
+        blacklist = config.get("flagos_blacklist")
+        if (
+            config_path.name == "hygon.yaml"
+            and isinstance(blacklist, list)
+            and "cat" in blacklist
+            and _hygon_cat_compiler_verified()
+        ):
+            config["flagos_blacklist"] = [op for op in blacklist if op != "cat"]
         if platform == "nvidia" and _is_nvidia_hopper():
             # Hopper's small BF16 GEMM uses unordered split-K atomic writes.
             # Keep CUDA GEMM in the ordinary public blacklist even when the

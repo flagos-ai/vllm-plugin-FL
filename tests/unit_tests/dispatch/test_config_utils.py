@@ -1,7 +1,10 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
+from importlib import metadata
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from vllm_fl.dispatch.config.utils import get_config_path, load_platform_config
 from vllm_fl.utils import get_flag_gems_whitelist_blacklist
@@ -109,3 +112,24 @@ def test_hopper_gemm_defaults_do_not_leak_into_other_architectures(monkeypatch):
         # The vendor-wide config also disables mm_out independently of the
         # Hopper-specific mm default.
         assert "mm_out" in config["flagos_blacklist"]
+
+@pytest.mark.parametrize(
+    "installed, cat_excluded",
+    [
+        ({"flagtree": "0.7.0+hcu3.6"}, False),
+        ({"triton": "3.6.0+gitc73250c4.staging"}, True),
+        ({"flagtree": "0.7.0+hcu3.6", "triton": "3.6.0"}, True),
+        ({"flagtree": "0.7.1+hcu3.6"}, True),
+        ({}, True),
+    ],
+)
+def test_hygon_cat_defaults_depend_on_compiler(monkeypatch, installed, cat_excluded):
+    def version(name):
+        if name not in installed:
+            raise metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr(metadata, "version", version)
+    monkeypatch.setattr("vllm_fl.dispatch.config.utils.get_platform_name", lambda: "hygon")
+    config = load_platform_config()
+    assert ("cat" in config["flagos_blacklist"]) is cat_excluded
