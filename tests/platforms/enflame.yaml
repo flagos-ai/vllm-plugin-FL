@@ -32,29 +32,26 @@ tolerance:
 device_overrides:
   s60:
     cases:
-      qwen3_6/27b_tp2_graph: &s60_tp2
-        llm: &s60_tp2_llm
-          max_model_len: 32768
-          gpu_memory_utilization: 0.90
-          max_num_seqs: 128
-          trust_remote_code: true
-          # Bound prefill/profile workspace independently of decode capture sizes.
-          max_num_batched_tokens: 4096
-          disable_custom_all_reduce: false
-          compilation_config:
-            mode: NONE
-            cudagraph_mode: FULL_DECODE_ONLY
-        serve:
-          # Cold-cache 35B graph profiling and warmup can exceed 40 minutes.
-          # Allow 60 minutes for the service to become ready at 10-second intervals.
-          startup_retries: 360
-      qwen3_6/35b_a3b_tp2_eager: *s60_tp2
-      qwen3_6/35b_a3b_tp2_graph: *s60_tp2
-      qwen3_6/27b_tp2_eager:
-        <<: *s60_tp2
-        llm:
-          <<: *s60_tp2_llm
-          gpu_memory_utilization: 0.80
+      - qwen3_6/27b_tp2_eager
+      - qwen3_6/27b_tp2_graph
+      - qwen3_6/35b_a3b_tp2_eager
+      - qwen3_6/35b_a3b_tp2_graph
+    llm:
+      max_model_len: 32768
+      # Retain the original S60 budget for the CI reproduction.
+      gpu_memory_utilization: 0.90
+      max_num_seqs: 128
+      trust_remote_code: true
+      # Bound prefill/profile workspace independently of decode capture sizes.
+      max_num_batched_tokens: 4096
+      disable_custom_all_reduce: false
+      compilation_config:
+        mode: NONE
+        cudagraph_mode: FULL_DECODE_ONLY
+    serve:
+      # Cold-cache 35B graph profiling and warmup can exceed 40 minutes.
+      # Allow 60 minutes for the service to become ready at 10-second intervals.
+      startup_retries: 360
 
 env_defaults:
   VLLM_PLUGINS: "fl"

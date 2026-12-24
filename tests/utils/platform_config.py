@@ -330,9 +330,6 @@ class PlatformConfig:
                 llm:
                   gpu_memory_utilization: 0.9
 
-        Alternatively, ``cases`` can map each ``model/case`` name to its own
-        model config overrides.
-
         The ``tolerance`` key under the same device remains reserved for
         numerical tolerance overrides and is not treated as a model override.
         """
@@ -340,21 +337,11 @@ class PlatformConfig:
         if not isinstance(dev_override, dict):
             return {}
 
-        case_key = f"{model}/{case}"
         cases = dev_override.get("cases", []) or []
-        if isinstance(cases, dict):
-            overrides = cases.get(case_key, {})
-            if not isinstance(overrides, dict):
-                raise TypeError(
-                    f"device_overrides.{self.device}.cases[{case_key!r}] "
-                    "must be a mapping"
-                )
-            return overrides
         if not isinstance(cases, list):
-            raise TypeError(
-                f"device_overrides.{self.device}.cases must be a list or mapping"
-            )
+            raise TypeError(f"device_overrides.{self.device}.cases must be a list")
 
+        case_key = f"{model}/{case}"
         if case_key not in cases:
             return {}
 
