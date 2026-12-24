@@ -31,10 +31,12 @@ Configuration files are stored in this directory as YAML files:
 from __future__ import annotations
 
 import os
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
 import yaml
+from packaging.version import InvalidVersion, Version
 
 from vllm_fl.utils import VENDOR_DEVICE_MAP
 
@@ -175,6 +177,19 @@ def get_per_op_order(config: dict | None = None) -> dict[str, list[str]] | None:
     return result if result else None
 
 
+def _flaggems_supports_schema_exclusions() -> bool:
+    # FlagGems #11492 added ATen schema matching to the exclusion filter
+    # (included in 5.5.0rc1.post20261211+ release wheels and 5.5.0rc2.dev20261211+).
+    try:
+        installed = Version(version("flag-gems"))
+        return installed >= Version("5.5.0rc2.dev20261211") or (
+            Version("5.5.0rc1.post20261211") <= installed < Version("5.5.0rc2.dev0")
+        )
+    except (PackageNotFoundError, InvalidVersion):
+        # A bare name keeps the unsafe tensor kernel native on both registrars.
+        return False
+
+
 def get_flagos_blacklist(config: dict | None = None) -> list[str] | None:
     """
     Extract FlagOS operator blacklist from config.
@@ -185,15 +200,25 @@ def get_flagos_blacklist(config: dict | None = None) -> list[str] | None:
     Returns:
         List of blacklisted FlagOS operator names.
     """
-    if config is None:
+    platform_default = config is None
+    if platform_default:
         config = load_platform_config()
     if config is None:
         return None
 
     blacklist = config.get("flagos_blacklist", [])
-    if isinstance(blacklist, list):
-        return [str(op) for op in blacklist]
-    return None
+    if not isinstance(blacklist, list):
+        return None
+    ops = [str(op) for op in blacklist]
+    if (
+        platform_default
+        and "ne_.Tensor" in ops
+        and get_platform_name() == "ascend"
+        and not _flaggems_supports_schema_exclusions()
+    ):
+        # FlagGems 5.4 only matches the tensor implementation's name.
+        ops[ops.index("ne_.Tensor")] = "ne_"
+    return ops
 
 
 def get_flagos_whitelist(config: dict | None = None) -> list[str] | None:

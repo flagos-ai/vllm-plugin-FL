@@ -30,6 +30,7 @@ _PLATFORM_VISIBLE_DEVICE_ENV: dict[str, str] = {
     "enflame": "TOPS_VISIBLE_DEVICES",
     "musa": "MTHREADS_VISIBLE_DEVICES",
     "sunrise": "TANG_VISIBLE_DEVICES",
+    "evas": "EV_SET_DEVICES",
 }
 
 
@@ -42,6 +43,15 @@ def get_visible_device_env_var() -> str:
     if backend in ("ascend", "sunrise"):
         return _PLATFORM_VISIBLE_DEVICE_ENV[backend]
     return "CUDA_VISIBLE_DEVICES"
+
+
+def _evas_runtime():
+    """Return the LPU runtime; importing torch_lpu attaches ``torch.lpu``."""
+    try:
+        import torch_lpu  # noqa: F401 -- the import is what attaches torch.lpu
+    except (ImportError, OSError):
+        return None
+    return getattr(torch, "lpu", None)
 
 
 def _txda_runtime():
@@ -100,6 +110,9 @@ def get_backend() -> str:
         return "enflame" if runtime is not None and runtime.is_available() else "cpu"
     if _BACKEND:
         return {"txda": "tsingmicro", "iluvatar": "tianshu"}.get(_BACKEND, _BACKEND)
+    evas = _evas_runtime()
+    if evas is not None and evas.is_available():
+        return "evas"
     if _is_metax_backend():
         return "metax"
     # Check TXDA before CUDA: transfer_to_txda may expose CUDA-style aliases.
@@ -153,6 +166,9 @@ def is_accelerator_available() -> bool:
     if backend == "sunrise":
         sunrise = _get_sunrise_runtime()
         return sunrise is not None and sunrise.is_available()
+    if backend == "evas":
+        lpu = _evas_runtime()
+        return lpu is not None and lpu.is_available()
     return backend not in ("cpu", "")
 
 
@@ -176,6 +192,8 @@ def get_device(index: int = 0) -> torch.device:
         if _get_sunrise_runtime() is None:
             raise RuntimeError("Sunrise selected but torch_ptpu/PTPU is unavailable")
         return torch.device(f"ptpu:{index}")
+    elif backend == "evas":
+        return torch.device(f"lpu:{index}")
     return torch.device("cpu")
 
 
@@ -188,6 +206,7 @@ def get_device_count() -> int:
             if getattr(torch, "musa", None) and torch.musa.is_available():
                 return torch.musa.device_count()
         except ImportError:
+            # The optional MUSA backend is absent on other platforms.
             pass
         return 0
 
@@ -217,6 +236,10 @@ def get_device_count() -> int:
         sunrise = _get_sunrise_runtime()
         if sunrise is not None and sunrise.is_available():
             return sunrise.device_count()
+    elif backend == "evas":
+        lpu = _evas_runtime()
+        if lpu is not None and lpu.is_available():
+            return lpu.device_count()
     return 0
 
 

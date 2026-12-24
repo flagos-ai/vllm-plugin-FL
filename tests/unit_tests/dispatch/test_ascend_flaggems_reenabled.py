@@ -53,13 +53,17 @@ def _strict_policy():
 
 
 @contextmanager
-def _enable(op, *, native=False):
+def _enable(schema, *, native=False):
     with _strict_policy():
-        registered = flag_gems.all_registered_ops()
+        # Implementations can change names (e.g. _index_select_generic) or
+        # serve multiple overloads. Check the actual ATen registration.
+        registered = flag_gems.all_registered_keys()
         if native:
-            assert op not in registered, f"{op} must use the native implementation"
+            assert schema not in registered, (
+                f"{schema} must use the native implementation"
+            )
         else:
-            assert op in registered, f"{op} was not registered"
+            assert schema in registered, f"{schema} was not registered"
         yield
         torch.npu.synchronize()
 
@@ -94,7 +98,16 @@ def _assert(actual, expected, dtype, *, reduction=False):
 
 
 @pytest.mark.parametrize(
-    "op", ["add", "sub", "mul", "true_divide", "rsqrt", "reciprocal", "silu"]
+    "op",
+    [
+        "add.Tensor",
+        "sub.Tensor",
+        "mul.Tensor",
+        "true_divide.Tensor",
+        "rsqrt",
+        "reciprocal",
+        "silu",
+    ],
 )
 def test_flaggems_arithmetic_on_npu(op):
     for dtype in (torch.float32, torch.bfloat16):
@@ -112,10 +125,10 @@ def test_flaggems_arithmetic_on_npu(op):
                 "silu": F.silu,
             }
             binary = {
-                "add": lambda x, y: torch.add(x, y, alpha=0.5),
-                "sub": lambda x, y: torch.sub(x, y, alpha=0.5),
-                "mul": torch.mul,
-                "true_divide": torch.true_divide,
+                "add.Tensor": lambda x, y: torch.add(x, y, alpha=0.5),
+                "sub.Tensor": lambda x, y: torch.sub(x, y, alpha=0.5),
+                "mul.Tensor": torch.mul,
+                "true_divide.Tensor": torch.true_divide,
             }
             if op in unary:
                 expected = unary[op](cpu.float())
@@ -136,7 +149,7 @@ def test_default_ascend_inplace_mul_preserves_vision_interpolation():
     npu_weights = weights.to("npu")
     expected = embeds * weights
 
-    with _enable("mul_", native=True):
+    with _enable("mul_.Tensor", native=True):
         actual = npu_embeds.mul_(npu_weights)
         assert actual is npu_embeds
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
@@ -212,14 +225,16 @@ def test_flaggems_indexing_and_layout_on_npu(op):
                 with _enable(op):
                     actual = functions[op](npu, npu_index)
                 torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    if op == "index_select":
-        cpu, npu = _inputs(torch.float32, "strided")
-        index = torch.empty((0,), dtype=torch.int64)
-        npu_index = index.to("npu")
-        expected = getattr(torch, op)(cpu, 1, index)
-        with _enable(op):
-            actual = getattr(torch, op)(npu, 1, npu_index)
-        torch.testing.assert_close(actual.cpu(), expected)
+
+
+def test_flaggems_index_select_empty_index_on_npu():
+    cpu, npu = _inputs(torch.float32, "strided")
+    index = torch.empty((0,), dtype=torch.int64)
+    npu_index = index.to("npu")
+    expected = torch.index_select(cpu, 1, index)
+    with _enable("index_select"):
+        actual = torch.index_select(npu, 1, npu_index)
+    torch.testing.assert_close(actual.cpu(), expected)
 
 
 def test_flaggems_reduction_max_on_npu():
@@ -250,13 +265,13 @@ def test_default_ascend_integer_sum_uses_native():
         npu = cpu.to("npu")
         expected = torch.sum(cpu, dim=1)
         assert expected.dtype == torch.int64
-        with _enable("sum_dim", native=True):
+        with _enable("sum.dim_IntList", native=True):
             actual = torch.sum(npu, dim=1)
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
-    "op", ["eq_scalar", "ge_scalar", "floor_divide", "bitwise_not"]
+    "op", ["eq.Scalar", "ge.Scalar", "floor_divide", "bitwise_not"]
 )
 def test_default_ascend_integer_and_boolean_on_npu(op):
     for dtype in (torch.int32, torch.int64):
@@ -264,8 +279,8 @@ def test_default_ascend_integer_and_boolean_on_npu(op):
         cpu = cpu_base[:, ::2]
         npu = cpu_base.to("npu")[:, ::2]
         functions = {
-            "eq_scalar": lambda x: torch.eq(x, -3),
-            "ge_scalar": lambda x: torch.ge(x, 0),
+            "eq.Scalar": lambda x: torch.eq(x, -3),
+            "ge.Scalar": lambda x: torch.ge(x, 0),
             "floor_divide": lambda x: torch.floor_divide(x, 3),
             "bitwise_not": torch.bitwise_not,
         }
@@ -454,7 +469,7 @@ def test_default_ascend_gdn_prefill_output_and_state_on_npu(has_initial):
     cache_indices = torch.tensor([1], dtype=torch.int32, device="npu")
     initial_mask = torch.tensor([has_initial], device="npu")
     with _enable("conv1d", native=True):
-        assert "conv2d" in flag_gems.all_registered_ops()
+        assert "conv2d" in flag_gems.all_registered_keys()
         actual = causal_conv1d_fn(
             npu.T,
             npu_weight,
@@ -558,7 +573,7 @@ def test_default_ascend_empty_randn_uses_native():
     # The pinned FlagGems kernel launches with coreDim=0 for an empty shape.
     with _enable("randn", native=True):
         # Native randn decomposes into normal_, which also needs exclusion.
-        assert "normal_" not in flag_gems.all_registered_ops()
+        assert "normal_" not in flag_gems.all_registered_keys()
         actual = torch.randn((0, 33), dtype=torch.float32, device="npu")
     torch.testing.assert_close(actual.cpu(), torch.empty((0, 33)))
 
@@ -587,14 +602,19 @@ def test_silu_and_mul_flaggems_fallback_on_npu(dtype, layout):
 
 @pytest.mark.parametrize("scalar", [False, True])
 def test_default_ascend_ne_inplace_preserves_strided_values(scalar):
-    cpu, npu = _inputs(torch.float32, "strided")
+    # Check the untouched odd columns too. A flat write into this stride-2
+    # view can corrupt values that are invisible through the view itself.
+    expected = torch.linspace(-1.75, 2.25, 17 * 66).reshape(17, 66)
+    npu_storage = expected.to("npu")
+    cpu, npu = expected[:, ::2], npu_storage[:, ::2]
     other = 0.25 if scalar else cpu.flip(-1).contiguous()
-    expected = cpu.clone().ne_(other)
+    cpu.ne_(other)
     npu_other = other if scalar else other.to("npu")
     storage = npu.data_ptr()
-    with _enable("ne_scalar_" if scalar else "ne_", native=not scalar):
+    with _enable("ne_.Scalar" if scalar else "ne_.Tensor", native=not scalar):
+        # FlagGems 5.4 binds these aliases to the same ATen keys.
         registered = set(flag_gems.all_registered_ops())
         assert not {"not_equal_scalar_", "not_equal_"} & registered
         actual = npu.ne_(npu_other)
         assert actual is npu and actual.data_ptr() == storage
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(npu_storage.cpu(), expected, rtol=0, atol=0)

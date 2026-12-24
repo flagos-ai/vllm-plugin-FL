@@ -12,7 +12,10 @@ from .utils import input_guard
 from vllm_fl.utils import use_flaggems_op
 
 if use_flaggems_op("chunk_gated_delta_rule_fwd"):
-    import flag_gems.fused.FLA as _chunk_impl
+    try:
+        import flag_gems.fused.FLA as _chunk_impl
+    except ImportError:  # FlagGems >= 5.5 rc moved it to deprecated
+        import flag_gems.deprecated.FLA as _chunk_impl
 else:
     from vllm.third_party.flash_linear_attention.ops import chunk as _chunk_impl
 
