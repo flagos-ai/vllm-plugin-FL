@@ -113,7 +113,6 @@ class TestCompileOrWarmUp:
         )
 
     def test_none_mode_no_compile_sizes_runs_nothing(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -138,7 +137,6 @@ class TestCompileOrWarmUp:
         assert hasattr(result, "capture_time_s") or isinstance(result, object)
 
     def test_vllm_compile_mode_collects_sizes(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.VLLM_COMPILE,
             backend="eager",
@@ -159,7 +157,6 @@ class TestCompileOrWarmUp:
         assert runs == [256, 128]
 
     def test_compile_ranges_extend_warmup(self, monkeypatch):
-
         class _Range:
             def __init__(self, a, b):
                 self.start, self.end = a, b
@@ -185,7 +182,6 @@ class TestCompileOrWarmUp:
         assert runs == [64]  # range end appended, no overlap with any size
 
     def test_txda_skips_generic_kernel_warmup(self, monkeypatch, caplog):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -210,7 +206,6 @@ class TestCompileOrWarmUp:
         )
 
     def test_kernel_warmup_import_error_is_swallowed(self, monkeypatch, caplog):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",
@@ -233,7 +228,6 @@ class TestCompileOrWarmUp:
         assert any("kernel_warmup skipped" in r.message for r in caplog.records)
 
     def test_capture_model_runs_when_not_eager(self, monkeypatch):
-
         compilation = _ns(
             mode=CompilationMode.NONE,
             backend="eager",

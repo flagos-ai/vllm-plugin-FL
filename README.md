@@ -64,6 +64,7 @@ or graph configuration works on every platform.
 | AMD | Radeon PRO W7900D (gfx1100) | Supported | [AMD](./docs/usage/amd.md) |
 | Sunrise | PTPU | Supported | [Sunrise](./docs/usage/sunrise.md) |
 | Tsingmicro | TX8110 / TXDA 81 | Supported; eager only | [Tsingmicro](./docs/usage/tsingmicro.md) |
+| EVAS | E100 / E200 | Supported | [EVAS](./docs/usage/evas.md) |
 
 ARM64 CPU validation on vLLM 0.32.0 is not documented in this branch.
 

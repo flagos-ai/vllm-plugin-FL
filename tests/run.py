@@ -138,6 +138,14 @@ class TestRunner:
             os.environ.pop("VLLM_FL_FLAGOS_WHITELIST", None)
             os.environ.pop("BASH_ENV", None)
             print("[run] Kunlunxin: FlagGems whitelist is unset in test processes.")
+        elif self.config.platform == "evas":
+            os.environ.pop("VLLM_FL_FLAGOS_WHITELIST", None)
+            os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+            print(
+                "[run] EVAS: serve/worker config: "
+                "VLLM_FL_FLAGOS_WHITELIST=<unset>, "
+                "VLLM_USE_V2_MODEL_RUNNER=<unset> (upstream default V2)."
+            )
 
         # Inject platform info as env vars for conftest.py to read
         os.environ["FL_TEST_PLATFORM"] = self.config.platform
