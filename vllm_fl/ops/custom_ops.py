@@ -112,18 +112,32 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
         ops_to_register = list(OOT_OPS.keys())
 
     # FusedMoE is not present in OOT_OPS because it is a factory, but it still
-    # follows the same whitelist/blacklist policy as registered OOT classes.
+    # follows both the OOT whitelist/blacklist policy and the FlagGems operator
+    # policy (VLLM_FL_FLAGOS_BLACKLIST / VLLM_FL_FLAGOS_WHITELIST / platform defaults).
     active_whitelist = env_whitelist if env_whitelist is not None else whitelist
-    fused_moe_enabled = (
+    fused_moe_oot_allowed = (
         active_whitelist is None or "fused_moe" in active_whitelist
     ) and "fused_moe" not in blacklist
+    fused_moe_flaggems_allowed = use_flaggems_op("fused_moe")
+    fused_moe_enabled = fused_moe_oot_allowed and fused_moe_flaggems_allowed
 
     # Apply blacklist to class-based OOT ops.
     ops_to_register = [op for op in ops_to_register if op not in blacklist]
 
-    # If fused_moe is excluded (blacklisted or not in the active whitelist),
+    # If fused_moe is excluded (by OOT whitelist/blacklist or FlagGems op policy),
     # patch the upstream oracle so in-tree FusedMoE works on OOT platforms.
     if not fused_moe_enabled:
+        if not fused_moe_oot_allowed:
+            logger.info(
+                "Skipping OOT fused_moe registration (excluded by OOT "
+                "whitelist/blacklist); falling back to native vLLM MoE backend."
+            )
+        else:
+            logger.info(
+                "Skipping OOT fused_moe registration (disabled by FlagGems op "
+                "policy / VLLM_FL_FLAGOS_BLACKLIST); falling back to native "
+                "vLLM MoE backend."
+            )
         _patch_unquantized_moe_oracle(prefer_flaggems_experts=False)
 
     for op_name in ops_to_register:
