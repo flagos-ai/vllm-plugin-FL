@@ -166,6 +166,28 @@ def _forward(
 
 
 @pytest.mark.gpu
+def test_thead_flash_attn_supports_sinks(ppu_attention):
+    import vllm.v1.attention.backends.flash_attn as flash_attn_mod
+    from vllm.platforms.interface import DeviceCapability
+
+    assert flash_attn_mod.flash_attn_supports_sinks() is True
+    assert (
+        ppu_attention.TheadFlashAttentionBackend.supports_combination(
+            head_size=128,
+            dtype=torch.bfloat16,
+            kv_cache_dtype="auto",
+            block_size=16,
+            use_mla=False,
+            has_sink=True,
+            use_sparse=False,
+            use_mm_prefix=False,
+            device_capability=DeviceCapability(8, 0),
+        )
+        is None
+    )
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize(
     "query_lens,sequence_lens",
