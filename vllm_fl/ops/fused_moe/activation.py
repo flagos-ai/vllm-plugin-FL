@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -5,10 +7,32 @@ from vllm.model_executor.layers.fused_moe.activation import (
     apply_moe_activation as upstream_apply_moe_activation,
 )
 
+import vllm_fl.envs as fl_envs
 from vllm_fl.dispatch import CachedOp
+from vllm_fl.utils import use_flaggems_op
 
 _silu_and_mul = CachedOp("silu_and_mul")
 _gelu_and_mul = CachedOp("gelu_and_mul")
+
+# MetaX/FlagGems: write SiLU(gate) * up directly into the caller's contiguous
+# output buffer instead of allocating a temporary and copying it back.
+# Rollback: VLLM_FL_MOE_SILU_OUT=0 and restart the service.
+_MOE_SILU_OUT = os.environ.get("VLLM_FL_MOE_SILU_OUT", "1").lower() not in (
+    "0",
+    "false",
+    "no",
+)
+
+
+def _can_use_flag_gems_silu_out() -> bool:
+    try:
+        from vllm.platforms import current_platform
+    except Exception:
+        return False
+    return (
+        getattr(current_platform, "vendor_name", None) == "metax"
+        and use_flaggems_op("silu_and_mul")
+    )
 
 
 def apply_moe_activation(
@@ -37,7 +61,22 @@ def apply_moe_activation(
     # Activations with gated multiplication (gate × activation(up))
     if activation == MoEActivation.SILU:
         if clamp_limit is None:
-            output.copy_(_silu_and_mul(None, input))
+            if (
+                _MOE_SILU_OUT
+                and input.is_contiguous()
+                and output.is_contiguous()
+                and input.dtype == output.dtype
+                and _can_use_flag_gems_silu_out()
+            ):
+                if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
+                    from flaggems_vllm import silu_and_mul_out
+                else:
+                    from flag_gems import silu_and_mul_out
+
+                dim = input.shape[-1] // 2
+                silu_and_mul_out(input[..., :dim], input[..., dim:], output)
+            else:
+                output.copy_(_silu_and_mul(None, input))
         else:
             if input.device.type == "cpu":
                 # The imported GPU clamp kernel cannot accept CPU tensors.

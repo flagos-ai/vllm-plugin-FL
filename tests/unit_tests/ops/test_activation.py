@@ -91,3 +91,61 @@ def test_fused_moe_clamped_silu_uses_upstream_math(monkeypatch):
         clamp_limit=7.0,
     )
     ordinary_silu.assert_not_called()
+
+
+def test_fused_moe_silu_writes_output_in_place(monkeypatch):
+    import flag_gems
+
+    import vllm_fl.ops.fused_moe.activation as activation_module
+
+    input_tensor = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    output_tensor = torch.empty(2, 4)
+    calls = []
+
+    def fake_silu_and_mul_out(gate, up, out):
+        calls.append((gate, up, out))
+        out.copy_(torch.nn.functional.silu(gate) * up)
+
+    monkeypatch.setattr(activation_module, "_MOE_SILU_OUT", True)
+    monkeypatch.setattr(activation_module, "_can_use_flag_gems_silu_out", lambda: True)
+    monkeypatch.setattr(flag_gems, "silu_and_mul_out", fake_silu_and_mul_out)
+    monkeypatch.setattr(
+        activation_module,
+        "_silu_and_mul",
+        lambda *args, **kwargs: pytest.fail("temporary copy path must not run"),
+    )
+
+    result = activation_module.apply_moe_activation(
+        activation_module.MoEActivation.SILU, output_tensor, input_tensor
+    )
+
+    assert result is output_tensor
+    assert len(calls) == 1
+    gate, up, out = calls[0]
+    assert out is output_tensor
+    assert torch.equal(gate, input_tensor[..., :4])
+    assert torch.equal(up, input_tensor[..., 4:])
+    torch.testing.assert_close(
+        output_tensor,
+        torch.nn.functional.silu(input_tensor[..., :4]) * input_tensor[..., 4:],
+    )
+
+
+def test_fused_moe_silu_out_rollback_uses_copy(monkeypatch):
+    import vllm_fl.ops.fused_moe.activation as activation_module
+
+    input_tensor = torch.randn(2, 8)
+    output_tensor = torch.empty(2, 4)
+    sentinel = torch.randn(2, 4)
+    monkeypatch.setattr(activation_module, "_MOE_SILU_OUT", False)
+    monkeypatch.setattr(activation_module, "_can_use_flag_gems_silu_out", lambda: True)
+    monkeypatch.setattr(
+        activation_module, "_silu_and_mul", lambda *args, **kwargs: sentinel
+    )
+
+    result = activation_module.apply_moe_activation(
+        activation_module.MoEActivation.SILU, output_tensor, input_tensor
+    )
+
+    assert result is output_tensor
+    assert torch.equal(output_tensor, sentinel)
