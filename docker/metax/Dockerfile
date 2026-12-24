@@ -62,6 +62,7 @@ RUN PYTHONPATH=/opt/triton \
         "setuptools-scm>=8.0" \
         scikit-build-core==0.11
 
+ENV GEMS_VENDOR=metax
 
 # ---------- test stage ----------
 FROM base AS test

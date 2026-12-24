@@ -1,6 +1,6 @@
 # Kunlunxin P800 on `0.5.0-dev`
 
-## Runtime requirements
+## Published CI image requirements
 
 | Component | Requirement |
 |-----------|-------------|
@@ -8,58 +8,54 @@
 | Host driver | `5.0.21.47` |
 | Container XPU runtime (XRE) | `5.37.1` |
 | Python | 3.10 with the FlagOS wheel and matching Kunlunxin runtime packages |
-| vLLM | `0.32.0+flagos` from the Kunlunxin package index |
-| PyTorch | `2.9.0+cu129` from the application image |
+| vLLM | `0.32.0+flagos` wheel for Python 3.10 and XRE 5.37.1 |
+| PyTorch | `2.9.0+cu129` from the official FlagOS Runtime |
 | FlagTree and Triton | FlagTree `0.7.0+xpu3.6`, Triton `3.6.0` |
-| FlagGems | `5.4.0` |
-| FlagGems-vLLM | [`8ae5c22`](https://github.com/flagos-ai/FlagGems-vllm/commit/8ae5c22f5af6d650216f881c329c4dff20c182e1) based on `v0.2.0`, with Kunlunxin Runner V2 sampling penalties and grammar masking |
+| FlagGems | `5.5.0.dev20261129` |
+| FlagGems-vLLM | `0.3.0.dev20261129` plus the pinned Kunlunxin Runner V2 provider source (`8ae5c22f`) in the image recipe |
 | FlagCX | `0.14.1+xre5.37.1` for tensor-parallel inference |
 
-The prebuilt runtime includes the versions in the table and the dependencies
-needed to install the plugin from your checkout. The image's Python is in
-`/flagos/bin`. Its base comes from the
-[FlagOS application release](https://flagos-ai.github.io/release-info/application/vllm0.24.0-kunlunxin-xre5.37.1/).
+The published CI image includes the stack above and the dependencies needed to
+install the plugin from your checkout. Its Python is in `/flagos/bin`.
 
 ## Pull the runtime image
 
 ```sh
-KUNLUNXIN_IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-kunlunxin-pr726-runtime-7c7329e@sha256:93caedbfc36d665c2e7d9f70a38bbb2501a860c9389be660888b0b6d66bc4402
+KUNLUNXIN_IMAGE=harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev
 docker pull "$KUNLUNXIN_IMAGE"
 ```
 
-The runtime build applies the [Python 3.10 compatibility patch](../../docker/kunlunxin/python310_compat.py)
-to the pinned vLLM wheel. To rebuild the runtime from this checkout, use
-`docker build --target runtime -f docker/kunlunxin/Dockerfile -t kunlunxin-vllm:0.32.0 .`.
-The P800 CI jobs use the same digest-pinned prebuilt runtime and install the checkout under test.
-A source build of [upstream vLLM 0.32.0](https://github.com/vllm-project/vllm/blob/v0.32.0/pyproject.toml)
-in empty mode is also accepted by CI on Python 3.11–3.13.
+Build the CI image with `bash docker/build.sh --platform kunlunxin --target ci`.
+The recipe uses the FlagOS Runtime 2.2.0 base image
+(`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.2.0`)
+with Python 3.10. It installs `flagcx==0.14.1+xre5.37.1` from the Kunlunxin
+index because the Runtime does not ship the Python 3.10 `flagcx` package,
+installs FlagGems-vLLM from the daily index, and replaces it with the pinned
+Kunlunxin provider source commit `8ae5c22f` that carries the P800 Runner V2
+sampling and grammar ops. It then installs `vllm==0.32.0+flagos`. The plugin
+still requires the legacy `xtorch_ops` API for Kunlunxin attention, as tracked
+in [build-infra #2180](https://github.com/flagos-ai/build-infra/issues/2180).
+CI installs only the Python-only plugin from the checkout.
 
 ## Start a service
 
-From the plugin checkout, archive the commit you want to run. Select four
-available cards and mount the model directory read-only.
+Use the prepared CI image, build and install the plugin from the checkout you
+want to run, and select four available cards. Mount the model directory read-only.
 
 ```sh
-PLUGIN_ARCHIVE=$(mktemp --suffix=.tar.gz)
-git archive --format=tar.gz -o "$PLUGIN_ARCHIVE" HEAD
 docker run --rm -it --ipc=host \
   --device /dev/xpuctrl --device /dev/xpu0 --device /dev/xpu1 \
   --device /dev/xpu2 --device /dev/xpu3 \
   -p 127.0.0.1:8000:8000 -v /data/models:/data/models:ro \
-  -v "$PLUGIN_ARCHIVE:/tmp/vllm-plugin-fl.tar.gz:ro" \
   --entrypoint /bin/bash "$KUNLUNXIN_IMAGE"
 ```
 
-In the container, load the vendor library paths and install the plugin using the
-preinstalled dependencies.
+In the container's Bash session, run `source .github/scripts/kunlunxin/setup.sh`
+from a mounted or cloned checkout after setting `GEMS_VENDOR=kunlunxin`,
+`VLLM_PLUGINS=fl` and `CUDA_VISIBLE_DEVICES` to your four allocated cards. Start
+the service from that same session.
 
 ```sh
-source /etc/bash_env.sh
-unset BASH_ENV FLAGCX_PATH VLLM_FL_FLAGOS_WHITELIST
-PLUGIN_SOURCE=$(mktemp -d)
-tar -xzf /tmp/vllm-plugin-fl.tar.gz -C "$PLUGIN_SOURCE"
-SETUPTOOLS_SCM_PRETEND_VERSION=0.5.0.dev0 python -m pip install \
-  --no-index --no-deps --no-build-isolation "$PLUGIN_SOURCE"
 export GEMS_VENDOR=kunlunxin
 export VLLM_PLUGINS=fl
 export USE_FLAGGEMS=1
@@ -84,18 +80,24 @@ curl --fail --silent --show-error http://127.0.0.1:8000/v1/chat/completions \
 The [Kunlunxin dispatch configuration](../../vllm_fl/dispatch/config/kunlunxin.yaml)
 defines operator routing. The launch above uses the [P800 CI profile](../../tests/platforms/kunlunxin.yaml).
 Tensor parallelism uses the FlagCX package installed in the application image.
-Set `FLAGCX_PATH` only when supplying a FlagCX source build.
+To use a FlagCX source build, set its path inside the container before sourcing
+`setup.sh` and starting the service.
+
+```sh
+export FLAGCX_PATH=/path/to/FlagCX
+export LD_LIBRARY_PATH="$FLAGCX_PATH/build/lib:/opt/kunlun/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
 
 ## Validation
 
-A clean container from the published digest served Qwen3.6-35B-A3B with BF16,
+The published Python 3.10 CI image served Qwen3.6-35B-A3B with BF16,
 FlagCX TP4 and the default Runner V2 in eager mode. Installing the plugin
 with the command above left the preinstalled package versions unchanged.
 The chat request returned HTTP 200 with Paris as the answer.
 
-Run the [P800 device check](../../.github/scripts/kunlunxin/check.sh) first.
-The CI setup script checks Python and vLLM package metadata before installing
-the checkout. It then checks plugin selection and availability of four P800 cards.
+Run the [P800 device check](../../.github/scripts/kunlunxin/check.sh) first to
+verify that four P800 cards are available. CI runs this check before installing
+the checkout.
 
 The Kunlunxin CI matrix runs offline inference and OpenAI-compatible serving
 for Qwen3.6-27B and Qwen3.6-35B-A3B with BF16 and FlagCX TP4 in both eager

@@ -144,6 +144,32 @@ _CUDA_TO_MUSA_FOR_V2 = {
 }
 
 
+def _distinct_cuda_alias(name: str, impl):
+    """Keep ``torch.cuda.<name>`` a distinct object from its accelerator alias.
+
+    torch >= 2.12 registers ``torch.accelerator.synchronize`` and
+    ``torch.cuda.synchronize`` (likewise ``current_stream``) in one Dynamo
+    handler table keyed by the function object and asserts that no function is
+    registered twice (``torch/_dynamo/variables/torch.py``).  The MUSA
+    accelerator patch already points ``torch.accelerator.synchronize`` at
+    ``torch_musa.synchronize``, so binding that same object to
+    ``torch.cuda.synchronize`` aborts every ``torch.compile`` with
+    ``Handler already registered``.  Return a thin per-name wrapper in that
+    case so both names stay callable and distinct (issue #857).
+
+    Remove this together with ``_install_v2_runner_compat``.
+    """
+    accelerator = getattr(torch, "accelerator", None)
+    if accelerator is None or getattr(accelerator, name, None) is not impl:
+        return impl
+
+    def _vendor_alias(*args, **kwargs):
+        return impl(*args, **kwargs)
+
+    _vendor_alias.__name__ = getattr(impl, "__name__", name)
+    return _vendor_alias
+
+
 def _install_v2_runner_compat() -> None:
     """Adapt the upstream V2 runner internals to torch_musa.
 
@@ -175,7 +201,7 @@ def _install_v2_runner_compat() -> None:
     for cuda_name, musa_name in _CUDA_TO_MUSA_FOR_V2.items():
         impl = getattr(musa, musa_name, None)
         if impl is not None:
-            setattr(torch.cuda, cuda_name, impl)
+            setattr(torch.cuda, cuda_name, _distinct_cuda_alias(cuda_name, impl))
 
     from vllm.v1.worker.gpu import buffer_utils
 
@@ -867,6 +893,8 @@ class WorkerFL(WorkerBase):
         # the other graph-capable vendors that relied on it. TXDA and Kunlunxin
         # run graphs off the accelerator stream but still need the budget, so
         # they are added to the original condition rather than replacing it.
+        # T-Head V2 can fault in the profiling capture or the subsequent real
+        # capture. Leave graph capture to compile_or_warm_up_model on this path.
         if (
             (
                 current_platform.is_cuda_alike()
@@ -874,6 +902,10 @@ class WorkerFL(WorkerBase):
                 or current_platform.device_type == "txda"
             )
             and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and not (
+                getattr(current_platform, "vendor_name", None) == "thead"
+                and self.use_v2_model_runner
+            )
         ):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
@@ -1255,8 +1287,15 @@ class WorkerFL(WorkerBase):
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
         if self.use_v2_model_runner:
-            # V2: Run full execute_model + sample_tokens to JIT compile triton kernels.
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            if self.vllm_config.kernel_config.enable_jit_warmup:
+                # V2: Run full execute_model + sample_tokens to JIT compile
+                # triton kernels. Gated the way upstream gates it: enforce_eager
+                # (and -cc.mode=none) clear this flag because runtime JIT is
+                # then expected, and a vendor compiler that cannot lower one of
+                # vllm's own warmup kernels would otherwise fail startup.
+                warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
         elif get_pp_group().is_last_rank:
             # V1: Warm up sampler and preallocate memory buffer for logits and other
             # sampling related tensors of max possible shape to avoid memory
