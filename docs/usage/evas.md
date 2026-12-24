@@ -1,6 +1,6 @@
 # EVAS LPU Deployment Guide
 
-The Evas backend serves EVAS E100 LPUs through the vendor `torch_lpu`
+The Evas backend serves EVAS E100/E200 LPUs through the vendor `torch_lpu`
 extension, FlagTree's Triton compiler and FlagGems. vLLM is installed as an
 empty distribution and the plugin supplies the LPU platform, the attention
 backend and the dispatch overrides; no CUDA package is involved anywhere in the
@@ -14,18 +14,20 @@ GQA.
 ## Validated software stack
 
 `Provisioning` says where a component comes from: `image` components are used
-as-is from the runtime image; `source` components are installed on top of it;
+as-is from the prebuilt image; `source` components are installed on top of it;
 `host` components are not pip packages -- the card hardware, the kernel module,
 and the SDK directory used by the bare-metal path. The container receives only
-device nodes through `--device`, not the host SDK directory. The supported
-container path installs the `source` rows over the image; FlagTree and
-FlagGems are replaced together because the image builds are not pairable with
-the source FlagGems-vLLM (see the pairing caveat below). Bare metal installs
-the runtime wheels and all five `source` components itself.
+device nodes through `--device`, not the host SDK directory. The prebuilt image
+is the primary deployment path; FlagTree, FlagGems and FlagGems-vLLM come from
+the prebuilt image, and source installs are the fallback only when the release
+image lacks a compatible set (see the image inventory and pairing caveat
+below). Bare metal installs the runtime wheels and all five `source` components
+itself.
 
 | Component | Requirement | Provisioning |
 |---|---|---|
-| Prebuilt image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-evas-e200-0.2.6.65:2.3.0` (x86_64, Ubuntu 24.04; base image `harbor.baai.ac.cn/flagos-base/flagos-base-evas-e200-0.2.6.65:2.3.0`) | image to pull |
+| Prebuilt image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-evas-e200-0.2.6.65:2.3.0` (x86_64, Ubuntu 24.04) | image to pull |
+| Base image | `harbor.baai.ac.cn/flagos-base/flagos-base-evas-e200-0.2.6.65:2.3.0` | image (base of the prebuilt image) |
 | Accelerator | EVAS E100 LPU | host (hardware) |
 | Evas kernel module | `2.0.4`, read with `cat /sys/module/evas/version` | host |
 | Evas SDK | `epoch-evas_e200_sdk_ubuntu2204_x86_0.2.6.65_sp8_release` | host (SDK directory for bare-metal path; image path uses its built-in equivalent device stack) |
@@ -41,10 +43,10 @@ the runtime wheels and all five `source` components itself.
 | epu | `0.7.0`; supplies the `fc-translate` tool used by FlagTree's EmitC path | image |
 | Collective library | `flash-evo` `2.6.64`; the process-group backend is named `zccl` | image |
 | vLLM | `0.32.0` empty distribution | source (`pip install --no-deps --ignore-requires-python`) |
-| FlagTree | `0.8.0+evas3.6`, supplying the in-process Triton compiler | source (build on the target host before replacing the image build) |
-| Triton | `3.6.0`, the in-process compiler shipped by FlagTree | with FlagTree (source) |
-| FlagGems | `5.4.0` (source builds report a date+commit string) | source (the image build lacks a symbol FlagGems-vLLM imports) |
-| FlagGems-vLLM | `0.3.0.dev1` | source |
+| FlagTree | `0.8.0+evas3.6`, supplying the in-process Triton compiler | image |
+| Triton | `3.6.0`, the in-process compiler shipped by FlagTree | with FlagTree (image) |
+| FlagGems | `5.4.0` (source builds report a date+commit string) | image |
+| FlagGems-vLLM | `0.3.0.dev1` | image |
 | vllm-plugin-FL | the delivery revision of this repository | source |
 
 The Evas SDK directory number and the loaded kernel module version are not the
@@ -58,6 +60,19 @@ both products run the same EVAS software stack (`torch_lpu`, Evas SDK, kernel
 module 2.0.4), and the model name only records which product the platform
 release was certified on. Verify with `ev-smi` inside the container before
 serving.
+
+Python 3.10 is below vLLM 0.32.0's declared `python >= 3.11` floor, so the
+runtime needs a small typing backfill before `vllm` can be imported. The
+validated Python 3.10 environment ships `sitecustomize.py` in site-packages:
+it adds the missing `typing` names (`Never`, `Self`, `LiteralString`,
+`TypeVarTuple`, `Unpack`, `Required`, `NotRequired`, `assert_type`,
+`assert_never`, `reveal_type`, `override`, `dataclass_transform`) from
+`typing_extensions` and is inert on Python 3.11+. Image builds should bake this
+file into site-packages so containers need no per-run `PYTHONPATH` workaround;
+on the current image, mounting or copying it into `site-packages` (or adding
+its directory to `PYTHONPATH`) is required before importing `vllm`. The shim
+can be retired when `torch_lpu` provides a cp311+ wheel and the stack moves to
+Python 3.11+.
 
 There are two deployment paths: the published runtime image (container path;
 users of the image skip the host bootstrap below) and bare metal (the conda or
@@ -129,17 +144,19 @@ LPU.
   [`vllm_fl/platform.py`](../../vllm_fl/platform.py); do not try to override it.
 - **Attention.** GQA models bind `EvasAttentionBackend` under
   `AttentionBackendEnum.CUSTOM`. The MLA entry point in
-  [`evas.py`](../../vllm_fl/dispatch/backends/vendor/evas/evas.py) resolves to
-  `impl/attention/mla_attention.EvasMLABackend`, a module this branch does not
-  carry, so MLA models are outside this branch's scope.
-- **GatedDeltaNet.** [`vllm_fl/ops/fla/chunk.py`](../../vllm_fl/ops/fla/chunk.py)
-  selects `flag_gems.fused.FLA` whenever `chunk_gated_delta_rule_fwd` is
-  eligible for FlagGems. That module does not exist in this stack, so on LPU the
-  op must stay off the FlagGems list and the upstream
-  `vllm.third_party.flash_linear_attention` implementation is used instead. See
-  [Configure the runtime](#4-configure-the-runtime) for the exact setting. The
-  fallback is verified on the 0.5 stack: the recorded TP1 and TP4 runs log
-  `Using Triton/FLA GDN prefill kernel` and pass.
+  [`evas.py`](../../vllm_fl/dispatch/backends/vendor/evas/evas.py) raises
+  `ValueError` for `use_mla=True` because no `EvasMLABackend` is shipped, so
+  MLA models are outside this branch's scope.
+- **GatedDeltaNet.** The generic FlagGems FLA provider is unavailable on this
+  stack, so `chunk_gated_delta_rule_fwd` and
+  `fused_recurrent_gated_delta_rule_fwd` stay in the blacklist. EVAS routes the
+  model path through its patches instead: `patches/gdn_prefill_evas.py` sends
+  prefill to `flaggems_vllm.chunk_gated_delta_rule` (the EVAS Triton chunk
+  chain), and `patches/gdn_fused_update.py` sends decode updates to the
+  FlagGems-vLLM EVAS Triton kernels. The upstream log line
+  `Using Triton/FLA GDN prefill kernel` and the
+  `flaggems_vllm..._evas/FLA` warnings belong to this chain; the recorded TP1
+  and TP4 runs pass.
 - **FP8 checkpoints.** `Qwen3.6-27B-FP8` carries its quantization in the
   checkpoint (per-block E4M3 weights with `weight_scale_inv` scales); no extra
   FP8 environment variable is required to serve it. Activation quantization is
@@ -410,7 +427,7 @@ Any unexpected value means a different wheel or checkout is on `PYTHONPATH`.
 | `USE_FLAGGEMS` | `1` | Framework default; LPU needs it on. |
 | `ENABLE_DOUBLE_DIE` | `1` | One device across both dies. |
 | `EV_SET_DEVICES` | unset | SDK card mask; unset enumerates every card. |
-| `TRITON_ALWAYS_COMPILE` | `0` | Reuse the Triton disk cache between runs. |
+| `TRITON_ALWAYS_COMPILE` | `0` | Reuse the Triton disk cache between runs; set it to `1` after rebuilding or replacing FlagTree, since the cache key does not include compiler artifacts. |
 
 EVAS enables FlagGems by default and excludes the selectors in
 [`flagos_blacklist`](../../vllm_fl/dispatch/config/evas.yaml). Keep the policy
@@ -420,7 +437,7 @@ file and the plugin source from the same revision. Clear any inherited
 `EV_SET_DEVICES` is the only device-selection variable: it takes physical card
 numbers as a comma-separated mask, and a group without one belongs to another
 job. Inside the mask the process-local ordinals restart at `lpu:0`, so a job
-holding cards 8-11 addresses `lpu:0` to `lpu:3`. Only ascending masks have been
+holding cards 0-3 addresses `lpu:0` to `lpu:3`. Only ascending masks have been
 characterised, including non-contiguous ones; do not assume that a shuffled
 mask is reordered.
 
@@ -429,30 +446,94 @@ mask is reordered.
 ```bash
 unset VLLM_FL_FLAGOS_WHITELIST
 export VLLM_PLUGINS=fl GEMS_VENDOR=evas USE_FLAGGEMS=1
-export ENABLE_DOUBLE_DIE=1 EV_SET_DEVICES=0  # physical card mask; 0 is an example
+export ENABLE_DOUBLE_DIE=1
+# EV_SET_DEVICES selects physical cards: e.g. 0 for TP1, or an aligned
+# 4-card group (0,1,2,3) for TP4. Run from the repository root; replace
+# MODEL_PATH with the local checkpoint path. Omit --enforce-eager for graph
+# mode; PORT defaults to 8000.
 
-# Qwen3.6-27B-FP8 on one card, the configuration used by the 0.5 gate runs:
-vllm serve /models/Qwen3.6-27B-FP8 --served-model-name qwen3.6-27b \
-  --host 0.0.0.0 --port 8000 \
+# TP1, Qwen3.6-27B-FP8 (profiled KV pool; single card):
+MODEL_PATH=/models/Qwen3.6-27B-FP8
+EV_SET_DEVICES=0 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port "${PORT:-8000}" --tensor-parallel-size 1 \
   --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
-  --gpu-memory-utilization 0.80 --enforce-eager \
-  --no-enable-flashinfer-autotune --no-enable-prefix-caching
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' \
+  --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
+  --gpu-memory-utilization 0.80 --enforce-eager
 
-# Qwen3.6-35B-A3B-FP8 at util 0.90: the profiler estimate leaves the last
-# block short, so pin the KV pool (4.5 GiB carried the gate cases; a short
-# probe needs about 1 GiB).
-vllm serve /models/Qwen3.6-35B-A3B-FP8 --served-model-name qwen3.6-35b-a3b \
-  --host 0.0.0.0 --port 8000 \
+# TP1, Qwen3.6-35B-A3B-FP8 (1 GiB KV pool; single card):
+MODEL_PATH=/models/Qwen3.6-35B-A3B-FP8
+EV_SET_DEVICES=0 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port "${PORT:-8000}" --tensor-parallel-size 1 \
   --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' \
+  --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
+  --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 1073741824 \
+  --enforce-eager
+
+# TP4, Qwen3.6-27B-FP8 (48-block KV pool; aligned 4-card group):
+MODEL_PATH=/models/Qwen3.6-27B-FP8
+EV_SET_DEVICES=0,1,2,3 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port "${PORT:-8000}" --tensor-parallel-size 4 \
+  --disable-custom-all-reduce \
+  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' \
+  --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
+  --gpu-memory-utilization 0.80 --num-gpu-blocks-override 48 --enforce-eager
+
+# TP4, Qwen3.6-35B-A3B-FP8 (4.5 GiB KV pool; aligned 4-card group):
+MODEL_PATH=/models/Qwen3.6-35B-A3B-FP8
+EV_SET_DEVICES=0,1,2,3 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port "${PORT:-8000}" --tensor-parallel-size 4 \
+  --disable-custom-all-reduce \
+  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' \
+  --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
   --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 4831838208 \
-  --enforce-eager --no-enable-flashinfer-autotune --no-enable-prefix-caching
+  --enforce-eager
+
+# TP4, Qwen3.6-27B (bf16, profiled KV pool; aligned 4-card group):
+MODEL_PATH=/models/Qwen3.6-27B
+EV_SET_DEVICES=0,1,2,3 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port "${PORT:-8000}" --tensor-parallel-size 4 \
+  --disable-custom-all-reduce \
+  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' \
+  --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
+  --gpu-memory-utilization 0.80 --enforce-eager
+
+# TP4, Qwen3.6-35B-A3B (bf16, 4.5 GiB KV pool; aligned 4-card group):
+MODEL_PATH=/models/Qwen3.6-35B-A3B
+EV_SET_DEVICES=0,1,2,3 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
+  --host 127.0.0.1 --port "${PORT:-8000}" --tensor-parallel-size 4 \
+  --disable-custom-all-reduce \
+  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --limit-mm-per-prompt '{"image":8,"video":0}' \
+  --mm-processor-kwargs '{"max_pixels":1048576}' \
+  --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
+  --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 4831838208 \
+  --enforce-eager
 ```
 
-Both commands are the ones behind the recorded 0.5 gate and retest runs.
+These six commands are the canonical serving recipes for the validated
+TP1/TP4 and FP8/bf16 matrix and match the acceptance-gate flags. For graph
+mode, omit `--enforce-eager`; the gate uses ports 8031 (eager) and 8032
+(graph). The TP1 commands can omit the multimodal flags for text-only clients.
 
-Three settings are fixed by the platform on LPU. `--max-model-len` must be
-given explicitly: the default reserves KV cache for the checkpoint's native
-window, which does not fit at engine init. `--max-num-seqs` also sizes the
+Three settings are constrained by the platform on LPU. `--max-model-len` must
+be given explicitly: the default reserves KV cache for the checkpoint's native
+window, which does not fit at engine init. `--max-num-batched-tokens` sizes the
 profiling dummy forward, so a large value turns into startup time and memory.
 And `--gpu-memory-utilization` has to match the checkpoint: too low yields a
 negative KV budget, too high leaves no contiguous block for the driver.
@@ -468,15 +549,15 @@ reasons are in the paragraphs above and below.
 |---|---|---|
 | `model` | `/data/models/Qwen/...` | any absolute path, e.g. `/models/<checkpoint>` |
 | `max_model_len` | `8192` | `4096`, given explicitly |
-| `gpu_memory_utilization` | `0.95` | `0.80` (27B) or `0.90` (35B, plus a pinned KV pool) |
+| `gpu_memory_utilization` | `0.95` | `0.80` (27B) or `0.90` (35B) |
 | `max_num_seqs` | unset | `8` |
 | `max_num_batched_tokens` | unset | `512` |
-| KV pool size | profiled | `num_gpu_blocks_override 48` (27B TP4) or `--kv-cache-memory-bytes 4831838208` (35B TP4) |
+| KV pool size | profiled | TP1 35B-A3B-FP8: `--kv-cache-memory-bytes 1073741824` (1 GiB); TP4 27B-FP8: `--num-gpu-blocks-override 48`; TP4 35B-A3B (FP8/bf16): `--kv-cache-memory-bytes 4831838208` (4.5 GiB); TP1 27B-FP8 and TP4 27B bf16: profiled |
 | flashinfer autotune | on by default | off (`--no-enable-flashinfer-autotune`) |
 | prefix caching | on by default | off (`--no-enable-prefix-caching`) |
 | `skip_mm_profiling` | unset | `true` only for text-only arms on the VL checkpoints; the image arms profile the encoder |
 | multimodal caps | unset | `--limit-mm-per-prompt '{"image":8,"video":0}'` and `--mm-processor-kwargs '{"max_pixels":1048576}'` on the image arms |
-| serve timeout | `startup_retries` | `REQUEST_TIMEOUT=1800` (one-time kernel JIT) |
+| serve timeout | `startup_retries` | `SERVICE_TIMEOUT=1800` for readiness, `REQUEST_TIMEOUT=300` per request (one-time kernel JIT) |
 
 Two of those deltas are gate-caliber choices rather than platform hard limits.
 Prefix caching is off in every recorded run: prefix reuse across the GDN
@@ -491,10 +572,12 @@ capacity rather than correctness. `max_num_batched_tokens 512` is also the size
 of the init-time profiling dummy forward, so a larger value turns into startup
 time and peak memory; it still covers chunked prefill because it is at least
 `max_num_seqs`. `max_num_seqs 8` bounds the decode buckets the graph captures.
-The TP4 arms pin the KV pool because the profiler estimate is unreliable
-there: the 27B arms use `num_gpu_blocks_override 48` and the 35B arms pin by
-byte size (`--kv-cache-memory-bytes 4831838208`). Requests beyond the pool wait
-in the queue instead of shrinking it mid-run. On the VL checkpoints
+Where the profiler estimate is unreliable, the pool is pinned explicitly: the
+TP1 35B-A3B-FP8 arm uses `--kv-cache-memory-bytes 1073741824` (1 GiB), the TP4
+27B-FP8 arms use `--num-gpu-blocks-override 48`, the TP4 35B-A3B arms (FP8 and
+bf16) use `--kv-cache-memory-bytes 4831838208` (4.5 GiB), and the TP1 27B-FP8
+and TP4 27B bf16 arms keep the profiled pool. Requests beyond the pool wait in
+the queue instead of shrinking it mid-run. On the VL checkpoints
 `max_pixels 1048576` caps the profiling dummy's score matrix so it fits beside
 the weights on device; `image: 8` is the gate fixture ceiling and `video: 0`
 reflects that the video path is not adapted.
@@ -505,9 +588,10 @@ reflects that the video path is not adapted.
 Send a request once the service reports ready:
 
 ```bash
+# Use the served-model-name (MODEL_PATH) from the recipe above:
 curl --fail --silent --show-error http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.6-27b","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
+  -d '{"model":"/models/Qwen3.6-27B-FP8","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
 For tensor parallelism, set `EV_SET_DEVICES` to the allocated cards, one card
@@ -535,65 +619,51 @@ FL_TEST_PLATFORM=evas pytest tests/unit_tests
 python tests/run.py --platform evas --scope unit
 ```
 
-Run the serving gate one mode at a time: start the eager service, run every
-scenario, stop it, then start the graph service on a different port. The two
-modes never share a card.
+### Serving gate: TP1 FP8 and TP4 BF16
+
+The serving gate focuses on two deployment shapes:
+
+- **TP1 FP8**: `Qwen3.6-27B-FP8` and `Qwen3.6-35B-A3B-FP8` on one card each.
+- **TP4 BF16**: `Qwen3.6-27B` and `Qwen3.6-35B-A3B` on an aligned four-card group.
+
+Use the matching recipe in section 5 (the recipes already include the gate
+multimodal flags and use `--served-model-name "$MODEL_PATH"`). Start the eager
+service with `PORT=8031` and `--enforce-eager`, run every scenario, stop it,
+then start the graph service with `PORT=8032` and `--enforce-eager` removed.
+The two modes never share a card.
+
+| Scenario | Section 5 recipe | Cards | Eager test command (graph: `PORT=8032`) |
+|---|---|---|---|
+| TP1 FP8 27B | `Qwen3.6-27B-FP8` | `EV_SET_DEVICES=0` | `MODEL_PATH=/models/Qwen3.6-27B-FP8 PORT=8031 ./run_test.sh` |
+| TP1 FP8 35B | `Qwen3.6-35B-A3B-FP8` | `EV_SET_DEVICES=0` | `MODEL_PATH=/models/Qwen3.6-35B-A3B-FP8 PORT=8031 ./run_test.sh` |
+| TP4 BF16 27B | `Qwen3.6-27B` | aligned 4-card group | `MODEL_PATH=/models/Qwen3.6-27B PORT=8031 ./run_test.sh` |
+| TP4 BF16 35B | `Qwen3.6-35B-A3B` | aligned 4-card group | `MODEL_PATH=/models/Qwen3.6-35B-A3B PORT=8031 ./run_test.sh` |
+
+Run the test command from `tools/adaptation-gate-cases`:
 
 ```bash
-# Terminal 1, from the repository root. Use the environment from section 5.
-# TP1 example: EV_SET_DEVICES=0 selects physical card 0. For TP4, remove this
-# prefix so the command inherits the four-card allocation (see below).
+# After starting the matching section 5 recipe in eager mode on port 8031:
 cd tools/adaptation-gate-cases
-MODEL_PATH=/models/Qwen3.6-27B-FP8
-EV_SET_DEVICES=0 vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
-  --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 \
-  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
-  --gpu-memory-utilization 0.80 --no-enable-prefix-caching \
-  --no-enable-flashinfer-autotune --trust-remote-code \
-  --allowed-local-media-path "$PWD/images" \
-  --limit-mm-per-prompt '{"image":8,"video":0}' \
-  --mm-processor-kwargs '{"max_pixels":1048576}' --enforce-eager
+MODEL_PATH=/models/Qwen3.6-27B-FP8 PORT=8031 ./run_test.sh
+
+# Graph mode: stop the service, start the same recipe with PORT=8032 and no
+# --enforce-eager, then run the same command with PORT=8032.
 ```
 
-```bash
-# Terminal 2, from the repository root, after starting the service.
-cd tools/adaptation-gate-cases
-MODEL_PATH=/models/Qwen3.6-27B-FP8 PORT=8000 ./run_test.sh
-```
+For the TP4 BF16 rows, replace `EV_SET_DEVICES=0,1,2,3` in the section 5 recipe
+with the allocated aligned four-card group (for example `0,1,2,3` on a
+four-card host) or inherit it from the job environment; do not leave a
+single-card `EV_SET_DEVICES=0`.
+Keep `--tensor-parallel-size 4 --disable-custom-all-reduce` and the section 5
+KV-pool setting for the checkpoint (TP4 27B bf16 uses the profiled pool; TP4
+35B-A3B bf16 pins 4.5 GiB). `run_test.sh` derives the served-model-name check
+from `MODEL_PATH` (or `SERVED_MODEL_NAME`), matching the section 5
+`--served-model-name "$MODEL_PATH"`. Keep the original token budgets, image
+fixtures and quality assertions.
 
-For graph mode, omit `--enforce-eager` and use the new port in both terminals.
-The TP1 27B arm uses the profiled KV pool. The 27B bf16 arm uses the profiled
-KV pool.
-
-For TP4, **remove the `EV_SET_DEVICES=0` prefix** from the Terminal 1 command
-above; leaving it pins the service to card 0 and overrides the job's four-card
-allocation. Run the TP4 command with the allocated four cards inherited from
-the environment (`EV_SET_DEVICES` exported by the job or environment wrapper;
-do not add `EV_SET_DEVICES=0`), and set
-`--tensor-parallel-size 4 --disable-custom-all-reduce` plus the section 5
-KV-pool setting for the checkpoint (`--num-gpu-blocks-override 48` for 27B FP8
-or `--kv-cache-memory-bytes 4831838208` for 35B). The 27B FP8 TP4 eager command
-is:
-
-```bash
-# Inherit the four-card allocation from EV_SET_DEVICES (for example,
-# EV_SET_DEVICES=8,9,10,11). Do not add an EV_SET_DEVICES=0 prefix.
-cd tools/adaptation-gate-cases
-MODEL_PATH=/models/Qwen3.6-27B-FP8
-vllm serve "$MODEL_PATH" --served-model-name "$MODEL_PATH" \
-  --host 127.0.0.1 --port 8000 --tensor-parallel-size 4 \
-  --disable-custom-all-reduce \
-  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8 \
-  --gpu-memory-utilization 0.80 --num-gpu-blocks-override 48 \
-  --no-enable-prefix-caching --no-enable-flashinfer-autotune \
-  --trust-remote-code --allowed-local-media-path "$PWD/images" \
-  --limit-mm-per-prompt '{"image":8,"video":0}' \
-  --mm-processor-kwargs '{"max_pixels":1048576}' --enforce-eager
-```
-
-For 35B-A3B FP8 TP4, use `--gpu-memory-utilization 0.90
---kv-cache-memory-bytes 4831838208` instead of `--num-gpu-blocks-override 48`.
-Keep the original token budgets, image fixtures and quality assertions. The CI
+The full validated matrix below also includes TP4 FP8 arms; their section 5
+recipes follow the same TP4 form with `--num-gpu-blocks-override 48` for
+27B-FP8 or `--kv-cache-memory-bytes 4831838208` for 35B-A3B-FP8. The CI
 platform descriptor is [`tests/platforms/evas.yaml`](../../tests/platforms/evas.yaml).
 
 ### Recorded acceptance
@@ -633,26 +703,27 @@ Recorded request results on the EVAS host with the default blacklist.
 | Model | Configuration | Result |
 |---|---|---|
 | Qwen3.6-27B-FP8 | TP1 gate, eager / graph, 5 scenarios | 26/26 each |
-| Qwen3.6-35B-A3B-FP8 | TP1 gate, eager / graph, 5 scenarios, pinned KV pool | 26/26 each |
+| Qwen3.6-35B-A3B-FP8 | TP1 gate, eager / graph, 5 scenarios, pinned KV pool (1 GiB) | 26/26 each |
 | Qwen3.6-27B-FP8 | TP4 gate, eager / graph, 5 scenarios | 26/26 each |
-| Qwen3.6-35B-A3B-FP8 | TP4 gate, eager / graph, 5 scenarios, pinned KV pool | 25/26 each, `image_single` returns `VLLM` only |
+| Qwen3.6-35B-A3B-FP8 | TP4 gate, eager / graph, 5 scenarios, pinned KV pool (4.5 GiB) | 25/26 each, `image_single` returns `VLLM` only |
 | Qwen3.6-27B (bf16) | TP4 gate, eager / graph, 5 scenarios, profiled KV pool | 26/26 each |
-| Qwen3.6-35B-A3B (bf16) | TP4 gate, eager / graph, 5 scenarios, pinned KV pool | 26/26 each |
+| Qwen3.6-35B-A3B (bf16) | TP4 gate, eager / graph, 5 scenarios, pinned KV pool (4.5 GiB) | 26/26 each |
 
-The readings above use the section 5 serve flags. Graph arms omit
-`--enforce-eager`. The
-35B runs pin the KV pool because the profiler estimate leaves a sub-block
-shortfall on a 48 GiB card. The image arms add the multimodal flags listed in
-the section 6 serve description; the vision boundaries are described in
+The readings above use the section 5 serve recipes. Graph arms omit
+`--enforce-eager`. The 35B runs pin the KV pool (1 GiB at TP1, 4.5 GiB at
+TP4) because the profiler estimate leaves a sub-block shortfall on a 48 GiB
+card. The image arms use the multimodal flags in the section 5 recipes; the
+vision boundaries are described in
 [Compatibility boundaries](#compatibility-boundaries).
 
 The TP4 configs set `tensor_parallel_size: 4` and
 `disable_custom_all_reduce`, and the driver passes `max_num_batched_tokens 512`.
-The Qwen3.6-27B arms use `num_gpu_blocks_override 48`; the Qwen3.6-35B-A3B arms
-pin the KV pool with `--kv-cache-memory-bytes 4831838208` (4.5 GiB), the
-configuration used for the 35B TP4 gate readings above. Eager arms add
-`--enforce-eager`. Graph arms omit it and capture on TP4. The FP8 35B
-checkpoint requires `fused_moe` to remain enabled in FlagGems.
+The TP4 Qwen3.6-27B-FP8 arms use `--num-gpu-blocks-override 48`; the TP4
+Qwen3.6-35B-A3B arms (FP8 and bf16) pin the KV pool with
+`--kv-cache-memory-bytes 4831838208` (4.5 GiB), the configuration used for the
+35B TP4 gate readings above; the TP4 Qwen3.6-27B bf16 arms use the profiled
+pool. Eager arms add `--enforce-eager`. Graph arms omit it and capture on TP4.
+The FP8 35B checkpoint requires `fused_moe` to remain enabled in FlagGems.
 
 ## Fallback and failure policy
 
@@ -684,7 +755,7 @@ checkpoint requires `fused_moe` to remain enabled in FlagGems.
 | Scope item | Boundary |
 |---|---|
 | Container path | See [Prepare the host](#3-prepare-the-host): the image provides the device stack and the shared source installs run inside it. The image itself is owned outside this repository (see the stack table). |
-| Attention types | Decoder-only GQA through `EvasAttentionBackend` is the supported set. MLA and cross/encoder-decoder attention combinations are not validated on this branch. |
+| Attention types | `EvasAttentionBackend` supports `DECODER`, `ENCODER` and `ENCODER_ONLY` attention types; `ENCODER_DECODER`, MLA, ALiBi, FP8 KV cache and attention sinks are rejected. Validated serving uses decoder-only GQA. |
 | Prefix caching | Not validated across the GDN recurrent state; disabled in every recorded run (`--no-enable-prefix-caching`). Enabling it is unvalidated rather than rejected. |
 | Speculative decoding | Not supported on GDN layers: the causal convolution path rejects speculative rotation and APC arguments (`num_accepted_tokens` and block-alignment pointers). |
 | FP8 | `Qwen3.6-27B-FP8` and `Qwen3.6-35B-A3B-FP8` are validated at TP1 and TP4; shapes the FP8 Triton kernel declines use the dequantized W8A8 reference. |
@@ -718,8 +789,10 @@ published.
   `--max-model-len` further.
 - **If the last KV block is missing at util 0.90:** the profiler estimate
   leaves a sub-block shortfall on a 48 GiB card (measured on 35B-A3B-FP8). Pin
-  the pool with `--kv-cache-memory-bytes`; a short probe needs about 1 GiB,
-  the gate cases about 4.5 GiB.
+  the pool with `--kv-cache-memory-bytes`; a short probe and the 35B TP1 gate
+  use about 1 GiB, while the 35B TP4 gate pins about 4.5 GiB. The TP4 27B-FP8
+  arms use `--num-gpu-blocks-override 48` instead, and the TP4 27B bf16 arms
+  keep the profiled pool.
 - **Before starting a job:** run the two-tensor smoke check and confirm the
   card is idle with `ev-smi` and `ps`. If a card stays occupied with no owner,
   capture evidence (run log, `ev-smi`, `ps`), release the card lock, and
