@@ -61,9 +61,13 @@ from .ascend_v2_graph import (
     AscendModelGraphManager,
     install_graph_metadata_bridge,
 )
+from vllm_fl.dispatch.backends.vendor.ascend.patches.minimax_m3 import (
+    uses_minimax_sparse_cache,
+)
 from vllm_fl.kv_cache.ascend.hybrid import (
     allocate_ascend_kv_cache,
     copy_block_planes,
+    minimax_worker_cache_plan,
     uses_dense_hybrid_cache,
     zero_block_planes,
 )
@@ -114,16 +118,30 @@ class GPUModelRunnerFLV2(GPUModelRunner):
     def _allocate_and_bind_kv_cache(self, kv_cache_allocation_context=None):
         if self.vllm_config.attention_config.hisparse_config is not None:
             raise NotImplementedError("Ascend V2 does not support HiSparse KV pools")
+        plan = self.kv_cache_config
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        shared = get_shared_kv_cache_layers(self.vllm_config)
+        if uses_minimax_sparse_cache(self.vllm_config):
+            if (
+                self.vllm_config.kv_transfer_config is not None
+                or self.vllm_config.aux_output_config.enabled
+                or self.cache_config.kv_offloading_size is not None
+                or shared
+            ):
+                raise ValueError(
+                    "Ascend MiniMax local cache packing cannot export or overlay layer views"
+                )
+            plan, layout = minimax_worker_cache_plan(plan, layout)
         with kv_cache_allocation_context or nullcontext():
             bind_views, managers, planes = allocate_ascend_kv_cache(
-                self.kv_cache_config,
+                plan,
                 self.device,
-                self.cache_config.get_resolved_kv_cache_layout(),
+                layout,
                 self.kernel_block_sizes,
                 (group for groups in self.attn_groups for group in groups),
                 self.use_ascend_hybrid_cache,
             )
-        for name, target in get_shared_kv_cache_layers(self.vllm_config).items():
+        for name, target in shared.items():
             bind_views[name] = bind_views[target]
             if target in managers:
                 managers[name] = managers[target]
