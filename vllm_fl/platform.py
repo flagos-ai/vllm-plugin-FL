@@ -665,6 +665,28 @@ class PlatformFL(Platform):
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
 
+        if (
+            cls.vendor_name == "thead"
+            and model_config is not None
+            and model_config.use_mla
+        ):
+            from vllm_fl.dispatch.backends.vendor.thead.thead import (
+                validate_mla_kv_cache_dtype,
+            )
+
+            validate_mla_kv_cache_dtype(
+                getattr(cache_config, "cache_dtype", None)
+                if cache_config is not None
+                else None
+            )
+            # The fused MLA rope+KV-cache pass calls
+            # _C_cache_ops::concat_and_cache_mla_rope_fused, which only the
+            # native vllm._C build provides. Keep the unfused path so the
+            # plugin's own concat_and_cache_mla kernel is used instead.
+            pass_config = getattr(compilation_config, "pass_config", None)
+            if pass_config is not None:
+                pass_config.fuse_rope_kvcache_cat_mla = False
+
         if cls.device_type == "musa":
             # vLLM enables horizontal fusion on accelerator backends with Torch 2.9.
             # MUSA combo-kernel autotuning can exhaust device memory before the
@@ -882,6 +904,14 @@ class PlatformFL(Platform):
         use_sparse = attn_selector_config.use_sparse
         if cls.vendor_name == "amd" and use_sparse:
             raise NotImplementedError("Sparse MLA is unsupported by the AMD backend")
+        if cls.vendor_name == "thead" and use_mla:
+            from vllm_fl.dispatch.backends.vendor.thead.thead import (
+                validate_mla_kv_cache_dtype,
+            )
+
+            validate_mla_kv_cache_dtype(
+                getattr(attn_selector_config, "kv_cache_dtype", None)
+            )
 
         backend_path = call_op(
             "attention_backend", use_mla=use_mla, use_sparse=use_sparse
@@ -921,6 +951,15 @@ class PlatformFL(Platform):
             )
 
             return MusaSDPAMLAPrefillBackend
+        if cls.vendor_name == "thead":
+            from vllm_fl.dispatch.backends.vendor.thead.thead import TheadBackend
+
+            if TheadBackend().is_available():
+                from vllm_fl.dispatch.backends.vendor.thead.patches.mla_compat import (
+                    install_mla_compat,
+                )
+
+                install_mla_compat()
         return super().get_mla_prefill_backend_cls(mla_selector_config)
 
     @classmethod

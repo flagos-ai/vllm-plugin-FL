@@ -90,18 +90,24 @@ loopback, so run the Gate client inside the same container.
 
 ## 3. Prepare the Python stack without replacing vendor packages
 
-The image provides Python and the vendor dependencies under `/flagos`.
-Source the [setup script](../../.github/scripts/thead/setup.sh) from the
-checkout root in the shell that will start the service or run the tests.
-This installs the pinned FlagGems-vLLM source and the current plugin checkout
-into the runtime Python environment.
+The pinned image in section 1 provides Python, vLLM and the matching vendor
+dependencies under `/flagos` (see the software stack table above). For
+deployment, keep those image-built dependencies and install only the plugin
+checkout in editable mode:
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1 USE_FLAGTUNE=0
 export VLLM_ENGINE_ITERATION_TIMEOUT_S=72000 VLLM_RPC_TIMEOUT=72000000
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200
-source .github/scripts/thead/setup.sh
+python -m pip install --no-build-isolation --no-deps -e .
 ```
+
+Do not source `.github/scripts/thead/setup.sh` for a normal deployment: it is a
+CI helper and currently installs the pinned FlagGems-vLLM source archive
+commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19` (wheel metadata `0.1.0`),
+replacing the image's `FlagGems-vLLM 0.3.0.dev20261129`. If you use that setup
+script to reproduce CI, record both the image-built version and the replaced
+source commit in your results.
 
 ## 4. Select the runtime and free cards
 
@@ -162,17 +168,100 @@ The first startup/request can take minutes for kernel autotuning, compilation,
 and graph capture. Follow logs and wait for `/v1/models`; model loading alone
 is not readiness. Retain complete logs instead of truncating autotuning output.
 
+## 5.1 Dense MLA deployment (DeepSeek-style)
+
+T-Head PPU supports dense MLA through upstream `TRITON_MLA` decode and the
+plugin's `THEAD_FA3` prefill backend. The validated shape is fixed to
+`kv_lora_rank=512`, `qk_rope_head_dim=64` (`qk_head_dim=576`), block size 64,
+and a non-quantized `fp16`/`bfloat16` KV cache (`--kv-cache-dtype auto`).
+Sparse/DSA MLA and quantized `fp8`/`fp8_e4m3` KV caches are rejected during
+T-Head backend selection instead of failing at the first cache write.
+
+Use the fixed image from section 1
+(`harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b`)
+with its image-built stack: FlagOS Runtime `2.3.0`, PPU SDK `2.2.1-184ee6`,
+PyTorch `2.13.0+v0.2.0.ppu2.2.1`, FlagTree `0.7.1+ppu3.6`, FlagGems
+`5.5.0.dev20261129`, FlagGems-vLLM `0.3.0.dev20261129`, and `flash-attn-3`
+`3.0.0+v0.2.0.ppu2.2.1`. The tested runner driver is `1.3.2-d7f5a2` with
+PPU-SMI `1.31` and HGGC `13.3`.
+
+After completing sections 1–4 and installing only the plugin checkout (section
+3), start an eager MLA service from the same container:
+
+```bash
+export MODEL_PATH=/data/models/DeepSeek-V3   # local dense-MLA checkpoint
+export SERVED_MODEL_NAME=deepseek-mla
+export PORT=8000
+
+python -I -B -m vllm.entrypoints.cli.main serve "$MODEL_PATH" \
+    --served-model-name "$SERVED_MODEL_NAME" \
+    --host 127.0.0.1 --port "$PORT" \
+    --tensor-parallel-size 4 \
+    --max-model-len 4096 \
+    --gpu-memory-utilization 0.85 \
+    --max-num-seqs 8 \
+    --kv-cache-dtype auto \
+    --trust-remote-code \
+    --enforce-eager
+```
+
+Non-default serve parameters in this command:
+
+- `--kv-cache-dtype auto`: required because the T-Head MLA cache kernels only
+  implement non-quantized caches; FP8 is rejected early.
+- `--gpu-memory-utilization 0.85`: leaves headroom for MLA projection weights,
+  prefill workspaces and Triton/FA3 compilation buffers; adjust 0.7–0.9 only
+  after confirming the selected cards are idle.
+- `--max-model-len 4096` and `--max-num-seqs 8`: bound the chunked-prefill
+  workspace and concurrency used by the smoke runs; increase for production
+  after measuring free memory.
+- `--enforce-eager`: start with eager execution first; after validating
+  requests, remove it to test graph capture and keep the same concurrency
+  bound.
+- `--served-model-name` maps the client request name to the local checkpoint;
+  `--trust-remote-code` is required for DeepSeek-style model code.
+
+For a graph run, stop the eager service first, confirm its workers exited and
+the selected cards are idle, then omit `--enforce-eager`; check the log for
+`Using THEAD_FA3 MLA prefill backend` and `fuse_rope_kvcache_cat_mla: False`.
+Chunked-prefill context reads use
+`_C_cache_ops::gather_and_maybe_dequant_cache`; exercise both a prompt longer
+than the scheduler's prefill token budget and a request that hits an existing
+prefix cache before accepting the deployment.
+
+**Validation scope (do not conflate real weights and dummy runs):**
+
+- **Dummy/shape validation:** the MLA path was exercised end-to-end with a
+  tiny randomly-initialised DeepSeek-V3-shaped MoE (`kv_lora_rank=512`,
+  `qk_rope_head_dim=64`, 2 layers, TP1, `--load-format dummy`) in eager mode
+  (ready in about 180 s) and graph mode (`PIECEWISE 4 + FULL 4` captured in
+  about 163 s), including 8 concurrent chat requests (8/8 completed). This
+  validates backend selection, shapes, cache writes and graph replay only, not
+  numerical accuracy on real MLA weights. That record used the earlier
+  `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-thead-ci@sha256:abb224ad4e56ce9a978c1b868a65b439d6ddd8b9260bf5dc1baa97180ae14174`
+  image (FlagOS Runtime 2.2 / PPU-SMI 1.28); rerun the dummy smoke on the
+  current pinned image before treating the new stack as re-validated.
+- **Real-weight validation:** the recorded real-weight results in this guide
+  are for dense Qwen models (`Qwen3.8-27B`, `Qwen3.6-35B-A3B`) through the
+  dense FA3 path, not the MLA path. A production DeepSeek-V2/V3 real-weight
+  checkpoint, real-weight numerical accuracy, and long-prefix chunked-prefill
+  behavior on PPU remain to be validated and must not be claimed from the
+  dummy run.
+
 ## 6. Run unit tests and the original adaptation Gate
 
 Stop model services before GPU unit tests. Select an idle card and run the
-checked-in T-Head cache and attention tests through the same interpreter:
+checked-in T-Head cache, attention, and MLA dispatch/support tests through the
+same interpreter:
 
 ```bash
 cd /workspace/vllm-plugin-FL
 python -I -B -m pytest -o addopts= -p no:cacheprovider -ra \
     --basetemp=/tmp/thead-unit-tests \
     tests/unit_tests/dispatch/test_thead_cache.py \
-    tests/unit_tests/dispatch/test_thead_attention.py
+    tests/unit_tests/dispatch/test_thead_attention.py \
+    tests/unit_tests/dispatch/test_thead_mla_dispatch.py \
+    tests/unit_tests/dispatch/test_thead_mla_support.py
 ```
 
 A missing PPU vendor wheel or a skipped GPU test is not an acceptance pass.
