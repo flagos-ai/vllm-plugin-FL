@@ -80,3 +80,20 @@ def add_oot_quant_kernel() -> None:
     register_fl_w8a8_linear_kernel(_POSSIBLE_INT8_KERNELS)
     install_packed_w8a8_scheme()
     install_fl_w8a8_moe_selector()
+
+    from .wna16.linear import register_fl_wna16_linear_kernel
+    from .wna16.moe import install_fl_wna16_moe_selector
+
+    register_fl_wna16_linear_kernel(_POSSIBLE_KERNELS)
+    install_fl_wna16_moe_selector()
+
+    # These checkpoint loaders are qualified with the Hygon OOT stack.
+    if (
+        current_platform.is_out_of_tree()
+        and getattr(current_platform, "vendor_name", None) == "hygon"
+    ):
+        from .wna16.awq import install_awq_selector
+        from .wna16.gptq import register_gptq_formats
+
+        register_gptq_formats(_POSSIBLE_KERNELS)
+        install_awq_selector()
