@@ -30,7 +30,7 @@ from vllm.triton_utils import tl, triton
 
 logger = logging.getLogger(__name__)
 
-_INSTALLED = False
+_STATE: dict = {"installed": False}
 _KEEPALIVE: list = []
 
 
@@ -108,7 +108,6 @@ def _selective_scan_fwd_kernel(
         seq_end = tl.load(query_start_loc_ptr + batch_idx + 1).to(tl.int32)
         actual_seqlen = seq_end - seq_start
     else:
-        seq_start = 0
         actual_seqlen = seqlen
 
     if CACHE_ENABLED:
@@ -208,7 +207,7 @@ def _selective_scan_fwd_kernel(
         first_chunk_idx = 0
 
     tokens_processed = 0
-    for chunk in range(0, n_chunks if CACHE_ENABLED else 1):
+    for chunk in range(0, n_chunks):
         if CACHE_ENABLED:
             chunk_tokens = tl.load(
                 cu_chunk_seqlen_ptr + first_chunk_idx + chunk + 1
@@ -466,8 +465,7 @@ def install_thead_mamba_scan() -> bool:
     Idempotent. Returns True when a CUDA dispatch key implementation is
     available (either native or the fallback installed here).
     """
-    global _INSTALLED
-    if _INSTALLED:
+    if _STATE["installed"]:
         return True
 
     import torch
@@ -479,12 +477,12 @@ def install_thead_mamba_scan() -> bool:
         )
         return False
     if _has_cuda_kernel("_C::selective_scan_fwd"):
-        _INSTALLED = True
+        _STATE["installed"] = True
         return True
 
     lib = torch.library.Library("_C", "FRAGMENT")
     lib.impl("selective_scan_fwd", _selective_scan_fwd_impl, "CUDA")
     _KEEPALIVE.append(lib)
-    _INSTALLED = True
+    _STATE["installed"] = True
     logger.info("T-Head: registered Triton reference kernel for _C::selective_scan_fwd")
     return True
