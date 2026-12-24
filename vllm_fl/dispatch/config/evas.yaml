@@ -1,0 +1,42 @@
+# vLLM-FL dispatch configuration for EVAS LPU hardware.
+prefer: flagos
+strict: false
+
+op_backends:
+  # The vendor backend binds LPU attention under AttentionBackendEnum.CUSTOM.
+  attention_backend:
+    - vendor:evas
+
+# FlagGems is enabled by default. Exclude selectors that need native or
+# upstream routing on this stack.
+flagos_blacklist:
+  # ViT profiling reaches constant_pad_nd through F.pad.
+  - pad
+  - constant_pad_nd
+  # Scalar construction failed in FlagTree lowering during startup.
+  - scalar_tensor
+  # Image causal convolution clones non-contiguous views.
+  - clone
+  # The in-place route rejects the int32 indices passed by EVAS.
+  - index_copy
+  - index_copy_
+  # The FlagGems masked fill paths reject broadcast mask layouts on EVAS.
+  - masked_fill
+  - masked_fill_
+  # Retain the native copy paths pending layout qualification.
+  - copy_
+  - to_copy
+  # Their float32 intermediates can lose integer precision.
+  - pow_scalar
+  - clamp
+  - clamp_
+  # Retain the native indexing paths pending layout qualification.
+  - index_put_
+  - index_put
+  - _index_put_impl_
+  - nonzero
+  # Use upstream GDN while the FlagGems FLA provider is unavailable.
+  - chunk_gated_delta_rule_fwd
+  - fused_recurrent_gated_delta_rule_fwd
+  # Graph warmup reported a device sync error on a scatter_ call path.
+  - scatter_

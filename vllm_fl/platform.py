@@ -50,7 +50,6 @@ from vllm_fl.utils import (
 
 logger = init_logger(__name__)
 
-
 def _metax_uses_v2_runner() -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
@@ -148,6 +147,7 @@ dist_backend_dict = {
     "musa": "mccl",
     "gcu": "eccl",
     "txda": "tccl",
+    "lpu": "zccl",
 }
 
 
@@ -201,7 +201,7 @@ class PlatformFL(Platform):
     # dropped. The torch-ptpu stack also lacks a PTPU Inductor code generator.
     simple_compile_backend: str = (
         "eager"
-        if device_type in ("npu", "ptpu", "txda") or vendor_name == "amd"
+        if device_type in ("npu", "ptpu", "txda", "lpu") or vendor_name == "amd"
         else "inductor"
     )
     device_control_env_var: str = (
@@ -337,7 +337,7 @@ class PlatformFL(Platform):
     ### TODO(lms): change pin_memory depend device
     @classmethod
     def is_pin_memory_available(cls):
-        return cls.device_type in ["cuda", "xpu", "npu", "musa", "gcu"]
+        return cls.device_type in ["cuda", "xpu", "npu", "musa", "gcu", "lpu"]
 
     @classmethod
     def import_kernels(cls) -> None:
@@ -415,6 +415,13 @@ class PlatformFL(Platform):
             # Resolve native kernel defaults before vLLM enables compile-only
             # custom-op and IR behavior. Native decode graphs do not need it.
             vllm_config.compilation_config.mode = CompilationMode.NONE
+            return
+        if cls.device_type == "lpu":
+            from vllm_fl.dispatch.backends.vendor.evas.platform_config import (
+                configure_evas_platform_defaults,
+            )
+
+            configure_evas_platform_defaults(vllm_config)
             return
         if cls.vendor_name != "metax":
             return
@@ -622,6 +629,9 @@ class PlatformFL(Platform):
             elif cls.device_type == "musa":
                 cache_config.block_size = 64
                 logger.info("Setting kv cache block size to 64 for MUSA.")
+            elif cls.device_type == "lpu":
+                cache_config.block_size = 128
+                logger.info("Setting kv cache block size to 128 for EVAS.")
             else:
                 cache_config.block_size = 16
         if cls.device_type == "npu":
@@ -794,6 +804,13 @@ class PlatformFL(Platform):
                     compilation_config.cudagraph_mode = CUDAGraphMode.NONE
                     compilation_config.cudagraph_capture_sizes = []
                     compilation_config.max_cudagraph_capture_size = 0
+
+        if cls.device_type == "lpu":
+            from vllm_fl.dispatch.backends.vendor.evas.platform_config import (
+                update_evas_config,
+            )
+
+            update_evas_config(vllm_config)
 
         # --------------------------------------------------------
         # maca specific config updates
@@ -1043,6 +1060,9 @@ class PlatformFL(Platform):
                 return "vllm_fl.distributed.cuda_flagcx_communicator.CudaFlagcxCommunicatorFL"
             logger.info("Using CommunicatorFL for communication.")
             return "vllm_fl.distributed.communicator.CommunicatorFL"  # noqa
+        elif cls.vendor_name == "evas":
+            logger.info("Using CommunicatorFL for EVAS communication.")
+            return "vllm_fl.distributed.communicator.CommunicatorFL"  # noqa
         else:
             logger.info("Using CudaCommunicator for communication.")
             return "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"  # noqa
@@ -1051,6 +1071,8 @@ class PlatformFL(Platform):
     def get_static_graph_wrapper_cls(cls) -> str:
         if cls.device_type == "musa":
             return "vllm_fl.dispatch.backends.vendor.musa.graph.MUSAGraphWrapper"
+        if getattr(cls, "vendor_name", None) == "evas":
+            return "vllm_fl.dispatch.backends.vendor.evas.graph.LPUGraphWrapper"
         if getattr(cls, "vendor_name", None) == "metax":
             return "vllm_fl.compilation.graph.make_metax_graph_wrapper"
         if getattr(cls, "vendor_name", None) == "amd":
@@ -1087,6 +1109,7 @@ class PlatformFL(Platform):
             "amd",
             "sunrise",
             "tsingmicro",
+            "evas",
         ]
 
     @classmethod
@@ -1137,10 +1160,13 @@ class PlatformFL(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # AMD (ROCm) uses RCCL for collectives; vLLM's custom all-reduce assumes
-        # NVIDIA NVLink topology and is not validated on RDNA3, so disable it
-        # like hygon and let RCCL handle the reduction.
-        return cls.vendor_name not in ("hygon", "amd") and cls.dist_backend != "flagcx"
+        # AMD (ROCm) uses RCCL and EVAS uses the zccl/flashevo backend for
+        # collectives; vLLM's custom all-reduce assumes NVIDIA NVLink topology
+        # and is not supported on these platforms.
+        return (
+            cls.vendor_name not in ("hygon", "amd", "evas")
+            and cls.dist_backend != "flagcx"
+        )
 
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
