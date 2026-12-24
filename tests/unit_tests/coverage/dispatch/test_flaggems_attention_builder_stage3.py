@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage: flaggems ``impl/attention.py`` builder.
 
 ``test_flaggems_impls_supplementary.py`` covers the AttentionFLBackend

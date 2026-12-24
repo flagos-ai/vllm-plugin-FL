@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Vendor-path contracts for ``TritonExpertsFL.apply`` (fused_moe_utils).
 
 ``test_fused_moe_utils_supplementary.py`` covers the NPU

@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl.quantization.arm_cpu_w4a8``.
 
 The core test (``tests/unit_tests/quantization/test_arm_cpu_w4a8.py``) is

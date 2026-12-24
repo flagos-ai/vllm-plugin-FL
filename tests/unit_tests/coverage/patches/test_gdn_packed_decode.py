@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl.patches.gdn_packed_decode``.
 
 ``tests/unit_tests`` never executes the FL packed-GDN decode kernel body

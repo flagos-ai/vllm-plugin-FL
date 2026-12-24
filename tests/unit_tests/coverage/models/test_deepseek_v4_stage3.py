@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage: deepseek_v4 ``_compress_kv_bf16`` second half.
 
 ``test_deepseek_v4_supplementary.py`` covers the packed-state half of

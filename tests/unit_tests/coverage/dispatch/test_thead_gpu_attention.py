@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 
 """Real-PPU FA3 numerics for the T-Head varlen bridge.
 

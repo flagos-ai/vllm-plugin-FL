@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage: ``vllm_fl.quantization.w8a8`` (linear + packed).
 
 The core suites ``tests/unit_tests/quantization/test_w8a8_linear.py`` and

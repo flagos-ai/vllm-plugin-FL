@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl.quantization.modelslim_w8a8``.
 
 The core suite (``tests/unit_tests/quantization/test_modelslim_w8a8.py``)

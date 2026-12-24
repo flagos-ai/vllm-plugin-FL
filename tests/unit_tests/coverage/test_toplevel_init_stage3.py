@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage: ``vllm_fl/__init__.py`` (vendor init branches).
 
 The plugin package ``__init__`` runs at interpreter start-up on every host

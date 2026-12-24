@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 
 """CPU contracts for the Kunlunxin branches of ``vllm_fl/platform.py``.
 

@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl.dispatch.io_common``.
 
 The core suite (``tests/unit_tests/dispatch/test_io_dumper.py``) exercises

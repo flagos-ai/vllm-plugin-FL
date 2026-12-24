@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 
 """Coverage for the FlagGems TRITON_ATTN dispatch path on the thead platform.
 

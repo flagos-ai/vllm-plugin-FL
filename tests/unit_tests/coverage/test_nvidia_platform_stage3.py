@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage: ``vllm_fl.nvidia_platform``.
 
 The module subclasses vLLM's CUDA platform, and importing the real

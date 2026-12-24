@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for vllm_fl.distributed.device_communicators.flagcx.
 
 CPU-only tests for the loader/dispatch layer and the collective-call plumbing

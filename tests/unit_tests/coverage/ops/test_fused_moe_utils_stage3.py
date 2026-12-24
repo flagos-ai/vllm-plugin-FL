@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage: ``vllm_fl.ops.fused_moe.fused_moe_utils``.
 
 The module's remaining unexecuted statements on every OOT platform are the

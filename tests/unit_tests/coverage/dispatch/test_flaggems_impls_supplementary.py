@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary CPU tests for the FlagGems dispatch impls (non-fused_moe).
 
 The modules under test (``vllm_fl/dispatch/backends/flaggems/impl/``) treat

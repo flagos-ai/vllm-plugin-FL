@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Stage-3 supplementary coverage for ``vllm_fl/worker/worker.py``.
 
 Stage-3 supplementary coverage: this file targets the four-platform shared

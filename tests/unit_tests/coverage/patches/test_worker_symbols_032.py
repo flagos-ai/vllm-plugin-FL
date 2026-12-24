@@ -1,4 +1,4 @@
-# Copyright (c) 2025 BAAI. All rights reserved.
+# Copyright (c) 2026 BAAI. All rights reserved.
 
 """Supplementary CPU tests for ``vllm_fl.patches.worker_symbols_032``.
 

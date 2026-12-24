@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """PR-#809 vendor-patch increments for ``vllm_fl.ops.custom_ops.register_oot_ops``.
 
 Coverage boundary (post-refactor): the common registration wiring of

@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 
 """V2 model-runner compatibility patches for the T-Head (PPU) backend.
 

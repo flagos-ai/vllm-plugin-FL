@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl.models.deepseek_v4``.
 
 ``tests/unit_tests/models/test_deepseek_v4.py`` is gated on torch_npu, so

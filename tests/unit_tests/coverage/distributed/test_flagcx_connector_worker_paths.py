@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Worker lifecycle and integration coverage for the FlagCX KV connector.
 
 CPU-only tests for the FlagCX KV-transfer connector (748 missing statements in

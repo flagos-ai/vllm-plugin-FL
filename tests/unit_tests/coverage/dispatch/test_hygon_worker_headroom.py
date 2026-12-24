@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 
 """Byte-exact contracts for the Hygon DCU cudagraph memory headroom.
 

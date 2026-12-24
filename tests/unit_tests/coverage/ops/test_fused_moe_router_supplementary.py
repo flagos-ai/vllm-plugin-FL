@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl.ops.fused_moe.router``.
 
 The core suite (``tests/unit_tests/ops/test_fused_moe_router.py``) covers

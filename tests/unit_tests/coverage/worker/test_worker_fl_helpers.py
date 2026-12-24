@@ -1,4 +1,4 @@
-# Copyright 2025 BAAI. All rights reserved.
+# Copyright 2026 BAAI. All rights reserved.
 """Supplementary coverage for ``vllm_fl/worker/worker.py`` helpers.
 
 CPU-only checks (stub doubles; no accelerator or distributed init):
