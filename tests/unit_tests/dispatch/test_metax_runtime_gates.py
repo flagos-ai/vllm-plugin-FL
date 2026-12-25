@@ -137,6 +137,7 @@ def test_patch_loader_only_imports_enabled_compatibility_modules(
         monkeypatch, parent + ".patches", _METAX / "patches/__init__.py", package=True
     )
     assert patches.PATCH_ERRORS == {}
+    assert "rotary_compat" in imported
     assert ("gdn_linear_attn" in imported) is (external_fla == "1")
     for name in ("fix_standalone_compile", "functorch_config_patch"):
         assert (name in imported) is legacy_torch
@@ -163,3 +164,48 @@ def test_modern_triton_never_receives_experimental_placeholders(monkeypatch):
     assert stub.install() is False
     assert "triton.experimental" not in sys.modules
     assert stub._AGG_HOOK is None
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "vllm.vllm_flash_attn",
+        "vllm.vllm_flash_attn.layers",
+        "vllm.vllm_flash_attn.layers.rotary",
+        None,
+    ],
+)
+def test_metax_rotary_fallback_only_for_missing_module(monkeypatch, missing):
+    class ApplyRotaryEmb:
+        def forward_cuda(self, x, cos, sin):
+            return "fused"
+
+        def forward_native(self, x, cos, sin):
+            return x, cos, sin
+
+    common = types.ModuleType("vllm.model_executor.layers.rotary_embedding.common")
+    common.ApplyRotaryEmb = ApplyRotaryEmb
+    monkeypatch.setitem(sys.modules, common.__name__, common)
+
+    def find_spec(name):
+        assert name == "vllm.vllm_flash_attn.layers.rotary"
+        if missing == name:
+            return None
+        if missing:
+            raise ModuleNotFoundError(name=missing)
+        return object()
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    _load(monkeypatch, "metax_rotary_test", _METAX / "patches/rotary_compat.py")
+    # Qwen4 QSA calls the method directly, bypassing CustomOp dispatch.
+    result = ApplyRotaryEmb().forward_cuda("x", "cos", "sin")
+    assert result == (("x", "cos", "sin") if missing else "fused")
+
+
+def test_metax_rotary_does_not_hide_missing_dependency(monkeypatch):
+    def find_spec(name):
+        raise ModuleNotFoundError("unrelated dependency", name="unrelated")
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    with pytest.raises(ModuleNotFoundError, match="unrelated dependency"):
+        _load(monkeypatch, "metax_rotary_test", _METAX / "patches/rotary_compat.py")
