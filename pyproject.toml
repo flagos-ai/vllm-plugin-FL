@@ -55,7 +55,7 @@ test = [
     "openai",
     "decorator",
     # NVIDIA uses the official CUDA distribution; other backends may preinstall
-    # their 0.32.0 local-version wheel before installing test dependencies.
+    # their 0.36.0 local-version wheel before installing test dependencies.
     "vllm[audio]==0.36.0",
 ]
 
