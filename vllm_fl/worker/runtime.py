@@ -86,6 +86,9 @@ def _install_txda_flag_gems_fixes() -> None:
     from vllm_fl.dispatch.backends.vendor.txda.patches.capture_safe_ops import (
         _install_new_zeros_device,
     )
+    from vllm_fl.dispatch.backends.vendor.txda.patches.index_put_masked_fill import (
+        install_index_put_masked_fill,
+    )
     from vllm_fl.dispatch.backends.vendor.txda.patches.pos_embed_grid import (
         install_pos_embed_native,
     )
@@ -96,6 +99,7 @@ def _install_txda_flag_gems_fixes() -> None:
     _install_new_zeros_device()
     install_uint8_cat()
     install_pos_embed_native()
+    install_index_put_masked_fill()
 
 
 def _enable_except(flag_gems, blacklist: list[str], common: dict) -> None:

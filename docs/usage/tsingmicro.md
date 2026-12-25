@@ -9,7 +9,9 @@ containing the TXDA 0.32 adaptation described here.
 - The FL/V1 model runner is the default at every tensor-parallel size. The
   upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` and the
   adaptations in `vendor/txda/patches/`; both are validated with
-  `--enforce-eager`. Graph mode is temporarily unsupported on TXDA.
+  `--enforce-eager`. Decode graph capture (`cudagraph_mode` `FULL_DECODE_ONLY`)
+  is validated for Qwen3.6-27B and Qwen3.6-35B-A3B; see the graph command in
+  the adaptation gate section below.
 - Multi-device execution, including the TP8 examples below, requires a valid
   `FLAGCX_PATH`. Native TCCL remains the single-device fallback.
 - Prefill and decode context parallel sizes must both be 1.
@@ -349,9 +351,8 @@ curl http://127.0.0.1:8099/v1/chat/completions \
 ## Adaptation acceptance gate
 
 Use the original cases in `tools/adaptation-gate-cases` for acceptance, in
-addition to the bounded smoke check above. This eager-only delivery covers
-Qwen3.6-27B and Qwen3.6-35B-A3B: five scenarios and 26 requests per model,
-or 10 scenarios and 52 requests. Graph mode is outside the current scope.
+addition to the bounded smoke check above. This delivery covers Qwen3.6-27B
+and Qwen3.6-35B-A3B: five scenarios and 26 requests per model and mode.
 The cases include a detailed answer with a 512-token budget, OCR, eight
 concurrent text requests, eight concurrent image requests, and eight mixed
 requests. Preserve the original budgets, image fixtures and quality assertions.
@@ -389,6 +390,21 @@ MODEL_PATH=/models/Qwen/Qwen3.6-27B PORT=18280 \
   RESULTS_DIR=/work/task/outputs/adaptation-gate bash ./run_test.sh
 ```
 
+For the graph run, start the server on a different port without
+`--enforce-eager` and pass the `FULL_DECODE_ONLY` capture settings:
+
+```bash
+vllm serve "$MODEL_PATH" \
+  --served-model-name "$MODEL_PATH" --host 127.0.0.1 --port "$PORT" \
+  --shutdown-timeout 60 \
+  --tensor-parallel-size 8 --trust-remote-code \
+  --disable-custom-all-reduce --max-model-len 4096 \
+  --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --kv-cache-memory-bytes 1073741824 \
+  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32],"cudagraph_mm_encoder":false}' \
+  --allowed-local-media-path "$PWD/images"
+```
+
 `TXDA_LAUNCH_KERNEL_SYNC=0` disables the reference image's per-kernel debug
 synchronization. The longer request timeout changes waiting time only. Keep
 `MAX_TOKENS` unset so that the original 512/128-token request budgets apply.
@@ -409,8 +425,11 @@ eight sequences, a 512-token scheduling batch and 1 GiB of KV cache per worker.
 | Qwen3.6-27B | R6d eager | 5/5 PASS | 26/26 PASS |
 | Qwen3.6-35B-A3B | R9 eager | 5/5 PASS | 26/26 PASS |
 
-These historical runs total **10 scenarios and 52 requests**. They were not
-rerun on the newly merged eager-only revision. The merged R12 candidate passed
+These historical runs total **10 scenarios and 52 requests**. On the
+`0.5.0-dev` TXDA follow-ups, the adaptation gate also passed in graph mode
+(`FULL_DECODE_ONLY`, `cudagraph_capture_sizes` `[1,2,4,8,16,32]`,
+`cudagraph_mm_encoder=false`) for BOTH models at TP4: 26/26 requests each,
+with no NPU fault events. The merged R12 candidate passed
 458 CPU regression tests in the reference environment; 17 tests were skipped
 under their original conditions (475 collected, pytest exit code 0). This CPU
 result does not constitute a rerun of the historical hardware requests.

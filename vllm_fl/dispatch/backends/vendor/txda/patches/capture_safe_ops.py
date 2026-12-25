@@ -514,6 +514,14 @@ def _install_capture_safe_where() -> None:
     supported -- that is all vLLM's RoPE path and the other captured call sites
     need.
     """
+    # The rewrites below replace ``mrope`` globals and the vLLM-wide
+    # ``MRotaryEmbedding.forward_native``, which every vendor shares. They are
+    # TXDA capture workarounds, so install them nowhere else even if this
+    # module is imported from a non-TXDA path.
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "txda":
+        return
     try:
         from vllm.model_executor.layers.rotary_embedding import mrope
     except Exception:  # pragma: no cover - module layout differs by version
@@ -548,7 +556,71 @@ def _install_capture_safe_where() -> None:
                 positions = positions.add(
                     torch.zeros((), dtype=positions.dtype, device=positions.device)
                 )
-            return orig_native(self, positions, query, key, offsets)
+            # Partial-rotary models (``rotary_dim < head_size``, e.g. the
+            # Qwen3.5/3.6 ``partial_rotary_factor=0.25``) hit a second
+            # capture-hostile copy that the positions fix above does not reach:
+            # upstream splits the rotated head into ``[rot | pass]`` with
+            # ``narrow`` views and concatenates them, and FlagGems' ``cat``
+            # then calls ``.contiguous()`` on each slice. A strided copy inside
+            # a capture stream aborts with
+            # ``txdnnStrideCopy(...) == TXSTATUS_SUCCESS`` / "Stream capture was
+            # invalidated". Materialise both slices with the same elementwise
+            # ``add(zero)`` trick used elsewhere in this module so ``.contiguous``
+            # becomes a no-op. Only taken for the partial-rotary path; full
+            # rotary (``pas`` empty) and any offset/large-rank case fall back.
+            rotary_dim = getattr(self, "rotary_dim", None)
+            head_size = getattr(self, "head_size", None)
+            if (
+                key is None
+                or offsets is not None
+                or rotary_dim is None
+                or head_size is None
+                or rotary_dim >= head_size
+                or positions.ndim not in (1, 2)
+            ):
+                return orig_native(self, positions, query, key, offsets)
+
+            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            num_tokens = positions.shape[-1]
+            cos_sin = cos_sin_cache[positions]
+            cos, sin = cos_sin.chunk(2, dim=-1)
+            if positions.ndim == 2:
+                assert self.mrope_section
+                if self.mrope_interleaved:
+                    cos = apply_interleaved_rope(cos, self.mrope_section)
+                    sin = apply_interleaved_rope(sin, self.mrope_section)
+                else:
+                    cos = torch.cat(
+                        [
+                            m[i]
+                            for i, m in enumerate(cos.split(self.mrope_section, dim=-1))
+                        ],
+                        dim=-1,
+                    )
+                    sin = torch.cat(
+                        [
+                            m[i]
+                            for i, m in enumerate(sin.split(self.mrope_section, dim=-1))
+                        ],
+                        dim=-1,
+                    )
+
+            def _rot_cat(t: torch.Tensor, shape: torch.Size) -> torch.Tensor:
+                t = t.view(num_tokens, -1, head_size)
+                # ``apply_rotary_emb`` returns a fresh contiguous tensor (its
+                # internal ``cat(o1, o2)`` operates on elementwise products),
+                # so only the pass-through slice needs materialising.
+                rot = self.apply_rotary_emb.forward_native(
+                    t[..., :rotary_dim], cos, sin
+                )
+                pas = t[..., rotary_dim:]
+                if not pas.is_contiguous():
+                    pas = pas.add(torch.zeros((), dtype=pas.dtype, device=pas.device))
+                return torch.cat((rot, pas), dim=-1).reshape(shape)
+
+            query = _rot_cat(query, query.shape)
+            key = _rot_cat(key, key.shape)
+            return query, key
 
         cls.forward_native = forward_native
         cls._fl_txda_idx = True
