@@ -225,29 +225,6 @@ If there are multiple plugins in the current environment, you can specify use vl
     FlagGems/FlagTree installation when setting `USE_FLAGGEMS=1`.
 
 
-### CosyVoice3 on MetaX C550
-
-The [offline example](./examples/cosyvoice3_c550_offline_inference.py) runs
-Fun-CosyVoice3-0.5B-2512 on one C550 using vLLM for speech tokens and CosyVoice
-for Flow and HiFT. It checks that the FL platform is selected and validates
-the generated audio before writing a 24 kHz mono WAV.
-
-Start with the MetaX vLLM 0.24.0 runtime and the plugin installed. Use
-[CosyVoice](https://github.com/FunAudioLLM/CosyVoice/tree/074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc)
-at commit `074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc` with its Matcha-TTS
-submodule and inference dependencies, including SoundFile. Keep the MetaX
-PyTorch and torchaudio builds from your runtime when installing CosyVoice
-dependencies. Use a writable checkpoint directory for CosyVoice's initial vLLM export.
-
-```bash
-GEMS_VENDOR=metax VLLM_PLUGINS=fl VLLM_ENABLE_V1_MULTIPROCESSING=0 \
-PYTHONPATH="$COSYVOICE_DIR:$COSYVOICE_DIR/third_party/Matcha-TTS" \
-python examples/cosyvoice3_c550_offline_inference.py \
-    --model-dir "$MODEL_DIR" --reference-wav "$REFERENCE_WAV" \
-    --reference-text "$REFERENCE_TEXT" --text "This is a synthesis test." \
-    --output speech.wav
-```
-
 ### HY4 on NVIDIA
 
 HY4 is paired with this branch's vLLM 0.24.0 environment and the shared
@@ -292,6 +269,29 @@ The shared CachedOp prewarming from
 used after model loading. Whole-model Dynamo compilation remains limited
 by the current FlagGems `libentry` implementation; CUDA Graph mode `NONE`
 and eager execution remain available.
+
+### CosyVoice3 on MetaX C550
+
+The [offline example](./examples/cosyvoice3_c550_offline_inference.py) runs
+Fun-CosyVoice3-0.5B-2512 on one C550 using vLLM for speech tokens and CosyVoice
+for Flow and HiFT. It checks that the FL platform is selected and validates
+the generated audio before writing a 24 kHz mono WAV.
+
+Start with the MetaX vLLM 0.24.0 runtime and the plugin installed. Use
+[CosyVoice](https://github.com/FunAudioLLM/CosyVoice/tree/074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc)
+at commit `074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc` with its Matcha-TTS
+submodule and inference dependencies, including SoundFile. Keep the MetaX
+PyTorch and torchaudio builds from your runtime when installing CosyVoice
+dependencies. Use a writable checkpoint directory for CosyVoice's initial vLLM export.
+
+```bash
+GEMS_VENDOR=metax VLLM_PLUGINS=fl VLLM_ENABLE_V1_MULTIPROCESSING=0 \
+PYTHONPATH="$COSYVOICE_DIR:$COSYVOICE_DIR/third_party/Matcha-TTS" \
+python examples/cosyvoice3_c550_offline_inference.py \
+    --model-dir "$MODEL_DIR" --reference-wav "$REFERENCE_WAV" \
+    --reference-text "$REFERENCE_TEXT" --text "This is a synthesis test." \
+    --output speech.wav
+```
 
 ### Run a Task
 
