@@ -54,3 +54,14 @@ def test_refresh_block_size_preserves_upstream_hybrid_alignment():
     assert vllm_config.cache_config.block_size == 1152
     assert vllm_config.cache_config.mamba_block_size == 1152
     assert vllm_config.cache_config.mamba_page_size_padded == 4726784
+
+
+def test_refresh_block_size_uses_deepseek_v4_mla_pages():
+    config = _make_vllm_config()
+    config.model_config.is_hybrid = False
+    config.model_config.hf_text_config.model_type = "deepseek_v4"
+    config.cache_config.block_size = 128
+
+    refresh_block_size(config)
+
+    assert config.cache_config.block_size == 256

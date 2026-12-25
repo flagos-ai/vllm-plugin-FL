@@ -42,7 +42,12 @@ def adapter():
     )
     _load_definitions(
         "vllm_fl/kv_cache/ascend/hybrid.py",
-        {"_deduplicate_block_planes", "copy_block_planes", "zero_block_planes"},
+        {
+            "_can_index_as_int32",
+            "_deduplicate_block_planes",
+            "copy_block_planes",
+            "zero_block_planes",
+        },
         namespace,
     )
     _load_definitions(

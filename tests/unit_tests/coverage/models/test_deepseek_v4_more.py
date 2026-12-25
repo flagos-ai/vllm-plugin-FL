@@ -5,7 +5,7 @@
 ``test_deepseek_v4_policy.py`` loads ``vllm_fl/models/deepseek_v4.py`` under
 stubbed ``vllm.*`` modules but stops at the constructor: the bodies of
 ``forward``, ``_run_parallel_input_projections``, ``_fused_qnorm_rope_kv_insert``,
-``_compress_kv_bf16``, ``_prepare_and_attn``, ``_o_proj`` and ``forward_mqa``
+``_compress``, ``_prepare_and_attn``, ``_o_proj`` and ``forward_mqa``
 are the statements still missing from the combined coverage report. This
 module reuses the same stub-graph loader and then invokes those methods as
 unbound functions on ``SimpleNamespace`` doubles — the technique of the
@@ -18,7 +18,7 @@ hand-derived numeric oracles so the real production lines run on CPU:
 * ``_run_parallel_input_projections`` — the FP32 compressor gate GEMM;
 * ``_fused_qnorm_rope_kv_insert`` — weightless q RMSNorm, rope passthrough
   and SWA cache row storage through the slot mapping;
-* ``_compress_kv_bf16`` — packed state rows (both overlap layouts), the
+* ``_compress`` — packed state rows (both overlap layouts), the
   softmax-weighted compression reference for ratios 4 and 128, boundary
   gating, invalid-block masking and the cos/sin rope tail rotation;
 * ``_prepare_and_attn`` — wq_b expansion, the C4A topk candidate fill and
@@ -96,6 +96,17 @@ def _install_stubs(monkeypatch):
             setattr(modules[name], key, value)
         return modules[name]
 
+    leaf("vllm.config", CUDAGraphMode=SimpleNamespace(NONE=0))
+    leaf("vllm_fl.dispatch", CachedOp=lambda name: None, resolve_op=lambda name: None)
+    leaf("vllm.model_executor.models", ModelRegistry=object)
+    leaf("vllm.utils.math_utils", cdiv=None)
+    leaf("vllm.utils.torch_utils", STR_DTYPE_TO_TORCH_DTYPE={}, get_dtype_size=None)
+    leaf(
+        "vllm.v1.kv_cache_interface",
+        AttentionSpec=object,
+        MambaSpec=object,
+        UniformTypeKVCacheSpecs=object,
+    )
     leaf("vllm.forward_context", get_forward_context=lambda: SimpleNamespace())
     leaf("vllm.models.deepseek_v4.attention", DeepseekV4Attention=_UpstreamBase)
     leaf(
@@ -123,6 +134,13 @@ def _install_stubs(monkeypatch):
 
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location(
+        "vllm_fl.kv_cache.ascend.hybrid",
+        _SOURCE.parents[1] / "kv_cache/ascend/hybrid.py",
+    )
+    hybrid = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, hybrid)
+    spec.loader.exec_module(hybrid)
     return SimpleNamespace(xpu_model=xpu_model)
 
 
@@ -139,6 +157,14 @@ def deepseek_mod(monkeypatch):
     monkeypatch.setitem(sys.modules, _MODULE_NAME, module)
     spec.loader.exec_module(module)
     return module
+
+
+def _attention(module, **kwargs):
+    layer = object.__new__(module.DeepseekV4FLAttention)
+    layer.use_paged_scatter = False
+    layer.indexer = None
+    vars(layer).update(kwargs)
+    return layer
 
 
 def _set_attn_metadata(module, attn_metadata):
@@ -186,7 +212,8 @@ def test_forward_rmsnorms_split_qr_and_kv(deepseek_mod):
     def fake_prepare(*args):
         captured["prepare_args"] = args
 
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         padded_heads=2,
         head_dim=2,
         q_lora_rank=2,
@@ -246,7 +273,8 @@ def test_forward_allocates_o_padded_and_slices_for_o_proj(deepseek_mod):
         seen["o_proj_filled"] = bool((o == 2.0).all())
         return "o-proj-result"
 
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         padded_heads=5,
         head_dim=4,
         q_lora_rank=3,
@@ -294,7 +322,7 @@ def test_input_projections_without_compressor_returns_none_scores(deepseek_mod):
         seen["hidden_states"] = hidden_states
         return gemm_result
 
-    attention = SimpleNamespace(_fused_wqa_wkv_gemm=fake_gemm, compressor=None)
+    attention = _attention(deepseek_mod, _fused_wqa_wkv_gemm=fake_gemm, compressor=None)
     hidden_states = torch.randn(3, 5)
 
     qr_kv, kv_score, indexer_kv_score, indexer_weights = (
@@ -319,7 +347,8 @@ def test_input_projections_compressor_gemm_runs_in_fp32(deepseek_mod):
     """
     weight = torch.randn(4, 5, dtype=torch.bfloat16) * 0.3
     hidden_states = torch.randn(3, 5, dtype=torch.bfloat16)
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         _fused_wqa_wkv_gemm=lambda hs: torch.zeros(3, 2),
         compressor=SimpleNamespace(fused_wkv_wgate=SimpleNamespace(weight=weight)),
     )
@@ -343,10 +372,11 @@ def test_input_projections_compressor_gemm_runs_in_fp32(deepseek_mod):
 
 def test_fused_qnorm_rope_kv_insert_passthrough_without_dict_metadata(deepseek_mod):
     """Non-dict attn metadata leaves q untouched (no norm, no cache write)."""
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         swa_cache_layer=SimpleNamespace(
             prefix="layer.swa_cache", kv_cache=torch.zeros(1, 1, 1)
-        )
+        ),
     )
     q = torch.randn(2, 3, 4)
 
@@ -378,7 +408,8 @@ def test_fused_qnorm_rope_kv_insert_norms_q_and_stores_rotated_kv(deepseek_mod):
     metadata = SimpleNamespace(
         slot_mapping=torch.tensor([0, -1, 2]), block_size=block_size
     )
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         swa_cache_layer=SimpleNamespace(prefix="layer.swa_cache", kv_cache=kv_cache),
         eps=eps,
         rotary_emb=rotary,
@@ -404,7 +435,8 @@ def test_fused_qnorm_rope_kv_insert_all_slots_invalid_writes_nothing(deepseek_mo
     """When every slot is negative the cache write is skipped entirely."""
     kv_cache = torch.zeros(1, 2, 3)
     rotary = _ScaleRotary()
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         swa_cache_layer=SimpleNamespace(prefix="layer.swa_cache", kv_cache=kv_cache),
         eps=1e-6,
         rotary_emb=rotary,
@@ -424,7 +456,7 @@ def test_fused_qnorm_rope_kv_insert_all_slots_invalid_writes_nothing(deepseek_mo
 
 
 # ---------------------------------------------------------------------------
-# DeepseekV4FLAttention._compress_kv_bf16
+# DeepseekV4FLAttention._compress
 # ---------------------------------------------------------------------------
 
 
@@ -432,9 +464,7 @@ def test_fused_qnorm_rope_kv_insert_all_slots_invalid_writes_nothing(deepseek_mo
     "ratio,num_tokens,state_block_size",
     [(4, 8, 4), (128, 128, 128), (128, 128, 8)],
 )
-def test_compress_kv_bf16_matches_reference(
-    deepseek_mod, ratio, num_tokens, state_block_size
-):
+def test_compress_matches_reference(deepseek_mod, ratio, num_tokens, state_block_size):
     """The compressed key matches a hand-rolled softmax-weighted reference.
 
     Oracle ported from the torch_npu-gated core test: for every compressed
@@ -477,13 +507,15 @@ def test_compress_kv_bf16_matches_reference(
         (torch.ones((num_tokens, 1)), torch.zeros((num_tokens, 1))), dim=1
     )
     compressor = SimpleNamespace(
+        head_dim=head_dim,
         ape=ape,
         state_cache=SimpleNamespace(
             prefix="layer.compressor.state_cache", kv_cache=state_cache
         ),
         norm=SimpleNamespace(weight=norm_weight),
     )
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         prefix="layer",
         compressor=compressor,
         compress_ratio=ratio,
@@ -501,7 +533,8 @@ def test_compress_kv_bf16_matches_reference(
         },
     )
 
-    deepseek_mod.DeepseekV4FLAttention._compress_kv_bf16(attention, kv_score, positions)
+    slots, rows = attention._compress(compressor, kv_score, positions, compressed_slots)
+    attention._store_cache_rows(compressed_cache, slots, rows, 128 // ratio)
 
     for slot, position in enumerate(boundaries):
         start = position - coff * ratio + 1
@@ -527,10 +560,11 @@ def test_compress_kv_bf16_matches_reference(
         )
 
 
-def test_compress_kv_bf16_returns_early_without_dict_metadata(deepseek_mod):
+def test_compress_returns_early_without_dict_metadata(deepseek_mod):
     """A non-dict attn metadata makes the compression a no-op."""
     state_cache = torch.zeros(1, 4, 8)
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         compressor=SimpleNamespace(
             ape=torch.zeros(4, 4),
             state_cache=SimpleNamespace(
@@ -543,14 +577,14 @@ def test_compress_kv_bf16_returns_early_without_dict_metadata(deepseek_mod):
     )
     _set_attn_metadata(deepseek_mod, object())
 
-    deepseek_mod.DeepseekV4FLAttention._compress_kv_bf16(
-        attention, torch.randn(4, 16), torch.arange(4)
+    deepseek_mod.DeepseekV4FLAttention._compress(
+        attention, attention.compressor, torch.randn(4, 16), torch.arange(4), None
     )
 
     assert torch.count_nonzero(state_cache) == 0
 
 
-def test_compress_kv_bf16_drops_invalid_state_slots(deepseek_mod):
+def test_compress_drops_invalid_state_slots(deepseek_mod):
     """state rows whose slots are negative are filtered before the write."""
     ratio = 4
     head_dim = 4
@@ -569,13 +603,15 @@ def test_compress_kv_bf16_drops_invalid_state_slots(deepseek_mod):
         slot_mapping=torch.full((num_tokens,), -1, dtype=torch.long), block_size=128
     )
     compressor = SimpleNamespace(
+        head_dim=head_dim,
         ape=torch.zeros(ratio, state_width),
         state_cache=SimpleNamespace(
             prefix="layer.compressor.state_cache", kv_cache=state_cache
         ),
         norm=SimpleNamespace(weight=torch.ones(head_dim)),
     )
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         prefix="layer",
         compressor=compressor,
         compress_ratio=ratio,
@@ -597,7 +633,12 @@ def test_compress_kv_bf16_drops_invalid_state_slots(deepseek_mod):
         },
     )
 
-    deepseek_mod.DeepseekV4FLAttention._compress_kv_bf16(attention, kv_score, positions)
+    assert (
+        attention._compress(
+            compressor, kv_score, positions, compressed_metadata.slot_mapping
+        )
+        is None
+    )
 
     # Only slots 0 and 2 stored: packed rows are cat(kv, score+ape).
     ape = compressor.ape
@@ -613,7 +654,7 @@ def test_compress_kv_bf16_drops_invalid_state_slots(deepseek_mod):
     assert torch.count_nonzero(state_cache[0, 3]) == 0
 
 
-def test_compress_kv_bf16_skips_compression_without_boundary(deepseek_mod):
+def test_compress_skips_compression_without_boundary(deepseek_mod):
     """No position with (pos + 1) % ratio == 0 means no compressed rows.
 
     Independent oracle: with ratio 4 and positions [0, 1, 2], every
@@ -635,16 +676,18 @@ def test_compress_kv_bf16_skips_compression_without_boundary(deepseek_mod):
         block_size=4,
     )
     compressed_metadata = SimpleNamespace(
-        slot_mapping=torch.arange(num_tokens), block_size=128
+        slot_mapping=torch.full((num_tokens,), -1), block_size=128
     )
     compressor = SimpleNamespace(
+        head_dim=head_dim,
         ape=torch.zeros(ratio, state_width),
         state_cache=SimpleNamespace(
             prefix="layer.compressor.state_cache", kv_cache=state_cache
         ),
         norm=SimpleNamespace(weight=torch.ones(head_dim)),
     )
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         prefix="layer",
         compressor=compressor,
         compress_ratio=ratio,
@@ -666,15 +709,20 @@ def test_compress_kv_bf16_skips_compression_without_boundary(deepseek_mod):
         },
     )
 
-    deepseek_mod.DeepseekV4FLAttention._compress_kv_bf16(attention, kv_score, positions)
+    assert (
+        attention._compress(
+            compressor, kv_score, positions, compressed_metadata.slot_mapping
+        )
+        is None
+    )
 
     assert torch.count_nonzero(state_cache) > 0
     assert torch.count_nonzero(compressed_cache) == 0
 
 
-def test_compress_kv_bf16_requires_compressor_when_called(deepseek_mod):
+def test_compress_requires_compressor_when_called(deepseek_mod):
     """The method asserts a compressor exists before touching the caches."""
-    attention = SimpleNamespace(compressor=None, compress_ratio=4)
+    attention = _attention(deepseek_mod, compressor=None, compress_ratio=4)
     _set_attn_metadata(
         deepseek_mod,
         {
@@ -683,8 +731,8 @@ def test_compress_kv_bf16_requires_compressor_when_called(deepseek_mod):
         },
     )
     with pytest.raises(AssertionError):
-        deepseek_mod.DeepseekV4FLAttention._compress_kv_bf16(
-            attention, torch.zeros(1, 8), torch.zeros(1)
+        deepseek_mod.DeepseekV4FLAttention._compress(
+            attention, None, torch.zeros(1, 8), torch.zeros(1), None
         )
 
 
@@ -697,7 +745,7 @@ def test_prepare_and_attn_runs_pipeline_without_compressor(deepseek_mod):
     """Without a compressor, q flows straight from wq_b through mqa.
 
     Independent oracle: qr [tokens, 2] with wq_b weight [heads*head_dim, 2]
-    must reshape to [tokens, heads, head_dim]; _compress_kv_bf16 must not
+    must reshape to [tokens, heads, head_dim]; _compress must not
     run and the C4A topk fill must not run for compress_ratio 0.
     """
     calls = {}
@@ -712,7 +760,8 @@ def test_prepare_and_attn_runs_pipeline_without_compressor(deepseek_mod):
             return q * 2.0, kv * 3.0 if kv is not None else None
 
     swa_cache = torch.zeros(1, 4, 2)
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         prefix="layer",
         wq_b=fake_wq_b,
         _fused_qnorm_rope_kv_insert=lambda q, kv, positions, attn_metadata: (
@@ -769,7 +818,8 @@ def test_prepare_and_attn_runs_compressor_and_c4a_topk_fill(deepseek_mod):
     """
     calls = {}
 
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         prefix="layer",
         wq_b=lambda qr: qr,
         _fused_qnorm_rope_kv_insert=lambda q, kv, positions, attn_metadata: (
@@ -806,10 +856,10 @@ def test_prepare_and_attn_runs_compressor_and_c4a_topk_fill(deepseek_mod):
     }
     _set_attn_metadata(deepseek_mod, metadata)
 
-    def fake_compress(kv_score, positions):
+    def fake_compress(compressor, kv_score, positions, slots):
         calls["compress"] = (kv_score, positions)
 
-    attention._compress_kv_bf16 = fake_compress
+    attention._compress = fake_compress
     q = torch.ones(4, 1, 2)
     deepseek_mod.DeepseekV4FLAttention._prepare_and_attn(
         attention,
@@ -843,7 +893,8 @@ def test_prepare_and_attn_runs_compressor_and_c4a_topk_fill(deepseek_mod):
 def test_prepare_and_attn_skips_topk_fill_for_ratio_128(deepseek_mod):
     """Only ratio 4 fills the topk buffer; ratio 128 leaves it untouched."""
     buffer = torch.full((2, 8), 7, dtype=torch.int32)
-    attention = SimpleNamespace(
+    attention = _attention(
+        deepseek_mod,
         prefix="layer",
         wq_b=lambda qr: qr,
         _fused_qnorm_rope_kv_insert=lambda q, kv, positions, attn_metadata: (
@@ -917,8 +968,12 @@ def test_o_proj_inverse_rope_then_two_stage_projection(deepseek_mod):
         calls.append(("wo_b", z))
         return z + 1.0
 
-    attention = SimpleNamespace(
-        rotary_emb=_InverseRotary(), wo_a=fake_wo_a, wo_b=fake_wo_b, n_local_groups=1
+    attention = _attention(
+        deepseek_mod,
+        rotary_emb=_InverseRotary(),
+        wo_a=fake_wo_a,
+        wo_b=fake_wo_b,
+        n_local_groups=1,
     )
     o = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     positions = torch.tensor([0, 1])
@@ -940,8 +995,12 @@ def test_o_proj_rejects_multiple_local_groups(deepseek_mod):
             calls.append("rope")
             return o, None
 
-    attention = SimpleNamespace(
-        rotary_emb=_Rotary(), wo_a=lambda x: x, wo_b=lambda x: x, n_local_groups=2
+    attention = _attention(
+        deepseek_mod,
+        rotary_emb=_Rotary(),
+        wo_a=lambda x: x,
+        wo_b=lambda x: x,
+        n_local_groups=2,
     )
 
     with pytest.raises(ValueError, match="one group per TP rank"):
@@ -1383,6 +1442,9 @@ def _real_vllm_config(
         is_moe=False,
         dtype="bfloat16",
     )
+    from vllm.config import CUDAGraphMode
+
+    shell.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     shell.use_v2_model_runner = False
     shell.attention_config.sparse_mla_prefill_workspace_factor = 1
     return shell

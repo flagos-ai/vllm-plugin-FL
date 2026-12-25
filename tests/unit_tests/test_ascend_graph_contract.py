@@ -435,6 +435,26 @@ def test_selected_backends_are_bound_once(monkeypatch):
     assert controller.attention_impls == (impl,)
 
 
+def test_layer_managed_attention_skips_only_its_own_graph_factory(monkeypatch):
+    runtime, _ = _runtime(monkeypatch, [])
+    base = type("AttentionBackend", (), {"get_impl_cls": staticmethod(lambda: None)})
+    _module(monkeypatch, "vllm.v1.attention.backend", AttentionBackend=base)
+
+    class LayerManaged(base):
+        requires_graph_update = False
+
+        @staticmethod
+        def get_impl_cls():
+            raise NotImplementedError("attention runs inside the layer")
+
+    controller = runtime.GraphRuntimeController(vllm_config="config")
+    controller.bind_attention_groups([[NS(backend=LayerManaged)]])
+    assert controller.attention_impls == ()
+    monkeypatch.setattr(LayerManaged, "requires_graph_update", True)
+    with pytest.raises(RuntimeError, match="LayerManaged"):
+        controller.bind_attention_groups([[NS(backend=LayerManaged)]])
+
+
 def test_graph_cleanup_clears_wrapper_before_task_registry(monkeypatch):
     calls = []
     runtime, _ = _runtime(monkeypatch, calls)
