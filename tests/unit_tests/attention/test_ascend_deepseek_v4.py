@@ -6,7 +6,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 
-from vllm_fl.dispatch import resolve_op
+from vllm_fl.dispatch import OpManager, resolve_op
 
 
 def test_index_topk_isolates_requests():
@@ -39,8 +39,13 @@ def test_index_topk_isolates_requests():
         select(None, pages[:, :, :-1], None, None, None, 512)
 
 
-def test_paged_scatter_replay():
-    scatter = resolve_op("paged_scatter_triton")
+def test_paged_scatter_replay(monkeypatch):
+    # Other suites may initialize the shared registry with FlagGems disabled.
+    # Register the example's operators locally without changing that registry.
+    monkeypatch.setenv("USE_FLAGGEMS", "1")
+    monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST", raising=False)
+    monkeypatch.setenv("VLLM_FL_FLAGOS_WHITELIST", "sigmoid,paged_scatter_triton")
+    scatter = OpManager().resolve("paged_scatter_triton")
     backing = torch.full((2, 64, 264), 9, device="npu", dtype=torch.uint8)
     cache = backing[:, :, :132]
     slots = torch.tensor([0, -1], device="npu", dtype=torch.long)
@@ -55,10 +60,10 @@ def test_paged_scatter_replay():
         assert scatter(cache, slots, rows, 64)
     torch.npu.synchronize()
     backing.fill_(7)
-    rows.fill_(5)
+    rows.fill_(239)
     slots.copy_(torch.tensor([-1, 65], device="npu"))
     graph.replay()
     torch.npu.synchronize()
     expected = torch.full((2, 64, 264), 7, dtype=torch.uint8)
-    expected[1, 1, :132] = 5
+    expected[1, 1, :132] = 239
     assert torch.equal(backing.cpu(), expected)

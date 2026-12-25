@@ -233,7 +233,7 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         """Build compressed keys for the attention or indexer cache."""
         metadata_dict = get_forward_context().attn_metadata
         if not isinstance(metadata_dict, dict):
-            return
+            return None
         assert compressor is not None
         ratio = self.compress_ratio
         overlap = ratio == 4
@@ -259,7 +259,7 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         if not self.use_paged_scatter or num_tokens > self.max_decode_tokens:
             active = compressed_slots >= 0
             if not active.any():
-                return
+                return None
             positions = positions[active]
             compressed_slots = compressed_slots[active]
             request_ids = request_ids[active]

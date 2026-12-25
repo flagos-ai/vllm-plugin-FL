@@ -1463,6 +1463,48 @@ class TestFlagGemsRegisterOps:
             "w8a8_moe_experts",
         }
 
+    @pytest.mark.parametrize(
+        "vendor, dtype, expected",
+        [
+            ("ascend", torch.uint8, torch.int8),
+            ("ascend", torch.bfloat16, torch.bfloat16),
+            ("nvidia", torch.uint8, torch.uint8),
+        ],
+    )
+    def test_paged_scatter_storage(self, stubs, monkeypatch, vendor, dtype, expected):
+        import flaggems_vllm
+
+        from vllm_fl.dispatch.backends.flaggems.register_ops import register_builtins
+        from vllm_fl.dispatch.registry import OpRegistry
+
+        cache = torch.zeros(2, 4, 8, dtype=dtype)[:, :, 2:6]
+        rows = torch.full((1, 4), 239, dtype=dtype)
+        slots = torch.tensor([0])
+        calls = []
+
+        def scatter(target, indices, values, block_size):
+            calls.append(block_size)
+            assert indices is slots
+            assert target.dtype == values.dtype == expected
+            assert target.stride() == cache.stride()
+            assert target.data_ptr() == cache.data_ptr()
+            assert values.data_ptr() == rows.data_ptr()
+            target[0, 0].copy_(values[0])
+            raise RuntimeError("scatter failed")
+
+        monkeypatch.setattr(flaggems_vllm, "vendor_name", vendor, raising=False)
+        monkeypatch.setattr(
+            flaggems_vllm, "paged_scatter_triton", scatter, raising=False
+        )
+        monkeypatch.setenv("VLLM_FL_FLAGOS_WHITELIST", "paged_scatter_triton")
+        registry = OpRegistry()
+        register_builtins(registry)
+        impl = registry.get_implementation("paged_scatter_triton", "default.flagos")
+        with pytest.raises(RuntimeError, match="scatter failed"):
+            impl.fn(cache, slots, rows, 4)
+        assert calls == [4]
+        assert torch.equal(cache[0, 0], rows[0])
+
     def test_quant_op_has_two_impl_ids(self, registered):
         """dynamic_per_token_quant_int8 registers vllm and triton variants."""
         ids = {
