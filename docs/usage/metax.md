@@ -173,6 +173,35 @@ docker exec "$CONTAINER" curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"metax-qwen36","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":128,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
+### Benchmark the running server from another shell
+
+From the host, set `CONTAINER` to the same name as above. Run the client
+inside that container so it can reach the loopback listener and read the
+mounted tokenizer. A new `docker exec` inherits the container environment,
+but exports made inside the serving shell are local to that shell. Pass the
+vendor and plugin explicitly if the client fails during device detection.
+
+```bash
+docker exec -e GEMS_VENDOR=metax -e VLLM_PLUGINS=fl "$CONTAINER" \
+  vllm bench serve --backend openai-chat \
+  --base-url http://127.0.0.1:8000 --endpoint /v1/chat/completions \
+  --model metax-qwen36 --tokenizer /data/models/Qwen3.6-35B-A3B \
+  --dataset-name random --seed 73 --num-prompts 8 --max-concurrency 4 \
+  --random-input-len 512 --random-output-len 64 --ignore-eos
+```
+
+Check for eight successful requests and zero failures. The server accepts
+the served alias in `--model`, while the client needs the checkpoint path
+in `--tokenizer` to generate random prompts offline.
+
+For a quick comparison, run seed 73 twice, then change only the seed to 74.
+Report the first run, the repeat and the fresh input separately. Repeating
+prompts can reuse cached prefixes and the first run can include tuning.
+Compare time to first token (TTFT) and time per output token (TPOT) alongside
+output tokens/s. Keep the same run order, concurrency and cache settings
+when switching between eager and graph execution. Use a longer run before
+drawing conclusions about tail latency.
+
 ## Validation
 
 The adaptation has CPU regression coverage for attention selection and cache
