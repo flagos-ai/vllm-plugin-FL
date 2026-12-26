@@ -3,19 +3,43 @@
 # Install this checkout without changing the image's native vLLM CUDA/FL runtime.
 set -euo pipefail
 
+export PIP_BREAK_SYSTEM_PACKAGES=1
+if [[ ! -d /opt/fl-runtime ]]; then
+    # CI can run directly on the official image or use the prebuilt ci stage.
+    apt-get update
+    apt-get install -y --no-install-recommends git curl zlib1g-dev libxml2-dev
+    wheels=$(mktemp -d)
+    bash docker/cuda/build-wheels.sh "$wheels"
+    bash docker/cuda/install-runtime.sh "$wheels"
+fi
 git config --global --add safe.directory "$(pwd)"
 
-export PYTHONPATH=/opt/triton
+export PYTHONPATH="/opt/fl-runtime${PYTHONPATH:+:$PYTHONPATH}"
+export FLAGCX_PATH=/opt/fl-runtime/flagcx
+export LD_LIBRARY_PATH="$FLAGCX_PATH/lib:/usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib:${LD_LIBRARY_PATH:-}"
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+    printf '%s\n' "PYTHONPATH=$PYTHONPATH" "FLAGCX_PATH=$FLAGCX_PATH" \
+        "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+fi
+# The official CUDA image already owns the vLLM and Torch dependencies.
+python3 -m pip install pytest pytest-cov pytest-timeout pytest-xdist pytest-json-report
+python3 -m pip install --no-build-isolation --no-deps -e .
+python3 - <<'CHECK'
+from importlib.metadata import version
+from pathlib import Path
 
-# Pin flaggems-vllm to the validated v0.2.0 release. The base image ships
-# 0.3.0.dev20261119 which triggers illegal-memory-access crashes during
-# CUDA-graph profiling on H20 with Qwen3.6-35B-A3B MoE (TMA descriptor
-# fault in mm, and a second fault in the fused_silu activation path).
-# Reuse the checksum-pinned archive to avoid partial-clone transport failures.
-python .github/scripts/install_flaggems_vllm.py --source-archive
+import flagcx
+import torch
+import triton
+import vllm._C_stable_libtorch
+from vllm.platforms import current_platform
 
-# The test extras include pytest, pytest-xdist, and the audio dependencies.
-pip install --no-build-isolation -e ".[test]"
+assert version("vllm") == "0.36.0"
+assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")
+assert torch.distributed.is_backend_available("flagcx")
+assert current_platform.vendor_name == "nvidia"
+assert current_platform.dist_backend == "flagcx"
+CHECK
 
 # The dsw-hosted runners cap /dev/shm at ~64MB regardless of --ipc=host /
 # --shm-size (verified: both flags reach docker create yet df still shows

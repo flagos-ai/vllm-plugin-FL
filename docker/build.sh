@@ -238,9 +238,6 @@ fi
 
 BUILD_CONTEXT="${SCRIPT_DIR}/${PLATFORM}"
 DOCKERFILE="${BUILD_CONTEXT}/Dockerfile"
-if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
-    DOCKERFILE="${SCRIPT_DIR}/cuda/Dockerfile.ci"
-fi
 if [[ ! -f "${DOCKERFILE}" ]]; then
     err "Dockerfile not found: ${DOCKERFILE}"
 fi
@@ -254,33 +251,10 @@ fi
 # Platform-specific build args and auto-tag
 BUILD_ARGS=()
 
-if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
-    # The CI recipe preserves the official 0.32 CUDA stack. Other CUDA targets
-    # retain their existing toolkit-based Dockerfile and version defaults.
-    VLLM_VERSION="0.32.0"
-    BUILD_CONTEXT="${SCRIPT_DIR}/.."
-    if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
-        IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl"
-    fi
-    BUILD_ARGS+=(
-        --build-arg "INDEX_URL=${INDEX_URL}"
-        --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
-    )
+if [[ "${PLATFORM}" == "cuda" ]]; then
+    VLLM_VERSION="0.36.0"
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${VLLM_VERSION}-cuda-ci"
-    fi
-elif [[ "${PLATFORM}" == "cuda" ]]; then
-    BUILD_ARGS+=(
-        --build-arg "UBUNTU_VERSION=${UBUNTU_VERSION}"
-        --build-arg "CUDA_VERSION=${CUDA_VERSION}"
-        --build-arg "PYTHON_VERSION=${PYTHON_VERSION}"
-        --build-arg "VLLM_VERSION=${VLLM_VERSION}"
-        --build-arg "UV_VERSION=${UV_VERSION}"
-        --build-arg "INDEX_URL=${INDEX_URL}"
-        --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
-    )
-    if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="cuda${CUDA_VERSION}-ubuntu${UBUNTU_VERSION}-py${PYTHON_VERSION}-${TARGET}"
+        IMAGE_TAG="v${VLLM_VERSION}-cuda-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "ascend" ]]; then
     case "${TARGET}" in
@@ -447,10 +421,8 @@ FULL_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
 msg "Building image: ${FULL_IMAGE}"
 msg "  Platform:       ${PLATFORM}"
 msg "  Target:         ${TARGET}"
-if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
-    msg "  Stack:          official vLLM 0.32.0 CUDA 12.9 / native extensions / FlagTree 317a0249 / FlagGems 6fe7709e7717"
-elif [[ "${PLATFORM}" == "cuda" ]]; then
-    msg "  CUDA:           ${CUDA_VERSION}"
+if [[ "${PLATFORM}" == "cuda" ]]; then
+    msg "  Stack:          official vLLM 0.36.0 / CUDA 13.2 / FlagTree 3.8 / FlagCX 0.15.0rc1"
 elif [[ "${PLATFORM}" == "ascend" ]]; then
     msg "  Base image:     ${ASCEND_BASE_IMAGE:-pinned in docker/ascend/Dockerfile}"
     msg "  Vendor stack:   preserved from the pinned FlagOS runtime image"
@@ -472,7 +444,7 @@ elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
     msg "  Driver:         ${KUNLUNXIN_DRIVER_VERSION}"
     msg "  Kunlunxin PyTorch: ${KUNLUNXIN_TORCH_VERSION}"
 fi
-if [[ "${PLATFORM}" != "ascend" && "${PLATFORM}" != "sunrise" && ! ( "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ) ]]; then
+if [[ "${PLATFORM}" != "ascend" && "${PLATFORM}" != "sunrise" && "${PLATFORM}" != "cuda" ]]; then
     msg "  Ubuntu:         ${UBUNTU_VERSION}"
     msg "  Python:         ${PYTHON_VERSION}"
 fi

@@ -1,190 +1,108 @@
-# NVIDIA: vLLM 0.32 CUDA deployment
+# NVIDIA deployment with vLLM 0.36.0
 
-NVIDIA uses the full official CUDA distribution of vLLM 0.32.0, including its
-native extensions, on `0.5.0-dev`. The plugin keeps FlagGems enabled and adds FL
-dispatch and diagnostics around the upstream CUDA platform and V1/V2 runners.
-The `VLLM_TARGET_DEVICE=empty` installation is for other hardware backends.
+The plugin inherits the official CUDA platform, GPU worker and model runner.
+Keep the CUDA extensions that ship with vLLM. The upstream V1 runner selector
+has been removed. Eager and CUDA Graph execution are two modes of the same
+native runner.
 
-## Software stack
+## Runtime
 
-| Component | Pinned configuration |
+| Component | Build input |
 |---|---|
-| NVIDIA CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci` |
-| Official base | `vllm/vllm-openai:v0.32.0-cu129` |
-| vLLM | Full official CUDA `0.32.0`; preserve the installed native extensions |
-| FlagGems | Development commit `6fe7709e7717e49cf12bb00346719a0885f505fa` |
-| FlagGems-vllm | Commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19` (`v0.2.0`; package metadata reports `0.1.0`) |
-| FlagTree | Development commit `317a0249ec25c6756e0aee3a87e8e3c92f154335`; supplies Triton `3.6.0` |
-| Runtime defaults | FlagGems enabled, FlagTune disabled, upstream runner defaults |
+| Base | `vllm/vllm-openai:v0.36.0`, CPython 3.14, Torch 2.14.0+cu132 |
+| FlagTree | [488322f](https://github.com/flagos-ai/FlagTree/tree/488322f7505f0241cb47832f90b50ceecdad43f8), Triton 3.8.0 |
+| FlagGems | [bc97c4f](https://github.com/flagos-ai/FlagGems/tree/bc97c4f42c34327472d233561a4b5c3b924a5059), base package |
+| FlagGems-vllm | [ced601d](https://github.com/flagos-ai/FlagGems-vllm/tree/ced601d4cd0f037aacb7019293571924070fc220), explicit inference kernels |
+| FlagCX | [v0.15.0rc1](https://github.com/flagos-ai/FlagCX/tree/181edc2747bc3f8460e49538a3b533f44e53c958), NVIDIA adapter |
 
-Use the image reference selected in [the CUDA CI configuration](../../.github/configs/cuda.yml).
-Record the resolved image digest and plugin commit for each deployment. The
-image records source and wheel provenance in `/opt/fl-ci/provenance.json`.
-These development revisions are fixed rather than floating branch installs.
-Do not install a second Triton distribution over FlagTree or replace the
-official vLLM CUDA package with an EMPTY wheel.
+The [builder](../../docker/cuda/build-wheels.sh) uses the LLVM archive and
+build dependencies for the NVIDIA Triton 3.8 branch. The standalone FlagCX
+wheel supplies the Torch backend and the native communication library. It is
+independent of the FlagTree build option for the legacy wrapper.
 
-Keep the plugin checkout and its
-[NVIDIA dispatch policy](../../vllm_fl/dispatch/config/nvidia.yaml) together.
-Compatible explicit fused operators use FlagGems-vllm; general ATen registration
-remains with FlagGems. See the [provider guide](../flaggems-vllm.md).
+The [installer](../../docker/cuda/install-runtime.sh) gives FlagTree its own
+import prefix. The stock Triton files in the official image remain intact.
+Check the loaded module path when debugging a provider mismatch. Both
+distributions can be visible in package metadata.
 
-## Prepare the container
+## Build and start
 
-Use Linux, Docker with NVIDIA Container Toolkit, and a driver compatible with
-CUDA 12.9. Check the selected GPUs with `nvidia-smi`. Run long remote setup and
-serving commands inside `tmux`.
-
-Prepare a checkout containing the adaptation and complete local checkpoints.
-Before the adaptation is merged, use its PR revision instead of the target
-branch.
+Use a Linux x86-64 host with NVIDIA Container Toolkit, a compatible driver,
+and complete local checkpoints. Run from a checkout of this revision.
 
 ```bash
-git clone --branch 0.5.0-dev https://github.com/flagos-ai/vllm-plugin-FL.git
-cd vllm-plugin-FL
-git rev-parse HEAD
-export REPO_DIR="$PWD"
-export MODELS_DIR=/data/models
-export RUN_DIR=/data/vllm-fl-runs
-mkdir -p "$RUN_DIR"
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci
+bash docker/build.sh --platform cuda --target ci \
+  --image-name vllm-fl-local --image-tag v0.36.0-cuda-ci
 
-docker pull "$IMAGE"
-docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
-docker run --rm -it --name vllm-fl-nvidia \
-  --gpus all --ipc=host --ulimit nofile=65535:65535 \
+docker run --rm -it --gpus '"device=0,1"' --shm-size=32g \
   -p 127.0.0.1:8000:8000 \
-  -v "$REPO_DIR:/workspace/vllm-plugin-FL" \
-  -v "$MODELS_DIR:/models:ro" \
-  -v "$RUN_DIR:/results" \
-  -w /workspace/vllm-plugin-FL \
-  --entrypoint /bin/bash "$IMAGE"
+  -v "$PWD:/workspace" -v "$MODELS_DIR:/models:ro" \
+  -e VLLM_PLUGINS=fl vllm-fl-local:v0.36.0-cuda-ci bash
 ```
 
-If registry authentication is required, run `docker login harbor.baai.ac.cn`
-before pulling. Install the mounted plugin checkout inside the container:
+Inside the container, install the checkout without asking pip to resolve a
+different CUDA stack. Use a fresh process for each communication backend.
 
 ```bash
-export VLLM_PLUGINS=fl
-export USE_FLAGGEMS=1 GEMS_VENDOR=nvidia USE_FLAGTUNE=0
-export FL_STACK_PROVENANCE=/opt/fl-ci/provenance.json
+bash .github/scripts/nvidia/setup.sh
+python3 - <<'PY'
+import flagcx
+import torch
+import triton
+from vllm.platforms import current_platform
+print(triton.__version__, triton.__file__)
+print(current_platform, current_platform.dist_backend)
+assert torch.distributed.is_backend_available("flagcx")
+PY
 
-python .github/scripts/install_flaggems_vllm.py
-python -I -B .github/scripts/cuda/stack.py --runtime-only
-env -u VLLM_VENDOR python -m pip install \
-  --break-system-packages --no-build-isolation --no-deps -e .
-python -I -B .github/scripts/cuda/stack.py
+vllm serve /models/Qwen3.6-27B --served-model-name fl-model \
+  --tensor-parallel-size 2 --max-model-len 32768 --port 8000
 ```
 
-The plugin uses the official vLLM CUDA extensions and installs its Python
-integration without building `vllm_fl._C`. The stack checks verify the native
-vLLM package, pinned FL dependencies, active Triton provider and plugin
-installation. Avoid
-running from an upstream vLLM source checkout or shadowing its installed package
-through `PYTHONPATH`.
+FlagCX is selected by `FLAGCX_PATH`, pointing to the package directory
+containing `api.py` and `lib/libflagcx.so`. The plugin disables the FlashInfer
+all-reduce/RMS fusion when this path is set to keep collectives on FlagCX.
+For a native communication control, unset `FLAGCX_PATH` before starting the
+process. A single rank cannot validate cross-rank collectives.
 
-Leave attention, cache and quantization backend selection at upstream defaults
-unless configuring a supported deployment explicitly. Native CUDA kernels, UVA
-and graph fusions remain available. The examples use NCCL; leave `FLAGCX_PATH`
-unset unless intentionally configuring and validating FlagCX.
-
-## Basic service and runner selection
-
-Run inside the prepared container with a local `Qwen3-4B` checkpoint:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 vllm serve /models/Qwen3-4B \
-  --served-model-name fl-model
-```
-
-The example uses upstream defaults for the runner, dtype, memory, batching and
-compilation. The service listens on port 8000. Adjust resource limits or tensor
-parallelism only when your model and hardware require them.
-
-To select upstream V1 explicitly, stop that service and run:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 VLLM_USE_V2_MODEL_RUNNER=0 \
-  vllm serve /models/Qwen3-4B --served-model-name fl-model
-```
-
-Set `VLLM_USE_V2_MODEL_RUNNER=1` to select V2 explicitly. Both runners are
-inherited from upstream through `NvidiaWorkerFL`; confirm the selected runner
-in the worker logs. `--enforce-eager` is optional for debugging and is independent
-of runner selection.
-
-From another host terminal, check readiness and send a request:
+From a second terminal, check the service and submit a request.
 
 ```bash
 curl --fail http://127.0.0.1:8000/health
 curl --fail http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"fl-model","messages":[{"role":"user","content":"What is 2 + 2? Give only the number."}],"temperature":0,"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}'
+  -d '{"model":"fl-model","messages":[{"role":"user","content":"What is 2 + 2?"}],"temperature":0,"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-Check that the response answers the question correctly.
+## Validation
 
-## Model coverage
+Run `python3 tests/run.py --platform nvidia --scope unit` for repository
+coverage. The [adaptation gate](../../tools/adaptation-gate-cases) provides
+the server launchers and request checks. Use separate ports, PID files and
+result directories for eager and graph runs. For image-capable checkpoints,
+run all three test files, including mixed concurrency. For text-only
+checkpoints run both tests in `test_text.py`. Preserve the original output JSON
+and server logs, including failed checks.
 
-These are the requested model validation targets. Results must come from the
-current full-CUDA image and plugin revision; earlier EMPTY runs do not validate
-this configuration. Run inference on the CI runner's allocated devices with
-complete checkpoints and an appropriate memory/parallelism configuration.
+For CUDA Graph runs, use `--cudagraph-metrics` and inspect the capture summary
+and runtime dispatch counts. For MTP, compare the pre-request and post-request
+draft and acceptance counters in `/metrics`. The [Qwen4 H100 recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=h100&variant=bf16)
+uses three speculative tokens and shared indexing.
 
-| Model | Validation scope |
-|---|---|
-| Qwen3-4B | Basic inference, upstream V1/V2 selection, eager and graph execution |
-| Qwen3.8-Flash-Next | Text generation and repeated greedy requests |
-| DeepSeek-V4.1-Flash | Official checkpoint quantization, text generation and repeated greedy requests |
-| MiniCPM-V-4.7-1B | Text, image, video and paired-image correctness |
-| Hy4-preview | Official checkpoint loading and model inference on sufficient allocated hardware |
+## Operator compatibility
 
-For example, start MiniCPM's multimodal service with:
+- [FlagGems-vllm #2161](https://github.com/flagos-ai/FlagGems-vllm/issues/2161)
+  affects pointwise block-pointer stores. The pinned NVIDIA provider uses
+  its strided implementation with Triton 3.8.
+- [FlagGems #13061](https://github.com/flagos-ai/FlagGems/issues/13061)
+  and [#13063](https://github.com/flagos-ai/FlagGems/issues/13063) affect
+  registration and graph tracing. NVIDIA inference keeps the CUDA kernels
+  and lets Torch handle Autograd dispatch.
+- [FlagGems #13062](https://github.com/flagos-ai/FlagGems/issues/13062)
+  and [FlagTree #2115](https://github.com/flagos-ai/FlagTree/issues/2115)
+  affect E8M0 scale copies. The clone adapter copies raw bytes and restores the
+  original dtype, preserving the requested memory format.
 
-```bash
-CUDA_VISIBLE_DEVICES=0 vllm serve /models/MiniCPM-V-4.7-1B \
-  --served-model-name fl-model
-```
-
-Use an `image_url` or `video_url` item in the chat message for media input.
-For paired images, send two `image_url` items in the same message. Evaluate the
-answer against the supplied media.
-
-## Build and CI
-
-Build the native CUDA CI image from the repository root when needed:
-
-```bash
-bash docker/build.sh --platform cuda --target ci \
-  --image-name vllm-fl-local --image-tag v0.32.0-cuda-ci
-```
-
-[Dockerfile.ci](../../docker/cuda/Dockerfile.ci) retains the official vLLM CUDA
-installation and installs the fixed FlagGems, FlagTree and FlagGems-vllm sources.
-The build records provenance and checks the runtime. Install the plugin checkout
-and run the full stack check after starting the resulting image.
-
-CI [setup.sh](../../.github/scripts/cuda/setup.sh) verifies the provider and
-runtime pins, installs the plugin with `--no-deps`, then checks the stack and audio
-dependencies. Audio checks require access to the official vLLM audio fixtures
-or a populated `VLLM_ASSETS_CACHE`.
-
-NVIDIA is the enabled backend for this adaptation. Existing CI runners execute
-unit and model tests using the selected image; their labels, model mounts and
-test entry points are defined in the existing workflow. The usage examples
-above do not add automatic CI jobs. See the [test guide](../../tests/README.md).
-
-## Troubleshooting
-
-- **Missing vLLM CUDA extension:** restore the full official CUDA image and run
-  the stack check. An EMPTY wheel is not a supported NVIDIA installation.
-- **Wrong dependency/provider:** restore the pinned image or rebuild its recipe;
-  keep FlagGems enabled and the matching NVIDIA dispatch policy installed.
-- **Incorrect model output:** retain prompts, generated token IDs, worker logs,
-  image digest and plugin/dependency revisions. For media, also retain the input
-  and preprocessing configuration.
-- **Memory failure:** distinguish weight loading, temporary buffers and KV-cache
-  allocation. Select an appropriate topology and request limits; reducing GPU
-  memory utilization does not shrink model weights.
-- **Slow first request:** inspect compiler and worker logs. Compilation cache
-  state affects startup time; GPU utilization alone does not identify a hang.
+Recheck these workarounds before changing the pinned sources. Keep the
+[dispatch policy](../../vllm_fl/dispatch/config/nvidia.yaml) with the checkout
+and check the worker logs for actual provider selection.

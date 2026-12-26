@@ -18,7 +18,7 @@
 platform: nvidia
 
 # Docker image for this hardware (default for all devices)
-ci_image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev
+ci_image: vllm/vllm-openai:v0.36.0
 
 # Container volumes (hardware-specific paths)
 container_volumes:
@@ -46,7 +46,6 @@ container_options: >-
   --env GEMS_VENDOR=nvidia
   --env USE_FLAGTUNE=0
   --env OMP_NUM_THREADS=1
-  --env VLLM_USE_V2_MODEL_RUNNER=1
   --ulimit nofile=65535:65535
 
 # Per-device configuration
@@ -78,6 +77,5 @@ devices:
       --env GEMS_VENDOR=nvidia
       --env USE_FLAGTUNE=0
       --env OMP_NUM_THREADS=1
-      --env VLLM_USE_V2_MODEL_RUNNER=1
       --env NCCL_NVLS_ENABLE=0
       --ulimit nofile=65535:65535
