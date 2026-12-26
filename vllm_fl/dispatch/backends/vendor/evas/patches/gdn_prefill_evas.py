@@ -53,8 +53,7 @@ here should be read as such proof.  Only the boundary contract (arguments out,
 ``o``/``final_state`` back) is testable from this tree.
 
 Restore condition: hand ``fla_chunk_gated_delta_rule`` back to FLA once EVAS
-can build the FLA chunk kernel family, and re-run the contract probe
-(``deploy_logs/t43-27b/probe_evas_chain.py``).
+can build the FLA chunk kernel family, and re-run the boundary contract probe.
 """
 
 from __future__ import annotations
@@ -63,7 +62,7 @@ import functools
 import inspect
 
 from ..local.lpu_tensors import dense_lpu_tensor
-from ._patch_utils import is_patched, mark_patched, rebind, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched, rebind
 
 _PATCHED = False
 
@@ -85,8 +84,7 @@ def _evas_chunk_gated_delta_rule(
     **_kwargs,
 ):
     """FLA ``chunk_gated_delta_rule`` contract on top of the public EVAS op."""
-    # Resolve the public provider operator lazily so the dependency is only
-    # imported when the GDN prefill path actually runs.
+    # Defer the provider import until prefill runs.
     from ..local.gems_ops import get_gems_op
 
     chunk_rule = get_gems_op("chunk_gated_delta_rule")
@@ -150,8 +148,7 @@ def patch_gdn_prefill_evas() -> None:
         raise RuntimeError(
             "qwen_gdn_linear_attn.fla_chunk_gated_delta_rule already rebound"
         )
-    record_binding(gdn, "fla_chunk_gated_delta_rule")
-    gdn.fla_chunk_gated_delta_rule = _evas_chunk_gated_delta_rule
+    bind_attribute(gdn, "fla_chunk_gated_delta_rule", _evas_chunk_gated_delta_rule)
 
     # Ensure mixed prefill+decode tail slices (conv_output_prefill, a_prefill,
     # b_prefill with non-zero storage_offset) are dense zero-offset before
@@ -179,8 +176,11 @@ def patch_gdn_prefill_evas() -> None:
                 return orig_prep(conv_output, a, b, A_log, dt_bias, *args, **kwargs)
 
             mark_patched(_evas_fused_post_conv_prep, "_evas_dense_guard")
-            record_binding(post_conv_mod, "fused_post_conv_prep")
-            post_conv_mod.fused_post_conv_prep = _evas_fused_post_conv_prep
+            bind_attribute(
+                post_conv_mod,
+                "fused_post_conv_prep",
+                _evas_fused_post_conv_prep,
+            )
             rebind({"fused_post_conv_prep": (orig_prep, _evas_fused_post_conv_prep)})
 
     globals()["_PATCHED"] = True

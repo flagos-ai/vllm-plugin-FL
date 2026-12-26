@@ -15,7 +15,7 @@ import torch
 
 from ..local.gems_ops import get_gems_op
 from ..local.lpu_tensors import dense_lpu_tensor
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import bind_attribute, rebind
 
 
 _PATCHED = False
@@ -163,9 +163,10 @@ def patch_gdn_fused_update() -> None:
             fused_sigmoid_gating_delta_rule_update,
         ),
     }
-    record_binding(fused_sigmoid_gating, "fused_sigmoid_gating_delta_rule_update")
-    fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update = (
-        fused_sigmoid_gating_delta_rule_update
+    bind_attribute(
+        fused_sigmoid_gating,
+        "fused_sigmoid_gating_delta_rule_update",
+        fused_sigmoid_gating_delta_rule_update,
     )
     orig_packed = getattr(
         fused_recurrent, "fused_recurrent_gated_delta_rule_packed_decode", None
@@ -175,11 +176,10 @@ def patch_gdn_fused_update() -> None:
             orig_packed,
             fused_recurrent_gated_delta_rule_packed_decode,
         )
-        record_binding(
-            fused_recurrent, "fused_recurrent_gated_delta_rule_packed_decode"
-        )
-        fused_recurrent.fused_recurrent_gated_delta_rule_packed_decode = (
-            fused_recurrent_gated_delta_rule_packed_decode
+        bind_attribute(
+            fused_recurrent,
+            "fused_recurrent_gated_delta_rule_packed_decode",
+            fused_recurrent_gated_delta_rule_packed_decode,
         )
     rebind(replacements)
     globals()["_PATCHED"] = True

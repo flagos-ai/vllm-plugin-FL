@@ -160,8 +160,10 @@ LPU.
 - **FP8 checkpoints.** `Qwen3.6-27B-FP8` carries its quantization in the
   checkpoint (per-block E4M3 weights with `weight_scale_inv` scales); no extra
   FP8 environment variable is required to serve it. Activation quantization is
-  internal to the backend, and layer shapes the Triton kernel declines fall
-  back to a dequantized W8A8 reference, so no native GEMM path is claimed.
+  internal to the backend and runs on the Evas Triton
+  `per_token_group_quant_fp8` kernel for 128x128 blocks; unsupported block
+  shapes or layouts fail explicitly rather than falling back to a torch path,
+  and no native GEMM path is claimed.
 - **One process group per card set.** A card set belongs to a single job; two
   jobs sharing cards are outside the supported scope. The 20 s idle check is
   part of [Check the host](#1-check-the-host).
@@ -599,6 +601,20 @@ per rank, and confirm the `zccl` process group forms on every rank before
 starting a model. Multi-card execution needs `flash-evo`; a single card does not
 use it.
 
+For TP collectives on LPU, when FlagCX is disabled on the stack (`FLAGCX_PATH`
+unset, so `PyFlagcxCommunicator` is disabled) the patch
+[`flashevo_ccl.py`](../../vllm_fl/dispatch/backends/vendor/evas/patches/flashevo_ccl.py)
+routes `CommunicatorFL` collectives (`all_reduce`, `reduce_scatter` and
+`all_gather` with their variants) through flashevo XCCL on the process-global
+group rather than leaving them on plain `zccl` `torch.distributed` collectives.
+Passing `--disable-custom-all-reduce` does not turn this off: it disables
+vLLM custom all-reduce, not `CommunicatorFL`. If `flash_evo` cannot be imported
+or XCCL process-group initialization fails, the patch falls back to
+`torch.distributed` collectives on the existing group. Non-LPU devices and
+working FlagCX communicators keep the upstream methods unchanged. Startup
+logs print `routing CommunicatorFL collectives through flashevo XCCL when
+FlagCX is disabled` and, once the group is ready, `flashevo XCCL dist initialized`.
+
 The collective path is exercised by the TP4 gate below; a standalone CCL smoke
 script is not carried on this branch. Each rank prints its `XCCL Init` line
 during startup; if a rank cannot form the group, treat it as a host or
@@ -758,7 +774,7 @@ The FP8 35B checkpoint requires `fused_moe` to remain enabled in FlagGems.
 | Attention types | `EvasAttentionBackend` supports `DECODER`, `ENCODER` and `ENCODER_ONLY` attention types; `ENCODER_DECODER`, MLA, ALiBi, FP8 KV cache and attention sinks are rejected. Validated serving uses decoder-only GQA. |
 | Prefix caching | Not validated across the GDN recurrent state; disabled in every recorded run (`--no-enable-prefix-caching`). Enabling it is unvalidated rather than rejected. |
 | Speculative decoding | Not supported on GDN layers: the causal convolution path rejects speculative rotation and APC arguments (`num_accepted_tokens` and block-alignment pointers). |
-| FP8 | `Qwen3.6-27B-FP8` and `Qwen3.6-35B-A3B-FP8` are validated at TP1 and TP4; shapes the FP8 Triton kernel declines use the dequantized W8A8 reference. |
+| FP8 | `Qwen3.6-27B-FP8` and `Qwen3.6-35B-A3B-FP8` are validated at TP1 and TP4; block-scaled FP8 linear runs on the Evas Triton W8A8 kernel and requires 128x128 aligned blocks (unsupported shapes raise). |
 | Vision attention | ViT attention routes through the Evas flash kernel first (non-causal BSHD fp16/bf16). The FlagGems `_attn_fwd_kernel` and native SDPA are outside the supported set for ViT, so the explicit matmul/softmax fallback is the supported path, chunked over heads so the fp32 score matrix stays within 256 MiB per chunk; the multimodal pixel cap keeps each call small as well. |
 | Vision position-embedding | Runs device-side via substitutions: `math.floor` and `int64` clamps are outside the Evas EmitC path, so the patch uses `linspace` float indices and float-domain clamps; the interpolation runs fully on the device, probed bitwise-identical to the host reference. Restore the plain upstream path once EmitC supports `math.floor` and `int64` clamps. |
 | Parallel topology for graph capture | TP1 or TP4 with PP=DP=1. Other parallel topologies run eager automatically. |

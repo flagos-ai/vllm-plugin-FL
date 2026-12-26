@@ -38,11 +38,8 @@ from vllm_fl.dispatch.backends.vendor.evas.patches import (
 )
 
 
-def _old(*args, **kwargs):
-    return "old"
-
-
-def _install_fake(monkeypatch, name, **attrs):
+def _install_fake_module_tree(monkeypatch, name, **attrs):
+    """Install a module and its parent packages in ``sys.modules``."""
     parts = name.split(".")
     parent = None
     for index, part in enumerate(parts, start=1):
@@ -61,6 +58,20 @@ def _install_fake(monkeypatch, name, **attrs):
     for key, value in attrs.items():
         setattr(parent, key, value)
     return parent
+
+
+@pytest.fixture
+def install_fake(monkeypatch):
+    """Return a helper that installs fake modules into ``sys.modules``."""
+
+    def install(name, **attrs):
+        return _install_fake_module_tree(monkeypatch, name, **attrs)
+
+    return install
+
+
+def _old(*args, **kwargs):
+    return "old"
 
 
 def _fail_entry(monkeypatch, fail_fn):
@@ -127,80 +138,61 @@ def test_mark_patched_restores_previous_marker(transaction):
     assert obj._probe == "sentinel"
 
 
-def test_bad_words_marker_rolls_back_and_retries(monkeypatch, transaction):
+@pytest.mark.parametrize(
+    "module_name, attr, patch_module, entry",
+    [
+        pytest.param(
+            "vllm.v1.worker.gpu.sample.bad_words",
+            "apply_bad_words",
+            bad_words,
+            ("bad_words", "patch_bad_words"),
+            id="bad-words",
+        ),
+        pytest.param(
+            "vllm.v1.worker.gpu.sample.logit_bias",
+            "apply_logit_bias",
+            logit_bias,
+            ("logit_bias", "patch_logit_bias"),
+            id="logit-bias",
+        ),
+    ],
+)
+def test_sampler_marker_rolls_back_and_retries(
+    monkeypatch, transaction, install_fake, module_name, attr, patch_module, entry
+):
     original = _old
-    module = _install_fake(
-        monkeypatch,
-        "vllm.v1.worker.gpu.sample.bad_words",
-        apply_bad_words=original,
-    )
+    module = install_fake(module_name, **{attr: original})
+    replacement_fn = getattr(patch_module, attr)
     captured = {}
 
     def fail():
-        replacement = module.apply_bad_words
-        assert replacement is bad_words.apply_bad_words
+        replacement = getattr(module, attr)
+        assert replacement is replacement_fn
         assert _patch_utils.is_patched(replacement, "_evas_torch")
         captured["replacement"] = replacement
         raise RuntimeError("late failure")
 
     def restored():
-        assert module.apply_bad_words is original
+        assert getattr(module, attr) is original
         assert not hasattr(captured["replacement"], "_evas_torch")
 
     def installed():
-        assert module.apply_bad_words is bad_words.apply_bad_words
-        assert _patch_utils.is_patched(bad_words.apply_bad_words, "_evas_torch")
+        assert getattr(module, attr) is replacement_fn
+        assert _patch_utils.is_patched(replacement_fn, "_evas_torch")
 
-    _assert_group_aborted_and_retried(
-        monkeypatch, ("bad_words", "patch_bad_words"), fail, restored, installed
-    )
+    _assert_group_aborted_and_retried(monkeypatch, entry, fail, restored, installed)
 
 
-def test_logit_bias_marker_rolls_back_and_retries(monkeypatch, transaction):
-    original = _old
-    module = _install_fake(
-        monkeypatch,
-        "vllm.v1.worker.gpu.sample.logit_bias",
-        apply_logit_bias=original,
-    )
-    captured = {}
-
-    def fail():
-        replacement = module.apply_logit_bias
-        assert replacement is logit_bias.apply_logit_bias
-        assert _patch_utils.is_patched(replacement, "_evas_torch")
-        captured["replacement"] = replacement
-        raise RuntimeError("late failure")
-
-    def restored():
-        assert module.apply_logit_bias is original
-        assert not hasattr(captured["replacement"], "_evas_torch")
-
-    def installed():
-        assert module.apply_logit_bias is logit_bias.apply_logit_bias
-        assert _patch_utils.is_patched(logit_bias.apply_logit_bias, "_evas_torch")
-
-    _assert_group_aborted_and_retried(
-        monkeypatch,
-        ("logit_bias", "patch_logit_bias"),
-        fail,
-        restored,
-        installed,
-    )
-
-
-def test_logprob_markers_roll_back_and_retry(monkeypatch, transaction):
+def test_logprob_markers_roll_back_and_retry(monkeypatch, transaction, install_fake):
     original_token = _old
     original_topk = lambda *args, **kwargs: "topk"  # noqa: E731
     original_prompt = lambda *args, **kwargs: "prompt"  # noqa: E731
-    module = _install_fake(
-        monkeypatch,
+    module = install_fake(
         "vllm.v1.worker.gpu.sample.logprob",
         compute_token_logprobs=original_token,
         compute_topk_scores=original_topk,
     )
-    prompt_module = _install_fake(
-        monkeypatch,
+    prompt_module = install_fake(
         "vllm.v1.worker.gpu.sample.prompt_logprob",
         get_prompt_logprobs_token_ids=original_prompt,
     )
@@ -236,20 +228,20 @@ def test_logprob_markers_roll_back_and_retry(monkeypatch, transaction):
     )
 
 
-def test_kv_cache_alloc_markers_roll_back_and_retry(monkeypatch, transaction):
+def test_kv_cache_alloc_markers_roll_back_and_retry(
+    monkeypatch, transaction, install_fake
+):
     original_alloc = _old
     original_bind = lambda self, kv_cache: "bind"  # noqa: E731
 
     class MambaBase:
         bind_kv_cache = original_bind
 
-    worker_utils = _install_fake(
-        monkeypatch,
+    worker_utils = install_fake(
         "vllm.v1.worker.utils",
         allocate_kv_cache=original_alloc,
     )
-    mamba_abstract = _install_fake(
-        monkeypatch,
+    mamba_abstract = install_fake(
         "vllm.model_executor.layers.mamba.abstract",
         MambaBase=MambaBase,
     )
@@ -290,21 +282,20 @@ def test_kv_cache_alloc_markers_roll_back_and_retry(monkeypatch, transaction):
     )
 
 
-def test_gdn_prefill_evas_markers_roll_back_and_retry(monkeypatch, transaction):
+def test_gdn_prefill_evas_markers_roll_back_and_retry(
+    monkeypatch, transaction, install_fake
+):
     original_fla = _old
     original_prep = lambda *args, **kwargs: "prep"  # noqa: E731
-    gdn = _install_fake(
-        monkeypatch,
+    gdn = install_fake(
         "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
         fla_chunk_gated_delta_rule=original_fla,
     )
-    _install_fake(
-        monkeypatch,
+    install_fake(
         "vllm.third_party.flash_linear_attention.ops.chunk",
         chunk_gated_delta_rule=original_fla,
     )
-    post = _install_fake(
-        monkeypatch,
+    post = install_fake(
         "vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv",
         fused_post_conv_prep=original_prep,
     )
@@ -346,54 +337,92 @@ def test_gdn_prefill_evas_markers_roll_back_and_retry(monkeypatch, transaction):
     )
 
 
-def test_mamba_postprocess_align_marker_rolls_back_and_retries(
-    monkeypatch, transaction
+@pytest.mark.parametrize(
+    "module_name, class_name, attr, patch_module, entry, marker, replacement_attr",
+    [
+        pytest.param(
+            "vllm.v1.worker.mamba_utils",
+            "MambaSpecDecodeGPUContext",
+            "run_fused_postprocess_align",
+            mamba_postprocess_align,
+            ("mamba_postprocess_align", "patch_mamba_postprocess_align"),
+            "_evas_plan_aligned",
+            "_postprocess_align",
+            id="mamba-postprocess-align",
+        ),
+        pytest.param(
+            "vllm.model_executor.models.qwen2_moe",
+            "Qwen2MoeMLP",
+            "forward",
+            qwen2_moe_gate,
+            ("qwen2_moe_gate", "patch_qwen2_moe_gate"),
+            "_lpu_moe_gate_patched",
+            None,
+            id="qwen2-moe-gate",
+        ),
+        pytest.param(
+            "vllm.model_executor.models.qwen3_next",
+            "Qwen3NextAttention",
+            "_project_qkv_gate",
+            qwen3_next_qkv_gate,
+            ("qwen3_next_qkv_gate", "patch_qwen3_next_qkv_gate"),
+            "_lpu_qkv_gate_patched",
+            None,
+            id="qwen3-next-qkv-gate",
+        ),
+    ],
+)
+def test_class_attr_marker_rolls_back_and_retries(
+    monkeypatch,
+    transaction,
+    install_fake,
+    module_name,
+    class_name,
+    attr,
+    patch_module,
+    entry,
+    marker,
+    replacement_attr,
 ):
     original = _old
-
-    class MambaSpecDecodeGPUContext:
-        run_fused_postprocess_align = original
-
-    _install_fake(
-        monkeypatch,
-        "vllm.v1.worker.mamba_utils",
-        MambaSpecDecodeGPUContext=MambaSpecDecodeGPUContext,
-    )
-    monkeypatch.setattr(mamba_postprocess_align, "_PATCHED", False)
+    Target = type(class_name, (), {attr: original})
+    install_fake(module_name, **{class_name: Target})
+    monkeypatch.setattr(patch_module, "_PATCHED", False)
     captured = {}
+    expected_replacement = (
+        getattr(patch_module, replacement_attr) if replacement_attr else None
+    )
 
     def fail():
-        current = MambaSpecDecodeGPUContext.run_fused_postprocess_align
-        assert current is mamba_postprocess_align._postprocess_align
-        assert _patch_utils.is_patched(current, "_evas_plan_aligned")
+        current = getattr(Target, attr)
+        if expected_replacement is not None:
+            assert current is expected_replacement
+        else:
+            assert current is not original
+        assert _patch_utils.is_patched(current, marker)
         captured["replacement"] = current
         raise RuntimeError("late failure")
 
     def restored():
-        assert MambaSpecDecodeGPUContext.run_fused_postprocess_align is original
-        assert not hasattr(captured["replacement"], "_evas_plan_aligned")
-        assert mamba_postprocess_align._PATCHED is False
+        assert getattr(Target, attr) is original
+        assert not hasattr(captured["replacement"], marker)
+        assert patch_module._PATCHED is False
 
     def installed():
-        assert (
-            MambaSpecDecodeGPUContext.run_fused_postprocess_align
-            is mamba_postprocess_align._postprocess_align
-        )
-        assert _patch_utils.is_patched(
-            mamba_postprocess_align._postprocess_align, "_evas_plan_aligned"
-        )
-        assert mamba_postprocess_align._PATCHED is True
+        current = getattr(Target, attr)
+        if expected_replacement is not None:
+            assert current is expected_replacement
+        else:
+            assert current is not original
+        assert _patch_utils.is_patched(current, marker)
+        assert patch_module._PATCHED is True
 
-    _assert_group_aborted_and_retried(
-        monkeypatch,
-        ("mamba_postprocess_align", "patch_mamba_postprocess_align"),
-        fail,
-        restored,
-        installed,
-    )
+    _assert_group_aborted_and_retried(monkeypatch, entry, fail, restored, installed)
 
 
-def test_gdn_prefill_state_marker_rolls_back_and_retries(monkeypatch, transaction):
+def test_gdn_prefill_state_marker_rolls_back_and_retries(
+    monkeypatch, transaction, install_fake
+):
     class QwenGatedDeltaNetAttention:
         def _forward_core(
             self,
@@ -407,8 +436,7 @@ def test_gdn_prefill_state_marker_rolls_back_and_retries(monkeypatch, transactio
             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
 
     original = QwenGatedDeltaNetAttention._forward_core
-    gdn = _install_fake(
-        monkeypatch,
+    gdn = install_fake(
         "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
         QwenGatedDeltaNetAttention=QwenGatedDeltaNetAttention,
     )
@@ -448,10 +476,11 @@ def test_gdn_prefill_state_marker_rolls_back_and_retries(monkeypatch, transactio
     )
 
 
-def test_mamba_num_accepted_marker_rolls_back_and_retries(monkeypatch, transaction):
+def test_mamba_num_accepted_marker_rolls_back_and_retries(
+    monkeypatch, transaction, install_fake
+):
     original = _old
-    mamba_hybrid = _install_fake(
-        monkeypatch,
+    mamba_hybrid = install_fake(
         "vllm.v1.worker.gpu.model_states.mamba_hybrid",
         _scatter_num_accepted_kernel=original,
     )
@@ -486,11 +515,9 @@ def test_mamba_num_accepted_marker_rolls_back_and_retries(monkeypatch, transacti
     )
 
 
-def test_platform_jit_monitor_marker_rolls_back_and_retries(monkeypatch):
+def test_platform_jit_monitor_marker_rolls_back_and_retries(monkeypatch, install_fake):
     original = _old
-    jit_monitor = _install_fake(
-        monkeypatch, "vllm.utils.jit_monitor", activate=original
-    )
+    jit_monitor = install_fake("vllm.utils.jit_monitor", activate=original)
     monkeypatch.setattr(platform_compat, "_define_evas_options_fields", lambda: None)
     monkeypatch.setattr(platform_compat, "_STEP_DONE", set())
     monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
@@ -604,89 +631,7 @@ def test_mm_pos_embed_marker_rolls_back_and_retries(monkeypatch, fresh_undo):
     assert Qwen3_VisionTransformer.fast_pos_embed_interpolate is original
 
 
-def test_qwen2_moe_gate_marker_rolls_back_and_retries(monkeypatch, transaction):
-    original = _old
-
-    class Qwen2MoeMLP:
-        forward = original
-
-    _install_fake(
-        monkeypatch,
-        "vllm.model_executor.models.qwen2_moe",
-        Qwen2MoeMLP=Qwen2MoeMLP,
-    )
-    monkeypatch.setattr(qwen2_moe_gate, "_PATCHED", False)
-    captured = {}
-
-    def fail():
-        current = Qwen2MoeMLP.forward
-        assert current is not original
-        assert _patch_utils.is_patched(current, "_lpu_moe_gate_patched")
-        captured["replacement"] = current
-        raise RuntimeError("late failure")
-
-    def restored():
-        assert Qwen2MoeMLP.forward is original
-        assert not hasattr(captured["replacement"], "_lpu_moe_gate_patched")
-        assert qwen2_moe_gate._PATCHED is False
-
-    def installed():
-        assert Qwen2MoeMLP.forward is not original
-        assert _patch_utils.is_patched(Qwen2MoeMLP.forward, "_lpu_moe_gate_patched")
-        assert qwen2_moe_gate._PATCHED is True
-
-    _assert_group_aborted_and_retried(
-        monkeypatch,
-        ("qwen2_moe_gate", "patch_qwen2_moe_gate"),
-        fail,
-        restored,
-        installed,
-    )
-
-
-def test_qwen3_next_qkv_gate_marker_rolls_back_and_retries(monkeypatch, transaction):
-    original = _old
-
-    class Qwen3NextAttention:
-        _project_qkv_gate = original
-
-    _install_fake(
-        monkeypatch,
-        "vllm.model_executor.models.qwen3_next",
-        Qwen3NextAttention=Qwen3NextAttention,
-    )
-    monkeypatch.setattr(qwen3_next_qkv_gate, "_PATCHED", False)
-    captured = {}
-
-    def fail():
-        current = Qwen3NextAttention._project_qkv_gate
-        assert current is not original
-        assert _patch_utils.is_patched(current, "_lpu_qkv_gate_patched")
-        captured["replacement"] = current
-        raise RuntimeError("late failure")
-
-    def restored():
-        assert Qwen3NextAttention._project_qkv_gate is original
-        assert not hasattr(captured["replacement"], "_lpu_qkv_gate_patched")
-        assert qwen3_next_qkv_gate._PATCHED is False
-
-    def installed():
-        assert Qwen3NextAttention._project_qkv_gate is not original
-        assert _patch_utils.is_patched(
-            Qwen3NextAttention._project_qkv_gate, "_lpu_qkv_gate_patched"
-        )
-        assert qwen3_next_qkv_gate._PATCHED is True
-
-    _assert_group_aborted_and_retried(
-        monkeypatch,
-        ("qwen3_next_qkv_gate", "patch_qwen3_next_qkv_gate"),
-        fail,
-        restored,
-        installed,
-    )
-
-
-def test_rotary_markers_roll_back_and_retry(monkeypatch, fresh_undo):
+def test_rotary_markers_roll_back_and_retry(monkeypatch, fresh_undo, install_fake):
     original_interleaved = lambda *args, **kwargs: "interleaved"  # noqa: E731
     original_mrope = _old
     original_apply = lambda *args, **kwargs: "apply"  # noqa: E731
@@ -694,8 +639,7 @@ def test_rotary_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     class MRotaryEmbedding:
         forward_native = original_mrope
 
-    mrope = _install_fake(
-        monkeypatch,
+    mrope = install_fake(
         "vllm.model_executor.layers.rotary_embedding.mrope",
         apply_interleaved_rope=original_interleaved,
         MRotaryEmbedding=MRotaryEmbedding,
@@ -704,8 +648,7 @@ def test_rotary_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     class ApplyRotaryEmb:
         forward_native = original_apply
 
-    _install_fake(
-        monkeypatch,
+    install_fake(
         "vllm.model_executor.layers.rotary_embedding.common",
         ApplyRotaryEmb=ApplyRotaryEmb,
     )
@@ -742,10 +685,11 @@ def test_rotary_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     _patch_utils.undo_to(fresh_undo)
 
 
-def test_rotary_module_marker_rolls_back_and_retries(monkeypatch, fresh_undo):
+def test_rotary_module_marker_rolls_back_and_retries(
+    monkeypatch, fresh_undo, install_fake
+):
     original = _old
-    rope = _install_fake(
-        monkeypatch,
+    rope = install_fake(
         "vllm_fl.ops.rotary_embedding",
         _rotary_embedding=original,
     )
@@ -770,7 +714,7 @@ def test_rotary_module_marker_rolls_back_and_retries(monkeypatch, fresh_undo):
     assert rope._rotary_embedding is original
 
 
-def test_rms_norm_markers_roll_back_and_retry(monkeypatch, fresh_undo):
+def test_rms_norm_markers_roll_back_and_retry(monkeypatch, fresh_undo, install_fake):
     original = _old
 
     class GemmaRMSNorm:
@@ -779,14 +723,12 @@ def test_rms_norm_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     class RMSNormGated:
         forward_native = original
 
-    _install_fake(
-        monkeypatch,
+    install_fake(
         "vllm.model_executor.layers.layernorm",
         GemmaRMSNorm=GemmaRMSNorm,
         RMSNormGated=RMSNormGated,
     )
-    layernorm = _install_fake(
-        monkeypatch,
+    layernorm = install_fake(
         "vllm_fl.ops.layernorm",
         _rms_norm=original,
     )
@@ -815,17 +757,15 @@ def test_rms_norm_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     _patch_utils.undo_to(fresh_undo)
 
 
-def test_fp8_quant_markers_roll_back_and_retry(monkeypatch, fresh_undo):
+def test_fp8_quant_markers_roll_back_and_retry(monkeypatch, fresh_undo, install_fake):
     original_quant = _old
     original_group = lambda *args, **kwargs: "group"  # noqa: E731
     original_fp8 = lambda *args, **kwargs: "fp8"  # noqa: E731
-    ops = _install_fake(
-        monkeypatch,
+    ops = install_fake(
         "vllm._custom_ops",
         scaled_fp8_quant=original_quant,
     )
-    fused = _install_fake(
-        monkeypatch,
+    fused = install_fake(
         "vllm.model_executor.layers.fused_moe.utils",
         per_token_group_quant_fp8=original_group,
         _fp8_quantize=original_fp8,
@@ -835,12 +775,11 @@ def test_fp8_quant_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     monkeypatch.setattr(gems_ops, "get_gems_op", lambda name: _old)
 
     fp8_quant.patch_fp8_quant()
-    assert ops.scaled_fp8_quant is fp8_quant._scaled_fp8_quant_lpu
-    assert _patch_utils.is_patched(ops, "_lpu_scaled_fp8_quant_patched")
+    assert ops.scaled_fp8_quant is fp8_quant._scaled_fp8_quant_retired
+    assert _patch_utils.is_patched(ops, "_lpu_scaled_fp8_quant_retired")
     assert fused.per_token_group_quant_fp8 is not original_group
     assert fused._fp8_quantize is not original_fp8
     assert _patch_utils.is_patched(fused, "_lpu_group_quant_patched")
-    assert ops.scaled_fp8_quant is not original_quant
     # Idempotent: markers suppress a second wrapper install.
     first_group = fused.per_token_group_quant_fp8
     fp8_quant.patch_fp8_quant()
@@ -850,16 +789,18 @@ def test_fp8_quant_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     assert ops.scaled_fp8_quant is original_quant
     assert fused.per_token_group_quant_fp8 is original_group
     assert fused._fp8_quantize is original_fp8
-    assert not hasattr(ops, "_lpu_scaled_fp8_quant_patched")
+    assert not hasattr(ops, "_lpu_scaled_fp8_quant_retired")
     assert not hasattr(fused, "_lpu_group_quant_patched")
 
     fp8_quant.patch_fp8_quant()
-    assert _patch_utils.is_patched(ops, "_lpu_scaled_fp8_quant_patched")
+    assert _patch_utils.is_patched(ops, "_lpu_scaled_fp8_quant_retired")
     assert _patch_utils.is_patched(fused, "_lpu_group_quant_patched")
     _patch_utils.undo_to(fresh_undo)
 
 
-def test_nonblocking_copy_markers_roll_back_and_retry(monkeypatch, fresh_undo):
+def test_nonblocking_copy_markers_roll_back_and_retry(
+    monkeypatch, fresh_undo, install_fake
+):
     original_copy = lambda self, *args, **kwargs: "copy"  # noqa: E731
     original_to = lambda self, *args, **kwargs: "to"  # noqa: E731
     original_copy_to_gpu = lambda self, n=None: "gpu"  # noqa: E731
@@ -878,12 +819,12 @@ def test_nonblocking_copy_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     fake_torch.int64 = object()
     fake_torch.bool = object()
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    _install_fake(monkeypatch, "vllm.logger", init_logger=lambda name: None)
+    install_fake("vllm.logger", init_logger=lambda name: None)
 
     class CpuGpuBuffer:
         copy_to_gpu = original_copy_to_gpu
 
-    _install_fake(monkeypatch, "vllm.v1.utils", CpuGpuBuffer=CpuGpuBuffer)
+    install_fake("vllm.v1.utils", CpuGpuBuffer=CpuGpuBuffer)
 
     nonblocking_copy.patch_nonblocking_copy()
     assert FakeTensor.copy_ is not original_copy
@@ -907,10 +848,11 @@ def test_nonblocking_copy_markers_roll_back_and_retry(monkeypatch, fresh_undo):
     _patch_utils.undo_to(fresh_undo)
 
 
-def test_kernel_warmup_guard_marker_rolls_back_and_retries(monkeypatch, fresh_undo):
+def test_kernel_warmup_guard_marker_rolls_back_and_retries(
+    monkeypatch, fresh_undo, install_fake
+):
     original = _old
-    kernel_warmup = _install_fake(
-        monkeypatch,
+    kernel_warmup = install_fake(
         "vllm.model_executor.warmup.kernel_warmup",
         _warmup_ll_bf16_router_gemm=original,
         flashinfer_autotune=original,

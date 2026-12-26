@@ -38,7 +38,8 @@ import logging
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import is_patched
+from ._torch_shim import KernelShim, install_shim
 
 logger = logging.getLogger(__name__)
 
@@ -48,19 +49,11 @@ _PATCHED = False
 _MAX_REQS_GUARD = 1 << 20
 
 
-class _ScatterShim:
+class _ScatterShim(KernelShim):
     """Callable with the Triton kernel's ``kernel[grid](...)`` calling shape."""
 
-    def __getitem__(self, grid):
-        if isinstance(grid, int):
-            grid = (grid,)
-        else:
-            grid = tuple(grid)
-
-        def launch(idx_mapping, num_sampled, num_accepted):
-            _scatter_num_accepted(idx_mapping, num_sampled, num_accepted, grid)
-
-        return launch
+    def run(self, grid, idx_mapping, num_sampled, num_accepted):
+        _scatter_num_accepted(idx_mapping, num_sampled, num_accepted, grid)
 
 
 def _scatter_num_accepted(idx_mapping, num_sampled, num_accepted, grid=()) -> None:
@@ -141,7 +134,8 @@ def patch_mamba_num_accepted() -> None:
         globals()["_PATCHED"] = True
         return
     shim = _ScatterShim()
-    mark_patched(shim, "_evas_shim")
-    record_binding(MH, "_scatter_num_accepted_kernel")
-    MH._scatter_num_accepted_kernel = shim
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[(MH, "_scatter_num_accepted_kernel", shim)],
+        markers=[(shim, "_evas_shim")],
+    )

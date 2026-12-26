@@ -7,7 +7,7 @@ would otherwise clone the unusable CUDA candidates into this table.
 
 from __future__ import annotations
 
-from ._patch_utils import record_mapping_entry
+from ._patch_utils import bind_mapping_entry
 
 _PATCHED = False
 
@@ -26,6 +26,7 @@ def patch_fp8_block_kernel() -> None:
     # candidates out of this table on LPU. Other OOT vendors share the plugin
     # but not this patch: it runs only for device_type == "lpu".
     candidates = linear_kernels._POSSIBLE_FP8_BLOCK_KERNELS
-    record_mapping_entry(candidates, PlatformEnum.OOT)
-    candidates[PlatformEnum.OOT] = [EvasFp8BlockScaledMMLinearKernel]
+    bind_mapping_entry(
+        candidates, PlatformEnum.OOT, [EvasFp8BlockScaledMMLinearKernel]
+    )
     globals()["_PATCHED"] = True

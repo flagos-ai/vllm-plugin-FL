@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 
 from ..local.double_die import is_double_die_enabled
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched
 
 _PATCHED_ATTR = "_lpu_rms_norm_operands_patched"
 
@@ -339,8 +339,7 @@ def _patch_gemma_and_gated_rms_norm() -> None:
             return orig_gemma(self, x, residual)
 
         mark_patched(_lpu_gemma_forward_native, "_lpu_triton_patched")
-        record_binding(GemmaRMSNorm, "forward_native")
-        GemmaRMSNorm.forward_native = _lpu_gemma_forward_native
+        bind_attribute(GemmaRMSNorm, "forward_native", _lpu_gemma_forward_native)
 
     orig_gated = getattr(RMSNormGated, "forward_native", None)
     if orig_gated is not None and not is_patched(orig_gated, "_lpu_triton_patched"):
@@ -361,8 +360,7 @@ def _patch_gemma_and_gated_rms_norm() -> None:
             return orig_gated(self, x, z)
 
         mark_patched(_lpu_gated_forward_native, "_lpu_triton_patched")
-        record_binding(RMSNormGated, "forward_native")
-        RMSNormGated.forward_native = _lpu_gated_forward_native
+        bind_attribute(RMSNormGated, "forward_native", _lpu_gated_forward_native)
 
 
 def patch_rms_norm_operands() -> None:
@@ -370,7 +368,6 @@ def patch_rms_norm_operands() -> None:
     import vllm_fl.ops.layernorm as layernorm
 
     if not is_patched(layernorm, _PATCHED_ATTR):
-        record_binding(layernorm, "_rms_norm")
-        layernorm._rms_norm = _wrap_rms_norm(layernorm._rms_norm)
+        bind_attribute(layernorm, "_rms_norm", _wrap_rms_norm(layernorm._rms_norm))
         mark_patched(layernorm, _PATCHED_ATTR)
     _patch_gemma_and_gated_rms_norm()
