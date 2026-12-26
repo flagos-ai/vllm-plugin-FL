@@ -106,3 +106,20 @@ uses three speculative tokens and shared indexing.
 Recheck these workarounds before changing the pinned sources. Keep the
 [dispatch policy](../../vllm_fl/dispatch/config/nvidia.yaml) with the checkout
 and check the worker logs for actual provider selection.
+
+## Upgrading the CUDA integration
+
+Keep the native worker responsible for model loading, KV ownership, graph
+capture, scheduling inputs and sampling. Run the worker and dispatch tests
+against the new wheel before the server gates. Recheck these boundaries on
+each dependency update.
+
+| Boundary | Selection and exit check |
+| --- | --- |
+| Native worker IO | Ordinary calls use the decorated upstream methods. Only active IO tracing replaces the outer inference context. Check the method signatures and decorator order in both the worker and runner. Disable tracing if the interface changes. |
+| FlagCX | When selected, verify Torch backend registration before distributed initialization. Test collective capture, replay and shutdown. Do not retry a partially executed collective on another backend. |
+| [FlagGems #13067](https://github.com/flagos-ai/FlagGems/issues/13067) | Both NVIDIA policies leave im2col to ATen. Before removing the entry, compare every autotune candidate against Torch with prefilled output buffers and rerun the affected model gates. Explicit whitelist or blacklist overrides replace the defaults. Use VLLM_FL_FLAGOS_BLACKLIST_APPEND for additive exclusions. |
+| [FlagTree #2116](https://github.com/flagos-ai/FlagTree/issues/2116) | If affected by the top-k compiler failure, set FLAGTREE_AABS=0 for that workload and use a fresh Triton cache. Retest with a cold cache before removing the setting. |
+
+Keep provider selection and observed operator execution separate when
+reporting results. An end-to-end pass alone cannot certify operator coverage.

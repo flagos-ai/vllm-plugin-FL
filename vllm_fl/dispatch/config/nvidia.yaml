@@ -43,14 +43,17 @@ op_backends:
     - vendor
     - reference
 
-# Operator-wide exclusions on the pinned FlagGems / FlagTree 3.6 stack.
-# Current H100 probes reproduce a failing input/overload for every entry;
+# Operator-wide exclusions across NVIDIA stacks.
+# These include historical failures on earlier dependency versions;
 # these operator-wide exclusions also cover inputs that pass. The historical
 # scatter_.src concurrent-model failure still needs separate revalidation.
 flagos_blacklist:
   # bc97c4f declares a malformed Autograd dispatch pair for this backward
   # overload. Leave it to Torch, including in direct use_gems contexts.
   - index_backward
+  # FlagGems #13067: some autotune candidates leave output tiles unwritten.
+  # Select ATen before dispatch, since silent corruption cannot trigger retry.
+  - im2col
   # FlagGems master (6fe7709e7717) with Triton 3.6 cannot lower E8M0
   # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
   # native implementations for padding, scalar fill, and advanced indexing.

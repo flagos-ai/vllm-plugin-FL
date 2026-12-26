@@ -199,7 +199,7 @@ def test_native_runner_io_bridge_replaces_only_inference_mode():
     import torch
 
     from vllm_fl.dispatch.io_common import set_io_active
-    from vllm_fl.worker.nvidia_worker import _install_native_runner_io_methods
+    from vllm_fl.dispatch.nvidia_io import _install_native_runner_io_methods
 
     class NativeRunner:
         @torch.inference_mode()
@@ -470,3 +470,104 @@ def test_flagcx_native_handle_released_once(monkeypatch, fail_warmup):
         comm.destroy()
         assert comm.disabled and not comm.available and comm.comm is None
     library.flagcxCommDestroy.assert_called_once_with(handle)
+
+
+def test_native_io_decorator_contract():
+    """Fail upgrade checks if IO would strip a different outer decorator."""
+    import ast
+    import inspect
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_fl.dispatch.nvidia_io import _NATIVE_RUNNER_IO_METHODS
+    from vllm_fl.worker.nvidia_worker import NvidiaWorkerFL
+
+    for cls, names in (
+        (Worker, ("execute_model", "sample_tokens")),
+        (GPUModelRunner, _NATIVE_RUNNER_IO_METHODS),
+    ):
+        body = ast.parse(inspect.getsource(cls)).body[0].body
+        methods = {node.name: node for node in body if isinstance(node, ast.FunctionDef)}
+        for name in names:
+            outer = methods[name].decorator_list[0]
+            assert ast.unparse(outer) == "torch.inference_mode()"
+            assert hasattr(getattr(cls, name), "__wrapped__")
+            if cls is Worker:
+                expected = inspect.signature(getattr(Worker, name))
+                actual = inspect.signature(getattr(NvidiaWorkerFL, name))
+                assert list(actual.parameters) == list(expected.parameters)
+
+
+@pytest.mark.parametrize("name", ["execute_model", "sample_tokens"])
+def test_native_worker_without_io_calls_decorated_method_once(monkeypatch, name):
+    from unittest.mock import Mock
+
+    from vllm_fl.worker.nvidia_worker import NativeGPUWorker, NvidiaWorkerFL
+
+    worker = object.__new__(NvidiaWorkerFL)
+    worker._fl_io_dump_initialized = True
+    monkeypatch.setattr("vllm_fl.dispatch.nvidia_io.is_io_active", lambda: False)
+    upstream = Mock(side_effect=TypeError("step failed"))
+    monkeypatch.setattr(NativeGPUWorker, name, upstream)
+    argument = object()
+    with pytest.raises(TypeError, match="step failed"):
+        getattr(worker, name)(argument)
+    upstream.assert_called_once_with(argument)
+
+
+def test_active_io_keeps_inner_wrapper_and_advances_only_on_output(monkeypatch):
+    from functools import wraps
+    from unittest.mock import Mock
+
+    import torch
+
+    from vllm_fl.dispatch.io_common import is_io_active
+    from vllm_fl.dispatch.nvidia_io import call_worker_step
+
+    steps = Mock()
+    monkeypatch.setattr("vllm_fl.dispatch.io_common._io_active", True)
+    monkeypatch.setattr("vllm_fl.dispatch.io_dumper.advance_io_step", steps)
+    calls = []
+
+    def record(fn):
+        @wraps(fn)
+        def inner(*args):
+            calls.append((torch.is_inference_mode_enabled(), torch.is_grad_enabled()))
+            return fn(*args)
+
+        return inner
+
+    class Worker:
+        @torch.inference_mode()
+        @record
+        def execute_model(self, value):
+            return value
+
+    worker = Worker()
+    assert is_io_active()
+    assert call_worker_step(worker.execute_model, None) is None
+    steps.assert_not_called()
+    result = object()
+    assert call_worker_step(worker.execute_model, result) is result
+    steps.assert_called_once_with()
+    assert calls == [(False, False), (False, False)]
+
+
+def test_incompatible_runner_is_left_unchanged():
+    import torch
+
+    from vllm_fl.dispatch.nvidia_io import _install_native_runner_io_methods
+
+    class Runner:
+        @torch.inference_mode()
+        def execute_model(self):
+            pass
+
+        def sample_tokens(self):
+            pass
+
+    runner = Runner()
+    with pytest.raises(RuntimeError, match="sample_tokens"):
+        _install_native_runner_io_methods(runner)
+    assert "execute_model" not in vars(runner)

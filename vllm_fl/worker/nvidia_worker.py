@@ -6,61 +6,18 @@ Keep this module independent of the copied multi-vendor worker so NVIDIA
 inherits upstream worker and model-runner changes without legacy imports.
 """
 
-from collections.abc import Callable
-from types import MethodType
-from typing import Any
-
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu_worker import Worker as NativeGPUWorker
 
-from vllm_fl.dispatch.io_common import managed_inference_mode
+from vllm_fl.dispatch.nvidia_io import (
+    _install_native_runner_io_methods,
+    call_worker_step,
+)
 from vllm_fl.worker.runtime import _initialize_fl_runtime
 
 logger = init_logger(__name__)
-
-
-_NATIVE_RUNNER_IO_METHODS = ("execute_model", "sample_tokens", "pool")
-
-
-def _install_native_runner_io_methods(model_runner: Any) -> None:
-    """Replace native runner inference-mode wrappers on one runner instance.
-
-    vLLM's NVIDIA runner decorates its execution entry points
-    with ``torch.inference_mode``. IO dumping needs ``torch.no_grad`` while its
-    TorchDispatchMode is active. Unwrapping only that outer decorator keeps the
-    native runner implementation and any inner vLLM decorators unchanged.
-    """
-    for method_name in _NATIVE_RUNNER_IO_METHODS:
-        bound_method = getattr(model_runner, method_name, None)
-        if bound_method is None or getattr(bound_method, "_vllm_fl_managed_io", False):
-            continue
-
-        method = getattr(bound_method, "__func__", bound_method)
-        native_impl = getattr(method, "__wrapped__", None)
-        if native_impl is None:
-            raise RuntimeError(
-                f"Native model runner method {method_name!r} no longer exposes "
-                "the vLLM inference-mode wrapper"
-            )
-
-        managed_impl = managed_inference_mode()(native_impl)
-        managed_impl._vllm_fl_managed_io = True
-        setattr(model_runner, method_name, MethodType(managed_impl, model_runner))
-
-
-def _call_native_worker_with_managed_inference(
-    method: Callable, worker: "NvidiaWorkerFL", *args, **kwargs
-) -> Any:
-    """Call a native worker method without its fixed inference-mode wrapper."""
-    native_impl = getattr(method, "__wrapped__", None)
-    if native_impl is None:
-        raise RuntimeError(
-            f"Native worker method {method.__name__!r} no longer exposes "
-            "the vLLM inference-mode wrapper"
-        )
-    return managed_inference_mode()(native_impl)(worker, *args, **kwargs)
 
 
 class NvidiaWorkerFL(NativeGPUWorker):
@@ -81,13 +38,9 @@ class NvidiaWorkerFL(NativeGPUWorker):
         from vllm.platforms import current_platform
 
         if current_platform.dist_backend == "flagcx":
-            import torch.distributed as dist
+            from vllm_fl.distributed.nvidia_communicator import require_flagcx_backend
 
-            # vLLM otherwise substitutes Gloo when the backend is unavailable.
-            if not dist.is_backend_available("flagcx"):
-                raise RuntimeError(
-                    "FLAGCX_PATH requires the FlagCX Torch backend on NVIDIA"
-                )
+            require_flagcx_backend()
         super().init_device()
 
         from vllm_fl.patches.qsa_cache_hint import patch_qsa_cache_hint
@@ -117,24 +70,10 @@ class NvidiaWorkerFL(NativeGPUWorker):
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         self._ensure_io_dump_initialized()
-        output = _call_native_worker_with_managed_inference(
-            NativeGPUWorker.sample_tokens, self, grammar_output
-        )
-        if output is not None:
-            from vllm_fl.dispatch.io_dumper import advance_io_step
-
-            advance_io_step()
-        return output
+        return call_worker_step(super().sample_tokens, grammar_output)
 
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self._ensure_io_dump_initialized()
-        output = _call_native_worker_with_managed_inference(
-            NativeGPUWorker.execute_model, self, scheduler_output
-        )
-        if output is not None:
-            from vllm_fl.dispatch.io_dumper import advance_io_step
-
-            advance_io_step()
-        return output
+        return call_worker_step(super().execute_model, scheduler_output)

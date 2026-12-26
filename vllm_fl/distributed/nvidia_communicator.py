@@ -14,6 +14,12 @@ from vllm_fl.distributed.device_communicators.flagcx import PyFlagcxCommunicator
 logger = init_logger(__name__)
 
 
+def require_flagcx_backend() -> None:
+    """Fail before vLLM can substitute Gloo for the selected Torch backend."""
+    if not torch.distributed.is_backend_available("flagcx"):
+        raise RuntimeError("FLAGCX_PATH requires the FlagCX Torch backend on NVIDIA")
+
+
 class _NvidiaFlagCX(PyFlagcxCommunicator):
     def __init__(self, group, device):
         try:
