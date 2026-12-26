@@ -12,7 +12,7 @@ import sys
 
 from vllm.logger import init_logger
 
-from ._patch_utils import is_patched, mark_patched, record_binding, undo_mark, undo_to
+from ._patch_utils import PatchTransaction, bind_attribute, is_patched, mark_patched
 
 logger = init_logger(__name__)
 
@@ -29,8 +29,7 @@ def apply_uva_compat() -> bool:
 
     if is_patched(platform_utils, _PATCH_FLAG):
         return False
-    mark = undo_mark()
-    try:
+    with PatchTransaction():
         mark_patched(platform_utils, _PATCH_FLAG)
 
         original = platform_utils.is_uva_available
@@ -38,19 +37,14 @@ def apply_uva_compat() -> bool:
         cache_clear = getattr(original, "cache_clear", None)
         if cache_clear is not None:
             cache_clear()
-        record_binding(platform_utils, "is_uva_available")
-        platform_utils.is_uva_available = _uva_unavailable
+        bind_attribute(platform_utils, "is_uva_available", _uva_unavailable)
 
         # ``from ... import is_uva_available`` copies the callable; rebind it in
         # every vLLM module that already imported it.
         for name, module in list(sys.modules.items()):
             if name.startswith("vllm.") and module is not platform_utils:
                 if getattr(module, "is_uva_available", None) is not None:
-                    record_binding(module, "is_uva_available")
-                    module.is_uva_available = _uva_unavailable
-    except Exception:
-        undo_to(mark)
-        raise
+                    bind_attribute(module, "is_uva_available", _uva_unavailable)
 
     logger.info(
         "LPU: reported UVA as unavailable (pinned memory exists but has no "

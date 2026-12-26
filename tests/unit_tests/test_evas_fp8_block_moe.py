@@ -1,3 +1,5 @@
+"""Contract tests for EVAS FP8 block MoE and unquantized MoE provider selection."""
+
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +22,7 @@ from vllm_fl.dispatch.backends.vendor.evas.impl.moe.moe import (
 )
 from vllm_fl.dispatch.backends.vendor.evas.impl.moe.moe_experts import (
     EvasFP8BlockExperts,
+    _evas_unquantized_moe_provider,
     _validate_block_fp8_contract,
 )
 
@@ -250,106 +253,79 @@ def test_apply_uses_provider_bound_during_experts_init(monkeypatch, lpu_policy):
     assert torch.equal(output, torch.full_like(output, 7))
 
 
-def test_35b_contract_is_accepted():
-    c = _make_contract()
+def _validate_contract(contract, activation=MoEActivation.SILU):
     _validate_block_fp8_contract(
-        c["hidden"],
-        c["w1"],
-        c["w2"],
-        c["topk_weights"],
-        c["topk_ids"],
-        MoEActivation.SILU,
-        c["quant_config"],
+        contract["hidden"],
+        contract["w1"],
+        contract["w2"],
+        contract["topk_weights"],
+        contract["topk_ids"],
+        activation,
+        contract["quant_config"],
     )
 
 
-def test_activation_gate():
-    c = _make_contract()
-    with pytest.raises(NotImplementedError):
-        _validate_block_fp8_contract(
-            c["hidden"],
-            c["w1"],
-            c["w2"],
-            c["topk_weights"],
-            c["topk_ids"],
+def _set_quant_dtype(contract):
+    contract["quant_config"].quant_dtype = torch.bfloat16
+
+
+def _set_block_shape(contract):
+    contract["quant_config"].block_shape = [64, _BLOCK]
+
+
+def _set_wrong_scale_shape(contract):
+    contract["quant_config"].w1_scale = torch.empty(256, 8, 15, dtype=torch.float32)
+
+
+def _set_bf16_weights(contract):
+    contract["w1"] = torch.empty(256, 1024, 2048, dtype=torch.bfloat16)
+
+
+def _set_mismatched_routing(contract):
+    contract["topk_ids"] = torch.empty(5, 8, dtype=torch.int32)
+
+
+@pytest.mark.parametrize(
+    "mutate, activation, expected_error",
+    [
+        pytest.param(lambda c: None, MoEActivation.SILU, None, id="35b-accepted"),
+        pytest.param(
+            lambda c: None,
             MoEActivation.GELU,
-            c["quant_config"],
-        )
-
-
-def test_quant_dtype_gate():
-    c = _make_contract()
-    c["quant_config"].quant_dtype = torch.bfloat16
-    with pytest.raises(TypeError):
-        _validate_block_fp8_contract(
-            c["hidden"],
-            c["w1"],
-            c["w2"],
-            c["topk_weights"],
-            c["topk_ids"],
+            NotImplementedError,
+            id="activation-gate",
+        ),
+        pytest.param(
+            _set_quant_dtype, MoEActivation.SILU, TypeError, id="quant-dtype-gate"
+        ),
+        pytest.param(
+            _set_block_shape, MoEActivation.SILU, ValueError, id="block-shape-gate"
+        ),
+        pytest.param(
+            _set_wrong_scale_shape,
             MoEActivation.SILU,
-            c["quant_config"],
-        )
-
-
-def test_block_shape_gate():
-    c = _make_contract()
-    c["quant_config"].block_shape = [64, _BLOCK]
-    with pytest.raises(ValueError):
-        _validate_block_fp8_contract(
-            c["hidden"],
-            c["w1"],
-            c["w2"],
-            c["topk_weights"],
-            c["topk_ids"],
+            ValueError,
+            id="wrong-scale-shape",
+        ),
+        pytest.param(
+            _set_bf16_weights, MoEActivation.SILU, TypeError, id="non-fp8-weights"
+        ),
+        pytest.param(
+            _set_mismatched_routing,
             MoEActivation.SILU,
-            c["quant_config"],
-        )
-
-
-def test_wrong_scale_shape_is_rejected():
-    c = _make_contract()
-    c["quant_config"].w1_scale = torch.empty(256, 8, 15, dtype=torch.float32)
-    with pytest.raises(ValueError):
-        _validate_block_fp8_contract(
-            c["hidden"],
-            c["w1"],
-            c["w2"],
-            c["topk_weights"],
-            c["topk_ids"],
-            MoEActivation.SILU,
-            c["quant_config"],
-        )
-
-
-def test_non_fp8_weights_are_rejected():
-    c = _make_contract()
-    c["w1"] = torch.empty(256, 1024, 2048, dtype=torch.bfloat16)
-    with pytest.raises(TypeError):
-        _validate_block_fp8_contract(
-            c["hidden"],
-            c["w1"],
-            c["w2"],
-            c["topk_weights"],
-            c["topk_ids"],
-            MoEActivation.SILU,
-            c["quant_config"],
-        )
-
-
-def test_routing_shape_mismatch_is_rejected():
-    c = _make_contract()
-    c["topk_ids"] = torch.empty(5, 8, dtype=torch.int32)
-    with pytest.raises(ValueError):
-        _validate_block_fp8_contract(
-            c["hidden"],
-            c["w1"],
-            c["w2"],
-            c["topk_weights"],
-            c["topk_ids"],
-            MoEActivation.SILU,
-            c["quant_config"],
-        )
+            ValueError,
+            id="routing-shape-mismatch",
+        ),
+    ],
+)
+def test_block_fp8_contract_gates(mutate, activation, expected_error):
+    contract = _make_contract()
+    mutate(contract)
+    if expected_error is None:
+        _validate_contract(contract, activation)
+    else:
+        with pytest.raises(expected_error):
+            _validate_contract(contract, activation)
 
 
 def test_evas_default_policy_keeps_fused_moe_enabled(monkeypatch):
@@ -504,3 +480,123 @@ def test_loader_binds_converted_parameters_and_rebinds_on_reload(
     kwargs["w1"] = layer.w13_weight.detach().clone()
     with pytest.raises(ValueError, match="replacement requires post-load binding"):
         experts.apply(**kwargs)
+
+
+def test_evas_provider_rejects_unsupported_activation():
+    with pytest.raises(ValueError, match="activation='silu' only"):
+        _evas_unquantized_moe_provider(MoEActivation.GELU)
+
+
+def test_evas_provider_respects_dispatch_policy(monkeypatch):
+    import vllm_fl.utils as utils
+
+    monkeypatch.setattr(utils, "use_flaggems_op", lambda _name: False)
+    with pytest.raises(RuntimeError, match="requires fused_moe to be enabled"):
+        _evas_unquantized_moe_provider(MoEActivation.SILU)
+
+
+def test_evas_provider_returns_callable_when_policy_allows(monkeypatch):
+    import flaggems_vllm
+
+    import vllm_fl.utils as utils
+
+    sentinel = lambda *a, **k: None
+    monkeypatch.setattr(utils, "use_flaggems_op", lambda name: name == "fused_moe")
+    monkeypatch.setattr(flaggems_vllm, "fused_experts_impl", sentinel)
+    assert _evas_unquantized_moe_provider(MoEActivation.SILU) is sentinel
+
+
+def test_evas_provider_requires_callable_entry(monkeypatch):
+    import flaggems_vllm
+
+    import vllm_fl.utils as utils
+
+    monkeypatch.setattr(utils, "use_flaggems_op", lambda _name: True)
+    monkeypatch.setattr(flaggems_vllm, "fused_experts_impl", 1)
+    with pytest.raises(RuntimeError, match="not callable"):
+        _evas_unquantized_moe_provider(MoEActivation.SILU)
+
+
+@pytest.fixture
+def evas_selection(monkeypatch):
+    import vllm_fl.utils as utils
+    from vllm_fl.ops.fused_moe import fused_moe_utils as compatibility
+
+    monkeypatch.setattr(
+        compatibility.current_platform, "vendor_name", "evas", raising=False
+    )
+    monkeypatch.setattr(compatibility.current_platform, "is_tpu", lambda: False)
+    monkeypatch.setattr(compatibility.current_platform, "device_type", "lpu")
+    monkeypatch.setattr(utils, "use_flaggems_op", lambda _: True)
+    return SimpleNamespace(
+        moe_backend="auto",
+        is_lora_enabled=False,
+        activation=MoEActivation.SILU,
+        moe_parallel_config=SimpleNamespace(use_batched_activation_format=False),
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        swiglu_limit=None,
+        activation_situ_beta=None,
+        activation_situ_linear_beta=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "incompatible", "disabled", "oot-disabled", "oot-denied", "compatible"],
+)
+def test_evas_unquantized_provider_is_bound_during_initialization(
+    monkeypatch, evas_selection, case
+):
+    import sys
+    from types import ModuleType
+
+    from vllm.model_executor.layers.fused_moe.config import FUSED_MOE_UNQUANTIZED_CONFIG
+
+    import vllm_fl.utils as utils
+    from vllm_fl.ops.fused_moe.fused_moe_utils import select_unquantized_moe_backend_oot
+
+    module = ModuleType("flaggems_vllm")
+    if case == "incompatible":
+        module.fused_experts_impl = lambda: None
+    elif case != "missing":
+        module.fused_experts_impl = lambda *args, **kwargs: torch.full_like(args[0], 3)
+    if case == "disabled":
+        monkeypatch.setattr(utils, "use_flaggems_op", lambda _: False)
+    elif case == "oot-disabled":
+        monkeypatch.setenv("VLLM_FL_OOT_ENABLED", "0")
+    elif case == "oot-denied":
+        monkeypatch.delenv("VLLM_FL_OOT_WHITELIST", raising=False)
+        monkeypatch.setenv("VLLM_FL_OOT_BLACKLIST", "fused_moe")
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", module)
+
+    def initialize():
+        _, cls = select_unquantized_moe_backend_oot(evas_selection)
+        return cls(evas_selection, FUSED_MOE_UNQUANTIZED_CONFIG)
+
+    if case != "compatible":
+        with pytest.raises(RuntimeError, match="fused_moe|fused_experts_impl"):
+            initialize()
+        return
+    experts = initialize()
+    monkeypatch.delitem(sys.modules, "flaggems_vllm")
+    hidden = torch.ones((1, 4), dtype=torch.bfloat16)
+    output = torch.empty_like(hidden)
+    experts.apply(
+        output,
+        hidden,
+        None,
+        None,
+        None,
+        None,
+        MoEActivation.SILU,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+    )
+    assert torch.equal(output, torch.full_like(hidden, 3))

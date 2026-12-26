@@ -6,20 +6,22 @@
 even though no request declares bad words, so the failure lands at engine
 startup rather than at first use.
 
-The replacement follows the kernel one-for-one: for every scheduled row it
-walks that request's bad words, compares the prefix against the tokens already
-generated, and sets the logits of the completing token to ``-inf``.  The one
-subtlety is speculative decode, where the history after ``output_len`` comes
-from ``input_ids`` (local position 0 is the last committed token, draft tokens
-start at 1) instead of from ``all_token_ids``.  Only the bad-word rows are
-copied to the host, so a batch that declares none costs nothing.
+Skip empty logits or a nonpositive bad-word limit. Otherwise, copy metadata
+and draft inputs to the host and fetch history for every mapped request.
+Mask a word's final token with -inf when its prefix matches the generated
+suffix. Draft history starts at local index 1 in input_ids because index 0
+holds the last committed token.
+
+Restore condition: reinstall the upstream bad-words kernel once the EVAS
+Triton backend compiles it, and re-run the contract probe.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, rebind, record_binding
+from ._patch_utils import is_patched
+from ._torch_shim import install_shim
 
 
 def apply_bad_words(
@@ -102,7 +104,9 @@ def patch_bad_words() -> None:
     if is_patched(original, "_evas_torch"):
         return
 
-    mark_patched(apply_bad_words, "_evas_torch")
-    record_binding(module, "apply_bad_words")
-    module.apply_bad_words = apply_bad_words
-    rebind({"apply_bad_words": (original, apply_bad_words)})
+    install_shim(
+        globals(),
+        bindings=[(module, "apply_bad_words", apply_bad_words)],
+        markers=[(apply_bad_words, "_evas_torch")],
+        replacements={"apply_bad_words": (original, apply_bad_words)},
+    )

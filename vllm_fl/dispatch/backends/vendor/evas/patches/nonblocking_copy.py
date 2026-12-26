@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched
 
 _COPY_VERIFY_ATTEMPTS = 8
 _ENV_VERIFY_STRICT = "VLLM_FL_H2D_VERIFY_STRICT"
@@ -65,7 +65,7 @@ def _target_is_lpu(args, kwargs, torch_mod) -> bool:
 
 
 def patch_nonblocking_copy() -> None:
-    """Wrap CPU->LPU ``Tensor.copy_``, ``Tensor.to``, and ``CpuGpuBuffer.copy_to_gpu``."""
+    """Wrap CPU->LPU tensor and ``CpuGpuBuffer.copy_to_gpu`` operations."""
     import torch
 
     from vllm.logger import init_logger
@@ -151,10 +151,8 @@ def patch_nonblocking_copy() -> None:
                 _verify_h2d_metadata(res, self, "Tensor.to")
             return res
 
-        record_binding(torch.Tensor, "copy_")
-        torch.Tensor.copy_ = _lpu_copy_
-        record_binding(torch.Tensor, "to")
-        torch.Tensor.to = _lpu_to
+        bind_attribute(torch.Tensor, "copy_", _lpu_copy_)
+        bind_attribute(torch.Tensor, "to", _lpu_to)
         mark_patched(torch, "_lpu_nonblocking_copy_patched")
 
     if not is_patched(torch, "_lpu_verified_copy_to_gpu_patched"):
@@ -202,6 +200,7 @@ def patch_nonblocking_copy() -> None:
                 )
             return res
 
-        record_binding(CpuGpuBuffer, "copy_to_gpu")
-        CpuGpuBuffer.copy_to_gpu = _verified_copy_to_gpu  # type: ignore[method-assign]
+        bind_attribute(
+            CpuGpuBuffer, "copy_to_gpu", _verified_copy_to_gpu
+        )  # type: ignore[method-assign]
         mark_patched(torch, "_lpu_verified_copy_to_gpu_patched")

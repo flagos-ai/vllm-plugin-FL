@@ -4,10 +4,8 @@
 import pytest
 import torch
 
-from vllm_fl.dispatch.backends.vendor.evas.patches import sampler
 from vllm_fl.dispatch.backends.vendor.evas.patches.sampler import (
     _DRAFT_NOISE_SALT,
-    _device_argmax,
     _gumbel_sample_lpu,
     _mix_seed,
     _per_token,
@@ -19,17 +17,6 @@ def _require_lpu():
 
     if get_backend() != "evas" or not is_accelerator_available():
         pytest.skip("requires an LPU device")
-
-
-def test_device_argmax_fallback_returns_none(monkeypatch):
-    monkeypatch.setattr(sampler, "_FG_ARGMAX", False)
-    assert _device_argmax(torch.zeros(2, 3)) is None
-
-    def boom(logits, dim=-1):
-        raise RuntimeError("argmax unavailable")
-
-    monkeypatch.setattr(sampler, "_FG_ARGMAX", boom)
-    assert _device_argmax(torch.zeros(2, 3)) is None
 
 
 def test_per_token_reuses_host_mapping():
@@ -83,7 +70,6 @@ def test_gumbel_sample_random_rows_are_deterministic():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_greedy_argmax_tie_breaking_matches_host(dtype):
     _require_lpu()
-    flag_gems = pytest.importorskip("flag_gems")
     dev = torch.zeros(1, device="lpu").device
     logits_cpu = torch.tensor(
         [
@@ -96,7 +82,7 @@ def test_greedy_argmax_tie_breaking_matches_host(dtype):
     )
     expected = logits_cpu.float().argmax(dim=-1)
     logits = logits_cpu.to(dev)
-    dev_argmax = flag_gems.argmax(logits, dim=-1).cpu()
+    dev_argmax = torch.argmax(logits, dim=-1).cpu()
     assert torch.equal(dev_argmax, expected), (dtype, dev_argmax, expected)
     sampled = _gumbel_sample_lpu(
         logits,

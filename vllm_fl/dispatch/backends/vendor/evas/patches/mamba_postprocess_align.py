@@ -8,8 +8,7 @@ addresses and state base addresses from device arrays and casts them to
 pointers, and it indexes the block table with an i64 load.
 
 EVAS rejects i64 scalar memory values outright -- not only loads used as
-offsets, but *every* i64 scalar memory value.  A five-case minimal probe
-(``deploy_logs/t20261210-08/micro_probe.log``) shows identical
+offsets, but *every* i64 scalar memory value.  A five-case minimal probe shows identical
 ``PassManager::run failed`` diagnostics for: i64 load used as an element
 offset, i64 load stored back unchanged, i64 load narrowed with an explicit
 ``.to(tl.int32)`` (so index narrowing cannot help), i64 load used as a base
@@ -50,7 +49,8 @@ import logging
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import is_patched
+from ._torch_shim import install_shim
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +166,19 @@ def patch_mamba_postprocess_align() -> None:
     if is_patched(current, "_evas_plan_aligned"):
         globals()["_PATCHED"] = True
         return
-    mark_patched(_postprocess_align, "_evas_plan_aligned")
-    MambaSpecDecodeGPUContext._evas_original_postprocess_align = current
-    record_binding(MambaSpecDecodeGPUContext, "run_fused_postprocess_align")
-    MambaSpecDecodeGPUContext.run_fused_postprocess_align = _postprocess_align
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[
+            (
+                MambaSpecDecodeGPUContext,
+                "_evas_original_postprocess_align",
+                current,
+            ),
+            (
+                MambaSpecDecodeGPUContext,
+                "run_fused_postprocess_align",
+                _postprocess_align,
+            ),
+        ],
+        markers=[(_postprocess_align, "_evas_plan_aligned")],
+    )

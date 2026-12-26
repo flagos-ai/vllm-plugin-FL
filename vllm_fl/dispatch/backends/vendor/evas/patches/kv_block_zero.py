@@ -33,7 +33,7 @@ import logging
 import torch
 
 from ..local.packed_cache import storage_flat
-from ._patch_utils import record_binding
+from ._torch_shim import install_shim
 
 logger = logging.getLogger(__name__)
 
@@ -224,7 +224,7 @@ def _init_kv_block_zeroer(
 
 
 def patch_kv_block_zero() -> None:
-    """Swap the Triton zeroer for the host round-trip implementation."""
+    """Swap the Triton zeroer for device-side flat-storage writes."""
     if _PATCHED:
         return
     from vllm.v1.worker.utils import KVBlockZeroer
@@ -232,8 +232,10 @@ def patch_kv_block_zero() -> None:
     if KVBlockZeroer.zero_block_ids is _zero_block_ids:
         globals()["_PATCHED"] = True
         return
-    record_binding(KVBlockZeroer, "__init__")
-    KVBlockZeroer.__init__ = _init_kv_block_zeroer
-    record_binding(KVBlockZeroer, "zero_block_ids")
-    KVBlockZeroer.zero_block_ids = _zero_block_ids
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[
+            (KVBlockZeroer, "__init__", _init_kv_block_zeroer),
+            (KVBlockZeroer, "zero_block_ids", _zero_block_ids),
+        ],
+    )

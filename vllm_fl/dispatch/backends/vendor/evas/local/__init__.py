@@ -2,7 +2,7 @@
 """Platform-local helpers for the evas backend.
 
 Helpers that are not ops and so must not live in the FlagGems
-``_evas/{ops,fused}`` tree: ``e4m3``, ``packed_cache``, and ``double_die``.
+``_evas/{ops,fused}`` tree: ``packed_cache`` and ``double_die``.
 These were adapted from FlagGems evas helpers; the upstream sources no longer
 carry them, so the plugin owns the implementations here.  The project tool
 ``check_evas_vendored_copies.py`` probes the carried symbols and reports the

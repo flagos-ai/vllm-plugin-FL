@@ -26,7 +26,7 @@ import time
 
 import torch
 
-from ._patch_utils import record_binding
+from ._patch_utils import bind_attribute
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +186,6 @@ def patch_moe_weight_batch() -> bool:
         return _batched_load_weights(self, weights, original)
 
     load_weights._moe_weight_batch = True  # type: ignore[attr-defined]
-    record_binding(RoutedExperts, "load_weights")
-    RoutedExperts.load_weights = load_weights
+    bind_attribute(RoutedExperts, "load_weights", load_weights)
     globals()["_APPLIED"] = True
     return True

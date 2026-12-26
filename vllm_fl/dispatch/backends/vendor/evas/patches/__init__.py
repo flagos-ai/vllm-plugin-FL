@@ -3,7 +3,8 @@
 
 Platform compatibility is installed first so it is available during patch
 preflight. The compatibility shim and the preflighted operator patches share
-one rollback boundary for bindings, registry entries and entry latches.
+one ``PatchTransaction`` rollback boundary for bindings, registry entries and
+entry latches.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ _PATCH_MODULES = (
     ("moe_weight_batch", "patch_moe_weight_batch"),
     ("mm_pos_embed", "patch_mm_pos_embed_host"),
     ("mm_attn", "patch_mm_attn"),
+    ("flashevo_ccl", "patch_flashevo_ccl"),
 )
 
 _applied = False
@@ -68,6 +70,11 @@ def _resolve_patch_entries() -> list[tuple[str, Any, Any]]:
             fn = getattr(mod, fn_name)
             if not callable(fn):
                 raise TypeError(f"{module_name}.{fn_name} is not callable")
+            preflight = getattr(mod, "_preflight", None)
+            if preflight is not None:
+                if not callable(preflight):
+                    raise TypeError(f"{module_name}._preflight is not callable")
+                preflight()
         except Exception as exc:  # noqa: BLE001 -- reported as a group below
             failures[module_name] = exc
             continue
@@ -93,31 +100,27 @@ def apply_evas_patches() -> None:
         return
     from . import _patch_utils
 
-    mark = _patch_utils.undo_mark()
+    transaction = _patch_utils.PatchTransaction()
     current = "platform_compat"
     try:
-        from .platform_compat import patch_platform_compat
+        with transaction:
+            from .platform_compat import patch_platform_compat
 
-        patch_platform_compat()
-        current = None
-        for current, mod, fn in _resolve_patch_entries():
-            # Patch modules guard their entry point with a module-level latch
-            # (``_PATCHED`` / ``_APPLIED``) or an idempotency marker on the
-            # replacement callable.  A mid-group failure restores bindings and
-            # latches; marker writes made through ``_patch_utils.mark_patched``
-            # are restored too, so the retry promised by the all-or-nothing
-            # contract starts clean.  Record module-level latches generically
-            # here instead of one line per module.
-            for flag in (n for n in vars(mod) if n.endswith(("_PATCHED", "_APPLIED"))):
-                _patch_utils.record_binding(mod, flag)
-            fn()
-        current = "uva_compat"
-        from .uva_compat import apply_uva_compat
+            patch_platform_compat()
+            current = None
+            for current, mod, fn in _resolve_patch_entries():
+                # Patch modules guard their entry point with a module-level latch
+                # (``_PATCHED`` / ``_APPLIED``) or an idempotency marker on the
+                # replacement callable.  A mid-group failure restores bindings
+                # and latches through the transaction, so the retry promised by
+                # the all-or-nothing contract starts clean.
+                transaction.track_latches(mod)
+                fn()
+            current = "uva_compat"
+            from .uva_compat import apply_uva_compat
 
-        apply_uva_compat()
-        current = None
-    except Exception as exc:  # noqa: BLE001 -- restore and abort the group
-        _patch_utils.undo_to(mark)
+            apply_uva_compat()
+    except Exception as exc:  # noqa: BLE001 -- transaction restored the group
         if current is None:  # preflight already reported its failures
             raise
         PATCH_ERRORS[current] = exc

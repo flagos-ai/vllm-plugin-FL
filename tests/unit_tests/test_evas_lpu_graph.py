@@ -22,6 +22,27 @@ class _FakeGraph:
         self.resets += 1
 
 
+class _Handle:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.resets = 0
+        self.begins = 0
+        self.ends = 0
+        self.pool = None
+
+    def capture_begin(self, pool=None):
+        self.begins += 1
+        self.pool = pool
+
+    def capture_end(self):
+        if self.fail:
+            raise RuntimeError("capture_end failed")
+        self.ends += 1
+
+    def reset(self):
+        self.resets += 1
+
+
 def test_segmented_graph_replays_all_segments_in_order():
     log = []
     segmented = evas_graph._SegmentedLPUGraph(
@@ -92,11 +113,128 @@ def test_platform_hook_selects_the_evas_wrapper(monkeypatch):
     assert PlatformFL.support_static_graph_mode()
 
 
-def test_evas_platform_graph_policy(monkeypatch):
+def _make_graph_policy_cfg(
+    *,
+    is_moe=False,
+    num_layers=64,
+    graph_mode="full_and_piecewise",
+    tp=1,
+    pp=None,
+    dp=1,
+    async_scheduling=True,
+):
     from types import SimpleNamespace
 
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
+    mode_map = {
+        "full_and_piecewise": CUDAGraphMode.FULL_AND_PIECEWISE,
+        "none": CUDAGraphMode.NONE,
+    }
+    parallel_kwargs = {
+        "worker_cls": "auto",
+        "data_parallel_size": dp,
+        "tensor_parallel_size": tp,
+        "all2all_backend": "allgather_reducescatter",
+        "disable_custom_all_reduce": False,
+    }
+    if pp is not None:
+        parallel_kwargs["pipeline_parallel_size"] = pp
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(**parallel_kwargs),
+        cache_config=SimpleNamespace(block_size=None, enable_prefix_caching=False),
+        model_config=SimpleNamespace(
+            is_moe=is_moe,
+            enforce_eager=False,
+            hf_text_config=SimpleNamespace(num_hidden_layers=num_layers),
+            hf_config=None,
+            disable_cascade_attn=False,
+            use_mla=False,
+            is_mm_prefix_lm=False,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=8,
+            async_scheduling=async_scheduling,
+            enable_chunked_prefill=True,
+        ),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=mode_map[graph_mode],
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+            max_cudagraph_capture_size=16,
+            cudagraph_mm_encoder=True,
+            use_inductor_graph_partition=False,
+            splitting_ops=[],
+            compile_sizes=None,
+        ),
+        attention_config=None,
+        speculative_config=None,
+        lora_config=None,
+    )
+
+
+_EAGER_POLICY = {
+    "cudagraph_mode": "NONE",
+    "cudagraph_capture_sizes": [],
+    "max_cudagraph_capture_size": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "config_kwargs, expected",
+    [
+        pytest.param(
+            {"is_moe": False, "num_layers": 64},
+            {
+                "async_scheduling": False,
+                "mode": "NONE",
+                "cudagraph_mm_encoder": False,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [1, 8],
+                "max_cudagraph_capture_size": 8,
+            },
+            id="dense",
+        ),
+        pytest.param(
+            {"is_moe": True, "num_layers": 40},
+            {"cudagraph_capture_sizes": [1, 8]},
+            id="moe-compact",
+        ),
+        pytest.param(
+            {"is_moe": True, "num_layers": 61},
+            {"cudagraph_capture_sizes": [8]},
+            id="moe-deep",
+        ),
+        pytest.param(
+            {"tp": 4},
+            {
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [1, 8],
+            },
+            id="tp4",
+        ),
+        pytest.param({"tp": 2}, _EAGER_POLICY, id="tp2"),
+        pytest.param({"tp": 2, "pp": 2, "dp": 1}, _EAGER_POLICY, id="topology-tp2-pp2"),
+        pytest.param({"tp": 1, "pp": 1, "dp": 4}, _EAGER_POLICY, id="topology-dp4"),
+        pytest.param({"tp": 4, "pp": 1, "dp": 2}, _EAGER_POLICY, id="topology-tp4-dp2"),
+        pytest.param(
+            {"graph_mode": "none"},
+            {"async_scheduling": False, "cudagraph_mode": "NONE"},
+            id="eager",
+        ),
+        pytest.param(
+            {"async_scheduling": None},
+            {"async_scheduling": False},
+            id="async-unset",
+        ),
+        pytest.param(
+            {"async_scheduling": False},
+            {"async_scheduling": False},
+            id="async-off",
+        ),
+    ],
+)
+def test_evas_platform_graph_policy(monkeypatch, config_kwargs, expected):
     from vllm_fl.platform import PlatformFL
 
     monkeypatch.setattr(PlatformFL, "device_type", "lpu")
@@ -107,111 +245,15 @@ def test_evas_platform_graph_policy(monkeypatch):
     monkeypatch.setenv("VLLM_FL_EVAS_CUDAGRAPH_SIZES", "1,4")
     monkeypatch.setenv("VLLM_FL_EVAS_MAX_CUDAGRAPH_SIZE", "3")
 
-    def _make_cfg(
-        *,
-        is_moe=False,
-        num_layers=64,
-        graph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-        tp=1,
-    ):
-        return SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                worker_cls="auto",
-                data_parallel_size=1,
-                tensor_parallel_size=tp,
-                all2all_backend="allgather_reducescatter",
-                disable_custom_all_reduce=False,
-            ),
-            cache_config=SimpleNamespace(block_size=None, enable_prefix_caching=False),
-            model_config=SimpleNamespace(
-                is_moe=is_moe,
-                enforce_eager=False,
-                hf_text_config=SimpleNamespace(num_hidden_layers=num_layers),
-                hf_config=None,
-                disable_cascade_attn=False,
-                use_mla=False,
-                is_mm_prefix_lm=False,
-            ),
-            scheduler_config=SimpleNamespace(
-                max_num_seqs=8,
-                async_scheduling=True,
-                enable_chunked_prefill=True,
-            ),
-            compilation_config=SimpleNamespace(
-                mode=CompilationMode.VLLM_COMPILE,
-                cudagraph_mode=graph_mode,
-                cudagraph_capture_sizes=[1, 2, 4, 8, 16],
-                max_cudagraph_capture_size=16,
-                cudagraph_mm_encoder=True,
-                use_inductor_graph_partition=False,
-                splitting_ops=[],
-                compile_sizes=None,
-            ),
-            attention_config=None,
-            speculative_config=None,
-            lora_config=None,
-        )
-
-    # Dense model -> FULL_DECODE_ONLY [1, 8], async_scheduling disabled.
-    cfg = _make_cfg(is_moe=False, num_layers=64)
+    cfg = _make_graph_policy_cfg(**config_kwargs)
     PlatformFL.check_and_update_config(cfg)
-    assert cfg.scheduler_config.async_scheduling is False
-    assert cfg.compilation_config.mode == CompilationMode.NONE
-    assert cfg.compilation_config.cudagraph_mm_encoder is False
-    assert cfg.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-    assert cfg.compilation_config.cudagraph_capture_sizes == [1, 8]
-    assert cfg.compilation_config.max_cudagraph_capture_size == 8
-
-    # Compact MoE (<=48 layers, e.g. Qwen3.6-35B-A3B = 40 layers) -> [1, 8].
-    cfg_moe_40 = _make_cfg(is_moe=True, num_layers=40)
-    PlatformFL.check_and_update_config(cfg_moe_40)
-    assert cfg_moe_40.compilation_config.cudagraph_capture_sizes == [1, 8]
-
-    # Deep MoE (>48 layers) -> single max bucket [8].
-    cfg_moe_61 = _make_cfg(is_moe=True, num_layers=61)
-    PlatformFL.check_and_update_config(cfg_moe_61)
-    assert cfg_moe_61.compilation_config.cudagraph_capture_sizes == [8]
-
-    # TP4 is a validated graph arm; world sizes outside (1, 4) stay eager.
-    cfg_tp4 = _make_cfg(is_moe=False, num_layers=64, tp=4)
-    PlatformFL.check_and_update_config(cfg_tp4)
-    assert cfg_tp4.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-    assert cfg_tp4.compilation_config.cudagraph_capture_sizes == [1, 8]
-
-    cfg_tp2 = _make_cfg(is_moe=False, num_layers=64, tp=2)
-    PlatformFL.check_and_update_config(cfg_tp2)
-    assert cfg_tp2.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-    assert cfg_tp2.compilation_config.cudagraph_capture_sizes == []
-
-    assert cfg_tp2.compilation_config.max_cudagraph_capture_size == 0
-
-    # Equal world sizes can have different and unvalidated topologies.
-    for tp, pp, dp in ((2, 2, 1), (1, 1, 4), (4, 1, 2)):
-        cfg_other = _make_cfg(tp=tp)
-        cfg_other.parallel_config.pipeline_parallel_size = pp
-        cfg_other.parallel_config.data_parallel_size = dp
-        PlatformFL.check_and_update_config(cfg_other)
-        assert cfg_other.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-        assert cfg_other.compilation_config.cudagraph_capture_sizes == []
-        assert cfg_other.compilation_config.max_cudagraph_capture_size == 0
-
-    # Eager mode keeps CUDAGraphMode.NONE while still disabling async_scheduling.
-    cfg_eager = _make_cfg(graph_mode=CUDAGraphMode.NONE)
-    PlatformFL.check_and_update_config(cfg_eager)
-    assert cfg_eager.scheduler_config.async_scheduling is False
-    assert cfg_eager.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-
-    # Async scheduling tri-state: unset and explicit-on are both forced off;
-    # explicit off is already the target and stays off.
-    cfg_unset = _make_cfg()
-    cfg_unset.scheduler_config.async_scheduling = None
-    PlatformFL.check_and_update_config(cfg_unset)
-    assert cfg_unset.scheduler_config.async_scheduling is False
-
-    cfg_off = _make_cfg()
-    cfg_off.scheduler_config.async_scheduling = False
-    PlatformFL.check_and_update_config(cfg_off)
-    assert cfg_off.scheduler_config.async_scheduling is False
+    for key, value in expected.items():
+        if key == "async_scheduling":
+            assert cfg.scheduler_config.async_scheduling is value
+        elif key in ("mode", "cudagraph_mode"):
+            assert getattr(cfg.compilation_config, key).name == value
+        else:
+            assert getattr(cfg.compilation_config, key) == value
 
 
 def test_evas_v2_graph_manager_prunes_and_remaps_failed_bucket():
@@ -713,18 +755,6 @@ def test_evas_block_table_batched_slot_mapping_cp_and_bounds():
 
 
 def test_handle_tracker_resets_the_last_segment_on_capture_end_failure():
-    class _Handle:
-        def __init__(self, fail):
-            self.fail = fail
-            self.resets = 0
-
-        def capture_end(self):
-            if self.fail:
-                raise RuntimeError("capture_end failed")
-
-        def reset(self):
-            self.resets += 1
-
     tracker = evas_graph._GraphHandleTracker()
     good = tracker.begin(_Handle(fail=False))
     tracker.finish(good, succeeded=True)
@@ -739,22 +769,52 @@ def test_handle_tracker_resets_the_last_segment_on_capture_end_failure():
 
 
 def test_handle_tracker_abort_resets_captured_and_pending():
-    class _Handle:
-        def __init__(self):
-            self.resets = 0
-
-        def capture_end(self):
-            pass
-
-        def reset(self):
-            self.resets += 1
-
     tracker = evas_graph._GraphHandleTracker()
     done = tracker.begin(_Handle())
     tracker.finish(done, succeeded=True)
     pending = tracker.begin(_Handle())
     tracker.abort()
     assert done.resets == 1 and pending.resets == 1
+    assert tracker.captured == [] and tracker.pending == []
+
+
+def test_handle_tracker_rotate_owns_segments_until_detached():
+    handles = []
+
+    def factory():
+        handle = _Handle()
+        handles.append(handle)
+        return handle
+
+    tracker = evas_graph._GraphHandleTracker(factory, pool="pool-a")
+    first = tracker.start_segment()
+    second = tracker.rotate()
+    assert tracker.captured == [first]
+    assert tracker.pending == [second]
+    assert tracker.current is second
+    assert first.ends == 1 and second.begins == 1
+    assert first.pool == "pool-a" and second.pool == "pool-a"
+
+    segmented = tracker.detach_captured("desc")
+    assert segmented.graphs == [first]
+    assert tracker.captured == []
+    # The detached graph is owned by the segmented wrapper; abort only resets
+    # the still-pending handle.
+    tracker.abort()
+    assert first.resets == 0 and second.resets == 1
+    assert tracker.pending == [] and tracker.current is None
+    segmented.reset()
+    assert first.resets == 1 and segmented.graphs == []
+
+
+def test_handle_tracker_rotate_cleans_failed_boundary():
+    bad = _Handle(fail=True)
+    tracker = evas_graph._GraphHandleTracker(lambda: bad)
+    tracker.start_segment()
+    with pytest.raises(RuntimeError, match="capture_end failed"):
+        tracker.rotate()
+    assert bad.resets == 1
+    assert tracker.current is None
     assert tracker.captured == [] and tracker.pending == []
 
 

@@ -5,16 +5,18 @@
 Gumbel-max sampling as Triton kernels.  The LPU compiler rejects them with
 ``PassManager::run failed``, so each one is replaced by a version that keeps
 the upstream semantics on plain aten ops.
+
+Restore condition: reinstall the upstream sampling kernels once the EVAS
+Triton backend compiles them, and re-run the contract probe.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
-_FG_ARGMAX = None
 
 # Same contract as upstream ``_DRAFT_NOISE_SALT``: a draft and the residual it
 # is resampled from must not share a noise stream.
@@ -38,24 +40,6 @@ def _per_token(
     if mapping_host is None:
         mapping_host = mapping.cpu().long()
     return tensor.cpu().float()[mapping_host]
-
-
-def _device_argmax(logits: torch.Tensor) -> torch.Tensor | None:
-    """Run the greedy reduction on LPU when the FlagGems argmax op is usable."""
-    global _FG_ARGMAX
-    if _FG_ARGMAX is None:
-        try:
-            from flag_gems import argmax as _fg_argmax
-        except Exception:  # noqa: BLE001 -- fall back to the host reduction
-            _FG_ARGMAX = False
-        else:
-            _FG_ARGMAX = _fg_argmax
-    if _FG_ARGMAX is False:
-        return None
-    try:
-        return _FG_ARGMAX(logits, dim=-1)
-    except Exception:  # noqa: BLE001 -- host copy remains the safe fallback
-        return None
 
 
 def _mix_seed(seed: int, pos: int, is_drafting: bool) -> int:
@@ -114,8 +98,8 @@ def _gumbel_sample_lpu(
 
     ``argmax(logits + Gumbel)`` is the same as ``argmax(logits - log(E))`` for
     ``E ~ Exp(1)``, so the noise is drawn as one exponential per logit instead
-    of a nested log.  Rows at temperature 0.0 are greedy and use the FlagGems
-    device argmax when it is available, skipping the full logits host copy;
+    of a nested log.  Rows at temperature 0.0 are greedy and use native
+    ``torch.argmax`` on the device, skipping the full logits host copy;
     random rows still draw host noise and therefore copy logits to the host.
     The noise is seeded from (seed, position) so a request replays identically,
     and drafting noise is salted apart from the stream its verification uses.
@@ -144,9 +128,7 @@ def _gumbel_sample_lpu(
     mapping_host = expanded_idx_mapping.cpu().long()
     temp = _per_token(temperature, expanded_idx_mapping, mapping_host)
     if logits.device.type == "lpu" and not bool((temp != 0.0).any()):
-        greedy = _device_argmax(logits)
-        if greedy is not None:
-            return greedy.to(device=logits.device, dtype=torch.int64)
+        return torch.argmax(logits, dim=-1).to(dtype=torch.int64)
     seeds = seed.cpu().long()[mapping_host]
     positions = pos.cpu().long()
 
@@ -181,19 +163,23 @@ def patch_sampler() -> None:
     # V2 sampling states, which import it by value; the Triton branch cannot
     # run on LPU, so pin upstream's pure-PyTorch implementation.
     original_topk = _topk_topp.apply_top_k_top_p
-    record_binding(_topk_topp, "apply_top_k_top_p")
-    _topk_topp.apply_top_k_top_p = _topk_topp.apply_top_k_top_p_pytorch
     replacements = {
         "gumbel_sample": (_gumbel.gumbel_sample, _gumbel_sample_lpu),
         "apply_temperature": (_gumbel.apply_temperature, _apply_temperature_lpu),
         "apply_min_p": (_min_p.apply_min_p, _apply_min_p_lpu),
         "apply_top_k_top_p": (original_topk, _topk_topp.apply_top_k_top_p_pytorch),
     }
-    record_binding(_gumbel, "gumbel_sample")
-    _gumbel.gumbel_sample = _gumbel_sample_lpu
-    record_binding(_gumbel, "apply_temperature")
-    _gumbel.apply_temperature = _apply_temperature_lpu
-    record_binding(_min_p, "apply_min_p")
-    _min_p.apply_min_p = _apply_min_p_lpu
-    rebind(replacements)
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[
+            (
+                _topk_topp,
+                "apply_top_k_top_p",
+                _topk_topp.apply_top_k_top_p_pytorch,
+            ),
+            (_gumbel, "gumbel_sample", _gumbel_sample_lpu),
+            (_gumbel, "apply_temperature", _apply_temperature_lpu),
+            (_min_p, "apply_min_p", _apply_min_p_lpu),
+        ],
+        replacements=replacements,
+    )

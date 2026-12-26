@@ -9,7 +9,7 @@ rebuilds the same byte geometry with element-strided ``as_strided`` views.
 
 Hybrid models (Attention + Mamba/GDN) split the tensors: the attention tensors
 go through the same per-layer planner, while Mamba tensors get one dense
-double-die state array per (slot, state) -- the T-11-proven workaround, tight
+double-die state array per (slot, state) -- the validated workaround: tight
 block stride and no int8 pool -- installed through ``MambaBase.bind_kv_cache``.
 Mixing the two in one allocator is what lets the 27B hybrid cache take this
 path at all; before, a single raw-storage tensor forced the whole allocation
@@ -18,8 +18,9 @@ back to the int8 pool.
 Layouts outside the layer-compact envelope -- padded pages, mixed dtypes, raw
 storage specs, overlays, block-outermost -- fall back to the upstream
 allocator, and so does any Mamba geometry the dense state arrays cannot
-express (``align`` cache mode, speculative/checkpoint blocks, disagreeing
-groups).  No single-die allocation: production stays double-die.
+express (speculative/checkpoint blocks, disagreeing groups).  ``align`` mode
+is supported with tight block strides.  No single-die allocation: production
+stays double-die.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from math import prod
 import torch
 
 from ..local.double_die import is_double_die_enabled
-from ._patch_utils import is_patched, mark_patched, rebind, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched, rebind
 
 logger = logging.getLogger(__name__)
 
@@ -210,11 +211,10 @@ def _plan_states(kv_cache_config, mamba_tensors, device):
 
     Returns ``(plans, n_layers, num_blocks)`` where each plan is one (slot,
     state) array description ``(shape, dtype, inner, contiguous strides)``.
-    The T-11 workaround keeps one dense double-die array per array with a
-    tight block stride (``inner``), ignoring page padding, so anything the
-    upstream pool expresses differently -- align mode, speculative or
-    prefill-checkpoint blocks, host-resident tensors, disagreeing groups --
-    falls back to the upstream allocator instead of mis-binding.
+    State arrays keep one dense double-die layout per array with a tight
+    block stride (``inner``), ignoring page padding. Unsupported cache modes,
+    speculative/checkpoint blocks, host-resident tensors or disagreeing
+    groups fall back to the upstream allocator instead of mis-binding.
     """
     spec0 = mamba_tensors[0][1]
     shapes0 = tuple(tuple(int(v) for v in shape) for shape in spec0.shapes)
@@ -439,8 +439,7 @@ def _install_mamba_bind() -> None:
         return original(self, kv_cache)
 
     mark_patched(bind, "_evas_states_bind")
-    record_binding(MambaBase, "bind_kv_cache")
-    MambaBase.bind_kv_cache = bind
+    bind_attribute(MambaBase, "bind_kv_cache", bind)
     logger.debug("evas: MambaBase.bind_kv_cache serves dense state arrays")
 
 
@@ -465,7 +464,6 @@ def patch_kv_cache_alloc() -> None:
     _ORIGINAL = original
     replacement = functools.wraps(original)(_allocate_kv_cache_native)
     mark_patched(replacement, "_evas_per_layer")
-    record_binding(worker_utils, "allocate_kv_cache")
-    worker_utils.allocate_kv_cache = replacement
+    bind_attribute(worker_utils, "allocate_kv_cache", replacement)
     rebind({"allocate_kv_cache": (original, replacement)})
     _install_mamba_bind()
