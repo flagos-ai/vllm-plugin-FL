@@ -1,6 +1,6 @@
-# NVIDIA: vLLM 0.32 CUDA deployment
+# NVIDIA: vLLM 0.36 CUDA deployment
 
-NVIDIA uses the full official CUDA distribution of vLLM 0.32.0, including its
+NVIDIA uses the full official CUDA distribution of vLLM 0.36.0, including its
 native extensions, on `0.5.0-dev`. The plugin keeps FlagGems enabled and adds FL
 dispatch and diagnostics around the upstream CUDA platform and V1/V2 runners.
 The `VLLM_TARGET_DEVICE=empty` installation is for other hardware backends.
@@ -9,9 +9,9 @@ The `VLLM_TARGET_DEVICE=empty` installation is for other hardware backends.
 
 | Component | Pinned configuration |
 |---|---|
-| NVIDIA CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci` |
-| Official base | `vllm/vllm-openai:v0.32.0-cu129` |
-| vLLM | Full official CUDA `0.32.0`; preserve the installed native extensions |
+| NVIDIA CI image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.36.0-cuda-ci` |
+| Official base | `vllm/vllm-openai:v0.36.0-cu129` |
+| vLLM | Full official CUDA `0.36.0`; preserve the installed native extensions |
 | FlagGems | Development commit `6fe7709e7717e49cf12bb00346719a0885f505fa` |
 | FlagGems-vllm | Commit `b5c2c2249319277ccda4d41aa0f65164bd9b2a19` (`v0.2.0`; package metadata reports `0.1.0`) |
 | FlagTree | Development commit `317a0249ec25c6756e0aee3a87e8e3c92f154335`; supplies Triton `3.6.0` |
@@ -47,7 +47,7 @@ export REPO_DIR="$PWD"
 export MODELS_DIR=/data/models
 export RUN_DIR=/data/vllm-fl-runs
 mkdir -p "$RUN_DIR"
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci
+export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.36.0-cuda-ci
 
 docker pull "$IMAGE"
 docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
@@ -156,7 +156,7 @@ Build the native CUDA CI image from the repository root when needed:
 
 ```bash
 bash docker/build.sh --platform cuda --target ci \
-  --image-name vllm-fl-local --image-tag v0.32.0-cuda-ci
+  --image-name vllm-fl-local --image-tag v0.36.0-cuda-ci
 ```
 
 [Dockerfile.ci](../../docker/cuda/Dockerfile.ci) retains the official vLLM CUDA
