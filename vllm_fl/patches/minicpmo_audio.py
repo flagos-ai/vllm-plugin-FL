@@ -4,7 +4,7 @@ from collections.abc import Mapping
 
 
 def patch_minicpmo_audio_budget() -> bool:
-    """Include audio in vLLM 0.32's MiniCPM-O encoder token budget."""
+    """Include audio in vLLM's MiniCPM-O encoder token budget."""
     from vllm.model_executor.models.minicpmo import MiniCPMOProcessingInfo
 
     # Upstream inherits MiniCPM-V's image/video-only estimate, so audio-only
@@ -18,10 +18,16 @@ def patch_minicpmo_audio_budget() -> bool:
     def get_mm_max_tokens_per_item(
         self, seq_len: int, mm_counts: Mapping[str, int]
     ) -> Mapping[str, int]:
-        return {
-            **inherited(self, seq_len, mm_counts),
-            "audio": self.get_max_audio_tokens(),
-        }
+        # vLLM 0.36 keeps the chunk sizing API but dropped the aggregate
+        # accessor. Read both dimensions from the checkpoint processor.
+        get_total = getattr(self, "get_max_audio_tokens", None)
+        audio_tokens = (
+            get_total()
+            if get_total is not None
+            else self.get_max_audio_tokens_per_chunk()
+            * self.get_max_audio_chunks_with_most_features()
+        )
+        return {**inherited(self, seq_len, mm_counts), "audio": audio_tokens}
 
     MiniCPMOProcessingInfo.get_mm_max_tokens_per_item = get_mm_max_tokens_per_item
     return True

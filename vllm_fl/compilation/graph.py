@@ -14,8 +14,8 @@ from unittest.mock import patch
 import torch
 
 import vllm.envs as envs
+from vllm.compilation import monitor
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
 from vllm.forward_context import (
@@ -31,6 +31,12 @@ if TYPE_CHECKING:
     from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
 
 logger = init_logger(__name__)
+
+# vLLM 0.36 checks the forward context, runtime mode and batch descriptor
+# in __call__ without a global capture switch. Keep the extra guard on 0.32.
+validate_cudagraph_capturing_enabled = getattr(
+    monitor, "validate_cudagraph_capturing_enabled", None
+)
 
 
 # FL-specific: platform-agnostic weak_ref_tensors
@@ -455,8 +461,8 @@ class GraphWrapper:
                 self.runtime_mode.name,
                 entry.batch_descriptor,
             )
-        # validate that cudagraph capturing is legal at this point.
-        validate_cudagraph_capturing_enabled()
+        if validate_cudagraph_capturing_enabled is not None:
+            validate_cudagraph_capturing_enabled()
 
         # FL-specific (txda only): TXDA needs one eager warmup iteration
         # before capture so flaggems/triton kernels are compiled and their

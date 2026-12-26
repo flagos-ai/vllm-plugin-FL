@@ -19,8 +19,11 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
     PYTHONPATH=/opt/fl-runtime python3 - <<'PY'
 from importlib.metadata import version
 from pathlib import Path
-import triton
 from importlib.util import find_spec
+
+import torch
+import flagcx
+import triton
 
 assert find_spec("vllm._C_stable_libtorch") is not None
 
@@ -29,6 +32,7 @@ assert version("torch").split("+")[0] == "2.14.0"
 assert version("flagtree") == "0.8.0"
 assert triton.__version__ == "3.8.0"
 assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")
+assert torch.distributed.is_backend_available("flagcx")
 assert version("flagcx") == "0.15.0rc1"
 assert version("flag-gems") == "0.0.0+gbc97c4f42c34"
 assert version("flaggems-vllm") == "0.3.0.dev1"
