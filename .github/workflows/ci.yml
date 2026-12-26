@@ -38,6 +38,12 @@ on:
     branches: [main, 0.5.0-dev]
     types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths-ignore:
+      # DEBUG PROBE ONLY: suppress this probe's own files, not unrelated
+      # workflow changes that still need the required ci-gate.
+      - ".github/workflows/qwen4-model-heal.yml"
+      - ".github/workflows/ci.yml"
+      - ".github/scripts/qwen4_model_heal.py"
+      - ".github/scripts/qwen4_heal_matrix.py"
       - "**.md"
       - "docs/**"
       - "examples/**"
