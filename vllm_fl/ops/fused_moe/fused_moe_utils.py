@@ -312,7 +312,7 @@ def select_unquantized_moe_backend_oot(
             raise ValueError("Unsupported explicit EVAS unquantized MoE backend")
         if moe_config.is_lora_enabled:
             raise NotImplementedError("EVAS unquantized MoE does not support LoRA")
-        if moe_config.moe_parallel_config.use_batched_activation_format:
+        if moe_config.use_batched_activation_format:
             raise ValueError("EVAS unquantized MoE requires standard activations")
         return UnquantizedMoeBackend.TRITON, EvasUnquantizedExperts
 
@@ -345,7 +345,7 @@ def select_unquantized_moe_backend_oot(
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
     activation_format = (
         mk.FusedMoEActivationFormat.BatchedExperts
-        if moe_config.moe_parallel_config.use_batched_activation_format
+        if moe_config.use_batched_activation_format
         or moe_config.moe_backend == "batched_triton"
         else mk.FusedMoEActivationFormat.Standard
     )
@@ -706,43 +706,47 @@ class TritonExpertsFL(TritonExperts):
         if self._lora_context is None and (
             current_platform.is_cuda() or metax_fast_path
         ):
-            from flaggems_vllm import fused_experts_impl
+            try:
+                from flaggems_vllm import fused_experts_impl
+            except ImportError:
+                fused_experts_impl = None
+            if fused_experts_impl is not None:
 
-            # Forward ``inplace=False`` only when the resolved public entry
-            # still exposes it: main (#1982) dropped the argument while the
-            # release/v0.3.0 backport (#1995) keeps its ``False`` default.
-            inplace_kwargs = (
-                {"inplace": False}
-                if _fused_experts_impl_accepts_inplace(fused_experts_impl)
-                else {}
-            )
-            output.copy_(
-                fused_experts_impl(
-                    hidden_states,
-                    w1,
-                    w2,
-                    topk_weights,
-                    topk_ids,
-                    activation=activation.value,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
-                    use_int8_w8a8=self.quant_config.use_int8_w8a8,
-                    use_int8_w8a16=self.quant_config.use_int8_w8a16,
-                    use_int4_w4a16=self.quant_config.use_int4_w4a16,
-                    per_channel_quant=self.per_act_token_quant,
-                    global_num_experts=global_num_experts,
-                    expert_map=expert_map,
-                    w1_scale=self.w1_scale,
-                    w2_scale=self.w2_scale,
-                    a1_scale=a1q_scale,
-                    a2_scale=a2_scale,
-                    block_shape=self.block_shape,
-                    w1_bias=self.w1_bias,
-                    w2_bias=self.w2_bias,
-                    **inplace_kwargs,
+                # Forward ``inplace=False`` only when the resolved public entry
+                # still exposes it: main (#1982) dropped the argument while the
+                # release/v0.3.0 backport (#1995) keeps its ``False`` default.
+                inplace_kwargs = (
+                    {"inplace": False}
+                    if _fused_experts_impl_accepts_inplace(fused_experts_impl)
+                    else {}
                 )
-            )
-            return
+                output.copy_(
+                    fused_experts_impl(
+                        hidden_states,
+                        w1,
+                        w2,
+                        topk_weights,
+                        topk_ids,
+                        activation=activation.value,
+                        apply_router_weight_on_input=apply_router_weight_on_input,
+                        use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+                        use_int8_w8a8=self.quant_config.use_int8_w8a8,
+                        use_int8_w8a16=self.quant_config.use_int8_w8a16,
+                        use_int4_w4a16=self.quant_config.use_int4_w4a16,
+                        per_channel_quant=self.per_act_token_quant,
+                        global_num_experts=global_num_experts,
+                        expert_map=expert_map,
+                        w1_scale=self.w1_scale,
+                        w2_scale=self.w2_scale,
+                        a1_scale=a1q_scale,
+                        a2_scale=a2_scale,
+                        block_shape=self.block_shape,
+                        w1_bias=self.w1_bias,
+                        w2_bias=self.w2_bias,
+                        **inplace_kwargs,
+                    )
+                )
+                return
 
         # TXDA fast path: a single fused FlagGems call using the TX81-native
         # compact-grouped MoE. The generic Triton fused_moe_kernel (tl.dot)

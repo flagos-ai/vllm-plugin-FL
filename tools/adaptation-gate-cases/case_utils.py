@@ -105,7 +105,7 @@ def llm_details_request() -> dict[str, Any]:
         "messages": [{"role": "user", "content": prompt}],
         "required_terms": list(required),
         "min_length": 256,
-        "max_tokens": 512,
+        "max_tokens": 1024,
     }
 
 
