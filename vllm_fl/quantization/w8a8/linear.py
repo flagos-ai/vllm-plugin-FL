@@ -126,9 +126,8 @@ def register_fl_w8a8_linear_kernel(registry: dict) -> bool:
     """Prepend FlagGems while retaining native INT8 kernels as fallback."""
     from vllm.platforms import PlatformEnum
 
-    # PlatformFL always selects through the OOT registry. On NVIDIA that list
-    # has already inherited CUDA's native Cutlass/Triton candidates, so
-    # prepending here keeps them available as ordered fallbacks.
+    # OOT vendors may inherit native candidates here. NvidiaPlatformFL uses
+    # the CUDA registry directly, so its native INT8 ordering stays unchanged.
     candidates = registry.setdefault(PlatformEnum.OOT, [])
     if FLW8A8DynamicLinearKernel not in candidates:
         candidates.insert(0, FLW8A8DynamicLinearKernel)

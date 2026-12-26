@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Route vLLM 0.28 W8A8 INT8 MoE by hardware backend."""
+"""Route vLLM W8A8 INT8 MoE by hardware backend."""
 
 from importlib import import_module
 

@@ -148,3 +148,100 @@ def test_cuda_preserves_requantization_source(cuda_oracle, monkeypatch):
     )
     assert moe.select_unquantized_moe_backend_oot(config) is source
     native.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case", ["standard", "disabled", "batched", "unsupported", "requantize"]
+)
+def test_w8a8_cuda_selector(monkeypatch, cuda_oracle, case):
+    import vllm.platforms as platforms
+    from vllm.model_executor.layers.fused_moe.experts import triton_moe
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kInt8DynamicTokenSym,
+        kInt8StaticChannelSym,
+    )
+
+    from vllm_fl.quantization.w8a8 import moe as adapter
+    from vllm_fl.quantization.w8a8.moe_experts import FlagGemsW8A8Experts
+
+    config, native = cuda_oracle
+    config.is_act_and_mul = True
+    config.moe_parallel_config = SimpleNamespace()
+    config.has_hash_routing = config.require_decomposed_backend = False
+    config.require_partial_expert_execution = config.require_routing_replay_capture = (
+        False
+    )
+    config.routing_method = config.router_logits_dtype = None
+    config.hidden_dim, config.has_bias, config.num_experts = 2048, False, 256
+    if case == "disabled":
+        monkeypatch.setattr(utils, "use_flaggems_op", lambda _: False)
+    if case == "batched":
+        config.activation_format = FusedMoEActivationFormat.BatchedExperts
+
+    platform = SimpleNamespace(
+        vendor_name="nvidia",
+        is_cuda=lambda: True,
+        is_cuda_alike=lambda: True,
+        has_device_capability=lambda _: case != "unsupported",
+        is_rocm=lambda: False,
+        is_xpu=lambda: False,
+        supports_fp8=lambda: True,
+    )
+    monkeypatch.setattr(platforms, "current_platform", platform)
+    monkeypatch.setattr(triton_moe, "current_platform", platform)
+    source = object() if case == "requantize" else None
+    oracle = SimpleNamespace(
+        select_int8_moe_backend=native,
+        Int8MoeBackend=SimpleNamespace(TRITON="triton"),
+        Int8MoEKernelOracle=SimpleNamespace(
+            maybe_skip_for_requantization_source=lambda: source
+        ),
+    )
+    # Mock instances produce truthy attributes for any unknown selector marker.
+    setattr(native, adapter._ADAPTER_MARKER, False)
+    scheme = SimpleNamespace()
+    modules = {adapter._ORACLE_MODULE: oracle, adapter._SCHEME_MODULE: scheme}
+    monkeypatch.setattr(adapter, "import_module", modules.__getitem__)
+    assert adapter.install_fl_w8a8_moe_selector()
+    assert scheme.select_int8_moe_backend is oracle.select_int8_moe_backend
+    keys = dict(weight_key=kInt8StaticChannelSym, activation_key=kInt8DynamicTokenSym)
+    result = scheme.select_int8_moe_backend(config, **keys)
+    if case == "standard":
+        assert result == ("triton", FlagGemsW8A8Experts)
+    elif case == "requantize":
+        assert result is source
+    else:
+        native.assert_called_once_with(config, **keys)
+        assert result is native.return_value
+        return
+    native.assert_not_called()
+
+
+def test_cuda_int8_linear_uses_native_candidates(monkeypatch):
+    from vllm.model_executor.kernels import linear
+    from vllm.platforms import PlatformEnum
+
+    from vllm_fl.quantization.w8a8 import linear as adapter
+
+    registry = {
+        PlatformEnum.CUDA: list(linear._POSSIBLE_INT8_KERNELS[PlatformEnum.CUDA])
+    }
+    original = registry[PlatformEnum.CUDA].copy()
+    adapter.register_fl_w8a8_linear_kernel(registry)
+    assert registry[PlatformEnum.CUDA] == original
+    assert adapter.FLW8A8DynamicLinearKernel not in original
+    monkeypatch.setattr(
+        linear, "current_platform", SimpleNamespace(_enum=PlatformEnum.CUDA)
+    )
+    monkeypatch.setattr(
+        linear, "is_supported_and_can_implement_kernel", lambda *_: (True, None)
+    )
+    selected = linear.choose_scaled_mm_linear_kernel(
+        adapter.Int8LinearLayerConfig(
+            is_channelwise=True, is_static_input_scheme=False, input_symmetric=True
+        ),
+        registry,
+        compute_capability=90,
+        quantization="int8",
+    )
+    assert selected is original[0]

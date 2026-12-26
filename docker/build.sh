@@ -158,7 +158,7 @@ EXAMPLES:
     # Build CUDA dev image
     ./build.sh --target dev
 
-    # Build the NVIDIA vLLM 0.32 native CUDA CI image
+    # Build the NVIDIA vLLM 0.36.0 native CUDA CI image
     ./build.sh --platform cuda --target ci
 
     # Build the Ascend dev image
@@ -253,6 +253,10 @@ BUILD_ARGS=()
 
 if [[ "${PLATFORM}" == "cuda" ]]; then
     VLLM_VERSION="0.36.0"
+    # The CUDA installer reads the builder wheels via a read-only build mount.
+    export DOCKER_BUILDKIT=1
+    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "PIP_INDEX_URL=${INDEX_URL}")
+    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "PIP_EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-cuda-${TARGET}"
     fi
