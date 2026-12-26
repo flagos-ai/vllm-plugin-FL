@@ -1,0 +1,175 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# DEBUG PROBE — NEVER MERGE.
+# Populates the public Qwen4-35B-A3B checkpoint on every sampled CI machine.
+# The matrix is a frozen snapshot of the enabled platform configs so no
+# GitHub-hosted runner is needed before hardware jobs can start.
+name: Qwen4 Model Heal (Debug, Never Merge)
+
+on:
+  pull_request:
+    branches: [main, 0.5.0-dev]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  heal:
+    name: "Heal ${{ matrix.target.platform }}/${{ matrix.target.device || 'default' }} #${{ matrix.sweep }}"
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        sweep:
+        - 1
+        - 2
+        - 3
+        - 4
+        target:
+        - platform: nvidia
+          device: a100
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev
+          runner:
+          - self-hosted
+          - Linux
+          - X64
+          - flagcicd-a100
+          volumes:
+          - /data:/data
+          options: --privileged --gpus all --ipc=host --shm-size 64g --hostname vllm-plugin-fl --user root --env CUDA_VISIBLE_DEVICES --env VLLM_PLUGINS=fl --env USE_FLAGGEMS=1 --env GEMS_VENDOR=nvidia --env USE_FLAGTUNE=0 --env OMP_NUM_THREADS=1 --env VLLM_USE_V2_MODEL_RUNNER=1 --ulimit nofile=65535:65535
+        - platform: nvidia
+          device: h20
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev
+          runner:
+          - self-hosted
+          - Linux
+          - X64
+          - flagcicd-h20
+          volumes:
+          - /data:/data
+          options: --privileged --gpus all --ipc=host --shm-size 64g --hostname vllm-plugin-fl --user root --env CUDA_VISIBLE_DEVICES --env VLLM_PLUGINS=fl --env USE_FLAGGEMS=1 --env GEMS_VENDOR=nvidia --env USE_FLAGTUNE=0 --env OMP_NUM_THREADS=1 --env VLLM_USE_V2_MODEL_RUNNER=1 --env NCCL_NVLS_ENABLE=0 --ulimit nofile=65535:65535
+        - platform: ascend
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-ascend-dev@sha256:0710478019cfdc9dcf93ea45ae3ef96fd98295014a08a50cdefb44cdd5b2ee72
+          runner:
+          - flagcicd-910c
+          volumes:
+          - /usr/local/dcmi:/usr/local/dcmi
+          - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+          - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+          - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+          - /usr/local/Ascend/driver:/usr/local/Ascend/driver
+          - /usr/local/sbin:/usr/local/sbin
+          - /etc/ascend_install.info:/etc/ascend_install.info
+          - /data:/data
+          - /public-flash/models:/data/models/Qwen:ro
+          options: --hostname vllm-plugin-fl --ipc=host --privileged --env ASCEND_RT_VISIBLE_DEVICES=14,15 --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800 --env VLLM_PLUGINS=fl --env VLLM_FL_PLATFORM=ascend --env USE_FLAGGEMS=1 --env GEMS_VENDOR=ascend --env VLLM_USE_V2_MODEL_RUNNER=1 --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3 --device /dev/davinci4 --device /dev/davinci5 --device /dev/davinci6 --device /dev/davinci7 --device /dev/davinci8 --device /dev/davinci9 --device /dev/davinci10 --device /dev/davinci11 --device /dev/davinci12 --device /dev/davinci13 --device /dev/davinci14 --device /dev/davinci15 --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc
+        - platform: hygon
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-hygon-dev@sha256:748eb4bc174e77f7ed3bb6a3fe71a07fd0bf97c93c41dfdf3408e5f7de9436d7
+          runner:
+          - flagcicd-hygon-dood-vllm032
+          volumes:
+          - /opt/hyhal:/opt/hyhal:ro
+          - /data:/data
+          options: --hostname vllm-plugin-fl --ipc=host --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --env VLLM_PLUGINS=fl --env USE_FLAGGEMS=1 --env GEMS_VENDOR=hygon --env CUDA_VISIBLE_DEVICES --env VLLM_USE_V2_MODEL_RUNNER=1 --env TORCH_DEVICE_BACKEND_AUTOLOAD=0
+        - platform: metax
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-metax-dev@sha256:86bd361c4d9f27423f73abff6e7bf2c4cd7c73bbbce45d56d6126a7fe4e3e47f
+          runner:
+          - flagcicd-metax-dood-vllm032
+          volumes:
+          - /data:/data
+          options: --hostname vllm-plugin-fl --ipc=host --shm-size=64g --device /dev/dri:/dev/dri:rwm --device /dev/mxcd:/dev/mxcd:rwm --group-add video --env CUDA_VISIBLE_DEVICES --env MACA_VISIBLE_DEVICES --env GEMS_VENDOR=metax --env VLLM_PLUGINS=fl --env VLLM_USE_V2_MODEL_RUNNER=1
+        - platform: musa
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-musa-dev@sha256:e7e83a59cefae1dc986201d4f0bcbe40250e941c2f68e4c98012851405707061
+          runner:
+          - mt-cicd-vllm-plugin
+          volumes:
+          - /data:/data:ro
+          options: --hostname vllm-plugin-fl --runtime=mthreads --ipc=private --shm-size=64g --env GEMS_VENDOR=mthreads --env VLLM_PLUGINS=fl --env VLLM_USE_V2_MODEL_RUNNER=1 --env MTHREADS_VISIBLE_DEVICES --env MUSA_VISIBLE_DEVICES
+        - platform: enflame
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-enflame-dev@sha256:8baf0ab5a5ba7c0d183e7353b6070dc93fa8eb3363b9edcc521aec5706dba24f
+          runner:
+          - enflame-s60
+          volumes:
+          - /data:/data
+          options: --hostname vllm-plugin-fl --ipc=host --privileged --env VLLM_PLUGINS=fl --env VLLM_USE_V2_MODEL_RUNNER=1 --env TOPS_VISIBLE_DEVICES --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999 --env TORCH_GCU_ENABLE_INT64_AND_UINT64=1 --env ENABLE_I64_CHECK=0 --env TORCHGCU_INDUCTOR_ENABLE=0 --env OMP_NUM_THREADS=4
+        - platform: kunlunxin
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-kunlunxin-dev@sha256:09f14d95e9907521bad6bb8c4dbf3047eef553f8c70bb2c71c0bcc26c405cd98
+          runner:
+          - flagcicd-kunlunxin-dood-vllm032
+          volumes:
+          - /data:/data
+          options: --hostname vllm-plugin-fl --ipc=host --privileged --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --ulimit memlock=-1 --ulimit nofile=120000 --ulimit stack=67108864 --shm-size=128g --env GEMS_VENDOR=kunlunxin --env VLLM_PLUGINS=fl --env USE_FLAGGEMS=1 --env CUDA_VISIBLE_DEVICES --env VLLM_USE_V2_MODEL_RUNNER=1 --env VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
+        - platform: thead
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-thead-dev@sha256:acfc8263df1ddcac2bc907f5b11e3fe725bc7779480088a87624c26741f3c04b
+          runner:
+          - flagcicd-810e
+          volumes:
+          - /mnt/airs-business/cicd/models:/data/models
+          options: --hostname vllm-plugin-fl --env CUDA_VISIBLE_DEVICES --env VLLM_USE_V2_MODEL_RUNNER=1 --env USE_FLAGTUNE=0 --env VLLM_ENGINE_ITERATION_TIMEOUT_S=72000 --env VLLM_RPC_TIMEOUT=72000000 --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 --shm-size=64g --ulimit memlock=-1 --ulimit stack=67108864 --user root --init --device /dev/alixpu --device /dev/alixpu_ctl --device /dev/alixpu_ppu0 --device /dev/alixpu_ppu1 --device /dev/alixpu_ppu2 --device /dev/alixpu_ppu3 --device /dev/alixpu_ppu4 --device /dev/alixpu_ppu5 --device /dev/alixpu_ppu6 --device /dev/alixpu_ppu7 --device /dev/alixpu_ppu8 --device /dev/alixpu_ppu9 --device /dev/alixpu_ppu10 --device /dev/alixpu_ppu11 --device /dev/alixpu_ppu12 --device /dev/alixpu_ppu13 --device /dev/alixpu_ppu14 --device /dev/alixpu_ppu15
+        - platform: iluvatar
+          device: ''
+          image: harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-iluvatar-dev
+          runner:
+          - flagcicd-iluvatar-dood-vllm032
+          volumes:
+          - /data:/data
+          - /dev:/dev
+          - /lib/modules:/lib/modules
+          - /mnt/share/user_homes/models:/data/models/Qwen:ro
+          options: --hostname vllm-plugin-fl --privileged --ipc=host --shm-size=64g --user root --ulimit nofile=65535:65535 --env GEMS_VENDOR=iluvatar --env VLLM_PLUGINS=fl --env USE_FLAGGEMS=1 --env CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 --env VLLM_ENGINE_ITERATION_TIMEOUT_S=72000 --env VLLM_RPC_TIMEOUT=72000000 --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=7200 --env VLLM_USE_V2_MODEL_RUNNER=1
+    container:
+      image: ${{ matrix.target.image }}
+      volumes: ${{ matrix.target.volumes }}
+      options: ${{ matrix.target.options }}
+    steps:
+      - name: Checkout (attempt 1)
+        id: checkout1
+        uses: actions/checkout@v4
+        continue-on-error: true
+      - name: Checkout (attempt 2)
+        id: checkout2
+        if: steps.checkout1.outcome == 'failure'
+        uses: actions/checkout@v4
+        continue-on-error: true
+      - name: Checkout (attempt 3)
+        if: steps.checkout2.outcome == 'failure'
+        uses: actions/checkout@v4
+      - name: Download and validate Qwen4-35B-A3B
+        shell: bash
+        run: |
+          python -c 'import huggingface_hub' 2>/dev/null || \
+            python -m pip install 'huggingface_hub>=0.34,<1'
+          export HF_HUB_ENABLE_HF_TRANSFER=0
+          python .github/scripts/qwen4_model_heal.py \
+            --platform ${{ matrix.target.platform }} \
+            --dest /data/models/Qwen/Qwen4-35B-A3B
+          test -f /data/models/Qwen/Qwen4-35B-A3B/config.json
+          test -f /data/models/Qwen/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json
+          du -sh /data/models/Qwen/Qwen4-35B-A3B
