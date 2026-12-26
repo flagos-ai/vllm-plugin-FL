@@ -6,12 +6,16 @@
 | `Qwen3.6-27B` | graph  | 1 | 1 | 8 | 8 | 4+4 | 26 |
 | `Qwen3.6-35B-A3B` | eager | 1 | 1 | 8 | 8 |  4+4 | 26 |
 | `Qwen3.6-35B-A3B` | graph | 1 | 1 | 8 | 8 |  4+4 | 26 |
+| `DeepSeek-V4.1-Flash-1017` | eager | 1 | 1 | 8 | 8 | 4+4 | 26 |
+| `GLM-5.3-Flash` | eager | 1 | 1 | 8 | 8 | 4+4 | 26 |
 
 Each mode contains five pytest scenarios and sends 26 requests in total. The
 table counts requests; each concurrent scenario sends eight requests.
 
 This directory is a small manual gate for accelerator adaptation and vLLM
-plugin upgrades. It tests two Qwen models in eager and graph modes.
+plugin upgrades. It covers the two Qwen models in eager and graph modes,
+plus supplementary eager-only gates for DeepSeek-V4.1-Flash-1017 and
+GLM-5.3-Flash on NVIDIA CUDA.
 
 Each mode runs the following scenarios:
 

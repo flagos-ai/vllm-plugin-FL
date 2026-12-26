@@ -185,7 +185,13 @@ def _init_vendor_device():
 
     from vllm_fl.utils import DeviceInfo
 
-    vendor_name = DeviceInfo().vendor_name
+    try:
+        vendor_name = DeviceInfo().vendor_name
+    except Exception as _device_exc:  # FlagGems import may fail on some PyTorch versions
+        import torch as _torch
+        vendor_name = "nvidia" if _torch.cuda.is_available() else ""
+        logger.warning("[vllm_fl] DeviceInfo probe failed (%s); using vendor=%s",
+                       _device_exc, vendor_name)
     if vendor_name == "sunrise":
         from vllm_fl.patches.sunrise_compiler import (
             install_sunrise_libdevice_compat,
@@ -278,7 +284,13 @@ def register():
 
     from vllm_fl.utils import DeviceInfo
 
-    vendor_name = DeviceInfo().vendor_name
+    try:
+        vendor_name = DeviceInfo().vendor_name
+    except Exception as _device_exc2:  # FlagGems import may fail on some PyTorch versions
+        import torch as _torch2
+        vendor_name = "nvidia" if _torch2.cuda.is_available() else ""
+        logger.warning("[vllm_fl] DeviceInfo probe failed in register() (%s); using vendor=%s",
+                       _device_exc2, vendor_name)
     if vendor_name == "kunlunxin":
         # vLLM's padding-aware route calls the CUDA-only _moe_C op.
         os.environ["VLLM_MOE_SKIP_PADDING"] = "0"
@@ -407,7 +419,13 @@ def register_model():
 
     from vllm_fl.utils import DeviceInfo
 
-    vendor_name = DeviceInfo().vendor_name
+    try:
+        vendor_name = DeviceInfo().vendor_name
+    except Exception as _device_exc3:  # FlagGems import may fail on some PyTorch versions
+        import torch as _torch3
+        vendor_name = "nvidia" if _torch3.cuda.is_available() else ""
+        logger.warning("[vllm_fl] DeviceInfo probe failed in register_model() (%s); using vendor=%s",
+                       _device_exc3, vendor_name)
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
             install_worker_cleanup,
