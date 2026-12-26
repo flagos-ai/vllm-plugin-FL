@@ -48,6 +48,9 @@ op_backends:
 # these operator-wide exclusions also cover inputs that pass. The historical
 # scatter_.src concurrent-model failure still needs separate revalidation.
 flagos_blacklist:
+  # bc97c4f declares a malformed Autograd dispatch pair for this backward
+  # overload. Leave it to Torch, including in direct use_gems contexts.
+  - index_backward
   # FlagGems master (6fe7709e7717) with Triton 3.6 cannot lower E8M0
   # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
   # native implementations for padding, scalar fill, and advanced indexing.

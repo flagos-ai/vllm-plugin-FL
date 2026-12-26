@@ -179,6 +179,7 @@ def test_hopper_optimization_is_disabled_by_default(monkeypatch):
     assert path.name == "nvidia.yaml"
     assert config["op_backends"]["attention_backend"][0] == "flagos"
     assert config["flagos_blacklist"] == [
+        "index_backward",
         "pad",
         "constant_pad_nd",
         "fill_scalar_",

@@ -13,8 +13,9 @@ logger = init_logger(__name__)
 
 def _initialize_fl_runtime(rank: int) -> None:
     """Install FL dispatch hooks before model/operator construction."""
-    from vllm_fl.ops.custom_ops import register_oot_ops
     from vllm.platforms import current_platform
+
+    from vllm_fl.ops.custom_ops import register_oot_ops
 
     if getattr(current_platform, "vendor_name", "") == "metax":
         from vllm_fl.dispatch.backends.vendor.metax.patches import ensure_patches
@@ -42,6 +43,14 @@ def _initialize_fl_runtime(rank: int) -> None:
         "once": True,
         "path": fl_envs.FLAGGEMS_ENABLE_OPLIST_PATH,
     }
+    if getattr(current_platform, "vendor_name", None) == "nvidia":
+        from vllm_fl.patches.nvidia_gems import (
+            configure_pointwise_codegen,
+            inference_registrar,
+        )
+
+        configure_pointwise_codegen()
+        common["registrar"] = inference_registrar(flag_gems.registrar)
     if whitelist:
         logger.info("[FlagGems] Enable only the following ops: %s", whitelist)
         flag_gems.only_enable(include=whitelist, **common)

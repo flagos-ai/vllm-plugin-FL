@@ -28,6 +28,16 @@ FLAGGEMS_W8A8_MOE_OP = "fused_moe"
 logger = init_logger(__name__)
 
 
+def _uses_standard_layout(config) -> bool:
+    if hasattr(config, "activation_format"):
+        from vllm.model_executor.layers.fused_moe.modular_kernel import (
+            FusedMoEActivationFormat,
+        )
+
+        return config.activation_format == FusedMoEActivationFormat.Standard
+    return not config.moe_parallel_config.use_batched_activation_format
+
+
 def install_fl_w8a8_moe_selector() -> bool:
     """Prefer FlagGems W8A8 MoE and retain the native NVIDIA fallback."""
     oracle_module = import_module(_ORACLE_MODULE)
@@ -59,6 +69,40 @@ def install_fl_w8a8_moe_selector() -> bool:
             kInt8StaticChannelSym,
         ) and activation_key in (None, kInt8DynamicTokenSym)
 
+        nvidia = getattr(current_platform, "vendor_name", None) == "nvidia"
+        if nvidia and hasattr(config, "activation_format"):
+            from vllm_fl.ops.fused_moe.provider_inputs import (
+                cuda_moe_enabled,
+                supports_cuda_fused_routes,
+            )
+
+            if (
+                not canonical_w8a8
+                or not cuda_moe_enabled()
+                or not supports_cuda_fused_routes(config)
+            ):
+                return current_selector(
+                    config, weight_key=weight_key, activation_key=activation_key
+                )
+            source = (
+                oracle_module.Int8MoEKernelOracle.maybe_skip_for_requantization_source()
+            )
+            if source is not None:
+                return source
+            from vllm_fl.quantization.w8a8.moe_experts import FlagGemsW8A8Experts
+
+            supported, _ = FlagGemsW8A8Experts.is_supported_config(
+                FlagGemsW8A8Experts,
+                config,
+                weight_key or kInt8StaticChannelSym,
+                activation_key or kInt8DynamicTokenSym,
+                config.activation_format,
+            )
+            if not supported:
+                return current_selector(
+                    config, weight_key=weight_key, activation_key=activation_key
+                )
+
         use_fl = (
             canonical_w8a8
             and (current_platform.is_cuda() or current_platform.is_out_of_tree())
@@ -70,10 +114,9 @@ def install_fl_w8a8_moe_selector() -> bool:
                 raise NotImplementedError(
                     "The FlagGems W8A8 MoE adapter does not support LoRA"
                 )
-            if config.moe_parallel_config.use_batched_activation_format:
+            if not _uses_standard_layout(config):
                 raise ValueError(
-                    "FL W8A8 MoE currently requires the standard activation "
-                    "format; batched-experts dispatch is not supported"
+                    "FL W8A8 MoE currently requires the standard activation format"
                 )
 
             from vllm_fl.quantization.w8a8.moe_experts import FlagGemsW8A8Experts
@@ -93,10 +136,10 @@ def install_fl_w8a8_moe_selector() -> bool:
                 raise NotImplementedError(
                     "The vLLM functional W8A8 MoE bridge does not support LoRA"
                 )
-            if config.moe_parallel_config.use_batched_activation_format:
+            if not _uses_standard_layout(config):
                 raise ValueError(
                     "The vLLM functional W8A8 MoE bridge requires the standard "
-                    "activation format; batched-experts dispatch is not supported"
+                    "activation format"
                 )
 
             from vllm_fl.quantization.w8a8.moe_experts import (

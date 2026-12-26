@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     _trtllm_bf16_lora_supported,
     backend_to_kernel_cls,
     map_unquantized_backend,
+    select_unquantized_moe_backend as _native_unquantized_selector,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
@@ -58,7 +59,6 @@ from vllm.triton_utils import tl
 from vllm_fl.dispatch import CachedOp, call_op, resolve_op
 from vllm_fl.ops.fused_moe.activation import apply_moe_activation
 from vllm_fl.utils import get_oot_blacklist, use_flaggems
-
 
 _moe_align_block_size = CachedOp("moe_align_block_size")
 _invoke_fused_moe_triton_kernel = CachedOp("invoke_fused_moe_triton_kernel")
@@ -284,6 +284,26 @@ def select_unquantized_moe_backend_oot(
     if current_platform.is_tpu():
         return UnquantizedMoeBackend.TPU, None
 
+    if getattr(current_platform, "vendor_name", None) == "nvidia" and hasattr(
+        moe_config, "activation_format"
+    ):
+        from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+            UnquantizedMoEKernelOracle,
+        )
+
+        from .provider_inputs import cuda_moe_enabled, supports_cuda_fused_routes
+
+        source = UnquantizedMoEKernelOracle.maybe_skip_for_requantization_source()
+        if source is not None:
+            return source
+        if cuda_moe_enabled() and supports_cuda_fused_routes(moe_config):
+            supported, _ = TritonExpertsFL.is_supported_config(
+                TritonExpertsFL, moe_config, None, None, moe_config.activation_format
+            )
+            if supported:
+                return UnquantizedMoeBackend.TRITON, TritonExpertsFL
+        return _native_unquantized_selector(moe_config)
+
     if current_platform.device_type == "npu":
         parallel = moe_config.moe_parallel_config
         if (
@@ -303,7 +323,6 @@ def select_unquantized_moe_backend_oot(
         from vllm_fl.dispatch.backends.vendor.evas.impl.moe.moe_experts import (
             EvasUnquantizedExperts,
         )
-
         from vllm_fl.utils import is_oot_enabled
 
         if not is_oot_enabled() or "fused_moe" in (get_oot_blacklist() or []):
@@ -343,12 +362,14 @@ def select_unquantized_moe_backend_oot(
     # NOTE(rob): We need to peak into the P/F selection to determine
     # if we are using the batched or standard expert format, which
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
-    activation_format = (
-        mk.FusedMoEActivationFormat.BatchedExperts
-        if moe_config.moe_parallel_config.use_batched_activation_format
-        or moe_config.moe_backend == "batched_triton"
-        else mk.FusedMoEActivationFormat.Standard
-    )
+    activation_format = getattr(moe_config, "activation_format", None)
+    if activation_format is None:  # Pre-0.36 vendor builds.
+        activation_format = (
+            mk.FusedMoEActivationFormat.BatchedExperts
+            if moe_config.moe_parallel_config.use_batched_activation_format
+            or moe_config.moe_backend == "batched_triton"
+            else mk.FusedMoEActivationFormat.Standard
+        )
 
     def _make_log_backend(backend: UnquantizedMoeBackend) -> str:
         available_strs = [b.value for b in AVAILABLE_BACKENDS]
@@ -707,6 +728,14 @@ class TritonExpertsFL(TritonExperts):
             current_platform.is_cuda() or metax_fast_path
         ):
             from flaggems_vllm import fused_experts_impl
+
+            if getattr(current_platform, "vendor_name", None) == "nvidia":
+                from .provider_inputs import prepare_fused_routes
+
+                topk_weights, topk_ids = prepare_fused_routes(
+                    topk_weights, topk_ids, apply_router_weight_on_input
+                )
+                apply_router_weight_on_input = False
 
             # Forward ``inplace=False`` only when the resolved public entry
             # still exposes it: main (#1982) dropped the argument while the

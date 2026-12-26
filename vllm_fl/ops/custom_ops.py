@@ -33,7 +33,7 @@ OOT_OPS = {
 }
 
 
-def _patch_unquantized_moe_oracle() -> None:
+def _patch_unquantized_moe_oracle(*, native: bool = False) -> None:
     """
     Monkey-patch the upstream select_unquantized_moe_backend so it does not
     short-circuit to (OOT, None) on our platform.  Instead it falls through
@@ -48,11 +48,16 @@ def _patch_unquantized_moe_oracle() -> None:
 
     from vllm_fl.ops.fused_moe.fused_moe_utils import select_unquantized_moe_backend_oot
 
-    _oracle_mod.select_unquantized_moe_backend = select_unquantized_moe_backend_oot
+    selector = select_unquantized_moe_backend_oot
+    if native:
+        from vllm_fl.ops.fused_moe.fused_moe_utils import _native_unquantized_selector
+
+        selector = _native_unquantized_selector
+    _oracle_mod.select_unquantized_moe_backend = selector
     # Also patch the import in unquantized_fused_moe_method module
     import vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method as _method_mod
 
-    _method_mod.select_unquantized_moe_backend = select_unquantized_moe_backend_oot
+    _method_mod.select_unquantized_moe_backend = selector
     logger.info("Patched select_unquantized_moe_backend to bypass OOT short-circuit")
 
 
@@ -72,6 +77,8 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
     the upstream select_unquantized_moe_backend oracle is monkey-patched
     so it picks native CUDA backends instead of returning (OOT, None).
     """
+    from vllm.platforms import current_platform
+
     from vllm_fl.utils import (
         get_oot_blacklist,
         get_oot_whitelist,
@@ -79,6 +86,7 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
         use_flaggems_op,
     )
 
+    is_nvidia = getattr(current_platform, "vendor_name", None) == "nvidia"
     # Check if OOT registration is enabled
     if not is_oot_enabled():
         # Patch the upstream oracle so in-tree FusedMoE works on this platform.
@@ -102,7 +110,9 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
 
     # If fused_moe is excluded (blacklisted or not in whitelist), patch the
     # upstream oracle so the in-tree FusedMoE doesn't crash on OOT platforms.
-    if "fused_moe" not in ops_to_register:
+    if is_nvidia and whitelist is not None and "fused_moe" not in ops_to_register:
+        _patch_unquantized_moe_oracle(native=True)
+    elif is_nvidia or "fused_moe" not in ops_to_register:
         _patch_unquantized_moe_oracle()
 
     for op_name in ops_to_register:
@@ -126,8 +136,6 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
         # Apply Ascend NPU monkey-patches if running on NPU.
         # These replace upstream module-level functions (e.g. in qwen3_next) with
         # Ascend implementations that bypass the CustomOp/dispatch path.
-        from vllm.platforms import current_platform
-
         if current_platform.device_type == "npu":
             from vllm_fl.dispatch.backends.vendor.ascend.patch import (
                 apply_ascend_patches,
@@ -163,7 +171,9 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
     # subclass, so it cannot be registered via CustomOp/PluggableLayer.register_oot.
     # Instead we replace the factory function in the two places vllm imports it
     # from, so all model code transparently gets FusedMoEFL.
-    if "fused_moe" not in (blacklist or []):
+    # NVIDIA selects experts before weight creation through the native
+    # method's oracle. Keep the original factory and model-specific hooks.
+    if not is_nvidia and "fused_moe" not in (blacklist or []):
         _patch_fused_moe_factory()
 
 

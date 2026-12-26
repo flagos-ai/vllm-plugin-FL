@@ -202,11 +202,11 @@ class _ArmW4A8Stubs:
 
         linear_kernels.MPLinearLayerConfig = _Config
         linear_kernels.choose_mp_linear_kernel = lambda config: _Dynamic4bit
-        linear_kernels.Int8ScaledMMLinearKernel = type(
-            "Int8ScaledMMLinearKernel", (), {}
+        linear_kernels.Int8LinearKernel = type(
+            "Int8LinearKernel", (), {}
         )
-        linear_kernels.Int8ScaledMMLinearLayerConfig = type(
-            "Int8ScaledMMLinearLayerConfig", (), {}
+        linear_kernels.Int8LinearLayerConfig = type(
+            "Int8LinearLayerConfig", (), {}
         )
         dynamic_4bit.Dynamic4bitLinearKernel = _Dynamic4bit
 
@@ -510,6 +510,16 @@ def _patch_real_vllm_w4a8_compat(monkeypatch):
         lambda config, compute_capability=None: Dynamic4bitLinearKernel,
     )
 
+    # vLLM 0.36 validates the platform inside the real kernel constructor.
+    # This fixture emulates the ARM path even when pytest runs on CUDA.
+    from vllm.model_executor.kernels.linear.mixed_precision import dynamic_4bit
+    from vllm.platforms import CpuArchEnum
+
+    monkeypatch.setattr(
+        dynamic_4bit,
+        "current_platform",
+        types.SimpleNamespace(is_cpu=lambda: True, get_cpu_architecture=lambda: CpuArchEnum.ARM),
+    )
     real_init = Dynamic4bitLinearKernel.__init__
 
     def init_compat(

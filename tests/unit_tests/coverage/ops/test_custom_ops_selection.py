@@ -48,7 +48,11 @@ class TestRegisterOotOpsSelection:
         monkeypatch.setattr(co, "PluggableLayer", _FakePluggable)
         monkeypatch.setattr(co, "CustomOp", _FakeCustomOp)
         monkeypatch.setattr(
-            co, "_patch_unquantized_moe_oracle", lambda: self.oracle_patched.append(1)
+            co,
+            "_patch_unquantized_moe_oracle",
+            lambda **kw: self.oracle_patched.append(
+                "native" if kw.get("native") else 1
+            ),
         )
         monkeypatch.setattr(
             co,
@@ -74,13 +78,22 @@ class TestRegisterOotOpsSelection:
         monkeypatch.setattr(self._fl_utils, "get_oot_whitelist", lambda: None)
         co.register_oot_ops()
         assert set(self.registered) == {"fl::rms_norm", "fl::fused_moe"}
-        assert self.factory_patched == [1]
+        assert self.factory_patched == []
+        assert self.oracle_patched == [1]
 
     def test_oot_disabled_only_patches_oracle(self, monkeypatch):
         monkeypatch.setattr(self._fl_utils, "is_oot_enabled", lambda: False)
         co.register_oot_ops()
         assert self.registered == []
         assert self.oracle_patched == [1]
+
+    def test_explicit_whitelist_preserves_native_moe(self, monkeypatch):
+        monkeypatch.setattr(self._fl_utils, "is_oot_enabled", lambda: True)
+        monkeypatch.setattr(self._fl_utils, "get_oot_blacklist", lambda: [])
+        monkeypatch.setattr(self._fl_utils, "get_oot_whitelist", lambda: None)
+        co.register_oot_ops(whitelist=["rms_norm"])
+        assert self.registered == ["fl::rms_norm"]
+        assert self.oracle_patched == ["native"]
 
     def test_env_whitelist_drives_selection(self, monkeypatch):
         monkeypatch.setattr(self._fl_utils, "is_oot_enabled", lambda: True)

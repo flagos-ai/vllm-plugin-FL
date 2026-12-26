@@ -151,7 +151,11 @@ def test_functional_experts_defer_activation_quantization(experts_cls):
 
 
 def test_vllm_functional_experts_changes_the_triton_input_contract():
-    instance = SimpleNamespace(_lora_context=None)
+    instance = SimpleNamespace(
+        _lora_context=None,
+        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace()),
+        activation_key=None,
+    )
 
     assert moe_experts.TritonExperts.expects_unquantized_inputs.fget(instance) is False
     assert (
@@ -160,7 +164,8 @@ def test_vllm_functional_experts_changes_the_triton_input_contract():
     )
 
 
-def test_vllm_functional_experts_call_only_native_vllm(monkeypatch):
+@pytest.mark.parametrize("preweighted", [False, True])
+def test_vllm_functional_experts_call_only_native_vllm(monkeypatch, preweighted):
     calls = []
 
     def fake_vllm_fused_experts(**kwargs):
@@ -180,12 +185,18 @@ def test_vllm_functional_experts_call_only_native_vllm(monkeypatch):
     quant_config = _quant_config()
     arguments = _apply_arguments()
 
+    arguments["topk_weights"].fill_(0.25)
+    arguments["apply_router_weight_on_input"] = preweighted
     moe_experts.VllmFunctionalW8A8Experts.apply(
         SimpleNamespace(quant_config=quant_config),
         **arguments,
     )
 
     assert calls[0]["hidden_states"].dtype == torch.bfloat16
+    prepared = preweighted and hasattr(moe_experts.mk, "RouterWeightApplication")
+    assert calls[0]["apply_router_weight_on_input"] == (preweighted and not prepared)
+    assert (calls[0]["topk_weights"] == (1.0 if prepared else 0.25)).all()
+    assert (arguments["topk_weights"] == 0.25).all()
     assert calls[0]["quant_config"] is quant_config
     assert calls[0]["activation"] is MoEActivation.SILU
     assert "inplace" not in calls[0]

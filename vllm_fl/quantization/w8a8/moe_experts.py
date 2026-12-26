@@ -31,6 +31,12 @@ def _flaggems_fused_experts_impl(**kwargs) -> torch.Tensor:
     """Resolve FlagGems lazily after the platform runtime is initialized."""
     from flaggems_vllm import fused_experts_impl
 
+    from vllm_fl.ops.fused_moe.fused_moe_utils import (
+        _fused_experts_impl_accepts_inplace,
+    )
+
+    if not _fused_experts_impl_accepts_inplace(fused_experts_impl):
+        kwargs.pop("inplace", None)
     return fused_experts_impl(**kwargs)
 
 
@@ -337,6 +343,11 @@ class VllmFunctionalW8A8Experts(TritonExperts):
                 f"got {hidden_states.dtype}"
             )
 
+        # Dynamic W8A8 applies top-1 weights during modular PREPARE.
+        # Native fused_experts handles -1 routes itself.
+        if apply_router_weight_on_input and hasattr(mk, "RouterWeightApplication"):
+            topk_weights = torch.ones_like(topk_weights)
+            apply_router_weight_on_input = False
         result = _vllm_fused_experts(
             hidden_states=hidden_states,
             w1=w1,
@@ -448,6 +459,15 @@ class FlagGemsW8A8Experts(TritonExperts):
                 clamp_limit=clamp_limit,
             )
         else:
+            from vllm.platforms import current_platform
+
+            if getattr(current_platform, "vendor_name", None) == "nvidia":
+                from vllm_fl.ops.fused_moe.provider_inputs import prepare_fused_routes
+
+                topk_weights, topk_ids = prepare_fused_routes(
+                    topk_weights, topk_ids, apply_router_weight_on_input
+                )
+                apply_router_weight_on_input = False
             result = _flaggems_fused_experts_impl(
                 hidden_states=hidden_states,
                 w1=w1,

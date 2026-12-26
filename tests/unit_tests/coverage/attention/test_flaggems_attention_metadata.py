@@ -44,7 +44,7 @@ def batch(monkeypatch):
 
 def _builder(attention):
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -58,7 +58,7 @@ def _builder(attention):
             cudagraph_mode=CUDAGraphMode.NONE, max_cudagraph_capture_size=0
         ),
     )
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
     return attention.AttentionFLMetadataBuilder(

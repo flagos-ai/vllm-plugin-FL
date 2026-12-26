@@ -16,7 +16,6 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
-    _get_padding_mask,
     fused_topk as upstream_fused_topk,
 )
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
@@ -24,6 +23,16 @@ from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
 )
 
 from vllm_fl.dispatch import CachedOp
+
+try:
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        get_moe_padding_mask as _get_padding_mask,
+    )
+except ImportError:
+    # Vendor builds based on vLLM 0.32 still expose the original helper.
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        _get_padding_mask,
+    )
 
 _topk_softmax = CachedOp("topk_softmax")
 _grouped_topk = CachedOp("grouped_topk")
@@ -337,6 +346,14 @@ class GroupedTopKRouterFL(GroupedTopKRouter):
             routed_scaling_factor=self.routed_scaling_factor,
             e_score_correction_bias=self.e_score_correction_bias,
         )
+
+        # FL providers do not accept is_padding. Match vLLM's post-routing
+        # mask without changing the provider ABI or the valid token rows.
+        if getattr(self, "masks_padding", getattr(self, "skip_padding", False)):
+            padding = _get_padding_mask(router_logits.shape[0])
+            if padding is not None:
+                topk_weights = topk_weights.masked_fill(padding[:, None], 0)
+                topk_ids = topk_ids.masked_fill(padding[:, None], -1)
 
         return topk_weights, topk_ids
 

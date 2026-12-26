@@ -402,3 +402,71 @@ def test_qsa_patch_does_not_run_after_native_device_failure(monkeypatch):
     with pytest.raises(RuntimeError, match="native device unavailable"):
         worker.init_device()
     install.assert_not_called()
+
+
+def test_flagcx_unavailable_fails_before_initializing_worker(monkeypatch):
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+
+    from vllm.platforms import current_platform
+
+    from vllm_fl.worker.nvidia_worker import NativeGPUWorker, NvidiaWorkerFL
+
+    init = Mock()
+    monkeypatch.setattr(current_platform, "dist_backend", "flagcx")
+    monkeypatch.setattr(dist, "is_backend_available", lambda name: False)
+    monkeypatch.setattr(NativeGPUWorker, "init_device", init)
+    with pytest.raises(RuntimeError, match="FlagCX Torch backend"):
+        NvidiaWorkerFL.init_device(object())
+    init.assert_not_called()
+
+
+def test_flagcx_library_failure_keeps_cause(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_fl.distributed import nvidia_communicator as module
+
+    error = OSError("library unavailable")
+    monkeypatch.setattr(
+        module,
+        "_NvidiaFlagCX",
+        lambda **kw: SimpleNamespace(disabled=True, init_error=error),
+    )
+    with pytest.raises(RuntimeError, match="FlagCX requested") as exc:
+        module.NvidiaCommunicatorFL._create_flagcx_communicator(None, None)
+    assert exc.value.__cause__ is error
+
+
+@pytest.mark.parametrize("fail_warmup", [False, True])
+def test_flagcx_native_handle_released_once(monkeypatch, fail_warmup):
+    import threading
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    import torch
+
+    from vllm_fl.distributed import nvidia_communicator as module
+
+    library = Mock()
+    handle = object()
+
+    def initialize(comm, group, device):
+        comm.device = device
+        comm._destroy_lock = threading.Lock()
+        comm.flagcx = library
+        comm.comm = handle
+        if fail_warmup:
+            raise RuntimeError("warmup failed")
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(module.PyFlagcxCommunicator, "__init__", initialize)
+    if fail_warmup:
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            module._NvidiaFlagCX(None, "cuda:0")
+    else:
+        comm = module._NvidiaFlagCX(None, "cuda:0")
+        comm.destroy()
+        comm.destroy()
+        assert comm.disabled and not comm.available and comm.comm is None
+    library.flagcxCommDestroy.assert_called_once_with(handle)

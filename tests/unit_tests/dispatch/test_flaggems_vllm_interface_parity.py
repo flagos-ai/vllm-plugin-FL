@@ -29,7 +29,9 @@ def providers(backend):
     from vllm_fl.dispatch.backends.flaggems.impl.rotary import (
         rotary_embedding_flaggems,
     )
+    from vllm_fl.patches.nvidia_gems import configure_pointwise_codegen
 
+    configure_pointwise_codegen()
     return SimpleNamespace(
         silu=(gems_silu_and_mul, flaggems_vllm.silu_and_mul),
         rotary=(gems_rope_forward, flaggems_vllm.apply_rotary_pos_emb),

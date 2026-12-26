@@ -255,6 +255,7 @@ class _FlagGemsStub:
 
             return fn
 
+        self.module.registrar = object
         self.module.only_enable = recorder("only_enable")
         self.module.enable = recorder("enable")
         if full_config is not None:
@@ -537,10 +538,14 @@ class TestEnableExcept:
 class TestOotRegistrationStillRuns:
     """The pre-flag_gems half of the initializer must not be skipped."""
 
-    def test_oot_ops_registered_and_fused_moe_patched(self, vllm_stubs, monkeypatch):
-        """register_oot_ops replaces the upstream FusedMoE factory."""
+    @pytest.mark.parametrize("vendor", ["nvidia", "generic"])
+    def test_oot_ops_registered_and_fused_moe_patched(
+        self, vllm_stubs, monkeypatch, vendor
+    ):
+        """NVIDIA patches the oracle and keeps the native factory."""
         monkeypatch.setenv("USE_FLAGGEMS", "0")
-        tree = vllm_stubs()
+        tree = vllm_stubs(vendor_name=vendor)
+        original = tree.fused_moe_layer.FusedMoEFactory
         import importlib
 
         # Rebind CustomOp/PluggableLayer to the stub classes for the same
@@ -555,6 +560,19 @@ class TestOotRegistrationStillRuns:
         runtime._initialize_fl_runtime(0)
 
         assert custom_ops.FusedMoEFL is custom_ops.FusedMoEFactoryFL
+        if vendor == "nvidia":
+            assert tree.fused_moe_layer.FusedMoEFactory is original
+            from vllm_fl.ops.fused_moe.fused_moe_utils import (
+                select_unquantized_moe_backend_oot,
+            )
+
+            for name in ("oracle.unquantized", "unquantized_fused_moe_method"):
+                module = sys.modules[f"vllm.model_executor.layers.fused_moe.{name}"]
+                assert (
+                    module.select_unquantized_moe_backend
+                    is select_unquantized_moe_backend_oot
+                )
+            return
         # The factory replacement was applied to both upstream spellings.
         assert tree.fused_moe_layer.FusedMoEFactory is custom_ops.FusedMoEFactoryFL
         assert tree.fused_moe_layer.FusedMoE is custom_ops.FusedMoEFactoryFL

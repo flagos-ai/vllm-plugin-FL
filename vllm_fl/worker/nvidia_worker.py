@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""FL runtime hooks around the native vLLM v0.32 NVIDIA worker.
+"""FL runtime hooks around the native vLLM NVIDIA worker.
 
 Keep this module independent of the copied multi-vendor worker so NVIDIA
 inherits upstream worker and model-runner changes without legacy imports.
@@ -27,7 +27,7 @@ _NATIVE_RUNNER_IO_METHODS = ("execute_model", "sample_tokens", "pool")
 def _install_native_runner_io_methods(model_runner: Any) -> None:
     """Replace native runner inference-mode wrappers on one runner instance.
 
-    vLLM's NVIDIA V1 and V2 runners decorate their execution entry points
+    vLLM's NVIDIA runner decorates its execution entry points
     with ``torch.inference_mode``. IO dumping needs ``torch.no_grad`` while its
     TorchDispatchMode is active. Unwrapping only that outer decorator keeps the
     native runner implementation and any inner vLLM decorators unchanged.
@@ -66,7 +66,7 @@ def _call_native_worker_with_managed_inference(
 class NvidiaWorkerFL(NativeGPUWorker):
     """Thin FL wrapper around vLLM's target-version NVIDIA worker.
 
-    NVIDIA inherits the upstream v0.32 GPU worker and V1/V2 model runners;
+    NVIDIA inherits the upstream GPU worker and model runner;
     the plugin only installs its dispatch hooks before model construction.
     Keeping this as a delegating wrapper prevents the plugin worker from
     drifting from upstream CUDA behavior in future vLLM releases.
@@ -78,6 +78,16 @@ class NvidiaWorkerFL(NativeGPUWorker):
         _initialize_fl_runtime(self.rank)
 
     def init_device(self):
+        from vllm.platforms import current_platform
+
+        if current_platform.dist_backend == "flagcx":
+            import torch.distributed as dist
+
+            # vLLM otherwise substitutes Gloo when the backend is unavailable.
+            if not dist.is_backend_available("flagcx"):
+                raise RuntimeError(
+                    "FLAGCX_PATH requires the FlagCX Torch backend on NVIDIA"
+                )
         super().init_device()
 
         from vllm_fl.patches.qsa_cache_hint import patch_qsa_cache_hint

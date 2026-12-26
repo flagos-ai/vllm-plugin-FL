@@ -17,10 +17,16 @@ from __future__ import annotations
 
 import torch
 
-from vllm.model_executor.kernels.linear import (
-    Int8ScaledMMLinearKernel,
-    Int8ScaledMMLinearLayerConfig,
-)
+try:
+    from vllm.model_executor.kernels.linear import (
+        Int8LinearKernel,
+        Int8LinearLayerConfig,
+    )
+except ImportError:  # vLLM 0.32 vendor builds
+    from vllm.model_executor.kernels.linear import (
+        Int8ScaledMMLinearKernel as Int8LinearKernel,
+        Int8ScaledMMLinearLayerConfig as Int8LinearLayerConfig,
+    )
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 
 from vllm_fl.dispatch import CachedOp
@@ -34,7 +40,7 @@ FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
 
 
-class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
+class FLW8A8DynamicLinearKernel(Int8LinearKernel):
     """Use FlagGems scaled-mm with the vLLM dynamic-W8A8 contract.
 
     Runtime operands are ``A=[M,K] int8``, ``B=[K,N] int8``,
@@ -56,7 +62,7 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
     @classmethod
     def can_implement(
         cls,
-        config: Int8ScaledMMLinearLayerConfig,
+        config: Int8LinearLayerConfig,
     ) -> tuple[bool, str | None]:
         if not config.is_channelwise:
             return False, "requires per-channel weights"
