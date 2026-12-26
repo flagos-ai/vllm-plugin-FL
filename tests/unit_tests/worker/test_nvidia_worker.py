@@ -497,6 +497,9 @@ def test_native_io_decorator_contract():
                 expected = inspect.signature(getattr(Worker, name))
                 actual = inspect.signature(getattr(NvidiaWorkerFL, name))
                 assert list(actual.parameters) == list(expected.parameters)
+                for key, parameter in expected.parameters.items():
+                    assert actual.parameters[key].kind == parameter.kind
+                    assert actual.parameters[key].default == parameter.default
 
 
 @pytest.mark.parametrize("name", ["execute_model", "sample_tokens"])
@@ -542,16 +545,26 @@ def test_active_io_keeps_inner_wrapper_and_advances_only_on_output(monkeypatch):
         @torch.inference_mode()
         @record
         def execute_model(self, value):
+            if value is not None:
+                raise TypeError("step failed")
+            return None
+
+        @torch.inference_mode()
+        @record
+        def sample_tokens(self, value):
             return value
 
     worker = Worker()
     assert is_io_active()
+    with pytest.raises(TypeError, match="step failed"):
+        call_worker_step(worker.execute_model, object())
+    steps.assert_not_called()
     assert call_worker_step(worker.execute_model, None) is None
     steps.assert_not_called()
     result = object()
-    assert call_worker_step(worker.execute_model, result) is result
+    assert call_worker_step(worker.sample_tokens, result) is result
     steps.assert_called_once_with()
-    assert calls == [(False, False), (False, False)]
+    assert calls == [(False, False)] * 3
 
 
 def test_incompatible_runner_is_left_unchanged():
