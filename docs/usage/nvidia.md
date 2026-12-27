@@ -55,8 +55,14 @@ Check `curl -f http://127.0.0.1:8000/health` after initial kernel compilation.
 Omit `--enforce-eager` for CUDA Graph mode. Use a fresh cache for a new
 runtime. For multi-node or model-specific options, see the notes below.
 
-The NVIDIA H20 CI runner needs the checkpoint at
-`/data/models/Qwen/Qwen4-35B-A3B`. CI installs the tested checkout over the
+Mount the unquantized checkpoint at `/data/models/Qwen/Qwen4-35B-A3B` on the
+NVIDIA H20 runner. With no local checkpoint, the E2E container downloads the
+[pinned BF16 snapshot](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B)
+to job-local scratch and verifies SHA-256 checksums. Allow about 126 GiB of
+free space including workspace headroom. Missing or invalid weights fail
+the job. The shared model directory is never populated by the workflow.
+
+CI installs the tested checkout over the
 bundled wheel, checks the resolved module path and plugin entry points, and
 runs eager and graph cases for offline inference, single text/image requests
 and concurrent text/image/mixed requests. Each online mode has 26 requests.

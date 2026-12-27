@@ -113,6 +113,12 @@ jobs:
       - name: Install project
         run: bash .github/scripts/${{ inputs.platform }}/setup.sh
 
+      - name: Prepare Qwen4 BF16 checkpoint
+        if: >-
+          inputs.platform == 'nvidia' && inputs.device == 'h20' &&
+          inputs.cases != '' && contains(fromJSON(inputs.cases).*.model, 'qwen4')
+        run: python3 .github/scripts/nvidia/prepare_qwen4.py
+
       - name: Check test models
         run: |
           python .github/scripts/generate_matrix.py \
