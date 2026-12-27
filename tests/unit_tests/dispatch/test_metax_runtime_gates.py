@@ -7,6 +7,7 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -209,3 +210,40 @@ def test_metax_rotary_does_not_hide_missing_dependency(monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     with pytest.raises(ModuleNotFoundError, match="unrelated dependency"):
         _load(monkeypatch, "metax_rotary_test", _METAX / "patches/rotary_compat.py")
+
+
+@pytest.mark.parametrize("layout", ["absent", "installed", "broken"])
+def test_metax_rotary_real_package_discovery(monkeypatch, tmp_path, layout):
+    # Exercise find_spec's real parent imports without a vLLM installation.
+    package = tmp_path / "vllm" / "vllm_flash_attn" / "layers"
+    package.mkdir(parents=True)
+    for path in (package, package.parent, package.parent.parent):
+        (path / "__init__.py").touch()
+    if layout == "broken":
+        (package / "__init__.py").write_text("import _missing_rotary_dependency\n")
+    if layout == "installed":
+        (package / "rotary.py").write_text("raise AssertionError('eager import')\n")
+
+    class ApplyRotaryEmb:
+        forward_cuda = object()
+        forward_native = object()
+
+    fused = ApplyRotaryEmb.forward_cuda
+    common = types.ModuleType("vllm.model_executor.layers.rotary_embedding.common")
+    common.ApplyRotaryEmb = ApplyRotaryEmb
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = _METAX / "patches/rotary_compat.py"
+    # Restore parent modules imported implicitly by find_spec as well.
+
+    with patch.dict(sys.modules, {common.__name__: common}):
+        for name in list(sys.modules):
+            if name == "vllm" or name.startswith("vllm.vllm_flash_attn"):
+                del sys.modules[name]
+        if layout == "broken":
+            with pytest.raises(ModuleNotFoundError) as exc:
+                _load(monkeypatch, "metax_rotary_test", path)
+            assert exc.value.name == "_missing_rotary_dependency"
+        else:
+            _load(monkeypatch, "metax_rotary_test", path)
+        expected = ApplyRotaryEmb.forward_native if layout == "absent" else fused
+        assert ApplyRotaryEmb.forward_cuda is expected
