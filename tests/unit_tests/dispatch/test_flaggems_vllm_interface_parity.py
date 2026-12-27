@@ -17,6 +17,39 @@ import torch.nn.functional as F
 pytestmark = [pytest.mark.gpu, pytest.mark.flaggems]
 
 
+@pytest.mark.parametrize(
+    "has_api, aggregate, preferred, expected",
+    [
+        (True, True, True, False),
+        (True, False, True, True),
+        (False, False, True, False),
+        (True, True, False, False),
+        (True, True, None, None),
+    ],
+)
+def test_pointwise_store_selection(
+    monkeypatch, has_api, aggregate, preferred, expected
+):
+    from flaggems_vllm.utils import codegen_config_utils
+    from triton.language import core
+
+    from vllm_fl.patches.nvidia_gems import configure_pointwise_codegen
+
+    config = SimpleNamespace()
+    if preferred is not None:
+        config.prefer_block_pointer = preferred
+    monkeypatch.setattr(codegen_config_utils, "get_codegen_config", lambda: config)
+    pointer = SimpleNamespace(__triton_aggregate__=aggregate)
+    monkeypatch.setattr(core, "_block_ptr", pointer, raising=False)
+    if has_api:
+        monkeypatch.setattr(core, "make_block_ptr", lambda: None, raising=False)
+    else:
+        monkeypatch.delattr(core, "make_block_ptr", raising=False)
+    configure_pointwise_codegen()
+    configure_pointwise_codegen()
+    assert getattr(config, "prefer_block_pointer", None) is expected
+
+
 @pytest.fixture(scope="module")
 def providers(backend):
     if backend != "nvidia":

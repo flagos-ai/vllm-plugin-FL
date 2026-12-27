@@ -54,9 +54,8 @@ test = [
     "requests",
     "openai",
     "decorator",
-    # NVIDIA uses the official CUDA distribution; other backends may preinstall
-    # their 0.36.0 local-version wheel before installing test dependencies.
-    "vllm[audio]==0.36.0",
+    # Keep the vLLM distribution already installed by the platform image.
+    "vllm[audio]",
 ]
 
 [tool.setuptools_scm]

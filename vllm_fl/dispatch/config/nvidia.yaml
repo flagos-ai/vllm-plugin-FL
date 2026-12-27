@@ -48,20 +48,20 @@ op_backends:
 # these operator-wide exclusions also cover inputs that pass. The historical
 # scatter_.src concurrent-model failure still needs separate revalidation.
 flagos_blacklist:
-  # bc97c4f declares a malformed Autograd dispatch pair for this backward
+  # FlagGems #13061 tracks a malformed Autograd pair for this backward
   # overload. Leave it to Torch, including in direct use_gems contexts.
   - index_backward
   # FlagGems #13067: some autotune candidates leave output tiles unwritten.
   # Select ATen before dispatch, since silent corruption cannot trigger retry.
   - im2col
-  # FlagGems master (6fe7709e7717) with Triton 3.6 cannot lower E8M0
+  # FlagGems #13062 and FlagTree #2115 track failures lowering E8M0
   # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
   # native implementations for padding, scalar fill, and advanced indexing.
   - pad
   - constant_pad_nd
   - fill_scalar_
   - index
-  # FlagGems master (6fe7709e) infers int64 for floating arange arguments without an
+  # An earlier FlagGems build inferred int64 for floating arange arguments without an
   # explicit dtype. NaViT position-bin boundaries then become all zeros,
   # corrupting MiniCPM-V 4.7 image and video embeddings.
   - arange_start
