@@ -170,6 +170,46 @@ def build_e2e_matrix(
     return entries
 
 
+def group_h20_qwen4(entries: list[dict], stage: str) -> list[dict]:
+    """Stage Qwen4 once, keeping other H20 models independent of its download."""
+    tasks = {"inference", "serving", "concurrent"}
+    by_task = {
+        entry["task"]: entry
+        for entry in entries
+        if entry["device"] == "h20" and entry["task"] in tasks
+    }
+    if by_task.keys() != tasks:
+        return entries
+
+    def qwen4_cases(entry):
+        return [case for case in json.loads(entry["cases"]) if case["model"] == "qwen4"]
+
+    shared = qwen4_cases(by_task["inference"])
+    # The runner's --model mode runs every task for the supplied case list.
+    # If selection differs across tasks, keep the individual jobs instead.
+    if not shared or any(qwen4_cases(entry) != shared for entry in by_task.values()):
+        return entries
+
+    jobs = []
+    for entry in entries:
+        if entry["device"] != "h20" or entry["task"] not in tasks:
+            jobs.append(entry)
+            continue
+        other = [c for c in json.loads(entry["cases"]) if c["model"] != "qwen4"]
+        if other:
+            jobs.append({**entry, "cases": json.dumps(other, separators=(",", ":"))})
+    jobs.append(
+        {
+            **by_task["inference"],
+            "task": "qwen4-all",
+            "case_stage": stage,
+            "cases": json.dumps(shared, separators=(",", ":")),
+            "timeout": min(360, sum(job["timeout"] for job in by_task.values())),
+        }
+    )
+    return jobs
+
+
 def check_model_paths(
     platform: str,
     device: str | None = None,
@@ -490,6 +530,10 @@ def main(argv: list[str] | None = None) -> int:
         if changed:
             e2e_matrix = filter_e2e_by_changes(e2e_matrix, changed)
 
+    if args.platform == "nvidia":
+        stages = config.get("h20", {}).get("tests", {}).get("e2e", {})
+        effective_stage = ci_stage if stages.get(ci_stage) else "nightly"
+        e2e_matrix = group_h20_qwen4(e2e_matrix, effective_stage)
     e2e_json = json.dumps(e2e_matrix, separators=(",", ":"))
     functional_json = json.dumps(functional_matrix, separators=(",", ":"))
     benchmark_json = json.dumps(benchmark_matrix, separators=(",", ":"))

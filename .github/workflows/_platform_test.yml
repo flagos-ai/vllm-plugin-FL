@@ -196,6 +196,7 @@ jobs:
       platform: ${{ inputs.platform }}
       branch: ${{ needs.setup.outputs.revision }}
       task: ${{ matrix.test.task }}
+      ci_stage: ${{ matrix.test.case_stage || 'nightly' }}
       device: ${{ matrix.test.device }}
       cases: ${{ matrix.test.cases }}
       ci_image: ${{ matrix.test.image || fromJson(needs.setup.outputs.config).ci_image }}

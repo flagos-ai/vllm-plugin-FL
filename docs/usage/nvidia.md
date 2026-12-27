@@ -62,6 +62,9 @@ to job-local scratch. Both mounted and downloaded files must pass the same
 SHA-256 verification before model load. Allow about 126 GiB of
 free space including workspace headroom. Missing or invalid weights fail
 the job. The shared model directory is never populated by the workflow.
+One H20 job runs all six Qwen4 combinations with the same checkpoint.
+At most two transfers run concurrently at 24 MiB/s each. Qwen3.6 jobs run
+independently and use the existing mounts.
 
 CI installs the tested checkout over the
 bundled wheel, checks the resolved module path and plugin entry points, and

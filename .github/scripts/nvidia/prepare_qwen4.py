@@ -59,6 +59,12 @@ def fetch(path, digest, size):
             "20",
             "--retry",
             "3",
+            "--limit-rate",
+            "24M",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "90",
             "--max-filesize",
             str(size),
             "--max-time",
@@ -118,7 +124,7 @@ def prepare(models):
     print(f"Preparing Qwen/{MODEL}@{REVISION} in job scratch", flush=True)
     # Verify the pinned endpoint before scheduling any large transfers.
     fetch(root / "config.json", *files["config.json"])
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [
             pool.submit(fetch, root / name, digest, size)
             for name, (digest, size) in files.items()

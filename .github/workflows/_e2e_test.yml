@@ -33,6 +33,10 @@ on:
         required: false
         type: string
         default: ""
+      ci_stage:
+        required: false
+        type: string
+        default: nightly
       task:
         description: "Test task category (e.g., inference, serving, concurrent)"
         required: true
@@ -129,13 +133,21 @@ jobs:
 
       - name: Run E2E test
         shell: bash
+        env:
+          TEST_TASK: ${{ inputs.task }}
+          TEST_CASES: ${{ inputs.cases }}
+          CI_STAGE: ${{ inputs.ci_stage }}
         run: |
+          selection=(--task "$TEST_TASK")
+          if [[ "$TEST_TASK" == qwen4-all ]]; then
+            selection=(--model qwen4 --stage "$CI_STAGE")
+          fi
           python tests/run.py \
             --platform ${{ inputs.platform }} \
             --device "${{ inputs.device }}" \
             --scope e2e \
-            --task ${{ inputs.task }} \
-            --cases '${{ inputs.cases }}'
+            "${selection[@]}" \
+            --cases "$TEST_CASES"
 
       # test-results/logs/ holds the vLLM server stdout/stderr written by
       # VllmServer and preserved on failure. Without it the server-side

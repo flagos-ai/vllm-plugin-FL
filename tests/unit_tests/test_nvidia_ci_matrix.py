@@ -79,3 +79,37 @@ def test_compatibility_changes_trigger_nvidia(tmp_path, changed_path):
         check=True,
     )
     assert "nvidia" in json.loads(output.read_text().splitlines()[1])
+
+
+@pytest.mark.parametrize("stage", ["pr", "nightly", "weekly"])
+def test_h20_model_job_preserves_task_case_pairs(tmp_path, stage):
+    from tests.utils.platform_config import PlatformConfig
+
+    jobs = _generate(tmp_path, stage, "h20")["e2e"]
+    catalog = PlatformConfig.load("nvidia", "h20").get_e2e_tests()
+    effective_stage = stage if catalog.tests.get(stage) else "nightly"
+    expected = catalog.get_cases(stage=effective_stage)
+    selected = []
+    assert sum(job["task"] == "qwen4-all" for job in jobs) == 1
+    for job in jobs:
+        cases = json.loads(job["cases"])
+        if job["task"] == "qwen4-all":
+            assert job["case_stage"] == effective_stage
+            assert {c["model"] for c in cases} == {"qwen4"}
+            inventory = catalog.get_cases(stage=job["case_stage"], model="qwen4")
+            assert {c["task"] for c in inventory} == {
+                "inference",
+                "serving",
+                "concurrent",
+            }
+        else:
+            assert all(c["model"] != "qwen4" for c in cases)
+            inventory = catalog.get_cases(stage="nightly", task=job["task"])
+        allowed = {(c["model"], c["case"]) for c in cases}
+        selected.extend(c for c in inventory if (c["model"], c["case"]) in allowed)
+
+    def counts(rows):
+        return Counter((c["task"], c["model"], c["case"]) for c in rows)
+
+    assert counts(selected) == counts(expected)
+    assert len([c for c in selected if c["model"] == "qwen4"]) >= 6
