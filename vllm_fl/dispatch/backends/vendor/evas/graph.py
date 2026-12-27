@@ -27,13 +27,16 @@ import torch
 import torch.nn as nn
 
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
 from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-from vllm_fl.compilation.graph import GraphWrapper, _graph_capture_stream
+from vllm_fl.compilation.graph import (
+    GraphWrapper,
+    _graph_capture_stream,
+    validate_cudagraph_capturing_enabled,
+)
 
 logger = init_logger(__name__)
 
@@ -412,7 +415,8 @@ class LPUGraphWrapper(GraphWrapper):
                 self.runtime_mode.name,
                 entry.batch_descriptor,
             )
-        validate_cudagraph_capturing_enabled()
+        if validate_cudagraph_capturing_enabled is not None:
+            validate_cudagraph_capturing_enabled()
 
         layers_per_seg = getattr(self, "_evas_layers_per_seg", _layers_per_segment())
         target_list = self._warmup_and_find_layer_list(args, kwargs)

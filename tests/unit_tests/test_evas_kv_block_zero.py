@@ -64,12 +64,17 @@ def test_page_beyond_backing_rejects_before_writing():
 @pytest.mark.parametrize("manager_stride", [16, 32], ids=["dense", "shared"])
 def test_zeroer_uses_its_bound_hybrid_allocation(monkeypatch, manager_stride):
     from vllm.model_executor.layers.mamba.abstract import MambaBase
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         KVCacheTensor,
         MambaSpec,
+        ManagerConfig,
     )
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -77,7 +82,7 @@ def test_zeroer_uses_its_bound_hybrid_allocation(monkeypatch, manager_stride):
 
     monkeypatch.setattr(MambaBase, "bind_kv_cache", MambaBase.bind_kv_cache)
     kv_cache_alloc._install_mamba_bind()
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=1, num_kv_heads=1, head_size=2, dtype=torch.float32
     )
     mamba = MambaSpec(
@@ -91,12 +96,23 @@ def test_zeroer_uses_its_bound_hybrid_allocation(monkeypatch, manager_stride):
             ),
             KVCacheTensor(72, ["mamba"], 72, 24),
         ],
-        [KVCacheGroupSpec(["attn"], attention), KVCacheGroupSpec(["mamba"], mamba)],
+        [
+            KVCacheGroup(
+                {name: spec},
+                ManagerConfig(manager, manager.Params()),
+                spec.block_size,
+                spec.dcp_sharded,
+            )
+            for name, spec, manager in (
+                ("attn", attention, FullAttentionManager),
+                ("mamba", mamba, MambaManager),
+            )
+        ],
     )
     groups = [
         SimpleNamespace(
             kv_cache_group_id=i,
-            kv_cache_spec=group.kv_cache_spec,
+            kv_cache_spec=group.kv_cache_specs[group.layer_names[0]],
             layer_names=group.layer_names,
             kernel_block_stride=0,
         )

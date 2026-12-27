@@ -184,8 +184,10 @@ def fixture(
     config.inductor_compile_config = {}
     config.splitting_ops = split
     config.use_inductor_graph_partition = inductor
-    # vLLM 0.32 fields read by CompilationConfig.__post_init__ (the stub
+    # vLLM 0.36 fields read by CompilationConfig.__post_init__ (the stub
     # executes upstream's real defaults).
+    config.cudagraph_copy_inputs = False
+    config.encoder_cudagraph_max_token_budget = 5120
     config.cudagraph_mm_encoder = False
     config.encoder_cudagraph_token_budgets = []
     config.encoder_cudagraph_max_vision_items_per_batch = 0

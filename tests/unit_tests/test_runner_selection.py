@@ -658,7 +658,11 @@ def test_ascend_allows_layer_only_vllm_config(monkeypatch):
         current_platform, "check_and_update_config", PlatformFL.check_and_update_config
     )
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-    assert config.use_v2_model_runner is False
+    # 0.36 removed the runner selector even from layer-only configs.
+    if "use_v2_model_runner" in vars(VllmConfig):
+        assert config.use_v2_model_runner is False
+    else:
+        assert not hasattr(config, "use_v2_model_runner")
     assert config.model_config is None
     assert config.compilation_config.mode is CompilationMode.NONE
     assert config.compilation_config.cudagraph_mode is CUDAGraphMode.NONE

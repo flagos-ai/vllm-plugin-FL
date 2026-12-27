@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""PTPU views over the real vLLM 0.32 KV cache specification and allocator."""
+"""PTPU views over the real vLLM 0.36 KV cache specification and allocator."""
 
 import pytest
 import torch
@@ -28,11 +28,11 @@ def test_unsupported_cache_shape_fails_explicitly(shape):
 
 
 @pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC", "BLNHC", "BHLNC"])
-def test_native_v032_packed_views_keep_layers_and_kv_disjoint(layout_name):
+def test_native_v036_packed_views_keep_layers_and_kv_disjoint(layout_name):
     kv = pytest.importorskip("vllm.v1.kv_cache_interface")
-    # This test intentionally uses the actual 0.32 dataclasses and stride builder,
+    # This test intentionally uses the actual 0.36 dataclasses and stride builder,
     # including the new layers/layer_stride fields; no legacy spec stubs.
-    spec = kv.FullAttentionSpec(
+    spec = kv.AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16
     )
     layout = kv.KVCacheLayout[layout_name]
@@ -62,7 +62,8 @@ def test_native_v2_discovers_and_customizes_specs_without_global_config(monkeypa
 
     from vllm.config import get_current_vllm_config_or_none, vllm as config_module
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
     from vllm.v1.worker.utils import customize_attention_spec
 
     from vllm_fl.dispatch.backends.vendor.sunrise.impl.attention import (
@@ -71,7 +72,7 @@ def test_native_v2_discovers_and_customizes_specs_without_global_config(monkeypa
 
     monkeypatch.setattr(config_module, "_current_vllm_config", None)
     assert get_current_vllm_config_or_none() is None
-    spec = kv.FullAttentionSpec(
+    spec = kv.AttentionSpec(
         block_size=128, num_kv_heads=2, head_size=8, dtype=torch.bfloat16
     )
 
@@ -79,16 +80,18 @@ def test_native_v2_discovers_and_customizes_specs_without_global_config(monkeypa
         def get_attn_backend(self):
             return AttentionFLBackend
 
-        def get_kv_cache_spec(self, config):
-            return spec
+        def get_kv_cache_config(self, config):
+            return kv.KVCacheLayerConfig(manager, spec)
+
+    manager = kv.ManagerConfig(FullAttentionManager, FullAttentionManager.Params())
 
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={"layer": Layer()}),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
-    customized = customize_attention_spec(AttentionFLBackend, spec)
+    customized = customize_attention_spec(AttentionFLBackend, spec, "layer")
     assert customized.block_size == 128
     assert customized.block_stride_alignment.base == 64
-    discovered = get_kv_cache_spec(config)
-    assert discovered == {"layer": customized}
+    discovered = get_kv_cache_layer_configs(config)
+    assert discovered == {"layer": kv.KVCacheLayerConfig(manager, customized)}
     assert get_current_vllm_config_or_none() is None

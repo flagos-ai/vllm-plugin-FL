@@ -266,31 +266,18 @@ def test_gcu_v2_dispatch_warmup_follows_successful_model_load(monkeypatch, fail_
     )
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_gcu_worker_constructs_selected_runner(monkeypatch, use_v2):
+def test_gcu_worker_constructs_native_runner(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    # Importing the shared v0.28 runner imports the graph adapter. On a
-    # CPU-only test host, use PyTorch's always-importable CUDA graph class
-    # for this factory-only contract; no graph or device operation is run.
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_platform, "device_type", "cuda", raising=False)
     from vllm_fl.dispatch.backends.vendor.gcu.worker import model_runner_v2
     from vllm_fl.dispatch.backends.vendor.gcu.worker.worker import WorkerGCU
-    from vllm_fl.worker import model_runner
 
     factory = Mock(return_value=object())
-    module, name = (
-        (model_runner_v2, "GPUModelRunnerFLV2")
-        if use_v2
-        else (model_runner, "ModelRunnerFL")
-    )
-    monkeypatch.setattr(module, name, factory)
+    monkeypatch.setattr(model_runner_v2, "GPUModelRunnerFLV2", factory)
     config, device = object(), object()
     worker = SimpleNamespace(
-        use_v2_model_runner=use_v2, vllm_config=config, device=device
+        use_v2_model_runner=True, vllm_config=config, device=device
     )
     result = WorkerGCU._make_model_runner(worker)
     assert result is factory.return_value

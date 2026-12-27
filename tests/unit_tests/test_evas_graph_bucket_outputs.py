@@ -18,6 +18,7 @@ def evas_graph(monkeypatch):
     # import selects a device graph backend even on a CPU-only host.
     shared = ModuleType("vllm_fl.compilation.graph")
     shared.GraphWrapper = object
+    shared.validate_cudagraph_capturing_enabled = None
     shared._graph_capture_stream = lambda: None
     path = (
         Path(__file__).resolve().parents[2]

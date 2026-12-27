@@ -95,7 +95,7 @@ def _configure_ascend_compilation(vllm_config: "VllmConfig") -> None:
         )
     compilation.mode = (
         CompilationMode.NONE
-        if getattr(vllm_config, "use_v2_model_runner", False)
+        if getattr(vllm_config, "use_v2_model_runner", True)
         else CompilationMode.VLLM_COMPILE
     )
     compilation.backend = "eager"

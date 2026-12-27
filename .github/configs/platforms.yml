@@ -42,6 +42,7 @@ global_trigger_paths:
   # backend dirs) are carved out by each platform's exempt_from_global.
   - vllm_fl/dispatch/
   - vllm_fl/distributed/
+  - vllm_fl/kv_cache/
   - vllm_fl/models/
   - vllm_fl/ops/
   - vllm_fl/patches/
@@ -80,6 +81,7 @@ platforms:
       - vllm_fl/dispatch/config/nvidia_hopper.yaml
       - vllm_fl/dispatch/backends/vendor/cuda/
       - tests/platforms/nvidia.yaml
+      - tests/compatibility/vllm_032/
     exempt_from_global:
       - vllm_fl/dispatch/config/nvidia.yaml
       - vllm_fl/dispatch/config/nvidia_hopper.yaml

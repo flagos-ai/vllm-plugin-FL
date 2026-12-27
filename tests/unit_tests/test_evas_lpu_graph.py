@@ -502,7 +502,7 @@ def test_evas_shared_hybrid_alloc_and_block_zero_merge(monkeypatch):
 
     import torch
 
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
     from vllm_fl.dispatch.backends.vendor.evas.patches import (
         kv_block_zero,
@@ -559,7 +559,7 @@ def test_evas_shared_hybrid_alloc_and_block_zero_merge(monkeypatch):
     }
     groups = [
         SimpleNamespace(
-            kv_cache_spec=FullAttentionSpec(
+            kv_cache_spec=AttentionSpec(
                 block_size=1, num_kv_heads=1, head_size=16, dtype=torch.bfloat16
             ),
             layer_names=list(attn_caches),
@@ -587,16 +587,12 @@ def test_evas_shared_hybrid_alloc_and_block_zero_merge(monkeypatch):
 def test_evas_gdn_prefill_dense_guard_and_qkv_gate_patch():
     import torch
 
-    from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
     from vllm_fl.dispatch.backends.vendor.evas.local.lpu_tensors import (
         dense_lpu_tensor,
     )
     from vllm_fl.dispatch.backends.vendor.evas.patches import gdn_prefill_evas
-    from vllm_fl.dispatch.backends.vendor.evas.patches.qwen2_moe_gate import (
-        patch_qwen2_moe_gate,
-    )
     from vllm_fl.dispatch.backends.vendor.evas.patches.qwen3_next_qkv_gate import (
         patch_qwen3_next_qkv_gate,
     )
@@ -611,8 +607,6 @@ def test_evas_gdn_prefill_dense_guard_and_qkv_gate_patch():
 
     patch_qwen3_next_qkv_gate()
     assert getattr(Qwen3NextAttention._project_qkv_gate, "_lpu_qkv_gate_patched", False)
-    patch_qwen2_moe_gate()
-    assert getattr(Qwen2MoeMLP.forward, "_lpu_moe_gate_patched", False)
 
 
 def test_evas_block_table_batched_slot_mapping_cp_and_bounds():

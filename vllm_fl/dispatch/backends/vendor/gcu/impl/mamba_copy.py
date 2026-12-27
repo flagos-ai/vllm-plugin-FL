@@ -12,7 +12,9 @@ from functools import wraps
 import numpy as np
 import torch
 
-from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MambaSpec
+
+from vllm_fl.kv_cache import layer_cache_spec
 
 from . import kv_zeroer
 
@@ -131,13 +133,8 @@ def translate_mamba_copy_buffers(copy_bufs) -> None:
 
 def _mamba_tensors(kv_cache_config, kv_caches):
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
         for name in group.layer_names:
-            layer_spec = (
-                spec.kv_cache_specs[name]
-                if isinstance(spec, UniformTypeKVCacheSpecs)
-                else spec
-            )
+            layer_spec = layer_cache_spec(group, name)
             if isinstance(layer_spec, MambaSpec):
                 # The real 0.28 runner returns an int8 page tensor here; the
                 # bound layer's conv/SSM views share this backing storage.

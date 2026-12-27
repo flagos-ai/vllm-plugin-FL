@@ -32,7 +32,7 @@ def prepare_metax_v2_runtime(vllm_config) -> bool:
     """
     if not (
         getattr(current_platform, "vendor_name", None) == "metax"
-        and vllm_config.use_v2_model_runner
+        and getattr(vllm_config, "use_v2_model_runner", True)
     ):
         return False
 

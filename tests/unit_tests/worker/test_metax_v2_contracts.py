@@ -62,7 +62,9 @@ def _exec_nodes(path, names, namespace):
 @pytest.fixture
 def runtime(monkeypatch):
     state = SimpleNamespace(native=False, queries=[], imports=[], weak_calls=[])
-    state.platform = SimpleNamespace(vendor_name="metax", device_type="cpu")
+    state.platform = SimpleNamespace(
+        vendor_name="metax", device_type="cpu", is_confidential_compute=lambda: False
+    )
     state.buffers = ModuleType("buffer_utils_contract")
     state.original_uva = lambda: True
     state.weak = ModuleType("torch_utils_contract")
@@ -118,6 +120,7 @@ def runtime(monkeypatch):
         Iterable=Iterable,
         _DEFAULT_MAX_CONCURRENCY=2,
         is_uva_available=state.original_uva,
+        is_pin_memory_available=lambda: False,  # CPU fixture
         logger=SimpleNamespace(warning_once=lambda *a: None),
     )
     _exec_nodes(
@@ -258,8 +261,14 @@ def test_platform_selects_metax_config_aware_wrapper_factory(vendor, device, exp
     assert platform.get_static_graph_wrapper_cls() == expected
 
 
-@pytest.mark.parametrize("use_v2", [True, False])
-def test_metax_wrapper_factory_uses_the_supplied_vllm_config(use_v2):
+def test_metax_runtime_uses_native_runner_without_legacy_switch(runtime):
+    runtime.native = True
+    assert runtime.prepare(SimpleNamespace())
+    assert runtime.weak.weak_ref_tensor is runtime.metax_weak
+
+
+@pytest.mark.parametrize("switch,use_v2", [(True, True), (False, False), (None, True)])
+def test_metax_wrapper_factory_uses_the_supplied_vllm_config(switch, use_v2):
     class NativeGraph:
         def __init__(self, *args):
             self.args = args
@@ -279,7 +288,11 @@ def test_metax_wrapper_factory_uses_the_supplied_vllm_config(use_v2):
         ROOT / "vllm_fl/compilation/graph.py", {"make_metax_graph_wrapper"}, scope
     )
     runnable, mode, options = object(), object(), object()
-    config = SimpleNamespace(use_v2_model_runner=use_v2)
+    config = (
+        SimpleNamespace()
+        if switch is None
+        else SimpleNamespace(use_v2_model_runner=switch)
+    )
     graph = scope["make_metax_graph_wrapper"](
         runnable=runnable,
         vllm_config=config,

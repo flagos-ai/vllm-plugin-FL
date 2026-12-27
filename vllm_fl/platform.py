@@ -54,7 +54,7 @@ def _metax_uses_v2_runner() -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    return config is not None and config.use_v2_model_runner
+    return config is not None and getattr(config, "use_v2_model_runner", True)
 
 
 def _vllm_c_available() -> bool:
@@ -1079,7 +1079,7 @@ class PlatformFL(Platform):
             from vllm.config import get_current_vllm_config_or_none
 
             config = get_current_vllm_config_or_none()
-            if config is not None and config.use_v2_model_runner:
+            if config is not None and getattr(config, "use_v2_model_runner", True):
                 # V2's graph profiler manages the upstream wrapper registry.
                 return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
         return "vllm_fl.compilation.graph.GraphWrapper"

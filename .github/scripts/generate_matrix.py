@@ -422,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--device",
         default=None,
-        help="Device name to check when --check-models is set.",
+        help="Restrict matrix generation or model checks to this device.",
     )
     parser.add_argument(
         "--cases",
@@ -442,6 +442,10 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_platform(args.platform)
     devices = get_device_sections(config)
+    if args.device:
+        if args.device not in devices:
+            parser.error(f"No tests defined for {args.platform}/{args.device}")
+        devices = [args.device]
     unsupported = config.get("unsupported_features", [])
 
     if not devices:

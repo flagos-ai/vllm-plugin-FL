@@ -16,7 +16,10 @@ from typing import ClassVar
 import torch
 
 from vllm.config import VllmConfig
-from vllm.utils.torch_utils import is_quantized_kv_cache
+try:
+    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+except ImportError:  # vLLM 0.32
+    from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,

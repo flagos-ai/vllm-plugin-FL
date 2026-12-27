@@ -110,14 +110,7 @@ a100:
       exclude: []
     unit:
       include: "*"
-      # Excluded pending upstream reconciliation of the #689 forward-sync
-      # merge, which paired the 0.4.0-line registry implementation (native
-      # present -> skip fallback, no _libs) with #615's fallback-behavior
-      # tests, and carried 0.28-targeted musa tests onto the 0.32 stack.
-      exclude:
-        - test_op_schema_registry.py
-        - test_musa_collective_splitting.py
-        - test_musa_accelerator_patch.py
+      exclude: []
     benchmark:
       pr:
         enabled: true
@@ -131,13 +124,7 @@ h20:
   tests:
     unit:
       include: "*"
-      # Same #689-reconciliation excludes as a100 (see above); the registry
-      # pair also failed h20-only before the rebase (dsw-worker Hopper
-      # specificity, bisection 11-03) — tracked with the upstream owner.
-      exclude:
-        - test_op_schema_registry.py
-        - test_musa_collective_splitting.py
-        - test_musa_accelerator_patch.py
+      exclude: []
     e2e:
       pr:
         inference:

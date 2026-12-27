@@ -50,6 +50,10 @@ class _FakePlatform:
         return False
 
     @classmethod
+    def is_cuda(cls):
+        return True
+
+    @classmethod
     def is_rocm(cls):
         return False
 
@@ -69,7 +73,9 @@ def _fake_worker():
     return types.SimpleNamespace(
         use_v2_model_runner=True,
         vllm_config=vllm_config,
-        model_runner=types.SimpleNamespace(is_pooling_model=True),
+        model_runner=types.SimpleNamespace(
+            is_pooling_model=True, extensible_kv_cache=None
+        ),
         get_model=object,
     )
 
@@ -84,7 +90,8 @@ def _recorder(records, name):
 _WARMUP_NAMES = (
     "qwen_triton_warmup",
     "qwen_vl_triton_warmup",
-    "mamba_triton_warmup",
+    "replayssm_lifecycle_warmup",
+    "_warmup_skinny_gemm",
     "b12x_warmup",
     "flashinfer_sparse_mla_decode_autotune_warmup",
     "deepseek_v4_sparse_mla_attention_warmup",
@@ -96,6 +103,11 @@ _WARMUP_NAMES = (
 
 def _stub_kernel_warmup(monkeypatch, kw, records):
     monkeypatch.setattr(kw, "current_platform", _FakePlatform())
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: types.SimpleNamespace(world_size=1)
+    )
     monkeypatch.setattr(kw, "has_flashinfer", lambda: True)
     monkeypatch.setattr(kw, "is_deep_gemm_supported", lambda: False)
     monkeypatch.setattr(
@@ -109,7 +121,20 @@ def _stub_kernel_warmup(monkeypatch, kw, records):
     )
     for name in _WARMUP_NAMES:
         monkeypatch.setattr(kw, name, _recorder(records, name))
+    import sys
+
     import vllm.model_executor.warmup.minimax_m3_msa_warmup as mini
+    import vllm.model_executor.warmup.step5_dsa_warmup as step5
+
+    monkeypatch.setattr(
+        step5, "step5_dsa_warmup", _recorder(records, "step5_dsa_warmup")
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.minimax_m3",
+        types.ModuleType("vllm.models.minimax_m3"),
+    )
 
     monkeypatch.setattr(mini, "minimax_m3_msa_warmup", _recorder(records, "minimax"))
 
@@ -144,7 +169,9 @@ def test_non_cuda_skips_capability_gated_warmups(monkeypatch, kw):
     for name in (
         "qwen_triton_warmup",
         "qwen_vl_triton_warmup",
-        "mamba_triton_warmup",
+        "replayssm_lifecycle_warmup",
+        "step5_dsa_warmup",
+        "_warmup_skinny_gemm",
         "b12x_warmup",
         "_warmup_gemm_rs_ar",
         "cutedsl_warmup",

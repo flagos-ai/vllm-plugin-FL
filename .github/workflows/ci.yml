@@ -80,6 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      nvidia_devices: ${{ steps.nvidia.outputs.devices || '[""]' }}
       # The 0.36.0 development branch currently targets NVIDIA only.
       platforms: >-
         ${{ (github.base_ref || github.ref_name) == '0.36.0-dev' &&
@@ -135,6 +136,21 @@ jobs:
             echo "file=" >> "$GITHUB_OUTPUT"
             echo "workflow_dispatch — no diff filtering"
           fi
+      - id: nvidia
+        if: (github.base_ref || github.ref_name) == '0.36.0-dev'
+        name: Discover independent NVIDIA device queues
+        run: |
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json
+          import pathlib
+          import yaml
+
+          config = yaml.safe_load(pathlib.Path(".github/configs/nvidia.yml").read_text())
+          devices = list(config["devices"])
+          if not {"a100", "h20"}.issubset(devices):
+              raise SystemExit("NVIDIA PR CI requires both A100 and H20")
+          print(f"devices={json.dumps(devices)}")
+          PYTHON
       - id: detect
         run: |
           if [ -n "${{ steps.changed.outputs.file }}" ]; then
@@ -153,9 +169,15 @@ jobs:
   test-nvidia:
     needs: discover
     if: contains(fromJson(needs.discover.outputs.platforms), 'nvidia')
+    # A queued A100 worker must not hold back the H20 E2E tests (or vice versa).
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJson(needs.discover.outputs.nvidia_devices) }}
     uses: ./.github/workflows/_platform_test.yml
     with:
       platform: nvidia
+      device: ${{ matrix.device }}
       ci_stage: pr
       run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
       run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}

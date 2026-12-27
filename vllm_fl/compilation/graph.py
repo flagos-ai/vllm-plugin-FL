@@ -332,7 +332,7 @@ def make_metax_graph_wrapper(
     graph_runtime: Any | None = None,
 ) -> "CUDAGraphWrapper | GraphWrapper":
     """Build the wrapper from the config passed by the upstream compiler."""
-    if vllm_config.use_v2_model_runner:
+    if getattr(vllm_config, "use_v2_model_runner", True):
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
 
         return CUDAGraphWrapper(runnable, vllm_config, runtime_mode, cudagraph_options)
