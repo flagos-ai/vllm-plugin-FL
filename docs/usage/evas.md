@@ -168,12 +168,34 @@ LPU.
 - **Memory.** A die holds 24 GiB. `ENABLE_DOUBLE_DIE=1` exposes both dies as one
   device, which is the configuration the recorded runs use.
 
-### Model runner
+### Model runner boundary (V2)
 
-The EVAS kernel replacements and segmented LPUGraph manager target
-`vllm.v1.worker.gpu.model_runner.GPUModelRunner`. In vLLM 0.36 this is the
-only GPU runner. The historical vendor gate results below apply to the
-versions specified in each run.
+The 0.5 line runs vLLM's **V2 model runner**. The kernel replacements this
+backend installs (block table, input batch, sampler, logit bias, logprob,
+grammar bitmask) and its segmented LPUGraph manager all bind V2 seams; the V1
+`ModelRunnerFL` path is not adapted and is not a fallback.
+
+Configurations that would need `VLLM_USE_V2_MODEL_RUNNER=0` -- that is, the
+features vLLM 0.32 itself routes to V1 because V2 does not implement them --
+are outside this backend's scope:
+
+| Configuration selecting V1 | Status on EVAS |
+|---|---|
+| `external_launcher` backend with pipeline parallelism > 1 | Not adapted |
+| Speculative methods `suffix`, `medusa`, `mlp_speculator`, `custom_class` | Not adapted |
+| EAGLE parallel drafting (`parallel_drafting` outside `dflash`/`dspark`) | Not adapted |
+| Heterogeneous-vocabulary draft models | Not adapted |
+| `ubatching` / DBO features listed by vLLM as V2-unsupported | Not adapted |
+| Explicit `VLLM_USE_V2_MODEL_RUNNER=0` | Not adapted |
+
+This boundary is the same one the recorded gates ran under: every serve log of
+the 0.5 matrix reports `Using V2 Model Runner`, and the engine builds
+the upstream `vllm.v1.worker.gpu.model_runner.GPUModelRunner` with EVAS patches.
+To confirm the actual runner for a deployment, read that line in the serve log
+or check `use_v2_model_runner=True` on the resolved config. Seeing the V1
+runner means the configuration has
+left the supported set, not that a fallback exists. The 0.3 line has a separate
+backend and is not described by this section.
 
 ## 1. Check the host
 

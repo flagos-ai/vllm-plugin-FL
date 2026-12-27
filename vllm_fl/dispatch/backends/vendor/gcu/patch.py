@@ -45,6 +45,8 @@ def apply_gcu_patches() -> None:
     # passes; install the generator-aware shim before any sampling runs.
     from vllm_fl.patches.exponential_compat import apply_exponential_compat
 
+    from .impl.mamba_copy import apply_mamba_copy_gcu_patch
+
     apply_exponential_compat()
     apply_bilinear_pos_embed_gcu_patch()
     apply_causal_conv1d_gcu_patch()
@@ -54,6 +56,7 @@ def apply_gcu_patches() -> None:
     apply_logprob_gcu_patch()
     apply_fused_recurrent_packed_decode_gcu_patch()
     apply_kv_zeroer_gcu_patch()
+    apply_mamba_copy_gcu_patch()
     apply_index_fill_gcu_patch()
     apply_inductor_gcu_patch()
     apply_vocab_mask_gcu_patch()

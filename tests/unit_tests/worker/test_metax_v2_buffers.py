@@ -29,11 +29,12 @@ def metax_v2_runtime(monkeypatch):
 
     assert current_platform.vendor_name == "metax"
     assert current_platform.device_type == "cuda"
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     # Register restoration before invoking the real production adapter. Do not
     # replace buffer classes, kernels, platform predicates or CUDA primitives.
     monkeypatch.setattr(buffer_utils, "is_uva_available", buffer_utils.is_uva_available)
     monkeypatch.setattr(torch_utils, "weak_ref_tensor", torch_utils.weak_ref_tensor)
-    assert prepare_metax_v2_runtime(SimpleNamespace())
+    assert prepare_metax_v2_runtime(SimpleNamespace(use_v2_model_runner=True))
     try:
         native_view = torch._C._dispatch_has_kernel_for_dispatch_key(
             "_C::get_cuda_view_from_cpu_tensor", "CPU"
@@ -312,7 +313,7 @@ def test_metax_v2_native_graph_nondefault_stream_values(metax_v2_runtime, dtype,
             cudagraph_capture_sizes=[rows],
         )
     )
-    assert not hasattr(config, "use_v2_model_runner")
+    assert config.use_v2_model_runner
     assert config.compilation_config.mode == CompilationMode.NONE
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
     stream = torch.cuda.Stream()

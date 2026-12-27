@@ -12,6 +12,7 @@ _logger = logging.getLogger(__name__)
 
 for _patch in (
     "triton_compat",  # provide metadata required by vLLM's JIT monitor
+    "mamba_memcpy",  # retain native tensor views for Mamba state copies
     "apply_repetition_penalties",  # route sampler to pure-torch penalties
 ):
     try:

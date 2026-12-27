@@ -259,6 +259,8 @@ and disables Torch backend autoload for native RCCL.
    FlagGems backend. Without it, dispatch falls back to `reference.torch`.
 3. **Use upstream V2 in CI.** The FL plugin reports UVA as unavailable on
    Hygon so V2 uses upstream's explicit-copy `NonUvaBuffer` path.
+   `VLLM_USE_V2_MODEL_RUNNER=0` selects the plugin's V1 `ModelRunnerFL` for
+   manual compatibility testing.
 4. **Blacklist `zeros` / `zero_` in the Hygon dispatch policy.** FlagGems'
    Triton zero kernels pass the element count as int32, so zeroing the multi-GB
    KV-cache backing buffer (`> 2**31` int8 elements) fails with

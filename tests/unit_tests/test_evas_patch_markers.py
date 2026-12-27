@@ -30,6 +30,7 @@ from vllm_fl.dispatch.backends.vendor.evas.patches import (
     mm_pos_embed,
     nonblocking_copy,
     platform_compat,
+    qwen2_moe_gate,
     qwen3_next_qkv_gate,
     rms_norm_operands,
     rotary,
@@ -601,6 +602,46 @@ def test_mm_pos_embed_marker_rolls_back_and_retries(monkeypatch, fresh_undo):
 
     _patch_utils.undo_to(fresh_undo)
     assert Qwen3_VisionTransformer.fast_pos_embed_interpolate is original
+
+
+def test_qwen2_moe_gate_marker_rolls_back_and_retries(monkeypatch, transaction):
+    original = _old
+
+    class Qwen2MoeMLP:
+        forward = original
+
+    _install_fake(
+        monkeypatch,
+        "vllm.model_executor.models.qwen2_moe",
+        Qwen2MoeMLP=Qwen2MoeMLP,
+    )
+    monkeypatch.setattr(qwen2_moe_gate, "_PATCHED", False)
+    captured = {}
+
+    def fail():
+        current = Qwen2MoeMLP.forward
+        assert current is not original
+        assert _patch_utils.is_patched(current, "_lpu_moe_gate_patched")
+        captured["replacement"] = current
+        raise RuntimeError("late failure")
+
+    def restored():
+        assert Qwen2MoeMLP.forward is original
+        assert not hasattr(captured["replacement"], "_lpu_moe_gate_patched")
+        assert qwen2_moe_gate._PATCHED is False
+
+    def installed():
+        assert Qwen2MoeMLP.forward is not original
+        assert _patch_utils.is_patched(Qwen2MoeMLP.forward, "_lpu_moe_gate_patched")
+        assert qwen2_moe_gate._PATCHED is True
+
+    _assert_group_aborted_and_retried(
+        monkeypatch,
+        ("qwen2_moe_gate", "patch_qwen2_moe_gate"),
+        fail,
+        restored,
+        installed,
+    )
 
 
 def test_qwen3_next_qkv_gate_marker_rolls_back_and_retries(monkeypatch, transaction):

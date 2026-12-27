@@ -77,6 +77,6 @@ def install_v2_runner_compat() -> None:
     # resolves for this platform instead.
     from vllm.v1.worker.gpu import cudagraph_utils
 
-    from vllm_fl.worker.graph_capture import device_graph_capture as fl_graph_capture
+    from vllm_fl.worker.model_runner import graph_capture as fl_graph_capture
 
     cudagraph_utils.graph_capture = fl_graph_capture

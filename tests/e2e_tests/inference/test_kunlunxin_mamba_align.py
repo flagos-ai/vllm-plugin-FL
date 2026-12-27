@@ -69,7 +69,7 @@ class MambaCacheInspection:
 def assert_mamba_align_prefix_reuse(llm):
     """Check actual Mamba cache reuse across a decode block boundary."""
     config = llm.llm_engine.vllm_config
-    assert not hasattr(config, "use_v2_model_runner")
+    assert config.use_v2_model_runner
     assert config.compilation_config.cudagraph_mode.has_full_cudagraphs() == (
         not config.model_config.enforce_eager
     )
@@ -131,7 +131,7 @@ def test_mamba_align_prefix_cache(
     # the same execution mode with prefix caching off as an independent oracle.
     with _engine(model, enforce_eager=enforce_eager, prefix_caching=False) as llm:
         config = llm.llm_engine.vllm_config
-        assert not hasattr(config, "use_v2_model_runner")
+        assert config.use_v2_model_runner
         assert config.compilation_config.cudagraph_mode.has_full_cudagraphs() == (
             not enforce_eager
         )

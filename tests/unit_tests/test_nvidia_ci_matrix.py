@@ -3,15 +3,32 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/generate_matrix.py"
+
+
+def test_cuda_image_matches_nvidia_ci():
+    config = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())
+    image = config["ci_image"]
+    assert re.fullmatch(r"harbor\.baai\.ac\.cn/plugin/\S+@sha256:[0-9a-f]{64}", image)
+    dockerfile = (ROOT / "docker/cuda/Dockerfile").read_text()
+    assert (
+        next(
+            line.split()[1]
+            for line in dockerfile.splitlines()
+            if line.startswith("FROM ")
+        )
+        == image
+    )
 
 
 def _generate(tmp_path, stage):

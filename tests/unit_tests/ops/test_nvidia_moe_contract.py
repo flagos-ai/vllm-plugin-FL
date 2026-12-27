@@ -14,9 +14,6 @@ from vllm_fl import utils
 from vllm_fl.ops.fused_moe import fused_moe_utils as moe, router
 from vllm_fl.quantization.w8a8.moe import _uses_standard_layout
 
-if not hasattr(FusedMoEActivationFormat, "PaddedStandard"):
-    pytest.skip("Requires the vLLM 0.36 MoE layouts", allow_module_level=True)
-
 
 @pytest.fixture
 def cuda_oracle(monkeypatch):

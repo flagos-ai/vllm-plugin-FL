@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Sunrise device initialization for the upstream GPU worker."""
+# init_device is adapted from vLLM v0.32.0/vllm/v1/worker/gpu_worker.py.
+"""Sunrise worker retaining the official vLLM 0.32 worker protocol."""
 
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ _sample_tokens = inspect.unwrap(upstream.Worker.sample_tokens)
 
 
 class SunriseWorker(upstream.Worker):
-    """Use native scheduling, KV allocation and weight-transfer contracts."""
+    """Use native v0.32 scheduling, KV allocation and weight-transfer contracts."""
 
     def __init__(self, *args, **kwargs):
         if current_platform.device_type != "ptpu":
@@ -50,7 +51,7 @@ class SunriseWorker(upstream.Worker):
         return nullcontext()
 
     def init_device(self):
-        """The upstream initialization sequence with native PTPU device operations."""
+        """The v0.32 initialization sequence with native PTPU device operations."""
         apply_sunrise_patches()
         if self.device_config.device_type != "ptpu":
             raise RuntimeError(
@@ -132,9 +133,14 @@ class SunriseWorker(upstream.Worker):
         self._init_workspace_and_model_runner()
 
     def _make_model_runner(self):
-        from vllm_fl.worker.sunrise_v2_model_runner import SunriseV2ModelRunner
+        if self.use_v2_model_runner:
+            from vllm_fl.worker.sunrise_v2_model_runner import SunriseV2ModelRunner
 
-        return SunriseV2ModelRunner(self.vllm_config, self.device)
+            upstream.logger.info("Using Sunrise Model Runner V2")
+            return SunriseV2ModelRunner(self.vllm_config, self.device)
+        from vllm_fl.worker.sunrise_model_runner import SunriseModelRunner
+
+        return SunriseModelRunner(self.vllm_config, self.device)
 
     def synchronize_device(self) -> None:
         current_platform.torch_device_fn.synchronize()

@@ -88,6 +88,7 @@ def apply_mamba_align_compat() -> None:
         is_conv_state_dim_first,
     )
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
     from vllm.v1.worker.gpu.model_states import mamba_hybrid
     from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
@@ -119,7 +120,9 @@ def apply_mamba_align_compat() -> None:
                 conv_states = []
                 temporal_states = []
                 for layer_name in group.layer_names:
-                    spec = group.kv_cache_specs[layer_name]
+                    spec = group.kv_cache_spec
+                    if isinstance(spec, UniformTypeKVCacheSpecs):
+                        spec = spec.kv_cache_specs[layer_name]
                     funcs = mamba_state_copy_funcs[spec.mamba_type]
                     caches = forward_context[layer_name].kv_cache
                     for state, copy_func in zip(caches, funcs):

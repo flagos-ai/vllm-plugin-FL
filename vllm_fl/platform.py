@@ -522,7 +522,7 @@ class PlatformFL(Platform):
                 raise ValueError(
                     "Tsingmicro TXDA does not support speculative decoding; "
                     "the fused speculative Mamba state-copy path is unsupported. "
-                    "Remove --speculative-config to use the TXDA runner."
+                    "Remove --speculative-config to use the FL/V1 runner."
                 )
             parallel_config.disable_custom_all_reduce = True
             if any(
@@ -763,9 +763,6 @@ class PlatformFL(Platform):
             scheduler_config.async_scheduling = False
 
         if cls.device_type == "cuda" and cls.vendor_name == "kunlunxin":
-            # Configure the 0.36 graph manager directly. FULL_DECODE_ONLY
-            # already excludes non-uniform batches from FULL dispatch.
-            compilation_config.use_breakable_cudagraph = True
             # P800 uses native decode graphs. Inductor and PIECEWISE capture
             # can fault on the first real request on this runtime.
             compilation_config.mode = CompilationMode.NONE
@@ -1072,7 +1069,12 @@ class PlatformFL(Platform):
         if getattr(cls, "vendor_name", None) == "metax":
             return "vllm_fl.compilation.graph.make_metax_graph_wrapper"
         if getattr(cls, "vendor_name", None) == "amd":
-            return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            if config is not None and config.use_v2_model_runner:
+                # V2's graph profiler manages the upstream wrapper registry.
+                return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
         return "vllm_fl.compilation.graph.GraphWrapper"
 
     @classmethod

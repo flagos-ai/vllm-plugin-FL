@@ -2,7 +2,8 @@
 
 vLLM-Plugin-FL supports vLLM **0.32.0** on Moore Threads MUSA with the upstream
 V2 model runner by default (as on NVIDIA), native MCCL communication and
-piecewise MUSA graph capture. These version-specific results apply to the original vendor build.
+piecewise MUSA graph capture. `VLLM_USE_V2_MODEL_RUNNER=0` selects the V1
+`ModelRunnerFL` fallback.
 
 ## Runtime requirements
 
@@ -138,6 +139,7 @@ variables serve different layers:
 | `VLLM_PLUGINS=fl` | Enable the FL platform/model plugin in vLLM. |
 | `MTHREADS_VISIBLE_DEVICES` | Give the Mthreads container runtime the allocated **host physical** card IDs. Never replace a job's allocation with `all`. |
 | `MUSA_VISIBLE_DEVICES` | Limit the MUSA SDK/TorchMUSA logical device IDs inside the container. The single exposed card in this example is logical `0`, even when its host ID is different. |
+| `VLLM_USE_V2_MODEL_RUNNER` | Optional. MUSA runs the upstream V2 runner by default, as on NVIDIA. The plugin binds the `torch.cuda` stream/event/graph/device-property APIs the V2 internals use to their `torch.musa` counterparts and takes the explicit-copy buffer path, because MUSA can pin host memory but cannot map it into the device address space. Set `0` to use the V1 `ModelRunnerFL` instead. The V2 kernel warmup needs extra temporary device memory, so keep `--gpu-memory-utilization` at or below `0.6`. |
 | `USE_FLAGTUNE` | The plugin sets `USE_FLAGTUNE=0` on MUSA so FlagGems does not fetch the FlagTune cost-model bundle; set `VLLM_FL_MUSA_FLAGTUNE=1` to opt back in. |
 
 CI inherits `MTHREADS_VISIBLE_DEVICES` from the runner. The runner must export its
@@ -228,7 +230,8 @@ non-empty `choices[0].message.content`. Stop the server with Ctrl-C, then `exit`
 the container shell; `--rm` removes this container. If port 8000 is occupied,
 change the host side of `--publish` and the two curl URLs together.
 
-MUSA uses the upstream model runner and MCCL communication. The default
+MUSA runs the upstream V2 model runner by default and uses MCCL communication;
+`VLLM_USE_V2_MODEL_RUNNER=0` selects the V1 `ModelRunnerFL`. The default
 compiler adapter is FX/eager: Dynamo tracing, piecewise splitting and native
 graph replay remain enabled. This setting is different from `--enforce-eager`,
 which disables graph execution. Explicit Inductor selection remains experimental
@@ -279,6 +282,8 @@ they do not establish a latency or throughput guarantee.
   device-property APIs the V2 internals use are bound to their `torch.musa`
   counterparts, and UVA buffers take the explicit device-copy path because MUSA
   can pin host memory but cannot map it into the device address space.
+  `VLLM_USE_V2_MODEL_RUNNER=0` still selects the V1 `ModelRunnerFL`; hybrid
+  GDN/mamba models need `mamba_cache_mode=none` on that path.
 - FULL cudagraph mode is unsupported; graph runs stay PIECEWISE.
 - MoE `topk_softmax` is routed through the plugin dispatch (FlagGems/reference).
   The 0.32 `is_padding` mask is applied after the FL routing kernel when the

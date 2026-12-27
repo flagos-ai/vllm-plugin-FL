@@ -75,7 +75,7 @@ installation steps under "Install the target software" below call out the extra
 | FlagGems | `5.5.0.dev1+g1c93bb08c` |
 | FlagGems-vLLM | `0.3.0.dev1` |
 | torch | Vendor TXDA build, `2.13.0+cpu` |
-| Model runner | Use the upstream GPU runner on vLLM 0.36. |
+| Model runner | FL/V1 (`VLLM_USE_V2_MODEL_RUNNER=0`) by default; the upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` |
 
 Two stack properties the code depends on:
 
@@ -267,6 +267,7 @@ test -f "$FLAGCX_PATH/build/lib/libflagcx.so"
 export LD_LIBRARY_PATH="$FLAGCX_PATH/build/lib:${LD_LIBRARY_PATH:-}"
 export GEMS_VENDOR=tsingmicro
 export VLLM_PLUGINS=fl
+export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=30
 export TXDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export FL_BACKEND=tsingmicro

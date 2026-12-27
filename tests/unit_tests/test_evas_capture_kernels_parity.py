@@ -7,6 +7,7 @@ so eager e2e runs never exercise the ``M == 1`` capture half in isolation.
 These tests pin kernel output against the reference implementation:
 
 * ``_vocab_mask_kernel``       vs upstream ``get_masked_input_and_mask``
+* ``_sigmoid_gate_mul_kernel`` vs ``F.sigmoid(gate) * x``
 * ``_split_qkv_gate_kernel``   vs upstream ``split`` + ``view`` + ``chunk``
 * ``_lpu_gemma_rms_norm``      vs upstream ``ir.ops.rms_norm`` /
   ``fused_add_rms_norm`` (what ``GemmaRMSNorm.forward_native`` calls)
@@ -25,6 +26,9 @@ any equality claim.
 import pytest
 import torch
 
+from vllm_fl.dispatch.backends.vendor.evas.patches.qwen2_moe_gate import (
+    _lpu_sigmoid_gate_mul,
+)
 from vllm_fl.dispatch.backends.vendor.evas.patches.qwen3_next_qkv_gate import (
     _lpu_split_qkv_gate,
 )
@@ -144,6 +148,34 @@ def test_vocab_mask_kernel_single_element():
         )
         assert torch.equal(got_out.cpu(), ref_out)
         assert torch.equal(got_mask.cpu(), ref_mask)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("m,d", [(1, 64), (5, 64), (1, 100), (4, 1)])
+def test_sigmoid_gate_mul_matches_torch(dtype, m, d):
+    _require_lpu()
+    from tests.utils.device_utils import get_device
+
+    device = get_device()
+    torch.manual_seed(0)
+    gate = torch.randn((m, 1), dtype=dtype, device=device)
+    x = torch.randn((m, d), dtype=dtype, device=device)
+    got = _lpu_sigmoid_gate_mul(gate, x).cpu()
+    ref = torch.nn.functional.sigmoid(gate.cpu()) * x.cpu()
+    assert got.shape == ref.shape
+    assert got.dtype == ref.dtype
+    # The kernel rounds sigmoid into the x dtype before multiplying, which is
+    # the same two-step rounding torch performs (sigmoid -> dtype, then the
+    # product -> dtype). bf16 (the production dtype) is bitwise; fp32 can differ
+    # by one ulp on some shapes because the exp implementations differ, so fp32
+    # pins to ulp-level tolerance instead.
+    if dtype == torch.bfloat16:
+        assert torch.equal(got, ref)
+    else:
+        assert torch.allclose(got, ref, rtol=1e-6, atol=1e-8), (
+            f"max_abs={(got - ref).abs().max().item()}"
+        )
 
 
 @pytest.mark.gpu

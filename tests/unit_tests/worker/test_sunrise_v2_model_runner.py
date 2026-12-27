@@ -171,14 +171,9 @@ def test_v2_io_scope_preserves_native_eplb_hook(runner_v2, io_active, method):
     assert state.io.advance_io_step.call_count == int(method == "sample_tokens")
 
 
-@pytest.mark.parametrize("with_draft", [True, False])
-def test_v2_installs_adapters_for_late_loaded_helpers(runner_v2, with_draft):
-    from unittest.mock import call
-
+def test_v2_installs_adapters_for_late_loaded_helpers(runner_v2):
     state = runner_v2
     runner = make_runner(state)
-    draft = object() if with_draft else None
-    runner.get_draft_model = lambda: draft
     late_helper = ModuleType("vllm.v1.worker.gpu._sunrise_late_helper_test")
     late_helper.torch = torch
     sys.modules[late_helper.__name__] = late_helper
@@ -186,8 +181,7 @@ def test_v2_installs_adapters_for_late_loaded_helpers(runner_v2, with_draft):
         assert runner.load_model() == "loaded"
         assert late_helper.torch.cuda.Stream is state.runtime.Stream
         state.io.init_io_dump_from_env.assert_called_once_with(True)
-        expected = [call(runner.model)] + ([call(draft)] if with_draft else [])
-        assert state.io.register_io_module_hooks.call_args_list == expected
+        state.io.register_io_module_hooks.assert_called_once_with(runner.model)
     finally:
         sys.modules.pop(late_helper.__name__)
 

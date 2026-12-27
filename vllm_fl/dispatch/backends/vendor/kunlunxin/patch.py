@@ -79,6 +79,7 @@ def _apply_legacy_kunlunxin_patches():
     os.environ.setdefault("VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE", "0")
 
     # RESTORED from old version: Critical Triton kernel compatibility patches
+    patch_block_table_slot_mapping()
     patch_attention_backend_registry()
 
     # Existing patches
@@ -88,6 +89,10 @@ def _apply_legacy_kunlunxin_patches():
     patch_ssm_cache_update()
     patch_sampler_rng()
 
+    # V2 model runner compatibility shims — applied in every process so that
+    # worker subprocesses (which re-import independently) also get them.  Each
+    # shim tolerates a missing upstream module and is idempotent, so they are
+    # safe to call unconditionally regardless of VLLM_USE_V2_MODEL_RUNNER.
     from vllm_fl.dispatch.backends.vendor.kunlunxin.patches.uva_compat import (
         apply_uva_compat,
     )
@@ -169,11 +174,27 @@ def patch_graph_adaptations():
     """Preflight and stage the dependent graph patches before publishing any."""
     try:
         import vllm.compilation.breakable_cudagraph as breakable
+        import vllm.v1.worker.gpu_model_runner as gpu_model_runner
+        from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+
+        import vllm_fl.worker.model_runner as fl_model_runner
         from vllm_fl.distributed.communicator import CommunicatorFL
 
         capture = breakable.BreakableCUDAGraphCapture
         wrapper = breakable.BreakableCUDAGraphWrapper
         required = (
+            (
+                CudagraphDispatcher.dispatch,
+                (
+                    "self",
+                    "num_tokens",
+                    "uniform_decode",
+                    "has_lora",
+                    "num_active_loras",
+                    "valid_modes",
+                    "invalid_modes",
+                ),
+            ),
             (wrapper.__init__, ("self", "runnable", "vllm_config")),
             (wrapper.__call__, ("self",)),
             (capture.current, ()),
@@ -182,6 +203,9 @@ def patch_graph_adaptations():
             (capture.add_eager, ("self", "fn")),
             (CommunicatorFL.all_reduce, ("self", "input_")),
             (CommunicatorFL.all_gather, ("self", "input_", "dim")),
+            (breakable.is_breakable_cudagraph_enabled, ()),
+            (gpu_model_runner.is_breakable_cudagraph_enabled, ()),
+            (fl_model_runner.is_breakable_cudagraph_enabled, ()),
         )
         for function, parameters in required:
             signature = inspect.signature(function)
@@ -191,7 +215,9 @@ def patch_graph_adaptations():
 
         replacements = []
         for prepare in (
+            patch_cudagraph_dispatcher,
             patch_v2_graph_capture,
+            patch_breakable_cudagraph_mode,
             patch_breakable_private_pools,
             patch_breakable_full_only,
             patch_graph_all_reduce,
@@ -221,13 +247,13 @@ def patch_v2_graph_capture(replacements=None):
     """Use FL's stream context for the graph capture imported by GPUModelRunner V2."""
     from importlib import import_module
 
-    from vllm_fl.worker.graph_capture import device_graph_capture
+    from vllm_fl.worker.model_runner import _device_graph_capture
 
     cudagraph_utils = import_module("vllm.v1.worker.gpu.cudagraph_utils")
     # The upstream coordinator only accepts its own CUDA and XPU
     # communicators. Replace the V2 caller's local alias for CommunicatorFL.
     _install_graph_patch(
-        cudagraph_utils, "graph_capture", device_graph_capture, replacements
+        cudagraph_utils, "graph_capture", _device_graph_capture, replacements
     )
 
 
@@ -308,6 +334,94 @@ def patch_native_piecewise_boundaries(replacements=None):
         _install_graph_patch(
             owner, name, make_boundary(original, attention), replacements
         )
+
+
+def patch_cudagraph_dispatcher(replacements=None):
+    """Keep uniform decode on FULL graphs, including padded batches.
+
+    Padding rows are isolated by the attention cache-write mask and vLLM's
+    reserved NULL recurrent-state slot. Tensor-parallel collectives use the
+    graph-aware ProcessGroup path, so padding is no longer a reason to drop
+    decode to PIECEWISE. Mixed/non-uniform batches remain outside FULL because
+    their control flow is not shape-stable.
+    """
+    try:
+        from functools import wraps
+
+        from vllm.config import CUDAGraphMode
+        from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+
+        original_dispatch = CudagraphDispatcher.dispatch
+        if getattr(original_dispatch, "_kunlunxin_uniform_full", False):
+            return
+
+        @wraps(original_dispatch)
+        def dispatch_uniform_full(
+            self,
+            num_tokens,
+            uniform_decode=False,
+            has_lora=False,
+            num_active_loras=0,
+            valid_modes=None,
+            invalid_modes=None,
+        ):
+            if not uniform_decode:
+                invalid_modes = set(invalid_modes or ())
+                invalid_modes.add(CUDAGraphMode.FULL)
+
+                # A DP re-dispatch can constrain valid_modes to FULL after the
+                # cross-rank decision.  Keep the allowed set non-empty; NONE is
+                # the only safe local fallback in that special case.
+                if valid_modes is not None and set(valid_modes) <= {CUDAGraphMode.FULL}:
+                    valid_modes = {CUDAGraphMode.NONE}
+                    invalid_modes.discard(CUDAGraphMode.NONE)
+
+            return original_dispatch(
+                self,
+                num_tokens=num_tokens,
+                uniform_decode=uniform_decode,
+                has_lora=has_lora,
+                num_active_loras=num_active_loras,
+                valid_modes=valid_modes,
+                invalid_modes=invalid_modes,
+            )
+
+        dispatch_uniform_full._kunlunxin_uniform_full = True
+        _install_graph_patch(
+            CudagraphDispatcher, "dispatch", dispatch_uniform_full, replacements
+        )
+        logger.info(
+            "Patched CudagraphDispatcher: uniform padded decode keeps FULL; "
+            "mixed batches exclude FULL"
+        )
+    except Exception as e:
+        raise RuntimeError("Failed to patch CudagraphDispatcher") from e
+
+
+def patch_breakable_cudagraph_mode(replacements=None):
+    """Enable vLLM's breakable wrapper without a process-wide env switch.
+
+    Setting ``VLLM_USE_BREAKABLE_CUDAGRAPH`` changes compilation behavior for
+    every platform.  Patch only the already imported Kunlunxin execution path
+    so PIECEWISE remains the compiled path and FULL can split into bounded
+    graph-only segments for FlagCX collectives.
+    """
+    try:
+        import vllm.compilation.breakable_cudagraph as breakable
+        import vllm.v1.worker.gpu_model_runner as gpu_model_runner
+
+        import vllm_fl.worker.model_runner as fl_model_runner
+
+        def enabled() -> bool:
+            return True
+
+        for owner in (breakable, gpu_model_runner, fl_model_runner):
+            _install_graph_patch(
+                owner, "is_breakable_cudagraph_enabled", enabled, replacements
+            )
+        logger.info("Enabled breakable cudagraph for Kunlunxin FULL graphs")
+    except Exception as e:
+        raise RuntimeError("Failed to enable breakable cudagraph") from e
 
 
 def patch_breakable_private_pools(replacements=None):
@@ -618,6 +732,96 @@ def patch_eager_all_gather(replacements=None):
 
 
 # ── RESTORED: block_table slot_mapping (Triton kernel bypass) ──
+def patch_block_table_slot_mapping():
+    """Replace Triton-based compute_slot_mapping with CPU numpy implementation.
+
+    vLLM 0.20 moved compute_slot_mapping to a Triton kernel which fails on
+    Kunlunxin XPU (err_code -714). Replace with a numpy-based approach.
+    """
+    try:
+        import torch
+
+        from vllm.v1.worker.block_table import BlockTable, SlotMappingMode
+
+        PAD_SLOT_ID = -1
+
+        def compute_slot_mapping_xpu(self, num_reqs, query_start_loc, positions):
+            if self.slot_mapping_mode == SlotMappingMode.NONE:
+                return
+
+            device = positions.device
+            num_tokens = positions.shape[0]
+
+            # Derive max_num_blocks_per_req from the block table tensor when
+            # the attribute is not present (e.g. in unit-test stubs).
+            max_num_blocks_per_req = getattr(
+                self, "max_num_blocks_per_req", self.block_table.gpu.shape[1]
+            )
+
+            total_cp_world_size = self.pcp_world_size * self.dcp_world_size
+            total_cp_rank = self.pcp_rank * self.dcp_world_size + self.dcp_rank
+
+            # Build req_indices: repeat_interleave on XPU, no CPU copy
+            counts = query_start_loc[1 : num_reqs + 1] - query_start_loc[:num_reqs]
+            req_indices = torch.repeat_interleave(
+                torch.arange(num_reqs, device=device), counts
+            )
+
+            # Direct GPU indexing: use .gpu tensors, skip .np and copy_to_gpu
+            if total_cp_world_size > 1:
+                virtual_block_size = self.block_size * total_cp_world_size
+                bt_indices = (
+                    req_indices * max_num_blocks_per_req
+                    + positions // virtual_block_size
+                )
+                block_numbers = self.block_table.gpu.view(-1)[bt_indices]
+                virtual_block_offsets = positions % virtual_block_size
+
+                # DCP controls per-token ownership; use dcp_world_size and
+                # dcp_rank (NOT total_cp_rank) so each DCP rank sees exactly
+                # block_size / dcp_world_size slots per virtual block.
+                interleave = self.cp_kv_cache_interleave_size
+                mask = (
+                    virtual_block_offsets // interleave % self.dcp_world_size
+                    == self.dcp_rank
+                )
+                block_offsets = (
+                    virtual_block_offsets // (self.dcp_world_size * interleave)
+                    * interleave
+                    + virtual_block_offsets % interleave
+                )
+                slot_vals = block_numbers * self.block_size + block_offsets
+                self.slot_mapping.gpu[:num_tokens] = torch.where(
+                    mask,
+                    slot_vals,
+                    torch.full((), PAD_SLOT_ID, dtype=slot_vals.dtype, device=device),
+                )
+            else:
+                bt_indices = (
+                    req_indices * max_num_blocks_per_req
+                    + positions // self.block_size
+                )
+                block_numbers = self.block_table.gpu.view(-1)[bt_indices]
+                block_offsets = positions % self.block_size
+                self.slot_mapping.gpu[:num_tokens] = (
+                    block_numbers * self.block_size + block_offsets
+                )
+
+            # Pad remaining slots; derive length from the slot_mapping tensor
+            # when max_num_batched_tokens is absent (unit-test stubs).
+            max_batched = getattr(
+                self, "max_num_batched_tokens", self.slot_mapping.gpu.shape[0]
+            )
+            self.slot_mapping.gpu[num_tokens:max_batched] = PAD_SLOT_ID
+
+        BlockTable.compute_slot_mapping = compute_slot_mapping_xpu
+        logger.info(
+            "Patched BlockTable.compute_slot_mapping to XPU torch path for Kunlunxin"
+        )
+    except Exception as e:
+        logger.warning("Failed to patch compute_slot_mapping: %s", e)
+
+
 # ── RESTORED: attention backend registry ──
 def patch_attention_backend_registry():
     """Register KUNLUNXIN_FL as CUSTOM in AttentionBackendEnum.

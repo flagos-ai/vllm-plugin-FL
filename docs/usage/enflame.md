@@ -189,6 +189,7 @@ L600 launch parameters:
 |---|---|
 | Tensor parallel | 1 |
 | Max model length | 32768 |
+| Runner | `WorkerFL` / `ModelRunnerFL` (V1) |
 | Eager GPU memory utilization | 0.85 |
 | Graph GPU memory utilization / max num seqs | 0.65 / 512 |
 
@@ -197,6 +198,7 @@ Required environment:
 
 ```bash
 export VLLM_PLUGINS=fl
+export VLLM_USE_V2_MODEL_RUNNER=0
 export TORCH_GCU_ENABLE_INT64_AND_UINT64=1
 export ENABLE_I64_CHECK=0
 export TORCHGCU_INDUCTOR_ENABLE=1
