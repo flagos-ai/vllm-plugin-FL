@@ -25,8 +25,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---- Version defaults (override via environment variables) ----
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
-UV_VERSION="${UV_VERSION:-0.7.12}"
-CUDA_VERSION="${CUDA_VERSION:-12.8.1}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 VLLM_VERSION="${VLLM_VERSION:-0.19.0}"
 METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-}"
@@ -104,11 +102,9 @@ OPTIONS:
 
 VERSIONS (override via environment variables):
     PYTHON_VERSION       Python version (default: ${PYTHON_VERSION})
-    UV_VERSION           uv version (default: ${UV_VERSION})
     VLLM_VERSION         vLLM version (default: ${VLLM_VERSION})
     UBUNTU_VERSION       Ubuntu version (default: ${UBUNTU_VERSION})
-  CUDA:
-    CUDA_VERSION         CUDA version (default: ${CUDA_VERSION})
+  CUDA uses the prebuilt Harbor image pinned in docker/cuda/Dockerfile.
   Sunrise:
     SUNRISE_BASE_IMAGE   Sunrise vendor stack (default: ${SUNRISE_BASE_IMAGE})
     SUNRISE_VLLM_VERSION vLLM empty version (default: ${SUNRISE_VLLM_VERSION})
@@ -158,7 +154,7 @@ EXAMPLES:
     # Build CUDA dev image
     ./build.sh --target dev
 
-    # Build the NVIDIA vLLM 0.36.0 native CUDA CI image
+    # Use the prebuilt NVIDIA vLLM 0.36.0 runtime for CI
     ./build.sh --platform cuda --target ci
 
     # Build the Ascend dev image
@@ -253,10 +249,6 @@ BUILD_ARGS=()
 
 if [[ "${PLATFORM}" == "cuda" ]]; then
     VLLM_VERSION="0.36.0"
-    # The CUDA installer reads the builder wheels via a read-only build mount.
-    export DOCKER_BUILDKIT=1
-    [[ -z "${INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "PIP_INDEX_URL=${INDEX_URL}")
-    [[ -z "${EXTRA_INDEX_URL}" ]] || BUILD_ARGS+=(--build-arg "PIP_EXTRA_INDEX_URL=${EXTRA_INDEX_URL}")
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-cuda-${TARGET}"
     fi
@@ -426,7 +418,7 @@ msg "Building image: ${FULL_IMAGE}"
 msg "  Platform:       ${PLATFORM}"
 msg "  Target:         ${TARGET}"
 if [[ "${PLATFORM}" == "cuda" ]]; then
-    msg "  Stack:          official vLLM 0.36.0 / CUDA 13.2 / FlagTree 3.8 / FlagCX 0.15.0rc1"
+    msg "  Stack:          prebuilt Harbor image pinned in docker/cuda/Dockerfile"
 elif [[ "${PLATFORM}" == "ascend" ]]; then
     msg "  Base image:     ${ASCEND_BASE_IMAGE:-pinned in docker/ascend/Dockerfile}"
     msg "  Vendor stack:   preserved from the pinned FlagOS runtime image"
@@ -459,7 +451,7 @@ docker_build() {
     docker build \
         -f "${DOCKERFILE}" \
         --target "${TARGET}" \
-        "${BUILD_ARGS[@]}" \
+        ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
         ${NO_CACHE} \
         "${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}" \
         -t "${FULL_IMAGE}" \

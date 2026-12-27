@@ -15,15 +15,10 @@ native runner.
 | FlagGems-vllm | [ced601d](https://github.com/flagos-ai/FlagGems-vllm/tree/ced601d4cd0f037aacb7019293571924070fc220), explicit inference kernels |
 | FlagCX | [v0.15.0rc1](https://github.com/flagos-ai/FlagCX/tree/181edc2747bc3f8460e49538a3b533f44e53c958), NVIDIA adapter |
 
-The [builder](../../docker/cuda/build-wheels.sh) uses the LLVM archive and
-build dependencies for the NVIDIA Triton 3.8 branch. The standalone FlagCX
-wheel supplies the Torch backend and the native communication library. It is
-independent of the FlagTree build option for the legacy wrapper.
-
-The [installer](../../docker/cuda/install-runtime.sh) gives FlagTree its own
-import prefix. The stock Triton files in the official image remain intact.
-Check the loaded module path when debugging a provider mismatch. Both
-distributions can be visible in package metadata.
+FlagTree supplies Triton under `/opt/fl-runtime`. The stock Triton files in
+the base image remain intact. Check `triton.__file__` when debugging a
+provider mismatch. The standalone FlagCX wheel supplies both the Torch
+backend and the native communication library.
 
 ## Run the published image
 
@@ -70,8 +65,10 @@ read-only checkpoint avoids repeating the download.
 
 The workflow uses one device matrix and the existing unit, functional
 and task-based E2E jobs. It targets the NVIDIA upgrade branch and uses the
-pinned CUDA image with vLLM 0.36.0. Setup installs the checkout over the
-bundled wheel and checks its import path and entry points. The H20 job checks
+[pinned Harbor image](../../.github/configs/nvidia.yml) with vLLM 0.36.0.
+Setup installs only the checkout over the bundled wheel, offline. It verifies
+package versions, the import path and entry points. Missing runtime files
+fail setup immediately. The H20 job checks
 its GPU assignment and verifies the Qwen4 checkpoint before calling the
 standard model checker. These checks cover runner differences observed on
 this branch. There is no separate model or compatibility job.
@@ -90,10 +87,14 @@ Both H20 models use a 262144-token context and streaming with a 1024-token
 output limit. Each model and execution mode covers the 26 online text,
 image and mixed requests across serving and concurrent tests.
 
-## Build from source
+## Test a local checkout
 
-Use a Linux x86-64 host with NVIDIA Container Toolkit, a compatible driver,
-and complete local checkpoints. Run from a checkout of this revision.
+Run from the repository root with `MODELS_DIR` set to the absolute path of
+the model directory. The [CUDA Dockerfile](../../docker/cuda/Dockerfile)
+uses the same Harbor digest as CI. The `dev`, `ci` and `test` targets clear
+the serving entry point for shell commands. The `release` target keeps the
+published plugin and `vllm serve`. See the [appendix](#appendix-rebuild-from-the-official-vllm-image)
+to build a new serving image from a specific commit.
 
 ```bash
 bash docker/build.sh --platform cuda --target ci \
@@ -105,8 +106,7 @@ docker run --rm -it --gpus '"device=0,1"' --shm-size=32g \
   -e VLLM_PLUGINS=fl vllm-fl-local:v0.36.0-cuda-ci bash
 ```
 
-Inside the container, install the checkout without asking pip to resolve a
-different CUDA stack. Use a fresh process for each communication backend.
+Inside the container, install the checkout with the same setup script as CI. Use a fresh process for each communication backend.
 
 ```bash
 bash .github/scripts/nvidia/setup.sh
@@ -188,3 +188,195 @@ each dependency update.
 
 Keep provider selection and observed operator execution separate when
 reporting results. An end-to-end pass alone cannot certify operator coverage.
+
+## Appendix. Rebuild from the official vLLM image
+
+This optional procedure builds a local serving image from the committed
+`HEAD` and `vllm/vllm-openai:v0.36.0`. It requires a Linux x86-64 Docker
+host with BuildKit, Git, network access to the upstream sources and enough
+memory for an LLVM and CUDA build. Lower `MAX_JOBS` on smaller builders.
+The recipe verifies the source archives and wheel transfers. Package indexes
+and the plugin revision can change the resulting digest. CI always pulls
+the published image directly.
+
+Run the following block in Bash at the repository root. It creates a private
+build context containing only committed files and the build instructions.
+
+```bash
+(
+set -euo pipefail
+ctx=$(mktemp -d)
+git archive --prefix=plugin/ HEAD | tar -xf - -C "$ctx"
+cat > "$ctx/build-wheels.sh" <<'BUILD_WHEELS'
+#!/usr/bin/env bash
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+# Run in a disposable vllm/vllm-openai:v0.36.0 builder.
+set -euo pipefail
+
+wheels=$(realpath -m "${1:?output directory required}")
+mkdir -p "$wheels"
+export MAX_JOBS=${MAX_JOBS:-12}
+export CMAKE_BUILD_PARALLEL_LEVEL="$MAX_JOBS"
+export PYTHON_CPU_COUNT="$MAX_JOBS"
+export PIP_BREAK_SYSTEM_PACKAGES=1
+python3 -m pip install 'setuptools>=78,<81' 'setuptools-scm>=8,<10' wheel \
+    'cmake<4' ninja lit pybind11 scikit-build-core==0.11.0
+cd "$(mktemp -d)"
+fetch() {
+    curl -fsSL --retry 4 "$1" -o "$2"
+    echo "$3  $2" | sha256sum --check
+}
+source_tree() {
+    fetch "https://codeload.github.com/flagos-ai/$1/tar.gz/$2" "$1.tgz" "$3"
+    mkdir "$1"
+    tar -xf "$1.tgz" --strip-components=1 -C "$1"
+}
+build_wheel() {
+    python3 -m pip wheel --no-build-isolation --no-deps -w "$wheels" "$1"
+}
+
+source_tree FlagGems bc97c4f42c34327472d233561a4b5c3b924a5059 \
+    e5b50fb283fecdfafa26a71738d6bb97b5d0bcec53172f8574a62aae8aa71747
+source_tree FlagGems-vllm ced601d4cd0f037aacb7019293571924070fc220 \
+    748768b768b8a4ee33a87fc6588fe0ecdb9c1494623495bccfdde1c5d8f06799
+# FlagGems has separate setuptools constraints. Use PEP 517 build isolation.
+SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+gbc97c4f42c34 \
+    python3 -m pip wheel --no-deps -w "$wheels" ./FlagGems
+build_wheel ./FlagGems-vllm
+build_wheel PyYAML==6.0.1
+
+source_tree FlagTree 488322f7505f0241cb47832f90b50ceecdad43f8 \
+    faad573b89ab41a9758402991400f7f9f8108b4522812f5260155baefade26d5
+llvm="llvm-5f07f818-ubuntu-x64-1"
+deps=build-deps-triton_3.8.x-linux-x64.tar.gz
+fetch "https://oaitriton.blob.core.windows.net/public/llvm-builds/$llvm.tar.gz" llvm.tar.gz \
+    62dd9524eed689360882a7ae06132182b4a724ca5dfdca77667556fcef940022
+fetch "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/$deps" "$deps" \
+    bb3a3316691dfacd417c4ec230efde6d7506f7757843da18f27163eacfd49706
+tar -xf llvm.tar.gz
+(
+    unset FLAGTREE_BACKEND
+    export LLVM_SYSPATH="$PWD/$llvm"
+    export LLVM_INCLUDE_DIRS="$LLVM_SYSPATH/include" LLVM_LIBRARY_DIR="$LLVM_SYSPATH/lib"
+    bash FlagTree/python/scripts/unpack_triton_build_deps.sh "$deps" <<< y
+    # Build the independent communication wheel below.
+    USE_FLAGCX=OFF build_wheel ./FlagTree
+)
+
+git clone --branch v0.15.0rc1 --depth 1 https://github.com/flagos-ai/FlagCX.git
+test "$(git -C FlagCX rev-parse HEAD)" = 181edc2747bc3f8460e49538a3b533f44e53c958
+git -C FlagCX submodule update --init third-party/json
+nvidia=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia")')
+export CCL_HOME="$PWD/nccl"
+mkdir -p "$CCL_HOME/lib"
+ln -s "$nvidia/nccl/include" "$CCL_HOME/include"
+ln -s "$nvidia/nccl/lib/libnccl.so.2" "$CCL_HOME/lib/libnccl.so"
+export LIBRARY_PATH="/usr/local/cuda/lib64/stubs:$CCL_HOME/lib"
+export CPLUS_INCLUDE_PATH="$nvidia/cu13/include"
+# Torch 2.14 only forward declares ProcessGroup in the headers included by
+# backend_flagcx.cpp. Include the definition for that translation unit alone.
+cat > torch-cxx <<'CXX'
+#!/usr/bin/env bash
+case " $* " in
+    *backend_flagcx.cpp*) exec c++ -include torch/csrc/distributed/c10d/ProcessGroup.hpp "$@" ;;
+    *) exec c++ "$@" ;;
+esac
+CXX
+chmod +x torch-cxx
+export CXX="$PWD/torch-cxx" FLAGCX_ADAPTOR=nvidia
+export TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-"8.0;9.0"}
+export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAGCX=0.15.0rc1
+build_wheel ./FlagCX
+(cd "$wheels" && sha256sum ./*.whl > SHA256SUMS)
+BUILD_WHEELS
+
+cat > "$ctx/install-runtime.sh" <<'INSTALL_RUNTIME'
+#!/usr/bin/env bash
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+# Keep the official Torch, CUDA libraries, vLLM and stock Triton files intact.
+set -euo pipefail
+
+wheels=$(realpath "${1:?wheel directory required}")
+(cd "$wheels" && sha256sum --check SHA256SUMS)
+export PIP_BREAK_SYSTEM_PACKAGES=1
+python3 -m pip install 'sqlalchemy>=1.4.31,<2.1' pybind11 modelscope decorator \
+    'setuptools>=78,<81' 'setuptools-scm>=8,<10' wheel scikit-build-core==0.11.0
+# A private prefix avoids merging two incompatible triton/ package trees.
+python3 -m pip install --no-deps --target /opt/fl-runtime "$wheels"/*.whl
+# Importing vLLM loads the FlagCX Torch extension. A docker build has
+# no mounted driver. Scope the base image's CUDA compatibility library
+# and single-thread BLAS to this probe, never to the serving process.
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}" \
+    PYTHONPATH=/opt/fl-runtime python3 - <<'PY'
+from importlib.metadata import version
+from pathlib import Path
+from importlib.util import find_spec
+
+import torch
+import flagcx
+import triton
+
+assert find_spec("vllm._C_stable_libtorch") is not None
+
+assert version("vllm") == "0.36.0"
+assert version("torch").split("+")[0] == "2.14.0"
+assert version("flagtree") == "0.8.0"
+assert triton.__version__ == "3.8.0"
+assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")
+assert torch.distributed.is_backend_available("flagcx")
+assert version("flagcx") == "0.15.0rc1"
+assert version("flag-gems") == "0.0.0+gbc97c4f42c34"
+assert version("flaggems-vllm") == "0.3.0.dev1"
+PY
+INSTALL_RUNTIME
+
+cat > "$ctx/Dockerfile" <<'DOCKERFILE'
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+ARG BUILD_BASE_IMAGE=vllm/vllm-openai:v0.36.0
+FROM ${BUILD_BASE_IMAGE} AS builder
+ARG PIP_INDEX_URL
+ARG PIP_EXTRA_INDEX_URL
+ARG MAX_JOBS=12
+ARG TORCH_CUDA_ARCH_LIST="8.0;9.0"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git curl zlib1g-dev libxml2-dev
+COPY build-wheels.sh /tmp/
+RUN bash /tmp/build-wheels.sh /wheels
+
+COPY plugin/ /src/
+ARG PLUGIN_VERSION
+RUN SETUPTOOLS_SCM_PRETEND_VERSION="${PLUGIN_VERSION}" \
+    python3 -m pip wheel --no-build-isolation --no-deps -w /plugin-wheels /src
+
+FROM ${BUILD_BASE_IMAGE} AS base
+ARG PIP_INDEX_URL
+ARG PIP_EXTRA_INDEX_URL
+WORKDIR /workspace
+COPY install-runtime.sh /tmp/
+RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
+    bash /tmp/install-runtime.sh /wheels
+ENV PYTHONPATH=/opt/fl-runtime \
+    VLLM_PLUGINS=fl GEMS_VENDOR=nvidia USE_FLAGGEMS=1 USE_FLAGTUNE=0 \
+    FLAGCX_PATH=/opt/fl-runtime/flagcx \
+    LD_LIBRARY_PATH=/opt/fl-runtime/flagcx/lib:/usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib:${LD_LIBRARY_PATH}:/usr/local/cuda/compat
+RUN --mount=type=bind,from=builder,source=/plugin-wheels,target=/plugin-wheels \
+    apt-get update && apt-get install -y --no-install-recommends git python-is-python3 && \
+    python3 -m pip install --break-system-packages pytest pytest-cov pytest-timeout \
+        pytest-xdist pytest-json-report ruff && \
+    python3 -m pip install --break-system-packages --no-deps /plugin-wheels/*.whl
+ENTRYPOINT ["vllm", "serve"]
+DOCKERFILE
+
+DOCKER_BUILDKIT=1 docker build \
+  --build-arg "MAX_JOBS=${MAX_JOBS:-12}" \
+  --build-arg "PLUGIN_VERSION=0.36.0.dev0+g$(git rev-parse --short=12 HEAD)" \
+  -t vllm-fl-local:v0.36.0-serve "$ctx"
+)
+```
+
+To validate the result, set `IMAGE=vllm-fl-local:v0.36.0-serve` and repeat
+the `docker run` and health check in [Run the published image](#run-the-published-image).

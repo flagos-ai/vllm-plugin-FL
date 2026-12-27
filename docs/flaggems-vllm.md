@@ -2,39 +2,22 @@
 
 Compatible, explicit FlagGems operator imports use FlagGems-vllm directly.
 No environment variable or opt-in is required. `flag_gems.enable()` continues
-to own ATen registration. NVIDIA uses the full official vLLM 0.32 CUDA
-distribution and upstream V1/V2 runners. Its FlagGems development commit is
-`6fe7709e7717e49cf12bb00346719a0885f505fa`; the NVIDIA dispatch policy retains
-the ATen correctness exclusions, including floating `torch.arange` dtype inference
-and E8M0 storage operations. These provider issues also apply with native vLLM
-extensions installed. Other platforms keep their vendor settings.
+to own ATen registration. NVIDIA uses vLLM 0.36.0 with the upstream GPU
+runner and native CUDA extensions. See the [NVIDIA guide](usage/nvidia.md)
+for the pinned Harbor image, dependency revisions and setup instructions.
 
 ## Install in the NVIDIA CI image
 
-Start with the image and runtime checks in the [NVIDIA guide](usage/nvidia.md):
-
-```text
-harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci
-```
-
-In a container with this checkout mounted at `/workspace/vllm-plugin-FL`:
+With this checkout mounted at `/workspace`, run the following in the image.
 
 ```bash
-cd /workspace/vllm-plugin-FL
-bash .github/scripts/cuda/setup.sh
+cd /workspace
+bash .github/scripts/nvidia/setup.sh
 ```
 
-The installer pins FlagGems-vllm **v0.2.0**, commit
-`b5c2c2249319277ccda4d41aa0f65164bd9b2a19`. The release still reports package
-metadata `0.1.0`; the installer checks the Git repository and commit in
-`direct_url.json`. It installs with `--no-deps --no-build-isolation` and
-checks that the existing Torch, FlagTree/Triton, FlagGems, vLLM, and NumPy
-versions are preserved by that installer. The NVIDIA image preinstalls the
-package; CI setup verifies it without fetching or replacing a matching source.
-NVIDIA stack checks also verify the pinned FlagGems and FlagTree development
-wheels and the full vLLM CUDA distribution with its native extensions.
-
-The pinned FlagGems-vllm package is required for the migrated providers.
+The image includes FlagGems-vllm [ced601d](https://github.com/flagos-ai/FlagGems-vllm/tree/ced601d4cd0f037aacb7019293571924070fc220)
+with package version `0.3.0.dev1`. CI installs the local plugin and checks
+the preinstalled provider versions and native CUDA extension.
 
 ## Confirm activation
 
@@ -73,18 +56,11 @@ validated Ascend vendor paths retain their existing implementations.
 
 ## CI and local verification
 
-Every platform's setup installs the pinned package. NVIDIA CI is enabled for
-the 0.32 adaptation; other backends remain disabled pending their adaptation.
-NVIDIA retains its pinned development dependencies; other platforms retain
-their vendor runtimes.
-CUDA E2E executes each original model/task/device group once with the direct
-FlagGems-vllm providers.
-
-Run the same tests without provider-selection environment variables:
+Use the NVIDIA CI image with its default provider settings.
 
 ```bash
-python3 tests/run.py --platform cuda --scope unit
-python3 tests/run.py --platform cuda --scope functional
+python3 tests/run.py --platform nvidia --scope unit
+python3 tests/run.py --platform nvidia --scope functional
 ```
 
 For real models, run the [adaptation gate](../tools/adaptation-gate-cases/README.md)

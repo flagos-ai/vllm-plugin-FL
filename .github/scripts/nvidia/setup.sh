@@ -4,13 +4,9 @@
 set -euo pipefail
 
 export PIP_BREAK_SYSTEM_PACKAGES=1
-if [[ ! -d /opt/fl-runtime ]]; then
-    # CI can run directly on the official image or use the prebuilt ci stage.
-    apt-get update
-    apt-get install -y --no-install-recommends git curl zlib1g-dev libxml2-dev
-    wheels=$(mktemp -d)
-    bash docker/cuda/build-wheels.sh "$wheels"
-    bash docker/cuda/install-runtime.sh "$wheels"
+if [[ ! -f /opt/fl-runtime/triton/__init__.py || ! -f /opt/fl-runtime/flagcx/lib/libflagcx.so ]]; then
+    echo "Missing NVIDIA runtime. Use the Harbor image pinned in .github/configs/nvidia.yml." >&2
+    exit 1
 fi
 git config --global --add safe.directory "$(pwd)"
 
@@ -21,9 +17,8 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
     printf '%s\n' "PYTHONPATH=$PYTHONPATH" "FLAGCX_PATH=$FLAGCX_PATH" \
         "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
 fi
-# The official CUDA image already owns the vLLM and Torch dependencies.
-python3 -m pip install pytest pytest-cov pytest-timeout pytest-xdist pytest-json-report
-python3 -m pip install --no-build-isolation --no-deps -e .
+# The pinned image includes the test tools and all runtime dependencies.
+python3 -m pip install --no-index --no-build-isolation --no-deps -e .
 # Check editable resolution without prepending the working directory to sys.path.
 python3 -P - <<'CHECK'
 from importlib.metadata import entry_points, version
@@ -42,6 +37,12 @@ for group, target in (("vllm.platform_plugins", "register"), ("vllm.general_plug
     assert entries == [f"vllm_fl:{target}"], (group, entries)
 
 assert version("vllm") == "0.36.0"
+assert version("torch").split("+")[0] == "2.14.0"
+assert version("flag-gems") == "0.0.0+gbc97c4f42c34"
+assert version("flaggems-vllm") == "0.3.0.dev1"
+assert version("flagtree") == "0.8.0"
+assert version("flagcx") == "0.15.0rc1"
+assert triton.__version__ == "3.8.0"
 assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")
 assert torch.distributed.is_backend_available("flagcx")
 assert current_platform.vendor_name == "nvidia"

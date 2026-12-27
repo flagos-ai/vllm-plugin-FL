@@ -1,35 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-ARG BUILD_BASE_IMAGE=vllm/vllm-openai:v0.36.0
-FROM ${BUILD_BASE_IMAGE} AS builder
-ARG PIP_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL
-ARG MAX_JOBS=12
-ARG TORCH_CUDA_ARCH_LIST="8.0;9.0"
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git curl zlib1g-dev libxml2-dev
-COPY build-wheels.sh /tmp/
-RUN bash /tmp/build-wheels.sh /wheels
-
-FROM ${BUILD_BASE_IMAGE} AS base
-ARG PIP_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL
+# Keep the digest in sync with .github/configs/nvidia.yml.
+FROM harbor.baai.ac.cn/plugin/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612270915@sha256:f7059102176e4d17a03bfd11ab0ef28ffda1fb1c0bcc60ca49027fe30bd7c731 AS base
 WORKDIR /workspace
-COPY install-runtime.sh /tmp/
-RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
-    bash /tmp/install-runtime.sh /wheels
-ENV PYTHONPATH=/opt/fl-runtime \
-    GEMS_VENDOR=nvidia USE_FLAGGEMS=1 USE_FLAGTUNE=0 \
-    FLAGCX_PATH=/opt/fl-runtime/flagcx \
-    LD_LIBRARY_PATH=/opt/fl-runtime/flagcx/lib:/usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib:${LD_LIBRARY_PATH}
+
+# Install the checkout at job time. The release target keeps vllm serve.
+FROM base AS dev
 ENTRYPOINT []
 
-FROM base AS test
-FROM base AS release
-
-FROM base AS dev
-RUN apt-get update && apt-get install -y --no-install-recommends git python-is-python3 && \
-    python3 -m pip install --break-system-packages pytest pytest-cov pytest-timeout \
-    pytest-xdist pytest-json-report ruff pre-commit
-
+FROM dev AS test
 FROM dev AS ci
+FROM base AS release

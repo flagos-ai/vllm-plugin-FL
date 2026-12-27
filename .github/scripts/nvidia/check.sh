@@ -22,10 +22,3 @@ for index in range(count):
     print(f"Hopper device {index}: {torch.cuda.get_device_name(index)} SM90")
 PYTHON
 fi
-
-# The official image supplies python3. Later shared workflow steps call python.
-if ! command -v python >/dev/null && [[ -n "${GITHUB_PATH:-}" ]]; then
-    bin=$(mktemp -d)
-    ln -s "$(command -v python3)" "$bin/python"
-    echo "$bin" >> "$GITHUB_PATH"
-fi
