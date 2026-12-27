@@ -248,7 +248,9 @@ fi
 BUILD_ARGS=()
 
 if [[ "${PLATFORM}" == "cuda" ]]; then
-    VLLM_VERSION="0.36.0"
+    # Derive the display version and default tag from the published image.
+    VLLM_VERSION=$(sed -nE 's/^FROM [^ ]*-vllm([0-9.]+)-.*/\1/p' "$DOCKERFILE")
+    VLLM_VERSION="${VLLM_VERSION:-prebuilt}"
     if [[ -z "${IMAGE_TAG}" ]]; then
         IMAGE_TAG="v${VLLM_VERSION}-cuda-${TARGET}"
     fi

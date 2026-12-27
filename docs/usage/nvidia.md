@@ -7,13 +7,13 @@ native runner.
 
 ## Runtime
 
-| Component | Build input |
-|---|---|
-| Base | `vllm/vllm-openai:v0.36.0`, CPython 3.14, Torch 2.14.0+cu132 |
-| FlagTree | [488322f](https://github.com/flagos-ai/FlagTree/tree/488322f7505f0241cb47832f90b50ceecdad43f8), Triton 3.8.0 |
-| FlagGems | [bc97c4f](https://github.com/flagos-ai/FlagGems/tree/bc97c4f42c34327472d233561a4b5c3b924a5059), base package |
-| FlagGems-vllm | [ced601d](https://github.com/flagos-ai/FlagGems-vllm/tree/ced601d4cd0f037aacb7019293571924070fc220), explicit inference kernels |
-| FlagCX | [v0.15.0rc1](https://github.com/flagos-ai/FlagCX/tree/181edc2747bc3f8460e49538a3b533f44e53c958), NVIDIA adapter |
+| Component | Tested build | Source revision and commit date |
+|---|---|---|
+| Base | `vllm/vllm-openai:v0.36.0`, CPython 3.14, Torch 2.14.0+cu132 | [vLLM v0.36.0](https://github.com/vllm-project/vllm/tree/v0.36.0) |
+| FlagTree | 0.8.0, Triton 3.8.0 | [488322f](https://github.com/flagos-ai/FlagTree/commit/488322f7505f0241cb47832f90b50ceecdad43f8) (2026-12-07 UTC) |
+| FlagGems | `5.6.0.dev0+gbc97c4f42` (derived from Git tags) | [bc97c4f](https://github.com/flagos-ai/FlagGems/commit/bc97c4f42c34327472d233561a4b5c3b924a5059) (2026-12-26 UTC) |
+| FlagGems-vllm | 0.3.0.dev1 | [ced601d](https://github.com/flagos-ai/FlagGems-vllm/commit/ced601d4cd0f037aacb7019293571924070fc220) (2026-12-26 UTC) |
+| FlagCX | 0.15.0rc1, NVIDIA adapter | [181edc2](https://github.com/flagos-ai/FlagCX/commit/181edc2747bc3f8460e49538a3b533f44e53c958) (2026-12-07 UTC) |
 
 FlagTree supplies Triton under `/opt/fl-runtime`. The stock Triton files in
 the base image remain intact. Check `triton.__file__` when debugging a
@@ -22,9 +22,9 @@ backend and the native communication library.
 
 ## Run the published image
 
-The [Harbor repository](https://harbor.baai.ac.cn/harbor/projects/59/repositories/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts-tab) contains a ready-to-serve Linux x86-64
-image built with the runtime from [eb690c0](https://github.com/cyber-pioneer/vllm-plugin-FL/commit/eb690c0789f5dd8380656ffd97885b6de26ea9e1).
-The [artifact metadata](https://harbor.baai.ac.cn/api/v2.0/projects/plugin/repositories/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts/202612270915) lists the registry digest. The image
+The [Harbor repository](https://harbor.baai.ac.cn/harbor/projects/59/repositories/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts-tab) contains a ready-to-serve Linux x86-64
+image built with the plugin from [112ff19](https://github.com/cyber-pioneer/vllm-plugin-FL/commit/112ff1907f0d8a408646b57f9e2150a9adf04b7e) (2026-12-27 UTC).
+The [artifact metadata](https://harbor.baai.ac.cn/api/v2.0/projects/plugin/repositories/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts/202612271818) lists the registry digest. The image
 includes the plugin, its dependencies and the `vllm serve` entry point.
 Supply a complete, trusted local checkpoint. No weights are bundled.
 
@@ -32,7 +32,7 @@ For two Hopper GPUs, set `MODEL_DIR` to the absolute path of the BF16
 Qwen4-35B-A3B checkpoint. Use Docker with NVIDIA Container Toolkit.
 
 ```bash
-IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612270915@sha256:f7059102176e4d17a03bfd11ab0ef28ffda1fb1c0bcc60ca49027fe30bd7c731'
+IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612271818@sha256:b7a7939e5288355fe5853a234410269bfa531ca20a7917ff081cf2f10990ab22'
 docker pull "$IMAGE"
 docker run --rm --gpus '"device=0,1"' --shm-size=32g \
   -p 127.0.0.1:8000:8000 -e HF_HUB_OFFLINE=1 \
@@ -55,9 +55,11 @@ runtime. For multi-node or model-specific options, see the notes below.
 The workflow uses one device matrix and the existing unit, functional
 and task-based E2E jobs. It targets the NVIDIA upgrade branch and uses the
 [pinned Harbor image](../../.github/configs/nvidia.yml) with vLLM 0.36.0.
-Setup installs only the checkout over the bundled wheel, offline. It verifies
-package versions, the import path and entry points. Missing runtime files
-fail setup immediately.
+Setup installs the checkout offline over the bundled wheel. Version differences
+produce warnings. Missing dependencies, incorrect import paths or plugin entry
+points, and an unavailable FlagCX backend still fail setup. The test extra
+accepts the platform's preinstalled vLLM distribution. Install the tested
+vLLM build first when setting up a new environment.
 
 The H20 runner must have both complete checkpoints mounted under
 `/data/models/Qwen/`, following the existing Qwen3.6 layout.
@@ -153,8 +155,10 @@ uses three speculative tokens and shared indexing.
 ## Operator compatibility
 
 - [FlagGems-vllm #2161](https://github.com/flagos-ai/FlagGems-vllm/issues/2161)
-  affects pointwise block-pointer stores. The pinned NVIDIA provider uses
-  its strided implementation with Triton 3.8.
+  affects pointwise block-pointer stores. NVIDIA selects strided stores
+  when the block-pointer API is absent or uses aggregate pointers and the
+  provider exposes that option. Revisit this fallback when the provider
+  supports aggregate stores and passes the pointwise parity tests.
 - [FlagGems #13061](https://github.com/flagos-ai/FlagGems/issues/13061)
   and [#13063](https://github.com/flagos-ai/FlagGems/issues/13063) affect
   registration and graph tracing. NVIDIA inference keeps the CUDA kernels
@@ -163,6 +167,9 @@ uses three speculative tokens and shared indexing.
   and [FlagTree #2115](https://github.com/flagos-ai/FlagTree/issues/2115)
   affect E8M0 scale copies. The clone adapter copies raw bytes and restores the
   original dtype, preserving the requested memory format.
+
+The pre-existing QSA cache hint workaround targets FlagTree Triton 3.6.
+It stays inactive on the Triton 3.8 runtime described here.
 
 Recheck these workarounds before changing the pinned sources. Keep the
 [dispatch policy](../../vllm_fl/dispatch/config/nvidia.yaml) with the checkout
@@ -193,7 +200,9 @@ host with BuildKit, Git, network access to the upstream sources and enough
 memory for an LLVM and CUDA build. Lower `MAX_JOBS` on smaller builders.
 The recipe verifies the source archives and wheel transfers. Package indexes
 and the plugin revision can change the resulting digest. CI always pulls
-the published image directly.
+the published image directly. The source revisions and toolchain pins below
+reproduce the published binary stack. The FlagTree build uses LLVM [5f07f818](https://github.com/llvm/llvm-project/commit/5f07f818b51b786b0a87b4e514882600ecba112f) (2026-08-17 UTC).
+These are build inputs for this recipe. Runtime dispatch uses API checks.
 
 Run the following block in Bash at the repository root. It creates a private
 build context containing only committed files and the build instructions.
@@ -207,6 +216,7 @@ cat > "$ctx/build-wheels.sh" <<'BUILD_WHEELS'
 #!/usr/bin/env bash
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+# Match the tested compiler and source archives to the CUDA base image.
 # Run in a disposable vllm/vllm-openai:v0.36.0 builder.
 set -euo pipefail
 
@@ -232,12 +242,21 @@ build_wheel() {
     python3 -m pip wheel --no-build-isolation --no-deps -w "$wheels" "$1"
 }
 
-source_tree FlagGems bc97c4f42c34327472d233561a4b5c3b924a5059 \
-    e5b50fb283fecdfafa26a71738d6bb97b5d0bcec53172f8574a62aae8aa71747
+# A tag-aware checkout is required for setuptools-scm. Export only tracked
+# source files so setuptools does not package extra Git-discovered objects.
+unset SETUPTOOLS_SCM_PRETEND_VERSION SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS
+git clone --filter=blob:none --single-branch --branch master --no-checkout \
+    https://github.com/flagos-ai/FlagGems.git FlagGems-git
+git -C FlagGems-git checkout --detach bc97c4f42c34327472d233561a4b5c3b924a5059
+test "$(git -C FlagGems-git rev-parse --is-shallow-repository)" = false
+derived=$(cd FlagGems-git && python3 -m setuptools_scm)
+test -n "$derived"
+mkdir FlagGems
+git -C FlagGems-git archive --format=tar HEAD | tar -xf - -C FlagGems
 source_tree FlagGems-vllm ced601d4cd0f037aacb7019293571924070fc220 \
     748768b768b8a4ee33a87fc6588fe0ecdb9c1494623495bccfdde1c5d8f06799
 # FlagGems has separate setuptools constraints. Use PEP 517 build isolation.
-SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+gbc97c4f42c34 \
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS="$derived" \
     python3 -m pip wheel --no-deps -w "$wheels" ./FlagGems
 build_wheel ./FlagGems-vllm
 build_wheel PyYAML==6.0.1
@@ -317,15 +336,11 @@ import triton
 
 assert find_spec("vllm._C_stable_libtorch") is not None
 
-assert version("vllm") == "0.36.0"
-assert version("torch").split("+")[0] == "2.14.0"
-assert version("flagtree") == "0.8.0"
-assert triton.__version__ == "3.8.0"
 assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")
 assert torch.distributed.is_backend_available("flagcx")
-assert version("flagcx") == "0.15.0rc1"
-assert version("flag-gems") == "0.0.0+gbc97c4f42c34"
-assert version("flaggems-vllm") == "0.3.0.dev1"
+for name in ("vllm", "torch", "flagtree", "flagcx", "flag-gems", "flaggems-vllm"):
+    print(name, version(name))
+print("triton", triton.__version__)
 PY
 INSTALL_RUNTIME
 

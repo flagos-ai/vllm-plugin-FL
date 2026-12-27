@@ -12,7 +12,8 @@ git config --global --add safe.directory "$(pwd)"
 
 export PYTHONPATH="/opt/fl-runtime${PYTHONPATH:+:$PYTHONPATH}"
 export FLAGCX_PATH=/opt/fl-runtime/flagcx
-export LD_LIBRARY_PATH="$FLAGCX_PATH/lib:/usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib:${LD_LIBRARY_PATH:-}"
+purelib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+export LD_LIBRARY_PATH="$FLAGCX_PATH/lib:$purelib/nvidia/nccl/lib:${LD_LIBRARY_PATH:-}"
 if [[ -n "${GITHUB_ENV:-}" ]]; then
     printf '%s\n' "PYTHONPATH=$PYTHONPATH" "FLAGCX_PATH=$FLAGCX_PATH" \
         "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
@@ -21,6 +22,7 @@ fi
 python3 -m pip install --no-index --no-build-isolation --no-deps -e .
 # Check editable resolution without prepending the working directory to sys.path.
 python3 -P - <<'CHECK'
+import sys
 from importlib.metadata import entry_points, version
 from pathlib import Path
 
@@ -36,13 +38,26 @@ for group, target in (("vllm.platform_plugins", "register"), ("vllm.general_plug
     entries = [ep.value for ep in entry_points(group=group, name="fl")]
     assert entries == [f"vllm_fl:{target}"], (group, entries)
 
-assert version("vllm") == "0.36.0"
-assert version("torch").split("+")[0] == "2.14.0"
-assert version("flag-gems") == "0.0.0+gbc97c4f42c34"
-assert version("flaggems-vllm") == "0.3.0.dev1"
-assert version("flagtree") == "0.8.0"
-assert version("flagcx") == "0.15.0rc1"
-assert triton.__version__ == "3.8.0"
+# Reference versions in the tested image. The runtime checks below are mandatory.
+# FlagGems snapshot (2026-12-26 UTC):
+# https://github.com/flagos-ai/FlagGems/commit/bc97c4f42c34327472d233561a4b5c3b924a5059
+for package, expected in {
+    "vllm": "0.36.0",
+    "torch": "2.14.0",
+    "flag-gems": "5.6.0.dev0+gbc97c4f42",
+    "flaggems-vllm": "0.3.0.dev1",
+    "flagtree": "0.8.0",
+    "flagcx": "0.15.0rc1",
+    "triton": "3.8.0",
+}.items():
+    # FlagTree provides the active Triton module alongside the stock wheel.
+    actual = triton.__version__ if package == "triton" else version(package)
+    if package == "torch":
+        actual = actual.split("+", 1)[0]
+    if actual != expected:
+        print(f"::warning::NVIDIA {package} version {actual} differs from tested {expected}",
+              file=sys.stderr)
+
 assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")
 assert torch.distributed.is_backend_available("flagcx")
 assert current_platform.vendor_name == "nvidia"

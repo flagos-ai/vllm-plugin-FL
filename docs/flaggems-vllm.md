@@ -15,9 +15,9 @@ cd /workspace
 bash .github/scripts/nvidia/setup.sh
 ```
 
-The image includes FlagGems-vllm [ced601d](https://github.com/flagos-ai/FlagGems-vllm/tree/ced601d4cd0f037aacb7019293571924070fc220)
-with package version `0.3.0.dev1`. CI installs the local plugin and checks
-the preinstalled provider versions and native CUDA extension.
+The image includes FlagGems-vllm `0.3.0.dev1` from [ced601d](https://github.com/flagos-ai/FlagGems-vllm/commit/ced601d4cd0f037aacb7019293571924070fc220) (2026-12-26 UTC).
+CI installs the local plugin and checks the native CUDA extension.
+Differences from the tested package versions produce warnings.
 
 ## Confirm activation
 
