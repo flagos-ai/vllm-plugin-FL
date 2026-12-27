@@ -18,7 +18,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
     printf '%s\n' "PYTHONPATH=$PYTHONPATH" "FLAGCX_PATH=$FLAGCX_PATH" \
         "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
 fi
-# The pinned image includes the test tools and all runtime dependencies.
+# The tagged image includes the test tools and all runtime dependencies.
 python3 -m pip install --no-index --no-build-isolation --no-deps -e .
 # Check editable resolution without prepending the working directory to sys.path.
 python3 -P - <<'CHECK'

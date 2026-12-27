@@ -32,7 +32,7 @@ For two Hopper GPUs, set `MODEL_DIR` to the absolute path of the BF16
 Qwen4-35B-A3B checkpoint. Use Docker with NVIDIA Container Toolkit.
 
 ```bash
-IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612271818@sha256:b7a7939e5288355fe5853a234410269bfa531ca20a7917ff081cf2f10990ab22'
+IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612271818'
 docker pull "$IMAGE"
 docker run --rm --gpus '"device=0,1"' --shm-size=32g \
   -p 127.0.0.1:8000:8000 -e HF_HUB_OFFLINE=1 \
@@ -54,7 +54,7 @@ runtime. For multi-node or model-specific options, see the notes below.
 
 The workflow uses one device matrix and the existing unit, functional
 and task-based E2E jobs. It targets the NVIDIA upgrade branch and uses the
-[pinned Harbor image](../../.github/configs/nvidia.yml) with vLLM 0.36.0.
+[tagged Harbor image](../../.github/configs/nvidia.yml) with vLLM 0.36.0.
 Setup installs the checkout offline over the bundled wheel. Version differences
 produce warnings. Missing dependencies, incorrect import paths or plugin entry
 points, and an unavailable FlagCX backend still fail setup. The test extra
@@ -92,7 +92,7 @@ image and mixed requests across serving and concurrent tests.
 
 Run from the repository root with `MODELS_DIR` set to the absolute path of
 the model directory. The [CUDA Dockerfile](../../docker/cuda/Dockerfile)
-uses the same Harbor digest as CI. The `dev`, `ci` and `test` targets clear
+uses the same Harbor tag as CI. The `dev`, `ci` and `test` targets clear
 the serving entry point for shell commands. The `release` target keeps the
 published plugin and `vllm serve`. See the [appendix](#appendix-rebuild-from-the-official-vllm-image)
 to build a new serving image from a specific commit.

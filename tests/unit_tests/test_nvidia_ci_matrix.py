@@ -19,7 +19,8 @@ SCRIPT = ROOT / ".github/scripts/generate_matrix.py"
 def test_cuda_image_matches_nvidia_ci():
     config = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())
     image = config["ci_image"]
-    assert re.fullmatch(r"harbor\.baai\.ac\.cn/plugin/\S+@sha256:[0-9a-f]{64}", image)
+    assert re.fullmatch(r"harbor\.baai\.ac\.cn/plugin/[^@:\s]+:[0-9]{12}", image)
+    assert f"IMAGE='{image}'" in (ROOT / "docs/usage/nvidia.md").read_text()
     dockerfile = (ROOT / "docker/cuda/Dockerfile").read_text()
     assert (
         next(
