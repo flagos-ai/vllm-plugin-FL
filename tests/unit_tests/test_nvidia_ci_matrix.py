@@ -31,9 +31,13 @@ def test_cuda_image_matches_nvidia_ci():
     )
 
 
-def _generate(tmp_path, stage):
+def _generate(tmp_path, stage, changed_file=None):
     output = tmp_path / "matrix"
     args = [sys.executable, str(SCRIPT), "--platform", "nvidia", "--ci-stage", stage]
+    if changed_file:
+        changes = tmp_path / "changes"
+        changes.write_text(changed_file)
+        args.extend(["--changed-files", str(changes)])
     subprocess.run(
         args, cwd=ROOT, env={**os.environ, "GITHUB_OUTPUT": str(output)}, check=True
     )
@@ -86,3 +90,12 @@ def test_nvidia_preserves_original_tasks_and_case_counts(tmp_path, stage):
         assert Counter((c["model"], c["case"]) for c in cases) == Counter(
             expected[job["device"], job["task"]]
         )
+
+
+def test_shared_tp2_case_changes_select_h20_qwen4(tmp_path):
+    matrix = _generate(
+        tmp_path, "nightly", "tests/models/qwen3_6/35b_a3b_tp2_graph.yaml"
+    )
+    cases = [case for job in matrix["e2e"] for case in json.loads(job["cases"])]
+    assert {job["device"] for job in matrix["e2e"]} == {"h20"}
+    assert Counter(case["model"] for case in cases) == {"qwen3_6": 5, "qwen4": 5}

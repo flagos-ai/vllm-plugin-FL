@@ -252,12 +252,19 @@ def test_enflame_ci_preserves_coverage_with_tp2_defaults():
 
 
 @pytest.mark.parametrize("mode", ["eager", "graph"])
-def test_qwen4_nvidia_hopper_gate(mode):
+def test_qwen4_h20_reuses_qwen36_tp2_cases(mode):
     from tests.e2e_tests.chat_cases import validate_gate_chat_cases
 
-    cfg = ModelConfig.load(
-        "qwen4", f"35b_a3b_tp2_{mode}", platform="nvidia", device="h20"
-    )
+    case = f"35b_a3b_tp2_{mode}"
+    cfg = ModelConfig.load("qwen4", case, platform="nvidia", device="h20")
+    source = ModelConfig.load("qwen3_6", case, platform="nvidia", device="h20")
+    assert source.model == "/data/models/Qwen/Qwen3.6-35B-A3B"
+    assert cfg.generate == source.generate
+    assert cfg.serve.chat_cases == source.serve.chat_cases
+    assert cfg.serve.request_model(cfg.model) == "Qwen4-35B-A3B"
+    for flag in ("--tool-call-parser", "--reasoning-parser"):
+        assert cfg.serve.extra_args[cfg.serve.extra_args.index(flag) + 1] == "qwen4"
+    assert "disable_custom_all_reduce" not in cfg.engine
     assert cfg.model == "/data/models/Qwen/Qwen4-35B-A3B"
     assert cfg.engine["tensor_parallel_size"] == 2
     assert cfg.engine["enforce_eager"] == (mode == "eager")
@@ -282,3 +289,13 @@ def test_qwen4_h20_ci_preserves_original_modes(stage):
         assert {item["case"] for item in cases} == {
             f"35b_a3b_tp2_{mode}" for mode in modes
         }
+
+
+def test_shared_case_requires_target_checkpoint(monkeypatch):
+    monkeypatch.setattr(
+        platform_config.PlatformConfig,
+        "get_device_case_overrides",
+        lambda self, model, case: {"base_model": "qwen3_6"},
+    )
+    with pytest.raises(ValueError, match="llm.model"):
+        ModelConfig.load("qwen4", "35b_a3b_tp2_graph", platform="nvidia", device="h20")

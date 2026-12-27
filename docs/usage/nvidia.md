@@ -72,7 +72,10 @@ step. A missing model directory fails the job. CI never downloads weights
 or writes to the shared model directory.
 
 In PR and nightly runs, Qwen4-35B-A3B replaces Qwen3.6-35B-A3B in the same
-five H20 TP2 cases. The other five H20 cases use Qwen3.6-27B. The A100
+five H20 TP2 cases. The H20 overrides in `tests/platforms/nvidia.yaml`
+reuse the eager and graph cases from `tests/models/qwen3_6/`. The matrix
+and test reports identify these cases as `qwen4`, and requests use
+`Qwen4-35B-A3B`. The other five H20 cases use Qwen3.6-27B. The A100
 inventory remains unchanged.
 
 | H20 task | Qwen3.6-27B | Qwen4-35B-A3B |

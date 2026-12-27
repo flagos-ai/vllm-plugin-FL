@@ -70,18 +70,16 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
-def _apply_device_case_overrides(
-    raw: dict[str, Any],
+def _device_case_overrides(
     model: str,
     case: str | None,
     platform: str | None,
     device: str | None,
 ) -> dict[str, Any]:
-    """Apply ``device_overrides.<device>.cases`` from platform YAML."""
-    config = copy.deepcopy(raw)
+    """Resolve overrides by the public case name before loading the model YAML."""
     active_platform = platform or os.environ.get("FL_TEST_PLATFORM", "")
     if not active_platform or not case:
-        return config
+        return {}
 
     active_device = device or os.environ.get("FL_TEST_DEVICE", "")
 
@@ -91,7 +89,7 @@ def _apply_device_case_overrides(
         active_platform,
         active_device or None,
     )
-    return _deep_merge(config, platform_config.get_device_case_overrides(model, case))
+    return platform_config.get_device_case_overrides(model, case)
 
 
 # ---------------------------------------------------------------------------
@@ -314,8 +312,17 @@ class ModelConfig:
         if models_dir is None:
             models_dir = _MODELS_DIR
 
+        overrides = _device_case_overrides(model, case, platform, device)
+        # Share the same case YAML without inheriting the source family's
+        # device overrides or accidentally running its checkpoint.
+        base_model = overrides.pop("base_model", model)
+        if base_model != model and not overrides.get("llm", {}).get("model"):
+            raise ValueError(
+                f"{model}/{case} must override llm.model when using base_model"
+            )
+
         if case is not None:
-            path = models_dir / model / f"{case}.yaml"
+            path = models_dir / base_model / f"{case}.yaml"
         else:
             # Legacy flat layout
             path = models_dir / f"{model}.yaml"
@@ -329,15 +336,7 @@ class ModelConfig:
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
 
-        raw = _apply_device_case_overrides(
-            raw,
-            model,
-            case,
-            platform,
-            device,
-        )
-
-        return cls._from_dict(raw)
+        return cls._from_dict(_deep_merge(raw, overrides) if overrides else raw)
 
     @classmethod
     def _from_dict(cls, raw: dict[str, Any]) -> ModelConfig:
