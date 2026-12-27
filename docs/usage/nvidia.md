@@ -25,7 +25,43 @@ import prefix. The stock Triton files in the official image remain intact.
 Check the loaded module path when debugging a provider mismatch. Both
 distributions can be visible in package metadata.
 
-## Build and start
+## Run the published image
+
+The [Harbor repository](https://harbor.baai.ac.cn/harbor/projects/59/repositories/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts-tab) contains a ready-to-serve Linux x86-64
+image built with the runtime from [eb690c0](https://github.com/cyber-pioneer/vllm-plugin-FL/commit/eb690c0789f5dd8380656ffd97885b6de26ea9e1).
+The [artifact metadata](https://harbor.baai.ac.cn/api/v2.0/projects/plugin/repositories/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts/202612270915) lists the registry digest. The image
+includes the plugin, its dependencies and the `vllm serve` entry point.
+Supply a complete, trusted local checkpoint. No weights are bundled.
+
+For two Hopper GPUs, set `MODEL_DIR` to the absolute path of the BF16
+Qwen4-35B-A3B checkpoint. Use Docker with NVIDIA Container Toolkit.
+
+```bash
+IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612270915@sha256:f7059102176e4d17a03bfd11ab0ef28ffda1fb1c0bcc60ca49027fe30bd7c731'
+docker pull "$IMAGE"
+docker run --rm --gpus '"device=0,1"' --shm-size=32g \
+  -p 127.0.0.1:8000:8000 -e HF_HUB_OFFLINE=1 \
+  -v "${MODEL_DIR:?Set MODEL_DIR}:/models/Qwen4-35B-A3B:ro" \
+  "$IMAGE" /models/Qwen4-35B-A3B --served-model-name Qwen4-35B-A3B \
+  --host 0.0.0.0 --port 8000 --tensor-parallel-size 2 --max-model-len 32768 \
+  --max-num-seqs 128 --gpu-memory-utilization 0.90 --trust-remote-code \
+  --enable-prefix-caching --no-enable-flashinfer-autotune --kv-cache-dtype nvfp4 \
+  --attention-config.indexer_kv_dtype fp8 --enable-auto-tool-choice \
+  --mm-processor-kwargs '{"size":{"shortest_edge":2359296,"longest_edge":16777216}}' \
+  --tool-call-parser qwen4 --reasoning-parser qwen4 --enforce-eager
+```
+
+Check `curl -f http://127.0.0.1:8000/health` after initial kernel compilation.
+Omit `--enforce-eager` for CUDA Graph mode. Use a fresh cache for a new
+runtime. For multi-node or model-specific options, see the notes below.
+
+The NVIDIA H20 CI runner needs the checkpoint at
+`/data/models/Qwen/Qwen4-35B-A3B`. CI installs the tested checkout over the
+bundled wheel, checks the resolved module path and plugin entry points, and
+runs eager and graph cases for offline inference, single text/image requests
+and concurrent text/image/mixed requests. Each online mode has 26 requests.
+
+## Build from source
 
 Use a Linux x86-64 host with NVIDIA Container Toolkit, a compatible driver,
 and complete local checkpoints. Run from a checkout of this revision.

@@ -488,7 +488,9 @@ def test_native_io_decorator_contract():
         (GPUModelRunner, _NATIVE_RUNNER_IO_METHODS),
     ):
         body = ast.parse(inspect.getsource(cls)).body[0].body
-        methods = {node.name: node for node in body if isinstance(node, ast.FunctionDef)}
+        methods = {
+            node.name: node for node in body if isinstance(node, ast.FunctionDef)
+        }
         for name in names:
             outer = methods[name].decorator_list[0]
             assert ast.unparse(outer) == "torch.inference_mode()"

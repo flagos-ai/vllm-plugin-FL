@@ -249,3 +249,33 @@ def test_enflame_ci_preserves_coverage_with_tp2_defaults():
     # through standard jobs.
     nightly = config.device_tests["s60"]["tests"]["e2e"]["nightly"]
     assert {"27b_tp2_graph", "35b_a3b_tp2_graph"} <= set(nightly["serving"]["qwen3_6"])
+
+
+@pytest.mark.parametrize("mode", ["eager", "graph"])
+def test_qwen4_nvidia_hopper_gate(mode):
+    from tests.e2e_tests.chat_cases import validate_gate_chat_cases
+
+    cfg = ModelConfig.load(
+        "qwen4", f"35b_a3b_tp2_{mode}", platform="nvidia", device="h20"
+    )
+    assert cfg.model.endswith("/Qwen4-35B-A3B")
+    assert cfg.engine["tensor_parallel_size"] == 2
+    assert cfg.engine["enforce_eager"] == (mode == "eager")
+    assert ("--enforce-eager" in cfg.serve_args()) == (mode == "eager")
+    assert cfg.engine["kv_cache_dtype"] == "nvfp4"
+    assert cfg.engine["attention_config"]["indexer_kv_dtype"] == "fp8"
+    assert validate_gate_chat_cases(cfg.serve.chat_cases)["total"] == 26
+
+
+@pytest.mark.parametrize("stage", ["pr", "nightly"])
+def test_qwen4_h20_ci_routes_both_modes_to_all_tasks(stage):
+    # CI selects the PR matrix, then tests/run.py filters its default
+    # nightly inventory against that allowlist. Both need the same cases.
+    config = platform_config.PlatformConfig.load("nvidia", device="h20")
+    suite = config.get_e2e_tests()
+    for task in ("inference", "serving", "concurrent"):
+        cases = suite.get_cases(stage=stage, task=task, model="qwen4")
+        assert {item["case"] for item in cases} >= {
+            "35b_a3b_tp2_eager",
+            "35b_a3b_tp2_graph",
+        }

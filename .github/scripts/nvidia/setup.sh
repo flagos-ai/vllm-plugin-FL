@@ -24,8 +24,9 @@ fi
 # The official CUDA image already owns the vLLM and Torch dependencies.
 python3 -m pip install pytest pytest-cov pytest-timeout pytest-xdist pytest-json-report
 python3 -m pip install --no-build-isolation --no-deps -e .
-python3 - <<'CHECK'
-from importlib.metadata import version
+# Check editable resolution without prepending the working directory to sys.path.
+python3 -P - <<'CHECK'
+from importlib.metadata import entry_points, version
 from pathlib import Path
 
 import flagcx
@@ -33,6 +34,12 @@ import torch
 import triton
 import vllm._C_stable_libtorch
 from vllm.platforms import current_platform
+import vllm_fl
+
+assert Path(vllm_fl.__file__).resolve() == Path("vllm_fl/__init__.py").resolve(), vllm_fl.__file__
+for group, target in (("vllm.platform_plugins", "register"), ("vllm.general_plugins", "register_model")):
+    entries = [ep.value for ep in entry_points(group=group, name="fl")]
+    assert entries == [f"vllm_fl:{target}"], (group, entries)
 
 assert version("vllm") == "0.36.0"
 assert Path(triton.__file__).is_relative_to("/opt/fl-runtime/triton")

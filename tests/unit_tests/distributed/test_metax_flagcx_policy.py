@@ -80,7 +80,8 @@ def test_requested_metax_flagcx_cannot_silently_fall_back(
     cls.body = [
         node
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name in ("__init__", "_create_flagcx_communicator")
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("__init__", "_create_flagcx_communicator")
     ]
 
     class Base:

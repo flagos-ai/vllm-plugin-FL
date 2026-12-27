@@ -202,12 +202,8 @@ class _ArmW4A8Stubs:
 
         linear_kernels.MPLinearLayerConfig = _Config
         linear_kernels.choose_mp_linear_kernel = lambda config: _Dynamic4bit
-        linear_kernels.Int8LinearKernel = type(
-            "Int8LinearKernel", (), {}
-        )
-        linear_kernels.Int8LinearLayerConfig = type(
-            "Int8LinearLayerConfig", (), {}
-        )
+        linear_kernels.Int8LinearKernel = type("Int8LinearKernel", (), {})
+        linear_kernels.Int8LinearLayerConfig = type("Int8LinearLayerConfig", (), {})
         dynamic_4bit.Dynamic4bitLinearKernel = _Dynamic4bit
 
         class _ConfigCls:
@@ -518,7 +514,9 @@ def _patch_real_vllm_w4a8_compat(monkeypatch):
     monkeypatch.setattr(
         dynamic_4bit,
         "current_platform",
-        types.SimpleNamespace(is_cpu=lambda: True, get_cpu_architecture=lambda: CpuArchEnum.ARM),
+        types.SimpleNamespace(
+            is_cpu=lambda: True, get_cpu_architecture=lambda: CpuArchEnum.ARM
+        ),
     )
     real_init = Dynamic4bitLinearKernel.__init__
 

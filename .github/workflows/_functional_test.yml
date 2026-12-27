@@ -96,24 +96,16 @@ jobs:
           ref: ${{ inputs.branch }}
 
       - name: Check device availability
+        env:
+          FL_TEST_DEVICE: ${{ inputs.device }}
         run: bash .github/scripts/${{ inputs.platform }}/check.sh
 
-      - name: Verify Hopper runner
-        if: inputs.platform == 'nvidia' && inputs.device == 'h20'
-        run: |
-          python - <<'PY'
-          import torch
-
-          capability = torch.cuda.get_device_capability()
-          if capability[0] != 9:
-              raise RuntimeError(f"Hopper functional job requires SM90, found {capability}")
-          print(f"Hopper functional coverage: {torch.cuda.get_device_name()} SM{capability[0]}{capability[1]}")
-          PY
-
       - name: Install project
+        id: install
         run: bash .github/scripts/${{ inputs.platform }}/setup.sh
 
       - name: Run unit tests
+        id: unit
         shell: bash
         run: |
           python tests/run.py \
@@ -121,7 +113,25 @@ jobs:
             --device ${{ inputs.device }} \
             --scope unit
 
+      - name: Preserve NVIDIA unit results before the functional run
+        if: >-
+          ${{ !cancelled() && inputs.platform == 'nvidia' &&
+          (github.base_ref || github.ref_name) == '0.36.0-dev' &&
+          steps.install.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p unit-results
+          for report in test-results-nvidia.* report-nvidia*.json coverage-nvidia.json; do
+            if [[ -f "$report" ]]; then
+              cp "$report" unit-results/
+            fi
+          done
+
       - name: Run functional tests
+        if: >-
+          ${{ success() || (!cancelled() && inputs.platform == 'nvidia' &&
+          (github.base_ref || github.ref_name) == '0.36.0-dev' &&
+          steps.install.outcome == 'success' && steps.unit.outcome == 'failure') }}
         shell: bash
         run: |
           python tests/run.py \
@@ -139,6 +149,7 @@ jobs:
             test-results-${{ inputs.platform }}.xml
             test-results-${{ inputs.platform }}.json
             coverage-${{ inputs.platform }}.json
+            unit-results/
 
       - name: Check FlagCICD authentication
         id: flagcicd

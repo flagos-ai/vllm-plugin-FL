@@ -141,14 +141,17 @@ h20:
     e2e:
       pr:
         inference:
+          qwen4: ["35b_a3b_tp2_eager", "35b_a3b_tp2_graph"]
           qwen3_6: ["27b_tp2_eager", "35b_a3b_tp2_graph"]
         serving:
+          qwen4: ["35b_a3b_tp2_eager", "35b_a3b_tp2_graph"]
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
             - "35b_a3b_tp2_eager"
             - "35b_a3b_tp2_graph"
         concurrent:
+          qwen4: ["35b_a3b_tp2_eager", "35b_a3b_tp2_graph"]
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
@@ -156,14 +159,17 @@ h20:
             - "35b_a3b_tp2_graph"
       nightly:
         inference:
+          qwen4: ["35b_a3b_tp2_eager", "35b_a3b_tp2_graph"]
           qwen3_6: ["27b_tp2_eager", "35b_a3b_tp2_graph"]
         serving:
+          qwen4: ["35b_a3b_tp2_eager", "35b_a3b_tp2_graph"]
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
             - "35b_a3b_tp2_eager"
             - "35b_a3b_tp2_graph"
         concurrent:
+          qwen4: ["35b_a3b_tp2_eager", "35b_a3b_tp2_graph"]
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
@@ -171,6 +177,7 @@ h20:
             - "35b_a3b_tp2_graph"
     timeouts:
       e2e:
+        inference: 120
         serving: 180
         concurrent: 180
     functional:

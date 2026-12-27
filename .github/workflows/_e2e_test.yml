@@ -106,6 +106,8 @@ jobs:
           ref: ${{ inputs.branch }}
 
       - name: Check device availability
+        env:
+          FL_TEST_DEVICE: ${{ inputs.device }}
         run: bash .github/scripts/${{ inputs.platform }}/check.sh
 
       - name: Install project

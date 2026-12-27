@@ -147,7 +147,14 @@ jobs:
   # nightly/weekly stage: main/full cases, all devices.
   e2e:
     needs: [setup, functional]
-    if: inputs.run_e2e && needs.setup.outputs.e2e_matrix != '[]'
+    # Keep the NVIDIA gate visible even when a unit or functional test
+    # fails on 0.36. The failed job still fails the enclosing workflow.
+    if: >-
+      ${{ !cancelled() && needs.setup.result == 'success' &&
+      inputs.run_e2e && needs.setup.outputs.e2e_matrix != '[]' &&
+      (needs.functional.result == 'success' ||
+       ((github.base_ref || github.ref_name) == '0.36.0-dev' && inputs.platform == 'nvidia' &&
+        needs.functional.result == 'failure')) }}
     strategy:
       fail-fast: false
       matrix:

@@ -38,7 +38,7 @@ build_wheel PyYAML==6.0.1
 
 source_tree FlagTree 488322f7505f0241cb47832f90b50ceecdad43f8 \
     faad573b89ab41a9758402991400f7f9f8108b4522812f5260155baefade26d5
-llvm=llvm-5f07f818-ubuntu-x64-1
+llvm="llvm-5f07f818-ubuntu-x64-1"
 deps=build-deps-triton_3.8.x-linux-x64.tar.gz
 fetch "https://oaitriton.blob.core.windows.net/public/llvm-builds/$llvm.tar.gz" llvm.tar.gz \
     62dd9524eed689360882a7ae06132182b4a724ca5dfdca77667556fcef940022

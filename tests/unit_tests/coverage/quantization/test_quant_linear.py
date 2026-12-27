@@ -50,9 +50,7 @@ def _install_quant_vllm_graph(platform):
     linear_kernels._POSSIBLE_FP8_BLOCK_KERNELS = {}
     linear_kernels._POSSIBLE_MXFP8_KERNELS = {}
     linear_kernels.Int8LinearKernel = type("Int8LinearKernel", (), {})
-    linear_kernels.Int8LinearLayerConfig = type(
-        "Int8LinearLayerConfig", (), {}
-    )
+    linear_kernels.Int8LinearLayerConfig = type("Int8LinearLayerConfig", (), {})
     me.kernels = kernels
     kernels.linear = linear_kernels
     vllm.model_executor = me
