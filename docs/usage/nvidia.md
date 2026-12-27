@@ -305,9 +305,9 @@ python3 -m pip install 'sqlalchemy>=1.4.31,<2.1' pybind11 modelscope decorator \
     'setuptools>=78,<81' 'setuptools-scm>=8,<10' wheel scikit-build-core==0.11.0
 # A private prefix avoids merging two incompatible triton/ package trees.
 python3 -m pip install --no-deps --target /opt/fl-runtime "$wheels"/*.whl
-# Importing vLLM loads the FlagCX Torch extension. A docker build has
-# no mounted driver. Scope the base image's CUDA compatibility library
-# and single-thread BLAS to this probe, never to the serving process.
+# The build has no mounted driver. Give CUDA compatibility libraries
+# priority and use single-threaded BLAS only for this import probe.
+# The serving image searches the compatibility directory last.
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
     LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}" \
     PYTHONPATH=/opt/fl-runtime python3 - <<'PY'
