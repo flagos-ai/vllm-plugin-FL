@@ -17,16 +17,10 @@ from __future__ import annotations
 
 import torch
 
-try:
-    from vllm.model_executor.kernels.linear import (
-        Int8LinearKernel,
-        Int8LinearLayerConfig,
-    )
-except ImportError:  # vLLM 0.32 vendor builds
-    from vllm.model_executor.kernels.linear import (
-        Int8ScaledMMLinearKernel as Int8LinearKernel,
-        Int8ScaledMMLinearLayerConfig as Int8LinearLayerConfig,
-    )
+from vllm.model_executor.kernels.linear import (
+    Int8LinearKernel,
+    Int8LinearLayerConfig,
+)
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 
 from vllm_fl.dispatch import CachedOp

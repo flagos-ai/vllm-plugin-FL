@@ -30,23 +30,17 @@ from vllm_fl.worker import worker as worker_mod  # noqa: E402,I001
 
 
 class TestNumWorkspaceLanes:
-    def test_two_lanes_for_v2_dspark(self):
-        config = SimpleNamespace(
-            speculative_config=SimpleNamespace(use_dspark=lambda: True)
-        )
-        assert worker_mod._num_workspace_lanes(config, use_v2_model_runner=True) == 2
-
     @pytest.mark.parametrize(
-        "spec,use_v2,expected",
+        "spec,expected",
         [
-            (None, True, 1),
-            (SimpleNamespace(use_dspark=lambda: True), False, 1),
-            (SimpleNamespace(use_dspark=lambda: False), True, 1),
+            (None, 1),
+            (SimpleNamespace(uses_separate_workspace_lane=False), 1),
+            (SimpleNamespace(uses_separate_workspace_lane=True), 2),
         ],
     )
-    def test_single_lane_cases(self, spec, use_v2, expected):
+    def test_speculative_workspace_lanes(self, spec, expected):
         config = SimpleNamespace(speculative_config=spec)
-        assert worker_mod._num_workspace_lanes(config, use_v2) == expected
+        assert worker_mod._num_workspace_lanes(config) == expected
 
 
 # ---------------------------------------------------------------------------

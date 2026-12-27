@@ -262,20 +262,23 @@ def test_qwen4_nvidia_hopper_gate(mode):
     assert cfg.engine["tensor_parallel_size"] == 2
     assert cfg.engine["enforce_eager"] == (mode == "eager")
     assert ("--enforce-eager" in cfg.serve_args()) == (mode == "eager")
+    assert cfg.engine["max_model_len"] == 262144
+    assert cfg.serve.stream is True
+    assert cfg.serve.max_tokens == 1024
     assert cfg.engine["kv_cache_dtype"] == "nvfp4"
     assert cfg.engine["attention_config"]["indexer_kv_dtype"] == "fp8"
     assert validate_gate_chat_cases(cfg.serve.chat_cases)["total"] == 26
 
 
 @pytest.mark.parametrize("stage", ["pr", "nightly"])
-def test_qwen4_h20_ci_routes_both_modes_to_all_tasks(stage):
+def test_qwen4_h20_ci_preserves_original_modes(stage):
     # CI selects the PR matrix, then tests/run.py filters its default
     # nightly inventory against that allowlist. Both need the same cases.
     config = platform_config.PlatformConfig.load("nvidia", device="h20")
     suite = config.get_e2e_tests()
     for task in ("inference", "serving", "concurrent"):
         cases = suite.get_cases(stage=stage, task=task, model="qwen4")
-        assert {item["case"] for item in cases} >= {
-            "35b_a3b_tp2_eager",
-            "35b_a3b_tp2_graph",
+        modes = ["graph"] if task == "inference" else ["eager", "graph"]
+        assert {item["case"] for item in cases} == {
+            f"35b_a3b_tp2_{mode}" for mode in modes
         }

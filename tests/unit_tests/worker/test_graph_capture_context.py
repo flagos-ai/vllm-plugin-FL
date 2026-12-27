@@ -85,12 +85,12 @@ class _Backend:
 
 @pytest.fixture
 def helper_and_backend():
-    source = Path(__file__).resolve().parents[3] / "vllm_fl/worker/model_runner.py"
+    source = Path(__file__).resolve().parents[3] / "vllm_fl/worker/graph_capture.py"
     module = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
     functions = [
         node
         for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_device_graph_capture"
+        if isinstance(node, ast.FunctionDef) and node.name == "device_graph_capture"
     ]
     assert len(functions) == 1
     backend = _Backend()
@@ -112,7 +112,7 @@ def helper_and_backend():
         ),
         namespace,
     )
-    return namespace["_device_graph_capture"], backend
+    return namespace["device_graph_capture"], backend
 
 
 @pytest.mark.parametrize(
@@ -122,7 +122,7 @@ def test_creates_context_when_absent(helper_and_backend, explicit_none):
     helper, backend = helper_and_backend
     previous = backend.current
     device = object()
-    kwargs = {"graph_capture_context": None} if explicit_none else {}
+    kwargs = {"stream": None} if explicit_none else {}
     with helper(device=device, **kwargs) as context:
         assert backend.current is context.stream
         assert backend.stream_devices == [device]
@@ -139,16 +139,17 @@ def test_creates_context_when_absent(helper_and_backend, explicit_none):
     assert backend.events[-1] == ("exit", context.stream)
 
 
-def test_reuses_supplied_context_and_waits_before_enter(helper_and_backend):
+def test_reuses_supplied_stream_and_waits_before_enter(helper_and_backend):
     helper, backend = helper_and_backend
     previous = backend.current
     context = _CaptureContext(_Stream(backend, "supplied"), marker=object())
-    with helper(device=object(), graph_capture_context=context) as yielded:
-        assert yielded is context
+    with helper(device=object(), stream=context.stream) as yielded:
+        assert yielded.stream is context.stream
         assert backend.current is context.stream
         assert backend.stream_devices == []
-        assert backend.contexts_created == []
+        assert backend.contexts_created == [yielded]
         assert backend.events == [
+            ("create-context", yielded),
             ("current", previous),
             ("wait", context.stream, previous),
             ("enter", context.stream),
@@ -170,27 +171,36 @@ def test_skips_wait_for_current_stream(helper_and_backend, equal_wrapper):
         capture_stream = backend.current
     previous = backend.current
     context = _CaptureContext(capture_stream)
-    with helper(device=object(), graph_capture_context=context) as yielded:
-        assert yielded is context
+    with helper(device=object(), stream=context.stream) as yielded:
+        assert yielded.stream is context.stream
         assert backend.current is capture_stream
-        assert [event[0] for event in backend.events] == ["current", "enter"]
+        assert [event[0] for event in backend.events] == [
+            "create-context",
+            "current",
+            "enter",
+        ]
     assert backend.current is previous
-    assert backend.stream_devices == backend.contexts_created == []
-    assert [event[0] for event in backend.events] == ["current", "enter", "exit"]
+    assert backend.stream_devices == []
+    assert [event[0] for event in backend.events] == [
+        "create-context",
+        "current",
+        "enter",
+        "exit",
+    ]
 
 
-def test_reuses_falsy_context(helper_and_backend):
+def test_reuses_falsy_stream(helper_and_backend):
     helper, backend = helper_and_backend
 
-    class FalsyContext(_CaptureContext):
+    class FalsyStream(_Stream):
         def __bool__(self):
             return False
 
-    context = FalsyContext(_Stream(backend, "supplied"), marker=object())
-    with helper(device=object(), graph_capture_context=context) as yielded:
-        assert yielded is context
-        assert yielded.marker is context.marker
-    assert backend.stream_devices == backend.contexts_created == []
+    context = _CaptureContext(FalsyStream(backend, "supplied"))
+    with helper(device=object(), stream=context.stream) as yielded:
+        assert yielded.stream is context.stream
+        assert backend.contexts_created == [yielded]
+    assert backend.stream_devices == []
 
 
 def test_nested_capture_restores_the_entering_stream(helper_and_backend):
@@ -198,24 +208,26 @@ def test_nested_capture_restores_the_entering_stream(helper_and_backend):
     previous = backend.current
     outer = _CaptureContext(_Stream(backend, "outer"))
     inner = _CaptureContext(_Stream(backend, "inner"))
-    with helper(device=object(), graph_capture_context=outer) as outer_result:
-        assert outer_result is outer
-        with helper(device=object(), graph_capture_context=inner) as inner_result:
-            assert inner_result is inner
+    with helper(device=object(), stream=outer.stream) as outer_result:
+        assert outer_result.stream is outer.stream
+        with helper(device=object(), stream=inner.stream) as inner_result:
+            assert inner_result.stream is inner.stream
             assert backend.current is inner.stream
         assert backend.current is outer.stream
     assert backend.current is previous
     assert backend.events == [
+        ("create-context", outer_result),
         ("current", previous),
         ("wait", outer.stream, previous),
         ("enter", outer.stream),
+        ("create-context", inner_result),
         ("current", outer.stream),
         ("wait", inner.stream, outer.stream),
         ("enter", inner.stream),
         ("exit", inner.stream),
         ("exit", outer.stream),
     ]
-    assert backend.stream_devices == backend.contexts_created == []
+    assert backend.stream_devices == []
 
 
 @pytest.mark.parametrize(
@@ -225,7 +237,7 @@ def test_body_error_propagates_and_restores_stream(helper_and_backend, supplied)
     helper, backend = helper_and_backend
     previous = backend.current
     context = _CaptureContext(_Stream(backend, "supplied"))
-    kwargs = {"graph_capture_context": context} if supplied else {}
+    kwargs = {"stream": context.stream} if supplied else {}
     error = RuntimeError("body sentinel")
 
     def raise_in_capture():

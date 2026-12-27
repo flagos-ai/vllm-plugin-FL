@@ -18,9 +18,7 @@ The copy kernels address memory through a *runtime-loaded* pointer: they
 resulting integer to a pointer. The TXDA Triton backend miscompiles that
 pattern — the MLIR lowering aborts with ``MutableOperandRange::operator[]``
 and, where it does compile, the load reads address 0 — so the kernels cannot
-run on this device. The V1 ``mamba_memcpy`` patch works around the same
-limitation by resolving copies against the owning tensors instead of raw
-addresses.
+run on this device.
 
 The replacements below keep the copy semantics but express them as native
 tensor indexing on the owning state tensors. Decisions stay on the device:

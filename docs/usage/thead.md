@@ -271,7 +271,7 @@ mode. The runner needs two adaptations that the platform now applies itself: the
 V2 UVA buffers fall back to explicit device copies because this `+empty` build
 has no mapped-host-memory op, and graph capture reuses the plugin's
 device-agnostic context instead of the CUDA/Xpu communicator assertion.
-`VLLM_USE_V2_MODEL_RUNNER=0` still selects the V1 `ModelRunnerFL`. The earlier
+The earlier
 results below belong to the previous vLLM 0.28 runtime and are kept for
 provenance only. The earlier CI run passed all 93 unit tests (43 shared
 reference, 5 CPU cache, and 45 PPU cache/attention cases) and all four model Gate

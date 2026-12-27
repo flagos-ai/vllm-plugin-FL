@@ -132,18 +132,10 @@ def runtime(monkeypatch):
     return state
 
 
-@pytest.mark.parametrize(
-    "vendor,use_v2",
-    [
-        ("nvidia", True),
-        ("ascend", True),
-        ("mthreads", True),
-        ("metax", False),
-    ],
-)
-def test_out_of_scope_prepare_has_no_import_or_mutation(runtime, vendor, use_v2):
+@pytest.mark.parametrize("vendor", ["nvidia", "ascend", "mthreads"])
+def test_out_of_scope_prepare_has_no_import_or_mutation(runtime, vendor):
     runtime.platform.vendor_name = vendor
-    assert runtime.prepare(SimpleNamespace(use_v2_model_runner=use_v2)) is False
+    assert runtime.prepare(SimpleNamespace()) is False
     assert runtime.imports == [] and runtime.queries == []
     assert runtime.buffers.is_uva_available is runtime.original_uva
     assert runtime.weak.weak_ref_tensor is runtime.weak_before
@@ -155,7 +147,7 @@ def test_native_detection_uses_cpu_kernel_and_preserves_native_predicate(
 ):
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
     runtime.native = native
-    assert runtime.prepare(SimpleNamespace(use_v2_model_runner=True))
+    assert runtime.prepare(SimpleNamespace())
     assert runtime.queries == [("_C::get_cuda_view_from_cpu_tensor", "CPU")]
     assert runtime.buffers.is_uva_available() is (native is True)
     if native is True:
@@ -168,7 +160,7 @@ def test_native_detection_does_not_hide_unexpected_errors(runtime):
     error = ValueError("dispatcher bug")
     runtime.native = error
     with pytest.raises(ValueError) as caught:
-        runtime.prepare(SimpleNamespace(use_v2_model_runner=True))
+        runtime.prepare(SimpleNamespace())
     assert caught.value is error
 
 
@@ -178,9 +170,9 @@ def test_prepare_idempotence_preserves_upstream_classes(runtime):
         runtime.buffers.NonUvaBuffer,
         runtime.buffers.UvaBufferPool,
     )
-    runtime.prepare(SimpleNamespace(use_v2_model_runner=True))
+    runtime.prepare(SimpleNamespace())
     installed = runtime.buffers.is_uva_available
-    runtime.prepare(SimpleNamespace(use_v2_model_runner=True))
+    runtime.prepare(SimpleNamespace())
     assert runtime.buffers.is_uva_available is installed
     assert (
         runtime.buffers.UvaBuffer,
@@ -193,7 +185,7 @@ def test_prepare_idempotence_preserves_upstream_classes(runtime):
 def test_real_upstream_non_uva_pool_copies_and_reuses_only_retired_slots(
     runtime, dtype
 ):
-    runtime.prepare(SimpleNamespace(use_v2_model_runner=True))
+    runtime.prepare(SimpleNamespace())
     pool = runtime.buffers.UvaBufferPool(4, dtype, max_concurrency=2)
     assert pool._buffer_cls is runtime.buffers.NonUvaBuffer
     first = pool.copy_to_uva([1, 2, 3])
@@ -212,7 +204,7 @@ def test_real_upstream_non_uva_pool_copies_and_reuses_only_retired_slots(
 
 
 def test_real_upstream_uva_backed_tensor_updates_data_without_aliasing_cpu(runtime):
-    runtime.prepare(SimpleNamespace(use_v2_model_runner=True))
+    runtime.prepare(SimpleNamespace())
     value = runtime.buffers.UvaBackedTensor(4, torch.int32, max_concurrency=2)
     assert value.gpu.data_ptr() != value.cpu.data_ptr()
     value.cpu.copy_(torch.tensor([3, 1, 4, 2], dtype=torch.int32))
@@ -267,8 +259,7 @@ def test_metax_runtime_uses_native_runner_without_legacy_switch(runtime):
     assert runtime.weak.weak_ref_tensor is runtime.metax_weak
 
 
-@pytest.mark.parametrize("switch,use_v2", [(True, True), (False, False), (None, True)])
-def test_metax_wrapper_factory_uses_the_supplied_vllm_config(switch, use_v2):
+def test_metax_wrapper_factory_uses_the_supplied_vllm_config():
     class NativeGraph:
         def __init__(self, *args):
             self.args = args
@@ -288,19 +279,15 @@ def test_metax_wrapper_factory_uses_the_supplied_vllm_config(switch, use_v2):
         ROOT / "vllm_fl/compilation/graph.py", {"make_metax_graph_wrapper"}, scope
     )
     runnable, mode, options = object(), object(), object()
-    config = (
-        SimpleNamespace()
-        if switch is None
-        else SimpleNamespace(use_v2_model_runner=switch)
-    )
+    config = SimpleNamespace()
     graph = scope["make_metax_graph_wrapper"](
         runnable=runnable,
         vllm_config=config,
         runtime_mode=mode,
         cudagraph_options=options,
     )
-    assert type(graph) is (NativeGraph if use_v2 else FLGraph)
-    assert graph.args == (runnable, config, mode, options) + (() if use_v2 else (None,))
+    assert type(graph) is NativeGraph
+    assert graph.args == (runnable, config, mode, options)
 
 
 class Mode(IntEnum):
@@ -319,17 +306,14 @@ def test_worker_prepares_compatibility_before_official_v2_constructor(runtime):
     init = next(
         node for node in worker.body if getattr(node, "name", None) == "init_device"
     )
-    branch = next(
-        node
-        for node in ast.walk(init)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "self.use_v2_model_runner"
-        and any(
-            isinstance(child, ast.ImportFrom)
-            and child.module == "vllm.v1.worker.gpu.model_runner"
-            for child in ast.walk(node)
-        )
+    start = next(
+        i
+        for i, stmt in enumerate(init.body)
+        if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == "vendor"
     )
+    # Run through construction, before the rank-zero usage report.
+    assert ast.unparse(init.body[-1].test) == "self.rank == 0"
+    branch = init.body[start:-1]
     calls = []
     logged_types = []
     logger_names = []
@@ -347,8 +331,7 @@ def test_worker_prepares_compatibility_before_official_v2_constructor(runtime):
         raise AssertionError(name)
 
     runner = SimpleNamespace(
-        use_v2_model_runner=True,
-        vllm_config=SimpleNamespace(use_v2_model_runner=True),
+        vllm_config=SimpleNamespace(),
         device=torch.device("cpu"),
     )
     scope = {
@@ -364,7 +347,7 @@ def test_worker_prepares_compatibility_before_official_v2_constructor(runtime):
     }
     exec(
         compile(
-            ast.fix_missing_locations(ast.Module(body=branch.body, type_ignores=[])),
+            ast.fix_missing_locations(ast.Module(body=branch, type_ignores=[])),
             "init-device-v2",
             "exec",
             flags=__future__.annotations.compiler_flag,
@@ -379,16 +362,15 @@ def test_worker_prepares_compatibility_before_official_v2_constructor(runtime):
 
 
 @pytest.mark.parametrize(
-    "v2,vendor,compile_mode,expected",
+    "vendor,compile_mode,expected",
     [
-        (True, "metax", 3, True),
-        (True, "metax", 0, False),
-        (False, "metax", 3, False),
-        (True, "nvidia", 3, False),
+        ("metax", 3, True),
+        ("metax", 0, False),
+        ("nvidia", 3, False),
     ],
 )
 def test_worker_warms_cached_dispatch_after_model_load_only_when_needed(
-    v2, vendor, compile_mode, expected
+    vendor, compile_mode, expected
 ):
     tree = ast.parse((ROOT / "vllm_fl/worker/worker.py").read_text(encoding="utf-8"))
     cls = next(
@@ -412,7 +394,7 @@ def test_worker_warms_cached_dispatch_after_model_load_only_when_needed(
 
     scope = {
         "__builtins__": {**vars(builtins), "__import__": selected_import},
-        "current_platform": SimpleNamespace(vendor_name=vendor),
+        "current_platform": SimpleNamespace(vendor_name=vendor, device_type="cuda"),
         "CompilationMode": SimpleNamespace(NONE=0),
         "set_current_vllm_config": context,
         "set_torch_threads_for_runtime": lambda: events.append("threads"),
@@ -428,7 +410,6 @@ def test_worker_warms_cached_dispatch_after_model_load_only_when_needed(
     )
     worker = scope["WorkerFL"]()
     worker.device = torch.device("cpu")
-    worker.use_v2_model_runner = v2
     worker.vllm_config = SimpleNamespace(
         weight_transfer_config=None,
         compilation_config=SimpleNamespace(mode=compile_mode),

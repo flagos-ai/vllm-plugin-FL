@@ -595,11 +595,7 @@ response assertion failures separately from the capture and replay evidence.
 
 ### Native V2 runner
 
-Leave `VLLM_USE_V2_MODEL_RUNNER` unset to let vLLM 0.32 select the runner for
-the model configuration in standalone serving. GitHub Actions sets this
-variable to `1` in the MetaX CI container. For configurations using V2, MetaX uses
-`vllm.v1.worker.gpu.model_runner.GPUModelRunner`. An explicit
-`VLLM_USE_V2_MODEL_RUNNER=0` selects `ModelRunnerFL` where vLLM allows V1.
+On vLLM 0.36, MetaX uses `vllm.v1.worker.gpu.model_runner.GPUModelRunner`.
 When the empty wheel lacks a native CPU-dispatch mapped-memory kernel,
 only V2's buffer module uses its existing `NonUvaBuffer` copy fallback;
 global pinned-memory and CUDA platform classification are unchanged.

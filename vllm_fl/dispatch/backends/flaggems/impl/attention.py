@@ -20,10 +20,7 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv
 
-try:
-    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-except ImportError:  # vLLM 0.32 vendor builds
-    from vllm.utils.torch_utils import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,

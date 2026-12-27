@@ -19,7 +19,7 @@ import pytest
 import torch
 from torch._dynamo import config as dynamo_config
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_fl/worker/model_runner.py"
+SOURCE = Path(__file__).resolve().parents[3] / "vllm_fl/worker/worker.py"
 OP_LOGGER = logging.getLogger("musa_logging_contract.rms_norm")
 
 
@@ -42,9 +42,7 @@ def isolated_dynamo_logging(monkeypatch):
 def worker_setup(device="musa", mode=Mode.VLLM_COMPILE):
     module = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
     runner = next(
-        n
-        for n in module.body
-        if isinstance(n, ast.ClassDef) and n.name == "ModelRunnerFL"
+        n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "WorkerFL"
     )
     load_model = next(
         n
@@ -80,7 +78,9 @@ def worker_setup(device="musa", mode=Mode.VLLM_COMPILE):
         "__builtins__": {**vars(builtins), "__import__": import_module},
         "current_platform": SimpleNamespace(device_type=device),
         "CompilationMode": Mode,
-        "self": SimpleNamespace(compilation_config=compilation),
+        "self": SimpleNamespace(
+            vllm_config=SimpleNamespace(compilation_config=compilation)
+        ),
     }
     exec(
         compile(ast.Module(body=blocks, type_ignores=[]), str(SOURCE), "exec"),

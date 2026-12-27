@@ -148,3 +148,21 @@ def _enable_except(flag_gems, blacklist: list[str], common: dict) -> None:
         len(all_ops) - len(include),
     )
     flag_gems.only_enable(include=include, **common)
+
+
+def _warmup_sampler(worker) -> None:
+    """Warm up attention on all PP ranks and sampling on the last rank."""
+    from vllm.distributed import get_pp_group
+
+    if worker.model_runner.is_pooling_model:
+        return
+    max_num_reqs = min(
+        worker.scheduler_config.max_num_seqs,
+        worker.scheduler_config.max_num_batched_tokens,
+    )
+    _, hidden_states = worker.model_runner._dummy_run(
+        num_tokens=max_num_reqs, skip_eplb=True
+    )
+    if get_pp_group().is_last_rank:
+        assert hidden_states is not None
+        worker.model_runner._dummy_sampler_run(hidden_states=hidden_states)

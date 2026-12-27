@@ -44,11 +44,6 @@ on:
       platform:
         required: true
         type: string
-      device:
-        description: "One device queue, or all configured devices when empty"
-        required: false
-        type: string
-        default: ""
       ci_stage:
         description: "CI stage: pr / nightly / weekly"
         required: false
@@ -118,36 +113,10 @@ jobs:
       - id: load
         run: python .github/scripts/load_config.py --platform ${{ inputs.platform }}
       - id: matrix
-        env:
-          TEST_DEVICE: ${{ inputs.device }}
         run: |
           python .github/scripts/generate_matrix.py \
             --platform ${{ inputs.platform }} \
-            --device "$TEST_DEVICE" \
             --ci-stage ${{ inputs.ci_stage }}
-
-  # Legacy vendor backends still implement the pre-0.36 runner. Test the
-  # same checkout against the last supported API, separately from CUDA 0.36.
-  legacy-runner:
-    needs: setup
-    if: inputs.platform == 'nvidia' && (inputs.device == 'h20' || inputs.device == '')
-    runs-on: ${{ fromJson(needs.setup.outputs.config).device_runner_labels.h20 }}
-    timeout-minutes: 30
-    container:
-      image: ${{ fromJson(needs.setup.outputs.config).legacy_runner_image }}
-      options: --gpus all --shm-size=32g --user root
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.setup.outputs.revision }}
-      - name: Verify legacy runner contracts
-        run: bash .github/scripts/nvidia/test-legacy-runner.sh
-      - name: Archive legacy results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nvidia-legacy-runner
-          path: legacy-runner.xml
 
   # Unit + functional tests in one job per device (GPU runner required).
   # Unit tests (pure-logic) run first, then component-level GPU tests.
@@ -178,14 +147,7 @@ jobs:
   # nightly/weekly stage: main/full cases, all devices.
   e2e:
     needs: [setup, functional]
-    # Keep the NVIDIA gate visible even when a unit or functional test
-    # fails on 0.36. The failed job still fails the enclosing workflow.
-    if: >-
-      ${{ !cancelled() && needs.setup.result == 'success' &&
-      inputs.run_e2e && needs.setup.outputs.e2e_matrix != '[]' &&
-      (needs.functional.result == 'success' ||
-       ((github.base_ref || github.ref_name) == '0.36.0-dev' && inputs.platform == 'nvidia' &&
-        needs.functional.result == 'failure')) }}
+    if: inputs.run_e2e && needs.setup.outputs.e2e_matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -196,7 +158,6 @@ jobs:
       platform: ${{ inputs.platform }}
       branch: ${{ needs.setup.outputs.revision }}
       task: ${{ matrix.test.task }}
-      ci_stage: ${{ matrix.test.case_stage || 'nightly' }}
       device: ${{ matrix.test.device }}
       cases: ${{ matrix.test.cases }}
       ci_image: ${{ matrix.test.image || fromJson(needs.setup.outputs.config).ci_image }}
@@ -233,14 +194,13 @@ jobs:
   # Feishu notification — per-platform status
   # ============================================================
   notify:
-    needs: [setup, functional, e2e, benchmark, legacy-runner]
+    needs: [setup, functional, e2e, benchmark]
     if: always()
     uses: ./.github/workflows/_notify_feishu.yml
     with:
       platform: ${{ inputs.platform }}
       status: >-
         ${{ (needs.setup.result == 'success' &&
-             (needs.legacy-runner.result == 'success' || needs.legacy-runner.result == 'skipped') &&
              needs.functional.result == 'success' &&
              (needs.e2e.result == 'success' ||
               (inputs.platform != 'iluvatar' && needs.e2e.result == 'skipped')) &&

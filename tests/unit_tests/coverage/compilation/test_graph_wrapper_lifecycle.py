@@ -102,7 +102,6 @@ def _platform(
     # The capture stream probe and the capture-legality validator are both
     # device-runtime boundaries; pin them so the capture logic runs on CPU.
     monkeypatch.setattr(graph_mod, "current_stream", lambda: "fake-stream")
-    monkeypatch.setattr(graph_mod, "validate_cudagraph_capturing_enabled", lambda: None)
     return stub, _RecordingGraph, _GraphCtx
 
 
@@ -130,9 +129,8 @@ class _NullCtx:
         return False
 
 
-def _vllm_config(*, use_v2_model_runner=False, mode=CUDAGraphMode.PIECEWISE):
+def _vllm_config(*, mode=CUDAGraphMode.PIECEWISE):
     return SimpleNamespace(
-        use_v2_model_runner=use_v2_model_runner,
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
             mode=None,
@@ -816,15 +814,6 @@ class TestReplayInternals:
 
 
 class TestMakeMetaxGraphWrapper:
-    def test_v1_runner_builds_fl_wrapper(self, monkeypatch):
-        _platform(monkeypatch)
-        runnable = _FakeRunnable()
-        wrapper = graph_mod.make_metax_graph_wrapper(
-            runnable, _vllm_config(use_v2_model_runner=False), CUDAGraphMode.PIECEWISE
-        )
-        assert isinstance(wrapper, graph_mod.GraphWrapper)
-        assert wrapper.runnable is runnable
-
     def test_v2_runner_builds_upstream_wrapper(self, monkeypatch):
         """A V2-runner config delegates to the upstream CUDAGraphWrapper."""
         _platform(monkeypatch)
@@ -838,7 +827,7 @@ class TestMakeMetaxGraphWrapper:
         monkeypatch.setitem(sys.modules, "vllm.compilation.cuda_graph", fake)
         result = graph_mod.make_metax_graph_wrapper(
             _FakeRunnable(),
-            _vllm_config(use_v2_model_runner=True),
+            _vllm_config(),
             CUDAGraphMode.PIECEWISE,
         )
         assert result is sentinel

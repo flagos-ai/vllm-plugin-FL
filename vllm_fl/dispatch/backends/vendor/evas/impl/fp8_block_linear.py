@@ -17,10 +17,7 @@ import logging
 
 import torch
 
-try:
-    from vllm.model_executor.kernels.linear.fp8.block_base import Fp8BlockLinearKernel
-except ImportError:  # vLLM 0.32
-    from vllm.model_executor.kernels.linear import Fp8BlockScaledMMLinearKernel as Fp8BlockLinearKernel
+from vllm.model_executor.kernels.linear.fp8.block_base import Fp8BlockLinearKernel
 
 from ..local.e4m3 import dequant_e4m3, quant_act_per_block
 from ..local.gems_ops import get_gems_op

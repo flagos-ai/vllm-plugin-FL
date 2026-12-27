@@ -25,7 +25,7 @@ def _official_logger_source():
     return Path(spec.origin).parent / "logger.py"
 
 
-def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
+def _logging_contract(logger_path, worker_path, helper_path, vendor):
     # This function runs in a fresh CPU-only Python interpreter. In particular,
     # pytest caplog handlers cannot make the old vllm_fl INFO visible by accident.
     import __future__
@@ -183,8 +183,6 @@ def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
             return SimpleNamespace(GPUModelRunnerFLV2=official)
         if name == "vllm.v1.worker.gpu.model_runner":
             return SimpleNamespace(GPUModelRunner=official)
-        if name == "vllm_fl.worker.model_runner":
-            return SimpleNamespace(ModelRunnerFL=official)
         raise AssertionError(name)
 
     worker = next(
@@ -195,20 +193,14 @@ def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
     initialize = next(
         node for node in worker.body if getattr(node, "name", None) == "init_device"
     )
-    branch = next(
-        node
-        for node in ast.walk(initialize)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "self.use_v2_model_runner"
-        and any(
-            isinstance(child, ast.ImportFrom)
-            and child.module == "vllm.v1.worker.gpu.model_runner"
-            for child in ast.walk(node)
-        )
+    start = next(
+        i
+        for i, stmt in enumerate(initialize.body)
+        if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == "vendor"
     )
-    state = SimpleNamespace(
-        use_v2_model_runner=use_v2, vllm_config=object(), device=object()
-    )
+    assert ast.unparse(initialize.body[-1].test) == "self.rank == 0"
+    branch = initialize.body[start:-1]
+    state = SimpleNamespace(vllm_config=object(), device=object())
     namespace = {
         "self": state,
         "current_platform": SimpleNamespace(
@@ -220,7 +212,7 @@ def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
     }
     exec(
         compile(
-            ast.fix_missing_locations(ast.Module(body=[branch], type_ignores=[])),
+            ast.fix_missing_locations(ast.Module(body=branch, type_ignores=[])),
             worker_path,
             "exec",
             flags=__future__.annotations.compiler_flag,
@@ -230,11 +222,11 @@ def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
     actual = type(state.model_runner)
     expected = "MetaX V2 model runner: " + actual.__module__ + "." + actual.__qualname__
     output = stream.getvalue()
-    should_log = vendor == "metax" and use_v2
+    should_log = vendor == "metax"
     assert (expected in output) is should_log
     assert ("MetaX V2 uses upstream NonUvaBuffer" in output) is should_log
     setup_events = ["prepare"] if should_log else []
-    if vendor == "ascend" and use_v2:
+    if vendor == "ascend":
         setup_events.append("ascend-shims")
     assert events == setup_events + ["construct"]
     assert old_logger.getEffectiveLevel() == logging.WARNING and not old_logger.handlers
@@ -243,7 +235,6 @@ def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
     assert logging.getLogger("vllm.metax_v2").getEffectiveLevel() == logging.INFO
     return {
         "vendor": vendor,
-        "use_v2": use_v2,
         "expected_actual_type_marker": expected,
         "output": output,
         "events": events,
@@ -256,18 +247,15 @@ def _logging_contract(logger_path, worker_path, helper_path, vendor, use_v2):
 
 
 @pytest.mark.parametrize(
-    "vendor,use_v2",
-    [("metax", True), ("metax", False), ("nvidia", True), ("ascend", True)],
+    "vendor",
+    ["metax", "nvidia", "ascend"],
 )
-def test_metax_v2_actual_object_marker_visible_in_official_logging_hierarchy(
-    vendor, use_v2
-):
+def test_metax_v2_actual_object_marker_visible_in_official_logging_hierarchy(vendor):
     paths = [
         str(_official_logger_source()),
         str(ROOT / "vllm_fl/worker/worker.py"),
         str(ROOT / "vllm_fl/worker/metax_v2.py"),
         vendor,
-        use_v2,
     ]
     code = (
         inspect.getsource(_logging_contract)

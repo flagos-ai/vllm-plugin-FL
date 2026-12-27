@@ -24,7 +24,6 @@ _PATCH_MODULES = (
     ("rms_norm_operands", "patch_rms_norm_operands"),
     ("rotary", "patch_rotary"),
     ("qwen3_next_qkv_gate", "patch_qwen3_next_qkv_gate"),
-    ("qwen2_moe_gate", "patch_qwen2_moe_gate"),
     ("causal_conv1d", "patch_causal_conv1d"),
     ("gdn_fused_update", "patch_gdn_fused_update"),
     ("mamba_align", "patch_mamba_align"),

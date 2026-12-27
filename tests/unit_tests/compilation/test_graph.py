@@ -199,11 +199,6 @@ def test_npu_graph_wrapper_capture_and_replay(monkeypatch, weak_ref_output):
         "get_forward_context",
         lambda: forward_context,
     )
-    monkeypatch.setattr(
-        import_module("vllm_fl.compilation.graph"),
-        "validate_cudagraph_capturing_enabled",
-        lambda: None,
-    )
 
     calls = []
 
@@ -293,9 +288,6 @@ def test_npu_workspace_releases_ownership_across_capture_descriptors(monkeypatch
         workspace.fill_(descriptor.num_active_loras + 1)
         return x + workspace[: x.numel()]
 
-    monkeypatch.setattr(
-        graph_module, "validate_cudagraph_capturing_enabled", lambda: None
-    )
     wrapper = graph_module.GraphWrapper(
         runnable, config, CUDAGraphMode.FULL, graph_runtime=runtime
     )
@@ -560,11 +552,6 @@ def test_native_graph_wrapper_capture_and_replay(
         import_module("vllm_fl.compilation.graph"),
         "get_forward_context",
         lambda: forward_context,
-    )
-    monkeypatch.setattr(
-        import_module("vllm_fl.compilation.graph"),
-        "validate_cudagraph_capturing_enabled",
-        lambda: None,
     )
 
     calls = []

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""MetaX compatibility for the upstream vLLM 0.32 V2 runner."""
+"""MetaX compatibility for the upstream vLLM GPU runner."""
 
 import torch
 
@@ -30,10 +30,7 @@ def prepare_metax_v2_runtime(vllm_config) -> bool:
     Keep global pinned-memory/platform predicates unchanged. The upstream
     NonUvaBuffer retains its own copies, concurrency pool and lifetime rules.
     """
-    if not (
-        getattr(current_platform, "vendor_name", None) == "metax"
-        and getattr(vllm_config, "use_v2_model_runner", True)
-    ):
+    if getattr(current_platform, "vendor_name", None) != "metax":
         return False
 
     from vllm.utils import torch_utils

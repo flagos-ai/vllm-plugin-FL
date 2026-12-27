@@ -1,5 +1,5 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Check that independent hardware queues preserve every NVIDIA test."""
+"""Check the NVIDIA task matrix against the original per-task inventory."""
 
 import json
 import os
@@ -14,11 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/generate_matrix.py"
 
 
-def _generate(tmp_path, stage, device=None):
-    output = tmp_path / (device or "all")
+def _generate(tmp_path, stage):
+    output = tmp_path / "matrix"
     args = [sys.executable, str(SCRIPT), "--platform", "nvidia", "--ci-stage", stage]
-    if device:
-        args.extend(["--device", device])
     subprocess.run(
         args, cwd=ROOT, env={**os.environ, "GITHUB_OUTPUT": str(output)}, check=True
     )
@@ -33,83 +31,41 @@ def _generate(tmp_path, stage, device=None):
 
 
 @pytest.mark.parametrize("stage", ["pr", "nightly", "weekly"])
-def test_device_queues_cover_full_matrix(tmp_path, stage):
-    combined = _generate(tmp_path, stage)
-    devices = ["h20", "a100"]
-    by_device = {dev: _generate(tmp_path, stage, dev) for dev in devices}
-    assert set(combined) == {"unit", "functional", "e2e", "benchmark"}
-    for name, jobs in combined.items():
-        split = []
-        for dev, matrix in by_device.items():
-            assert all(job["device"] == dev for job in matrix[name])
-            split.extend(matrix[name])
-        assert Counter(json.dumps(x, sort_keys=True) for x in jobs) == Counter(
-            json.dumps(x, sort_keys=True) for x in split
-        )
-    for matrix in by_device.values():
-        assert matrix["unit"]
-        assert matrix["e2e"]
-
-
-def test_unknown_device_is_an_error(tmp_path):
-    with pytest.raises(subprocess.CalledProcessError):
-        _generate(tmp_path, "pr", "unknown")
-
-
-@pytest.mark.parametrize(
-    "changed_path",
-    [
-        "tests/compatibility/vllm_032/test_model_runner.py",
-        "vllm_fl/kv_cache/__init__.py",
-    ],
-)
-def test_compatibility_changes_trigger_nvidia(tmp_path, changed_path):
-    changes = tmp_path / "changes"
-    changes.write_text(changed_path + "\n")
-    output = tmp_path / "output"
-    subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT.with_name("detect_platforms.py")),
-            "--changed-files",
-            str(changes),
-        ],
-        cwd=ROOT,
-        env={**os.environ, "GITHUB_OUTPUT": str(output)},
-        check=True,
-    )
-    assert "nvidia" in json.loads(output.read_text().splitlines()[1])
+def test_nvidia_hardware_matrix(tmp_path, stage):
+    matrix = _generate(tmp_path, stage)
+    assert {job["device"] for job in matrix["functional"]} == {"a100", "h20"}
+    assert {job["device"] for job in matrix["unit"]} == {"a100", "h20"}
+    assert {job["device"] for job in matrix["e2e"]} == {"a100", "h20"}
 
 
 @pytest.mark.parametrize("stage", ["pr", "nightly", "weekly"])
-def test_h20_model_job_preserves_task_case_pairs(tmp_path, stage):
-    from tests.utils.platform_config import PlatformConfig
-
-    jobs = _generate(tmp_path, stage, "h20")["e2e"]
-    catalog = PlatformConfig.load("nvidia", "h20").get_e2e_tests()
-    effective_stage = stage if catalog.tests.get(stage) else "nightly"
-    expected = catalog.get_cases(stage=effective_stage)
-    selected = []
-    assert sum(job["task"] == "qwen4-all" for job in jobs) == 1
+def test_nvidia_preserves_original_tasks_and_case_counts(tmp_path, stage):
+    matrix = _generate(tmp_path, stage)
+    expected = {
+        ("h20", "inference"): [
+            ("qwen3_6", "27b_tp2_eager"),
+            ("qwen4", "35b_a3b_tp2_graph"),
+        ],
+        ("a100", "inference"): [
+            ("qwen3", "4b_tp2"),
+            ("qwen3", "next_tp8"),
+            ("qwen3_5", "35b_tp4"),
+            ("minicpm", "o45_tp4"),
+        ],
+        ("a100", "serving"): [("qwen3", "next_tp8")],
+    }
+    for task in ("serving", "concurrent"):
+        expected["h20", task] = [
+            (model, f"{size}_tp2_{mode}")
+            for model, size in (("qwen3_6", "27b"), ("qwen4", "35b_a3b"))
+            for mode in ("eager", "graph")
+        ]
+    jobs = matrix["e2e"]
+    assert Counter((job["device"], job["task"]) for job in jobs) == Counter(
+        expected.keys()
+    )
     for job in jobs:
         cases = json.loads(job["cases"])
-        if job["task"] == "qwen4-all":
-            assert job["case_stage"] == effective_stage
-            assert {c["model"] for c in cases} == {"qwen4"}
-            inventory = catalog.get_cases(stage=job["case_stage"], model="qwen4")
-            assert {c["task"] for c in inventory} == {
-                "inference",
-                "serving",
-                "concurrent",
-            }
-        else:
-            assert all(c["model"] != "qwen4" for c in cases)
-            inventory = catalog.get_cases(stage="nightly", task=job["task"])
-        allowed = {(c["model"], c["case"]) for c in cases}
-        selected.extend(c for c in inventory if (c["model"], c["case"]) in allowed)
-
-    def counts(rows):
-        return Counter((c["task"], c["model"], c["case"]) for c in rows)
-
-    assert counts(selected) == counts(expected)
-    assert len([c for c in selected if c["model"] == "qwen4"]) >= 6
+        assert Counter((c["model"], c["case"]) for c in cases) == Counter(
+            expected[job["device"], job["task"]]
+        )

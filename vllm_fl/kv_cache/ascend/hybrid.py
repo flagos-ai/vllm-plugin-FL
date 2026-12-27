@@ -19,7 +19,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
-from vllm_fl.kv_cache import layer_cache_spec
 
 
 def uses_dense_hybrid_cache(model_config) -> bool:
@@ -125,7 +124,7 @@ def _layer_specs(kv_cache_config):
     group_ids = {}
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         for name in group.layer_names:
-            specs[name] = layer_cache_spec(group, name)
+            specs[name] = group.kv_cache_specs[name]
             group_ids[name] = group_id
     return specs, group_ids
 

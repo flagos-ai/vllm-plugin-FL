@@ -68,7 +68,6 @@ def sunrise_modules(monkeypatch, request):
     install("vllm.utils.math_utils", cdiv=lambda n, d: (n + d - 1) // d)
     install(
         "vllm.utils.torch_utils",
-        is_quantized_kv_cache=lambda dtype: dtype.startswith(("fp8", "int")),
     )
 
     class AttentionBackend:
@@ -131,6 +130,7 @@ def sunrise_modules(monkeypatch, request):
     }[layout.value]
     install(
         "vllm.v1.kv_cache_interface",
+        is_quantized_kv_cache=lambda dtype: dtype.startswith(("fp8", "int")),
         AttentionSpec=SimpleNamespace,
         KVCacheSpec=SimpleNamespace,
         KVCacheLayout=kv_layout,
@@ -217,7 +217,7 @@ def make_metadata(modules):
     return builder.build(0, common)
 
 
-def test_v032_backend_validation_signature(sunrise_modules):
+def test_backend_validation_signature(sunrise_modules):
     backend = sunrise_modules.attention.AttentionFLBackend
     assert (
         backend.supports_combination(

@@ -24,16 +24,15 @@ def _apply_grammar_bitmask_lpu(
 ) -> None:
     if not grammar_req_ids:
         return
-    from vllm.v1.worker.gpu.structured_outputs import _build_grammar_mapping
-
-    mapping = _build_grammar_mapping(
-        input_batch.req_ids,
-        grammar_req_ids,
-        input_batch.cu_num_logits_np,
-        input_batch.num_draft_tokens_per_req,
-        self.num_bonus_tokens,
-        self.mask_stride,
-    )
+    # The 0.36 scheduler reserves a fixed stride per grammar request.
+    # Adaptive verification can shorten the range of logits for each row.
+    by_id = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+    mapping = [
+        by_id[req_id] * self.mask_stride + position
+        for req_id in grammar_req_ids
+        for position in range(self.mask_stride)
+    ]
+    assert grammar_bitmask.shape[0] == len(mapping)
     cu_num_logits = input_batch.cu_num_logits.tolist()
     vocab_size = logits.shape[-1]
 

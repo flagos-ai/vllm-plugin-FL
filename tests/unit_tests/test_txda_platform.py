@@ -48,7 +48,7 @@ def _load_function(path, name, namespace, *, class_name=None):
 
 
 @pytest.mark.parametrize("requested", [None, "0", "1"])
-def test_txda_registration_defaults_to_fl_runner_and_preserves_explicit_choice(
+def test_txda_registration_leaves_upstream_runner_selection_untouched(
     monkeypatch, requested
 ):
     fake_utils = ModuleType("vllm_fl.utils")
@@ -72,9 +72,7 @@ def test_txda_registration_defaults_to_fl_runner_and_preserves_explicit_choice(
     register = _load_function("vllm_fl/__init__.py", "register", namespace)
 
     assert register() == "vllm_fl.platform.PlatformFL"
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == (
-        "0" if requested is None else requested
-    )
+    assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == requested
 
 
 class _CompilationMode(IntEnum):

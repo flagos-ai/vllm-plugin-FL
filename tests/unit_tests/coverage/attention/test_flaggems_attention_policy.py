@@ -206,9 +206,6 @@ def _install_stubs(monkeypatch):
     leaf("vllm.utils.math_utils", cdiv=lambda a, b: -(-a // b))
     leaf(
         "vllm.utils.torch_utils",
-        is_quantized_kv_cache=lambda dtype: (
-            isinstance(dtype, str) and dtype not in ("auto", "bf16")
-        ),
     )
     leaf(
         "vllm.v1.attention.backend",
@@ -225,7 +222,13 @@ def _install_stubs(monkeypatch):
     leaf("vllm.v1.attention.ops.dcp", cp_lse_ag_out_rs=cp_lse_ag_out_rs)
     merge_mod = leaf("vllm.v1.attention.ops.merge_attn_states")
     merge_mod.merge_attn_states = merge_attn_states
-    leaf("vllm.v1.kv_cache_interface", AttentionSpec=object)
+    leaf(
+        "vllm.v1.kv_cache_interface",
+        is_quantized_kv_cache=lambda dtype: (
+            isinstance(dtype, str) and dtype not in ("auto", "bf16")
+        ),
+        AttentionSpec=object,
+    )
 
     # The triton writer is imported lazily by do_kv_cache_update.
     triton_mod = leaf(

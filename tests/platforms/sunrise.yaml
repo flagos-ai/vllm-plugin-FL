@@ -36,7 +36,6 @@ persistence_m:
         - test_sunrise_kv_cache
         - test_sunrise_flagcx_wheel
         - test_sunrise_worker
-        - test_sunrise_model_runner
         - test_sunrise_v2_model_runner
         - test_sunrise_device_utils
         - test_sunrise_python310

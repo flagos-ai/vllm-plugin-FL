@@ -51,17 +51,19 @@ class TestCompileOrWarmUp:
             device=_ns(type=platform.device_type),
             model_runner=runner,
             model_config=model_config,
-            cache_config=_ns(kv_cache_memory_bytes=1024),
+            cache_config=_ns(
+                kv_cache_memory_bytes=1024, enable_extensible_kv_cache=False
+            ),
             observability_config=_ns(jit_monitor_mode="off", jit_monitor_verbose=False),
             profiler_config=None,
-            use_v2_model_runner=False,
+            parallel_config=_ns(data_parallel_index=2),
             available_kv_cache_memory_bytes=0,
             scheduler_config=_ns(max_num_seqs=1, max_num_batched_tokens=1),
             execute_model=lambda so: None,
             sample_tokens=lambda g: None,
         )
         w._platform = platform
-        # The V1 tail warms the sampler through the runner double.
+        # Pooling runners have no sampler to warm up.
         runner.is_pooling_model = True
 
         def _dummy_run(*args, **kw):
@@ -109,7 +111,7 @@ class TestCompileOrWarmUp:
         # manual_seed_all on CPU-only vllm builds and the tests raise
         # NotImplementedError from the real platform interface.
         monkeypatch.setattr(
-            worker_mod, "set_random_seed", lambda seed: None, raising=False
+            worker_mod, "set_random_seed", lambda seed, dp_index: None, raising=False
         )
 
     def test_none_mode_no_compile_sizes_runs_nothing(self, monkeypatch):
@@ -268,7 +270,6 @@ class TestCompileOrWarmUp:
         platform = _ns(device_type="cuda", vendor_name="nvidia")
         self._pin_platform(monkeypatch, platform)
         w, _ = self._worker(compilation, _ns(enforce_eager=True), platform)
-        w.use_v2_model_runner = True
         w.vllm_config.kernel_config.enable_jit_warmup = enabled
         calls = []
         monkeypatch.setattr(worker_mod, "kernel_warmup", lambda w: None, raising=False)

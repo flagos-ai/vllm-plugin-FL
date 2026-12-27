@@ -44,7 +44,6 @@ def _make_ascend_vllm_config(
     if cudagraph_mode is None:
         cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     return SimpleNamespace(
-        use_v2_model_runner=False,
         additional_config={},
         model_config=SimpleNamespace(
             enforce_eager=enforce_eager,
@@ -82,8 +81,10 @@ def _make_ascend_vllm_config(
 
 
 @pytest.mark.parametrize("vendor", ["ascend", "enflame", "gcu", "tsingmicro"])
-@pytest.mark.parametrize("requested, expected", [(None, "0"), ("0", "0"), ("1", "1")])
-def test_accelerator_defaults_to_fl_runner(monkeypatch, vendor, requested, expected):
+@pytest.mark.parametrize("requested, expected", [(None, None), ("0", "0"), ("1", "1")])
+def test_accelerator_leaves_runner_choice_to_upstream(
+    monkeypatch, vendor, requested, expected
+):
     import os
     from types import SimpleNamespace
 
@@ -104,9 +105,6 @@ def test_accelerator_defaults_to_fl_runner(monkeypatch, vendor, requested, expec
     )
 
     assert vllm_fl.register() == "vllm_fl.platform.PlatformFL"
-    if vendor in ("ascend", "enflame", "gcu"):
-        # These vendors preserve upstream runner selection.
-        expected = requested
     assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == expected
 
 
@@ -195,7 +193,6 @@ def test_kunlunxin_accepts_v2_model_runner(monkeypatch):
             cudagraph_mode=CUDAGraphMode.NONE,
         ),
         attention_config=None,
-        use_v2_model_runner=True,
     )
     # Must not raise; kunlunxin no longer blocks the upstream V2 runner.
     PlatformFL.check_and_update_config(vllm_config)
@@ -296,7 +293,7 @@ def test_musa_accepts_fl_runner_for_single_and_multiple_devices(monkeypatch, tp)
 
     PlatformFL.check_and_update_config(config)
 
-    assert config.use_v2_model_runner is False
+    assert not hasattr(config, "use_v2_model_runner")
     assert config.parallel_config.worker_cls == "vllm_fl.worker.worker.WorkerFL"
 
 
@@ -370,19 +367,17 @@ def test_sunrise_selects_ptpu_worker_for_native_v2(monkeypatch):
         compilation_mode=CompilationMode.NONE,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
-    config.use_v2_model_runner = True
     config.is_mm_encoder_only = False
 
     PlatformFL.check_and_update_config(config)
 
-    assert config.use_v2_model_runner is True
+    assert not hasattr(config, "use_v2_model_runner")
     assert config.parallel_config.worker_cls == (
         "vllm_fl.worker.sunrise_worker.SunriseWorker"
     )
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_ascend_preserves_full_decode_graphs(monkeypatch, use_v2):
+def test_ascend_preserves_full_decode_graphs(monkeypatch):
     from vllm.config import CUDAGraphMode
 
     from vllm_fl.platform import PlatformFL
@@ -390,16 +385,13 @@ def test_ascend_preserves_full_decode_graphs(monkeypatch, use_v2):
     monkeypatch.setattr(PlatformFL, "device_type", "npu")
     monkeypatch.setattr(PlatformFL, "vendor_name", "ascend")
     config = _make_ascend_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    config.use_v2_model_runner = use_v2
 
     PlatformFL.check_and_update_config(config)
 
     assert config.parallel_config.worker_cls == "vllm_fl.worker.worker.WorkerFL"
     from vllm.config.compilation import CompilationMode
 
-    assert config.compilation_config.mode is (
-        CompilationMode.NONE if use_v2 else CompilationMode.VLLM_COMPILE
-    )
+    assert config.compilation_config.mode is (CompilationMode.NONE)
     assert config.compilation_config.backend == "eager"
     assert config.compilation_config.compile_sizes == []
     assert config.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
@@ -444,8 +436,7 @@ def test_ascend_eager_mode_accepts_inductor_backend(monkeypatch):
 
 
 @pytest.mark.parametrize("requested", [None, "0", "1"])
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_iluvatar_keeps_vendor_graph_config(monkeypatch, requested, use_v2):
+def test_iluvatar_keeps_vendor_graph_config(monkeypatch, requested):
     import os
 
     from vllm_fl.platform import PlatformFL
@@ -457,16 +448,15 @@ def test_iluvatar_keeps_vendor_graph_config(monkeypatch, requested, use_v2):
     else:
         monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", requested)
     config = _make_ascend_vllm_config(backend="inductor")
-    config.use_v2_model_runner = use_v2
 
     PlatformFL.check_and_update_config(config)
 
-    assert config.use_v2_model_runner is use_v2
+    assert not hasattr(config, "use_v2_model_runner")
     assert config.compilation_config.cudagraph_mm_encoder is False
     assert config.compilation_config.use_inductor_graph_partition is True
     assert config.compilation_config.pass_config.fuse_rope_kvcache_cat_mla is False
     assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == requested
-    # 0.32 does not import these CUDA-only passes for the OOT CoreX platform.
+    # The platform does not import these CUDA-only passes for the OOT CoreX platform.
     assert config.compilation_config.pass_config.fuse_norm_quant is False
     assert config.compilation_config.pass_config.fuse_act_quant is False
     assert config.compilation_config.pass_config.fuse_attn_quant is False
@@ -511,7 +501,6 @@ def test_ascend_revalidates_parallelism_after_glm_dense_fallback(monkeypatch):
             raise RuntimeError("dense parallelism revalidated")
 
     config = SimpleNamespace(
-        use_v2_model_runner=False,
         model_config=ModelConfig(),
         parallel_config=SimpleNamespace(decode_context_parallel_size=2),
     )
@@ -576,27 +565,6 @@ def test_register_preserves_upstream_runner_selection(monkeypatch, vendor, reque
     assert __import__("os").environ.get("VLLM_USE_V2_MODEL_RUNNER") == requested
 
 
-def test_register_preserves_explicit_v1_request(monkeypatch):
-    from types import SimpleNamespace
-
-    import vllm_fl
-    import vllm_fl.utils
-
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-    monkeypatch.setattr(vllm_fl, "_patch_custom_ops", lambda: None)
-    monkeypatch.setattr(vllm_fl, "_patch_flash_attn_import", lambda: None)
-    monkeypatch.setattr(vllm_fl, "_get_op_config", lambda: None)
-    monkeypatch.setattr(
-        vllm_fl.utils,
-        "DeviceInfo",
-        lambda: SimpleNamespace(vendor_name="metax"),
-    )
-
-    vllm_fl.register()
-
-    assert __import__("os").environ["VLLM_USE_V2_MODEL_RUNNER"] == "0"
-
-
 def test_register_selects_native_cuda_semantics_for_nvidia(monkeypatch):
     from types import SimpleNamespace
 
@@ -650,8 +618,6 @@ def test_ascend_allows_layer_only_vllm_config(monkeypatch):
 
     from vllm_fl.platform import PlatformFL
 
-    # Match Ascend registration even when the host CI image selects V2.
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setattr(PlatformFL, "device_type", "npu")
     monkeypatch.setattr(PlatformFL, "vendor_name", "ascend")
     monkeypatch.setattr(
@@ -659,10 +625,7 @@ def test_ascend_allows_layer_only_vllm_config(monkeypatch):
     )
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     # 0.36 removed the runner selector even from layer-only configs.
-    if "use_v2_model_runner" in vars(VllmConfig):
-        assert config.use_v2_model_runner is False
-    else:
-        assert not hasattr(config, "use_v2_model_runner")
+    assert not hasattr(config, "use_v2_model_runner")
     assert config.model_config is None
     assert config.compilation_config.mode is CompilationMode.NONE
     assert config.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
@@ -793,9 +756,8 @@ def test_gcu_config_accepts_v2_runner(monkeypatch, vendor):
         lambda: "gcu300",
     )
     config = _make_ascend_vllm_config()
-    config.use_v2_model_runner = True
     PlatformFL.check_and_update_config(config)
-    assert config.use_v2_model_runner is True
+    assert not hasattr(config, "use_v2_model_runner")
     assert config.parallel_config.worker_cls == (
         "vllm_fl.dispatch.backends.vendor.gcu.worker.worker.WorkerGCU"
     )

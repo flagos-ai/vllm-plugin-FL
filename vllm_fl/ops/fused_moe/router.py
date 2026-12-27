@@ -24,15 +24,9 @@ from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
 
 from vllm_fl.dispatch import CachedOp
 
-try:
-    from vllm.model_executor.layers.fused_moe.router.base_router import (
-        get_moe_padding_mask as _get_padding_mask,
-    )
-except ImportError:
-    # Vendor builds based on vLLM 0.32 still expose the original helper.
-    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
-        _get_padding_mask,
-    )
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask as _get_padding_mask,
+)
 
 _topk_softmax = CachedOp("topk_softmax")
 _grouped_topk = CachedOp("grouped_topk")

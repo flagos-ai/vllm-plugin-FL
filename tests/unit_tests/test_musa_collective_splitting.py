@@ -732,7 +732,7 @@ def test_actual_fx_all_reduce_partition_excludes_graph_wrapper():
 
 
 def run_actual_load_model_dispatch_guard(device, mode, warmup):
-    runner = node(SOURCE / "vllm_fl/worker/model_runner.py", "ModelRunnerFL")
+    runner = node(SOURCE / "vllm_fl/worker/worker.py", "WorkerFL")
     load = next(
         item for item in runner.body if getattr(item, "name", None) == "load_model"
     )
@@ -759,7 +759,11 @@ def run_actual_load_model_dispatch_guard(device, mode, warmup):
             "__builtins__": {**vars(builtins), "__import__": dispatch_import},
             "current_platform": SimpleNamespace(device_type=device),
             "CompilationMode": Mode,
-            "self": SimpleNamespace(compilation_config=SimpleNamespace(mode=mode)),
+            "self": SimpleNamespace(
+                vllm_config=SimpleNamespace(
+                    compilation_config=SimpleNamespace(mode=mode)
+                )
+            ),
         },
     )
 

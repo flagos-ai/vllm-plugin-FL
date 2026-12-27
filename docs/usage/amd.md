@@ -304,8 +304,7 @@ vllm serve /models/Qwen3.6-27B \
   --enforce-eager
 ```
 
-Leave `VLLM_USE_V2_MODEL_RUNNER` unset to use vLLM's automatic runner
-selection. See [Validation scope](#validation-scope) for the tested settings.
+vLLM 0.36 uses the upstream GPU runner. See [Validation scope](#validation-scope) for the tested settings.
 
 Check the service log and run the FlagCX collective check above:
 

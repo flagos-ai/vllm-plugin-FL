@@ -16,8 +16,8 @@ def test_kunlunxin_replaces_v2_graph_capture_alias(monkeypatch, staged):
     parallel_state.graph_capture = Mock(side_effect=AssertionError)
     cudagraph_utils = ModuleType("vllm.v1.worker.gpu.cudagraph_utils")
     cudagraph_utils.graph_capture = parallel_state.graph_capture
-    model_runner = ModuleType("vllm_fl.worker.model_runner")
-    model_runner._device_graph_capture = Mock()
+    model_runner = ModuleType("vllm_fl.worker.graph_capture")
+    model_runner.device_graph_capture = Mock()
     for module in (parallel_state, cudagraph_utils, model_runner):
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
@@ -27,7 +27,7 @@ def test_kunlunxin_replaces_v2_graph_capture_alias(monkeypatch, staged):
     )
     patch_v2_graph_capture = runpy.run_path(str(path))["patch_v2_graph_capture"]
     original = parallel_state.graph_capture
-    replacement = model_runner._device_graph_capture
+    replacement = model_runner.device_graph_capture
     replacements = [] if staged else None
 
     patch_v2_graph_capture(replacements)

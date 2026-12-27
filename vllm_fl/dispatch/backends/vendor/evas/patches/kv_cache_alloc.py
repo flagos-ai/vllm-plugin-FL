@@ -45,15 +45,13 @@ class _Unsupported(Exception):
 
 def _layer_spec(kv_cache_config, tensor):
     """Return ``(group_id, spec)`` for the group owning ``tensor``."""
-    from vllm_fl.kv_cache import layer_cache_spec
-
     layer_name = tensor.layers[0]
     group_id, group = next(
         (group_id, group)
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if layer_name in group.layer_names
     )
-    return group_id, layer_cache_spec(group, layer_name)
+    return group_id, group.kv_cache_specs[layer_name]
 
 
 def _extent(shape, strides):
@@ -225,14 +223,8 @@ def _plan_states(kv_cache_config, mamba_tensors, device):
         # upstream page; our state arrays are addressed by block id and keep a
         # tight block stride, which stays consistent. Speculative/checkpoint
         # blocks below remain upstream-only.
-        if hasattr(spec, "mamba_cache_mode"):
-            if spec.mamba_cache_mode not in ("none", "align"):
-                raise _Unsupported(f"mamba_cache_mode={spec.mamba_cache_mode!r}")
-            policy = spec
-        else:
-            # In 0.36 the manager owns checkpoint/speculative allocation.
-            group_id, _ = _layer_spec(kv_cache_config, tensor)
-            policy = kv_cache_config.kv_cache_groups[group_id].manager_config.params
+        group_id, _ = _layer_spec(kv_cache_config, tensor)
+        policy = kv_cache_config.kv_cache_groups[group_id].manager_config.params
         if policy.num_speculative_blocks or policy.num_prefill_checkpoint_blocks:
             raise _Unsupported("mamba speculative/checkpoint blocks")
         if getattr(tensor, "host_resident", False):

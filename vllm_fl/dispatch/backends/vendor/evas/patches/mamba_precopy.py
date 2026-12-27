@@ -21,11 +21,9 @@ _PATCHED = False
 
 
 def _mamba_spec_for_layer(kv_cache_group, layer_name):
-    from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import MambaSpec
 
-    spec = kv_cache_group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = spec.kv_cache_specs[layer_name]
+    spec = kv_cache_group.kv_cache_specs[layer_name]
     assert isinstance(spec, MambaSpec)
     return spec
 

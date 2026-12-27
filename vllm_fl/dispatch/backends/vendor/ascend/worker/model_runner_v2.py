@@ -87,7 +87,6 @@ class GPUModelRunnerFLV2(GPUModelRunner):
     """Use the V2 execution path with Ascend's native cache contract."""
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        assert getattr(vllm_config, "use_v2_model_runner", True), "Ascend V2 requires use_v2_model_runner"
         if device.type != "npu":
             raise ValueError("GPUModelRunnerFLV2 is the Ascend V2 adapter")
         if vllm_config.compilation_config.cudagraph_mode not in (
@@ -173,34 +172,14 @@ class GPUModelRunnerFLV2(GPUModelRunner):
         slot_mapping_enabled = []
         dcp_sharded = []
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            if hasattr(kv_cache_group, "kv_cache_specs"):
-                block_sizes.append(kv_cache_group.block_size)
-                slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
-                dcp_sharded.append(kv_cache_group.dcp_sharded)
-                max_num_blocks_per_group.append(
-                    kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len)
+            block_sizes.append(kv_cache_group.block_size)
+            slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
+            dcp_sharded.append(kv_cache_group.dcp_sharded)
+            max_num_blocks_per_group.append(
+                kv_cache_group.block_table_width(
+                    self.vllm_config, block_table_max_model_len
                 )
-                continue
-            from vllm.v1.worker.block_table import get_block_table_width
-
-            spec = kv_cache_group.kv_cache_spec
-            block_sizes.append(spec.block_size)
-            layer_spec = getattr(spec, "first_spec", spec)
-            slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
-            dcp_sharded.append(spec.dcp_sharded)
-            # Let each cache type account for CP. Attention KV is DCP-sharded,
-            # while Mamba/GDN recurrent state is replicated across DCP ranks.
-            max_num_blocks = spec.max_num_blocks_per_req(
-                self.vllm_config, block_table_max_model_len
             )
-            # Preserve each cache type's alignment requirements after applying
-            # its topology-aware block-table width.
-            max_num_blocks = get_block_table_width(
-                max_num_blocks,
-                spec.block_size,
-                token_alignment=spec.block_table_token_alignment,
-            )
-            max_num_blocks_per_group.append(max_num_blocks)
 
         target_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):
@@ -289,7 +268,6 @@ class GPUModelRunnerFLV2(GPUModelRunner):
             attn_cg_support.min_cg_support,
             attn_cg_support.min_cg_attn_backend,
             self.decode_query_len,
-            use_v2_model_runner=True,
             kv_cache_config=self.kv_cache_config,
             max_num_reqs=self.max_num_reqs,
             is_profiling=is_profiling,

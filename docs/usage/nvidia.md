@@ -62,14 +62,33 @@ to job-local scratch. Both mounted and downloaded files must pass the same
 SHA-256 verification before model load. Allow about 126 GiB of
 free space including workspace headroom. Missing or invalid weights fail
 the job. The shared model directory is never populated by the workflow.
-One H20 job runs all six Qwen4 combinations with the same checkpoint.
-At most two transfers run concurrently at 24 MiB/s each. Qwen3.6 jobs run
-independently and use the existing mounts.
+If the mount is missing, each task needs a separate download. Each job
+uses at most two transfers at 24 MiB/s each. A shared, pre-provisioned
+read-only checkpoint avoids repeating the download.
 
-CI installs the tested checkout over the
-bundled wheel, checks the resolved module path and plugin entry points, and
-runs eager and graph cases for offline inference, single text/image requests
-and concurrent text/image/mixed requests. Each online mode has 26 requests.
+## NVIDIA CI
+
+The workflow uses one device matrix and the existing unit, functional
+and task-based E2E jobs. It targets the NVIDIA upgrade branch and uses the
+pinned CUDA image with vLLM 0.36.0. Setup installs the checkout over the
+bundled wheel and checks its import path and entry points. The H20 job checks
+its GPU assignment and verifies the Qwen4 checkpoint before calling the
+standard model checker. These checks cover runner differences observed on
+this branch. There is no separate model or compatibility job.
+
+In PR and nightly runs, Qwen4-35B-A3B replaces Qwen3.6-35B-A3B in the same
+five H20 TP2 cases. The other five H20 cases use Qwen3.6-27B. The A100
+inventory remains unchanged.
+
+| H20 task | Qwen3.6-27B | Qwen4-35B-A3B |
+|---|---|---|
+| Offline inference | Eager | Graph |
+| Serving | Eager and graph | Eager and graph |
+| Concurrent | Eager and graph | Eager and graph |
+
+Both H20 models use a 262144-token context and streaming with a 1024-token
+output limit. Each model and execution mode covers the 26 online text,
+image and mixed requests across serving and concurrent tests.
 
 ## Build from source
 

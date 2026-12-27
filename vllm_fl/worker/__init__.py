@@ -12,15 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FL worker package.
-
-``worker`` and ``model_runner`` are adapted from vLLM v0.28's GPU worker and
-resolve a few helpers that vLLM 0.32 removed. Re-publish them here, at the
-moment this package is first imported: that is after the platform and operator
-schemas are installed by ``vllm_fl.register()``, and before any worker
-submodule can look the names up.
-"""
-
-from vllm_fl.patches.worker_symbols_032 import apply_worker_symbols_032
-
-apply_worker_symbols_032()
+"""FL worker implementations for the upstream GPU runner."""

@@ -175,7 +175,11 @@ def _make_mamba_copy_config(layer_names, num_states):
         dtypes=(torch.float32,) * num_states,
     )
     config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=layer_names, kv_cache_spec=spec)]
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=layer_names, kv_cache_specs=dict.fromkeys(layer_names, spec)
+            )
+        ]
     )
     return config, {spec.mamba_type: (object(),) * num_states}
 

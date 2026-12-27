@@ -225,27 +225,13 @@ def test_other_platforms_cannot_use_sunrise_worker(worker_module):
     assert worker_module.events == []
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_runner_selection_preserves_the_native_config(
-    worker_module, monkeypatch, use_v2
-):
+def test_runner_selection_preserves_the_native_config(worker_module, monkeypatch):
     state = worker_module
-    state.config.use_v2_model_runner = use_v2
-    native_runner = Mock(return_value="v1_runner")
-    v2_runner = Mock(return_value="v2_runner")
-    for name, attr, runner in (
-        ("sunrise_model_runner", "SunriseModelRunner", native_runner),
-        ("sunrise_v2_model_runner", "SunriseV2ModelRunner", v2_runner),
-    ):
-        module = ModuleType(f"vllm_fl.worker.{name}")
-        setattr(module, attr, runner)
-        monkeypatch.setitem(sys.modules, module.__name__, module)
+    runner = Mock(return_value=object())
+    module = ModuleType("vllm_fl.worker.sunrise_v2_model_runner")
+    module.SunriseV2ModelRunner = runner
+    monkeypatch.setitem(sys.modules, module.__name__, module)
     worker = state.module.SunriseWorker(state.config)
     worker.device = "ptpu:0"
-    assert worker.use_v2_model_runner is use_v2
-    assert worker._make_model_runner() == ("v2_runner" if use_v2 else "v1_runner")
-    selected, unselected = (
-        (v2_runner, native_runner) if use_v2 else (native_runner, v2_runner)
-    )
-    selected.assert_called_once_with(state.config, worker.device)
-    unselected.assert_not_called()
+    assert worker._make_model_runner() is runner.return_value
+    runner.assert_called_once_with(state.config, worker.device)

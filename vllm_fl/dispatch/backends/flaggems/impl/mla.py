@@ -18,10 +18,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
 )
 
-try:
-    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-except ImportError:  # vLLM 0.32 vendor builds
-    from vllm.utils.torch_utils import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionType,

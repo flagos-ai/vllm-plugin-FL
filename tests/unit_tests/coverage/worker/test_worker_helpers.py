@@ -432,15 +432,15 @@ class TestNumWorkspaceLanes:
                 is_hybrid=True, hf_text_config=_ns(layer_types=["linear"])
             ),
         )
-        lanes = worker_mod._num_workspace_lanes(cfg, use_v2_model_runner=True)
+        lanes = worker_mod._num_workspace_lanes(cfg)
         assert isinstance(lanes, int)
 
-    def test_v1_runner_defaults(self):
+    def test_default_single_lane(self):
         cfg = _ns(
             speculative_config=None,
             scheduler_config=_ns(mamba_cache_mode="none"),
             parallel_config=_ns(tensor_parallel_size=4),
             model_config=_ns(is_hybrid=False),
         )
-        lanes = worker_mod._num_workspace_lanes(cfg, use_v2_model_runner=False)
+        lanes = worker_mod._num_workspace_lanes(cfg)
         assert isinstance(lanes, int)

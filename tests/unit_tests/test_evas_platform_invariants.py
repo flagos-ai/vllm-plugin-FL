@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pin EVAS/LPU platform invariants in shared upstream-owned modules.
-
-These invariants live inside shared files (``vllm_fl/platform.py`` and
-``vllm_fl/worker/model_runner.py``) where a careless upstream merge can drop a
-branch silently without triggering an import error.
-"""
+"""Pin EVAS/LPU platform invariants in shared upstream-owned modules."""
 
 import ast
 from pathlib import Path
@@ -119,9 +114,8 @@ def test_lpu_cache_block_size_branch_stays_128():
     assert "cache_config.block_size = 128" in lpu_branch
 
 
-def test_model_runner_registers_lpu_graph_capture_and_has_no_early_slot_fill():
-    runner = (
-        Path(vllm_fl.__file__).resolve().parent / "worker" / "model_runner.py"
-    ).read_text(encoding="utf-8")
-    assert '("musa", "npu", "lpu")' in runner
-    assert "sm.fill_(-1)" not in runner
+def test_evas_selects_lpu_graph_wrapper():
+    with patch.object(PlatformFL, "vendor_name", "evas"):
+        assert PlatformFL.get_static_graph_wrapper_cls() == (
+            "vllm_fl.dispatch.backends.vendor.evas.graph.LPUGraphWrapper"
+        )

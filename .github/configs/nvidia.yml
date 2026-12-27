@@ -20,9 +20,6 @@ platform: nvidia
 # Docker image for this hardware (default for all devices)
 ci_image: harbor.baai.ac.cn/plugin/nvidia001-gems0.0.0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612270915@sha256:f7059102176e4d17a03bfd11ab0ef28ffda1fb1c0bcc60ca49027fe30bd7c731
 
-# Only for the multi-vendor runner whose upstream interfaces ended with 0.32.
-legacy_runner_image: harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci@sha256:02b65e788e4ce2352ff1f41099744c33e196707b36a2e68461f78bfbe799a884
-
 # Container volumes (hardware-specific paths)
 container_volumes:
   - /data:/data
