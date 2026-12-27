@@ -61,6 +61,9 @@ def test_prefer_mount_and_reject_incomplete_checkpoint(tmp_path, helper, monkeyp
     for name, data in _payloads().items():
         (root / name).write_bytes(data)
     assert helper.prepare(tmp_path) == root
+    (root / "m.safetensors").write_bytes(b"corrupt!")
+    with pytest.raises(ValueError, match="Integrity check"):
+        helper.prepare(tmp_path)
     (root / "m.safetensors").write_bytes(b"short")
     with pytest.raises(ValueError, match="Wrong size"):
         helper.prepare(tmp_path)
@@ -77,6 +80,7 @@ def test_scratch_download_requires_integrity(helper, tmp_path, monkeypatch, corr
     def download(cmd, check):
         path = Path(cmd[cmd.index("--output") + 1])
         assert check and cmd[-1] == f"{helper.BASE}/{path.name}"
+        assert int(cmd[cmd.index("--max-filesize") + 1]) == len(_payloads()[path.name])
         data = _payloads()[path.name]
         if corrupt and path.name == "m.safetensors":
             data = b"corrupt!"
@@ -106,3 +110,30 @@ def test_h20_paths_are_scoped(monkeypatch, tmp_path):
             ModelConfig.load("qwen3_6", case, platform="nvidia", device="h20").model
             != path
         )
+
+
+def test_mount_missing_tokenizer_fails(tmp_path, helper, monkeypatch):
+    files = _manifest(helper, monkeypatch)
+    files["tokenizer_config.json"] = (hashlib.sha256(b"{}").hexdigest(), 2)
+    root = tmp_path / helper.MODEL
+    root.mkdir()
+    for name, data in _payloads().items():
+        (root / name).write_bytes(data)
+    with pytest.raises(FileNotFoundError, match="tokenizer_config.json"):
+        helper.prepare(tmp_path)
+
+
+def test_only_known_mount_text_can_normalize_line_endings(tmp_path, helper):
+    digest = hashlib.sha256(b"abc\n").hexdigest()
+    file = tmp_path / "encoding_qwen4.py"
+    file.write_bytes(b"abc\r\n")
+    helper.verify(file, digest, 4, mounted=True)
+    with pytest.raises(ValueError, match="Wrong size"):
+        helper.verify(file, digest, 4)
+    file.write_bytes(b"xyz\r\n")
+    with pytest.raises(ValueError, match="Integrity check"):
+        helper.verify(file, digest, 4, mounted=True)
+    shard = tmp_path / "model.safetensors"
+    shard.write_bytes(b"abc\r\n")
+    with pytest.raises(ValueError, match="Wrong size"):
+        helper.verify(shard, digest, 4, mounted=True)

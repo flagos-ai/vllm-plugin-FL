@@ -59,6 +59,8 @@ def fetch(path, digest, size):
             "20",
             "--retry",
             "3",
+            "--max-filesize",
+            str(size),
             "--max-time",
             "1800",
             "--output",
@@ -67,12 +69,31 @@ def fetch(path, digest, size):
         ],
         check=True,
     )
+    verify(path, digest, size)
+
+
+def verify(path, digest, size, *, mounted=False):
+    # These three files in the upstream BF16 release use CRLF on one hub
+    # and LF on the other. Never transform weights or downloaded bytes.
+    if mounted and path.name in {
+        "LICENSE",
+        "encoding_qwen4.py",
+        "tokenization_qwen4.py",
+    }:
+        if path.stat().st_size > 2 * size:
+            raise ValueError(f"Wrong size for {path.name}")
+        data = path.read_bytes().replace(b"\r\n", b"\n")
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Integrity check failed for {path.name}")
+        return
+    if path.stat().st_size != size:
+        raise ValueError(f"Wrong size for {path.name}")
     hasher = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 * 1024**2), b""):
             hasher.update(chunk)
     checksum = hasher.hexdigest()
-    if path.stat().st_size != size or checksum != digest:
+    if checksum != digest:
         raise ValueError(f"Integrity check failed for {path.name}")
     print(f"Verified {path.name}", flush=True)
 
@@ -82,6 +103,8 @@ def prepare(models):
     for root in (models / "Qwen" / MODEL, models / MODEL, models / "qwen" / MODEL):
         if root.is_dir():
             validate(root, files)
+            for name, (digest, size) in files.items():
+                verify(root / name, digest, size, mounted=True)
             return root
     # Never populate, replace or delete content on the shared models mount.
     tmp = Path(tempfile.mkdtemp(prefix="fl-h20-"))

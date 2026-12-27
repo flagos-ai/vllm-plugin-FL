@@ -58,7 +58,8 @@ runtime. For multi-node or model-specific options, see the notes below.
 Mount the unquantized checkpoint at `/data/models/Qwen/Qwen4-35B-A3B` on the
 NVIDIA H20 runner. With no local checkpoint, the E2E container downloads the
 [pinned BF16 snapshot](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B)
-to job-local scratch and verifies SHA-256 checksums. Allow about 126 GiB of
+to job-local scratch. Both mounted and downloaded files must pass the same
+SHA-256 verification before model load. Allow about 126 GiB of
 free space including workspace headroom. Missing or invalid weights fail
 the job. The shared model directory is never populated by the workflow.
 
