@@ -50,17 +50,6 @@ Check `curl -f http://127.0.0.1:8000/health` after initial kernel compilation.
 Omit `--enforce-eager` for CUDA Graph mode. Use a fresh cache for a new
 runtime. For multi-node or model-specific options, see the notes below.
 
-Mount the unquantized checkpoint at `/data/models/Qwen/Qwen4-35B-A3B` on the
-NVIDIA H20 runner. With no local checkpoint, the E2E container downloads the
-[pinned BF16 snapshot](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B)
-to job-local scratch. Both mounted and downloaded files must pass the same
-SHA-256 verification before model load. Allow about 126 GiB of
-free space including workspace headroom. Missing or invalid weights fail
-the job. The shared model directory is never populated by the workflow.
-If the mount is missing, each task needs a separate download. Each job
-uses at most two transfers at 24 MiB/s each. A shared, pre-provisioned
-read-only checkpoint avoids repeating the download.
-
 ## NVIDIA CI
 
 The workflow uses one device matrix and the existing unit, functional
@@ -68,10 +57,17 @@ and task-based E2E jobs. It targets the NVIDIA upgrade branch and uses the
 [pinned Harbor image](../../.github/configs/nvidia.yml) with vLLM 0.36.0.
 Setup installs only the checkout over the bundled wheel, offline. It verifies
 package versions, the import path and entry points. Missing runtime files
-fail setup immediately. The H20 job checks
-its GPU assignment and verifies the Qwen4 checkpoint before calling the
-standard model checker. These checks cover runner differences observed on
-this branch. There is no separate model or compatibility job.
+fail setup immediately.
+
+The H20 runner must have both complete checkpoints mounted under
+`/data/models/Qwen/`, following the existing Qwen3.6 layout.
+
+- `/data/models/Qwen/Qwen3.6-27B`
+- `/data/models/Qwen/Qwen4-35B-A3B` (BF16)
+
+H20 E2E jobs check GPU availability and run the standard `--check-models`
+step. A missing model directory fails the job. CI never downloads weights
+or writes to the shared model directory.
 
 In PR and nightly runs, Qwen4-35B-A3B replaces Qwen3.6-35B-A3B in the same
 five H20 TP2 cases. The other five H20 cases use Qwen3.6-27B. The A100

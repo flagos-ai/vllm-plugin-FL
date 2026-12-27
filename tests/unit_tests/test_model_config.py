@@ -258,7 +258,7 @@ def test_qwen4_nvidia_hopper_gate(mode):
     cfg = ModelConfig.load(
         "qwen4", f"35b_a3b_tp2_{mode}", platform="nvidia", device="h20"
     )
-    assert cfg.model.endswith("/Qwen4-35B-A3B")
+    assert cfg.model == "/data/models/Qwen/Qwen4-35B-A3B"
     assert cfg.engine["tensor_parallel_size"] == 2
     assert cfg.engine["enforce_eager"] == (mode == "eager")
     assert ("--enforce-eager" in cfg.serve_args()) == (mode == "eager")

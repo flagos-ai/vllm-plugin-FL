@@ -91,16 +91,7 @@ def _apply_device_case_overrides(
         active_platform,
         active_device or None,
     )
-    config = _deep_merge(config, platform_config.get_device_case_overrides(model, case))
-    if (
-        active_platform == "nvidia"
-        and active_device == "h20"
-        and model == "qwen4"
-        and config.get("llm", {}).get("model") == "/data/models/Qwen/Qwen4-35B-A3B"
-        and (checkpoint := os.environ.get("FL_CI_QWEN4_BF16"))
-    ):
-        config["llm"]["model"] = checkpoint
-    return config
+    return _deep_merge(config, platform_config.get_device_case_overrides(model, case))
 
 
 # ---------------------------------------------------------------------------
