@@ -284,6 +284,11 @@ submodule and inference dependencies, including SoundFile. Keep the MetaX
 PyTorch and torchaudio builds from your runtime when installing CosyVoice
 dependencies. Use a writable checkpoint directory for CosyVoice's initial vLLM export.
 
+On MetaX PyTorch 2.10.0+metax3.8.2.2, KV cache profiling may fail with
+`Can't instantiate abstract class CompiledArtifact`. If this happens, prefix
+the command below with `VLLM_USE_STANDALONE_COMPILE=0` to use vLLM 0.24's
+regular Inductor backend for this run. This keeps graph capture enabled.
+
 ```bash
 GEMS_VENDOR=metax VLLM_PLUGINS=fl VLLM_ENABLE_V1_MULTIPROCESSING=0 \
 PYTHONPATH="$COSYVOICE_DIR:$COSYVOICE_DIR/third_party/Matcha-TTS" \
