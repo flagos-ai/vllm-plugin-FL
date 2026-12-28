@@ -2,7 +2,7 @@
 
 Compatible, explicit FlagGems operator imports use FlagGems-vllm directly.
 No environment variable or opt-in is required. `flag_gems.enable()` continues
-to own ATen registration. NVIDIA uses the full official vLLM 0.32 CUDA
+to own ATen registration. NVIDIA uses the full official vLLM 0.36 CUDA
 distribution and upstream V1/V2 runners. Its FlagGems development commit is
 `6fe7709e7717e49cf12bb00346719a0885f505fa`; the NVIDIA dispatch policy retains
 the ATen correctness exclusions, including floating `torch.arange` dtype inference
@@ -14,7 +14,7 @@ extensions installed. Other platforms keep their vendor settings.
 Start with the image and runtime checks in the [NVIDIA guide](usage/nvidia.md):
 
 ```text
-harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci
+harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.36.0-cuda-ci
 ```
 
 In a container with this checkout mounted at `/workspace/vllm-plugin-FL`:
@@ -74,7 +74,7 @@ validated Ascend vendor paths retain their existing implementations.
 ## CI and local verification
 
 Every platform's setup installs the pinned package. NVIDIA CI is enabled for
-the 0.32 adaptation; other backends remain disabled pending their adaptation.
+the 0.36 adaptation; other backends remain disabled pending their adaptation.
 NVIDIA retains its pinned development dependencies; other platforms retain
 their vendor runtimes.
 CUDA E2E executes each original model/task/device group once with the direct

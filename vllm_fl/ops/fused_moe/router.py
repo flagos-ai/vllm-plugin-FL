@@ -16,7 +16,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
-    _get_padding_mask,
+    get_moe_padding_mask as _get_padding_mask,
     fused_topk as upstream_fused_topk,
 )
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (

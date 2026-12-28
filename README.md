@@ -16,13 +16,13 @@ matrix, scenarios, and usage.
 | `release/0.2` | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
 | `main` | [v0.24.0](https://github.com/vllm-project/vllm/tree/v0.24.0) |
 | `0.4.0-dev` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
-| `0.5.0-dev` | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+| `0.5.0-dev` | [v0.36.0](https://github.com/vllm-project/vllm/tree/v0.36.0) |
 
-The `0.5.0-dev` branch includes vLLM **0.32.0** adaptations for NVIDIA,
+The `0.5.0-dev` branch includes vLLM **0.36.0** adaptations for NVIDIA,
 Ascend, MetaX, T-Head, Iluvatar, Enflame, Moore Threads, Hygon, Kunlunxin,
 AMD, Sunrise, and Tsingmicro. See the platform matrix below for hardware and
 deployment guides. Vendor packages may use version suffixes such as
-`0.32.0+empty` or `0.32.0+flagos`; use the image and dependency versions in
+`0.36.0+empty` or `0.36.0+flagos`; use the image and dependency versions in
 the corresponding guide rather than mixing packages across platforms.
 
 ## Supported Models and Chips
@@ -46,11 +46,11 @@ In theory, vllm-plugin-FL can support all models available in vLLM, as long as n
 ### Supported Chips
 
 The following platform adaptations are merged into `0.5.0-dev` for vLLM
-0.32.0. Support applies to the hardware, models, execution modes, and software
+0.36.0. Support applies to the hardware, models, execution modes, and software
 stacks documented in each guide; it does not imply that every upstream model
 or graph configuration works on every platform.
 
-| Platform | Documented hardware | vLLM 0.32.0 status | Deployment guide |
+| Platform | Documented hardware | vLLM 0.36.0 status | Deployment guide |
 |----------|---------------------|-------------------|------------------|
 | NVIDIA | CUDA GPUs, including A100 and H20 | Supported | [NVIDIA](./docs/usage/nvidia.md) |
 | Ascend | 910C | Supported | [Ascend](./docs/usage/ascend.md) |
@@ -66,7 +66,7 @@ or graph configuration works on every platform.
 | Tsingmicro | TX8110 / TXDA 81 | Supported; eager only | [Tsingmicro](./docs/usage/tsingmicro.md) |
 | EVAS | E100 / E200 | Supported | [EVAS](./docs/usage/evas.md) |
 
-ARM64 CPU validation on vLLM 0.32.0 is not documented in this branch.
+ARM64 CPU validation on vLLM 0.36.0 is not documented in this branch.
 
 Platform support and automated CI coverage are tracked separately. The current
 PR and nightly CI platform selection is defined in
@@ -81,11 +81,11 @@ Start with the deployment guide for your platform in the matrix above. Each
 guide specifies the compatible image, driver, PyTorch, FlagGems, FlagCX, and
 vLLM package, along with the supported serving and graph settings.
 
-NVIDIA uses the full official vLLM 0.32 CUDA distribution, including its native
+NVIDIA uses the full official vLLM 0.36 CUDA distribution, including its native
 extensions. Other platforms use the vendor package or `empty` build specified
 in their guide.
 
-The source installation example below targets `0.5.0-dev` and vLLM 0.32.0;
+The source installation example below targets `0.5.0-dev` and vLLM 0.36.0;
 backend-specific instructions take precedence over this general outline.
 For vLLM 0.24.0 or 0.28.0, use the documentation on `main` or `0.4.0-dev`,
 respectively.
@@ -94,7 +94,7 @@ respectively.
 
     For **non-NVIDIA** chips, install vLLM from source with the `empty` device target:
     ```sh
-    git clone -b v0.32.0 https://github.com/vllm-project/vllm.git
+    git clone -b v0.36.0 https://github.com/vllm-project/vllm.git
     cd vllm
     VLLM_TARGET_DEVICE=empty pip install -v --no-build-isolation --no-deps .
     ```
@@ -162,7 +162,7 @@ general ATen registration remains with FlagGems.
 
 The plugin installs runtime compatibility hooks through vLLM's plugin entry
 points without modifying the installed vLLM package. Model configs and classes
-that are native in vLLM 0.32.0 and Transformers 5 are not duplicated here.
+that are native in vLLM 0.36.0 and Transformers 5 are not duplicated here.
 
 Operator adapters use the plugin dispatch manager, so backend selection,
 fallback, per-op policy, operator-list recording, and I/O diagnostics continue
@@ -171,7 +171,7 @@ to follow the common FlagOS controls.
 ### Operator profiling
 
 See the [operator profiling tools](./tools/operator_profile/README.md) for a
-reproducible native-vLLM and plugin comparison workflow on vLLM 0.32.0.
+reproducible native-vLLM and plugin comparison workflow on vLLM 0.36.0.
 
 4. (Optional) Install [FlagCX](https://github.com/flagos-ai/FlagCX/blob/main/docs/getting_started.md#build-and-installation)
 
@@ -206,7 +206,7 @@ If there are multiple plugins in the current environment, you can specify use vl
 
 ### Additional Steps for Ascend
 
-For native decode graph execution with vLLM 0.32, see the
+For native decode graph execution with vLLM 0.36, see the
 [Ascend graph guide](./docs/ascend-vllm028-graph.md).
 
 1. Install the validated [FlagTree](https://github.com/flagos-ai/flagtree/)
