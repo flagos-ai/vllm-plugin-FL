@@ -466,11 +466,11 @@ def test_metadata_missing_transfer_id_raises(connector_env):
     [
         (None, None, None),  # no model config (unit-test mode)
         (True, object(), None),  # MLA keeps engine default
-        (False, object(), "HND"),  # dense forces HND
+        (False, object(), "LBHNC"),  # dense forces LBHNC
     ],
 )
 def test_get_required_kvcache_layout(connector_env, use_mla, model_config, expected):
-    """Layout selection: None without a model config, None for MLA, HND
+    """Layout selection: None without a model config, None for MLA, LBHNC
     for dense models."""
     fc = connector_env.fc
     if model_config is None:

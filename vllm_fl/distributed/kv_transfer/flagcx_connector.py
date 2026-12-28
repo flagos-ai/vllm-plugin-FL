@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import os
-import sys
 import threading
 import time
 import uuid
@@ -20,7 +19,10 @@ import zmq.asyncio
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     TransferTopology,
+    check_compressed_kernel_split,
     get_current_attn_backends,
+    get_current_attn_backends_and_specs,
+    sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -35,30 +37,24 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.distributed.parallel_state import (
-    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, get_kv_cache_layout
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
-from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
+from vllm_fl.distributed.device_communicators.flagcx import (
+    FLAGCXLibrary,
+    _flagcx_wheel_library,
+)
 from vllm_fl.distributed.kv_transfer.flagcx_stats import (
     FlagCXKVConnectorStats,
     FlagCXPromMetrics,
@@ -66,22 +62,8 @@ from vllm_fl.distributed.kv_transfer.flagcx_stats import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
-
-_flagcx_path = os.getenv("FLAGCX_PATH")
-if _flagcx_path and os.path.isdir(_flagcx_path) and _flagcx_path not in sys.path:
-    sys.path.append(_flagcx_path)
-
-try:
-    from plugin.interservice.flagcx_wrapper import (
-        FLAGCXLibrary,
-    )
-except ImportError as e:
-    raise ImportError(
-        "Cannot import FlagCX wrapper. Set FLAGCX_PATH to the FlagCX repo "
-        "root (containing plugin/interservice/flagcx_wrapper.py)."
-    ) from e
 
 EngineId = str
 ReqId = str
@@ -235,10 +217,13 @@ class FlagCXConnector(KVConnectorBase_V1, SupportsHMA):
         if vllm_config.model_config.use_mla:
             return None
         logger.info_once(
-            "FlagCXConnector setting KV cache layout to HND for "
+            "FlagCXConnector setting KV cache layout to LBHNC for "
             "heterogeneous TP-safe KV transfer."
         )
-        return "HND"
+        return "LBHNC"
+
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        return self._kv_cache_config.transfer_group_ids
 
     # ---- Scheduler-side ----
     def get_num_new_matched_tokens(
@@ -284,6 +269,10 @@ class FlagCXConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
+
+    def shutdown(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -367,26 +356,16 @@ class FlagCXConnectorScheduler:
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         logger.info("FlagCX Connector Scheduler init: %s", engine_id)
 
+        self.kv_cache_config = kv_cache_config
+        self._has_mamba = kv_cache_config.has_mamba_layers
+        self.blocks_per_sw = [
+            sliding_window_transfer_blocks(group)
+            for group in kv_cache_config.transfer_groups
+        ]
         self._is_hma_required = (
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
-            and any(
-                not isinstance(g.kv_cache_spec, FullAttentionSpec)
-                for g in kv_cache_config.kv_cache_groups
-            )
+            and any(self.blocks_per_sw)
         )
-        # GDN is represented as a MambaSpec in vLLM.
-        self._has_mamba = kv_cache_config.has_mamba_layers
-
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (g.kv_cache_spec.sliding_window, g.kv_cache_spec.block_size)
-            if isinstance(g.kv_cache_spec, SlidingWindowSpec)
-            else (0, self.block_size)
-            for g in kv_cache_config.kv_cache_groups
-        ]
-        self.blocks_per_sw = [
-            cdiv(n_tokens, block_size) + 1 if n_tokens else 0
-            for n_tokens, block_size in sw_sizes_tokens
-        ]
 
         self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]]]] = {}
         self._reqs_need_send: dict[
@@ -398,7 +377,11 @@ class FlagCXConnectorScheduler:
         block_ids: tuple[list[int], ...] | list[list[int]],
     ) -> list[list[int]]:
         """Clip per-group block ids to the sliding window size."""
-        if len(block_ids) == 0 or not self._is_hma_required:
+        if not block_ids:
+            return []
+        if len(block_ids) != len(self.blocks_per_sw):
+            block_ids = self.kv_cache_config.select_transfer_block_ids(block_ids)
+        if not self._is_hma_required:
             return list(block_ids)
         return [
             blocks[-self.blocks_per_sw[i] :] if self.blocks_per_sw[i] > 0 else blocks
@@ -585,11 +568,21 @@ class FlagCXConnectorWorker:
         self.hostname = get_ip()
 
         # ---- FlagCX library ----
-        library_path = os.getenv("FLAGCX_LIB_PATH")
+        if FLAGCXLibrary is None:
+            raise RuntimeError(
+                "FlagCX KV transfer requires the FlagCX P2P bindings. "
+                "Set FLAGCX_PATH to a package with api.py and lib/libflagcx.so."
+            )
+        library_path = os.getenv("FLAGCX_LIB_PATH") or _flagcx_wheel_library
         if library_path is None:
             flagcx_path = os.getenv("FLAGCX_PATH", "")
             library_path = os.path.join(flagcx_path, "build/lib/libflagcx.so")
         self.flagcx = FLAGCXLibrary(library_path)
+        if not hasattr(self.flagcx, "flagcxP2pEngineCreate"):
+            raise RuntimeError(
+                "FlagCX KV transfer requires the FlagCX P2P bindings. "
+                "Set FLAGCX_PATH to a package with api.py and lib/libflagcx.so."
+            )
         self.kv_cache_device: torch.device | None = None
 
         # ---- P2P engine (one-sided RDMA + RPC control plane) ----
@@ -667,23 +660,12 @@ class FlagCXConnectorWorker:
         backends = get_current_attn_backends(vllm_config)
         backend = backends[0]
         self.backend_name = backend.get_name()
-        self.kv_cache_layout = get_kv_cache_layout()
-
-        # Layer -> KV cache spec and layer -> KV-cache group index, used to
-        # tag registered regions per (layer, group).
-        self._layer_specs: dict[str, KVCacheSpec] = {}
-        for group in kv_cache_config.kv_cache_groups:
-            group_spec = group.kv_cache_spec
-            specs_by_layer = getattr(group_spec, "kv_cache_specs", {})
-            for layer_name in group.layer_names:
-                self._layer_specs[layer_name] = specs_by_layer.get(
-                    layer_name, group_spec
-                )
-        self._layer_group_indices: dict[str, int] = {
-            layer: group_index
-            for group_index, group in enumerate(kv_cache_config.kv_cache_groups)
-            for layer in group.layer_names
+        self._layer_specs: dict[str, KVCacheSpec] = {
+            name: spec
+            for group in kv_cache_config.transfer_groups
+            for name, spec in group.kv_cache_specs.items()
         }
+        self._layer_group_indices = kv_cache_config.transfer_group_index_by_layer
 
         self.kv_topo = TransferTopology(
             tp_rank=self.tp_rank,
@@ -713,7 +695,15 @@ class FlagCXConnectorWorker:
         # block size (e.g. spec-decode / hybrid SSM models), pick the common
         # (smallest) block size so registration and transfer use kernel units.
         backends = get_current_attn_backends(self.vllm_config)
-        kernel_block_size = select_common_block_size(self.block_size, backends)
+        backends, specs, names = get_current_attn_backends_and_specs(
+            self.vllm_config, self.kv_cache_config, backends
+        )
+        kernel_block_size = select_common_block_size(
+            self.block_size, backends, specs, names
+        )
+        check_compressed_kernel_split(
+            self.vllm_config, self.kv_cache_config, kernel_block_size
+        )
         if self.block_size != kernel_block_size:
             logger.info_once(
                 "User-specified logical block size (%s) does not match physical "
@@ -747,54 +737,54 @@ class FlagCXConnectorWorker:
         region_base_addresses: list[int] = []
         seen_storage_ptrs: set[int] = set()
 
-        for layer_name, cache_or_caches in kv_caches.items():
-            layer_index = extract_layer_index(layer_name)
+        for layer_name, cache in kv_caches.items():
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
                 logger.debug(
                     "Skipping layer %s: no KV cache spec present.", layer_name
                 )
                 continue
-            # Dispatch on the spec: Mamba/GDN → [conv] (ssm dropped, recomputed
-            # on D via the N-1 trick); split_k_and_v → [K, V]; else → [cache].
-            cache_list = self.kv_topo.get_transfer_cache_regions(
-                cache_or_caches, layer_spec
-            )
-
-            for cache in cache_list:
-                if self.kv_cache_device is None:
-                    self.kv_cache_device = cache.device
-                else:
-                    assert self.kv_cache_device == cache.device
-                base_addr = cache.data_ptr()
+            # vLLM 0.36 registers a single page view per layer. In LBHNC
+            # each head owns adjacent K and V bytes. Splitting a page in
+            # half here would give heterogeneous TP peers the wrong heads.
+            layer_index = extract_layer_index(layer_name)
+            if self.kv_cache_device is None:
+                self.kv_cache_device = cache.device
+            if cache.device != self.kv_cache_device:
+                raise ValueError("FlagCX KV pages must share a device")
+            if cache.ndim == 1:
+                # Flat allocations have no block stride. Only whole pages
+                # can be addressed safely from a logical block id.
+                block_len = layer_spec.page_size_bytes
+                if cache.nbytes % block_len or not cache.is_contiguous():
+                    raise ValueError(f"Invalid flat KV allocation for {layer_name}")
+                if not isinstance(layer_spec, MambaSpec):
+                    ratio = self._physical_blocks_per_logical_kv_block
+                    if block_len % ratio:
+                        raise ValueError(f"Cannot split KV page for {layer_name}")
+                    block_len //= ratio
+                page_bytes = block_len
+            else:
                 block_len = cache.stride(0) * cache.element_size()
+                if not cache.shape[0] or not cache[0].is_contiguous():
+                    raise ValueError(f"FlagCX requires contiguous KV pages for {layer_name}")
+                page_bytes = cache[0].nbytes
+                if not 0 < page_bytes <= block_len:
+                    raise ValueError(f"Invalid KV block stride for {layer_name}")
 
-                if isinstance(layer_spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
-                    kv_block_len = layer_spec.page_size_bytes
-                elif self.kv_topo.is_kv_layout_blocks_first and not isinstance(
-                    layer_spec, MambaSpec
-                ):
-                    # Blocks-first packs K and V in one block; each is half.
-                    kv_block_len = block_len // 2
-                else:
-                    kv_block_len = block_len
+            region_base_addresses.append(cache.data_ptr())
+            self.block_len_per_layer.append(block_len)
+            self.kv_block_len_per_layer.append(page_bytes)
+            self.registered_layer_names.append(layer_name)
+            self.registered_layer_indices.append(layer_index)
+            self.registered_group_indices.append(self._layer_group_indices[layer_name])
 
-                # One parallel-list entry per registered region view.
-                region_base_addresses.append(base_addr)
-                self.block_len_per_layer.append(block_len)
-                self.kv_block_len_per_layer.append(kv_block_len)
-                self.registered_layer_names.append(layer_name)
-                self.registered_layer_indices.append(layer_index)
-                self.registered_group_indices.append(
-                    self._layer_group_indices[layer_name]
-                )
-
-                storage = cache.untyped_storage()
-                storage_addr = storage.data_ptr()
-                if storage_addr not in seen_storage_ptrs:
-                    seen_storage_ptrs.add(storage_addr)
-                    kv_data_ptrs.append(storage_addr)
-                    kv_data_lens.append(storage.nbytes())
+            storage = cache.untyped_storage()
+            storage_addr = storage.data_ptr()
+            if storage_addr not in seen_storage_ptrs:
+                seen_storage_ptrs.add(storage_addr)
+                kv_data_ptrs.append(storage_addr)
+                kv_data_lens.append(storage.nbytes())
 
         self.kv_caches_base_addr = region_base_addresses
         self.device_kv_caches = kv_caches
@@ -914,24 +904,14 @@ class FlagCXConnectorWorker:
         layer_indices: list[int],
         group_indices: list[int],
     ) -> list[TransferRegion]:
-        split_kv_regions = None
-        if self.kv_topo.is_kv_layout_blocks_first:
-            split_kv_regions = [
-                not isinstance(
-                    self._layer_specs[layer_name],
-                    (MambaSpec, MLAAttentionSpec, SlidingWindowMLASpec),
-                )
-                for layer_name in layer_names
-            ]
         return _expand_transfer_regions(
             base_addrs=base_addrs,
             block_lens=block_lens,
             kv_block_lens=kv_block_lens,
             layer_names=layer_names,
             layer_indices=layer_indices,
-            is_kv_layout_blocks_first=self.kv_topo.is_kv_layout_blocks_first,
+            is_kv_layout_blocks_first=False,
             group_indices=group_indices,
-            split_kv_regions=split_kv_regions,
         )
 
     def _get_sender_transfer_plan(
@@ -958,19 +938,13 @@ class FlagCXConnectorWorker:
         ids; Mamba/GDN state groups stay in the logical/page-id space."""
         if self._physical_blocks_per_logical_kv_block == 1:
             return block_ids
-        block_arange = np.arange(self._physical_blocks_per_logical_kv_block).reshape(
-            1, -1
-        )
-        group_specs = self.kv_cache_config.kv_cache_groups
+        ratio = self._physical_blocks_per_logical_kv_block
+        groups = self.kv_cache_config.transfer_groups
         return [
-            BlockTable.map_to_kernel_blocks(
-                np.array(group),
-                self._physical_blocks_per_logical_kv_block,
-                block_arange,
-            ).tolist()
-            if not isinstance(group_specs[i].kv_cache_spec, MambaSpec)
-            else group
-            for i, group in enumerate(block_ids)
+            ids
+            if _is_state_group(group)
+            else [block * ratio + offset for block in ids for offset in range(ratio)]
+            for ids, group in zip(block_ids, groups, strict=True)
         ]
 
     def _send_kv_to_decode(self, meta: FlagCXAgentMetadata) -> None:
@@ -1102,7 +1076,7 @@ class FlagCXConnectorWorker:
         src_ptrs: list[int] = []
         dst_ptrs: list[int] = []
         lengths: list[int] = []
-        group_specs = self.kv_cache_config.kv_cache_groups
+        group_specs = self.kv_cache_config.transfer_groups
 
         for d_req_id, send_meta in ready_reqs:
             _, remote_block_ids_per_group = agent_meta.req_blocks[d_req_id]
@@ -1126,7 +1100,7 @@ class FlagCXConnectorWorker:
             for group_index, (local_group, remote_group) in enumerate(
                 zip(send_meta.local_block_ids, remote_block_ids_per_group)
             ):
-                if isinstance(group_specs[group_index].kv_cache_spec, MambaSpec):
+                if _is_state_group(group_specs[group_index]):
                     local_group = [b for b in local_group if b != NULL_BLOCK_ID]
                     remote_group = [b for b in remote_group if b != NULL_BLOCK_ID]
                 n_local = len(local_group)
@@ -1400,15 +1374,17 @@ class FlagCXConnectorWorker:
         self.shutdown()
 
     def shutdown(self):
-        self.zmq_ctx.term()
-        self.async_zmq_ctx.term()
-        if self.kv_role != "kv_consumer":
+        # The native P2P library or backend discovery can fail during init.
+        for name in ("zmq_ctx", "async_zmq_ctx"):
+            context = getattr(self, name, None)
+            if context is not None and not context.closed:
+                context.term()
+        if hasattr(self, "_sender_executor"):
             self._sender_executor.shutdown(wait=False)
             if self._sender_t:
                 self._sender_t.join(timeout=2)
         if (
-            self.kv_role != "kv_producer"
-            and hasattr(self, "receiver_loop")
+            hasattr(self, "receiver_loop")
             and self.receiver_loop.is_running()
         ):
             self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
@@ -1422,6 +1398,10 @@ class FlagCXConnectorWorker:
             except Exception as e:
                 logger.warning("flagcxP2pEngineDestroy failed: %s", e)
             self.engine = None
+
+
+def _is_state_group(group: "KVCacheGroup") -> bool:
+    return any(isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values())
 
 
 def group_concurrent_contiguous(

@@ -661,30 +661,27 @@ def test_worker_sync_block_size_adopts_kernel_size(conn_env, monkeypatch):
     fc = conn_env.fc
     worker = conn_env.make_worker()
     try:
-        monkeypatch.setattr(fc, "select_common_block_size", lambda bs, backends: 8)
+        monkeypatch.setattr(
+            fc, "select_common_block_size", lambda bs, backends, specs, names: 8
+        )
         worker.block_size = 16
         worker._sync_block_size_with_kernel()
         assert worker.block_size == 8
         assert worker._physical_blocks_per_logical_kv_block == 2
 
-        monkeypatch.setattr(fc, "select_common_block_size", lambda bs, backends: 8)
+        monkeypatch.setattr(
+            fc, "select_common_block_size", lambda bs, backends, specs, names: 8
+        )
         worker._sync_block_size_with_kernel()  # already 8: stable
         assert worker._physical_blocks_per_logical_kv_block == 2
     finally:
         worker.shutdown()
 
 
-def test_worker_logical_to_kernel_block_ids_expansion(conn_env, monkeypatch):
+def test_worker_logical_to_kernel_block_ids_expansion(conn_env):
     """With a 2:1 logical/kernel ratio, attention-group ids expand to the
-    interleaved kernel ids while mamba groups stay logical."""
-    fc = conn_env.fc
+    kernel ids in order while Mamba groups stay logical."""
 
-    class _BlockTable:
-        @staticmethod
-        def map_to_kernel_blocks(group, ratio, arange):
-            return group[:, None] * ratio + arange
-
-    monkeypatch.setattr(fc, "BlockTable", _BlockTable)
     config = make_kv_cache_config(
         groups=[
             _Group(_FullSpec(), ["model.layers.0.self_attn.attn"]),
@@ -697,7 +694,7 @@ def test_worker_logical_to_kernel_block_ids_expansion(conn_env, monkeypatch):
         expanded = worker._logical_to_kernel_block_ids([[1, 2], [3, 4]])
         # Oracle: kernel ids b*2 and b*2+1 for each logical block b; the
         # result stays grouped per KV-cache group.
-        assert expanded[0] == [[2, 3], [4, 5]]
+        assert expanded[0] == [2, 3, 4, 5]
         assert expanded[1] == [3, 4]  # mamba group untouched
         # 1:1 ratio passes the ids through unchanged.
         worker._physical_blocks_per_logical_kv_block = 1
@@ -730,7 +727,7 @@ def test_worker_register_kv_caches_full_attention_blocks_first(conn_env):
         assert worker.registered_layer_names == ["model.layers.0.self_attn.attn"]
         assert worker.registered_layer_indices == [0]
         assert worker.block_len_per_layer == [48]
-        assert worker.kv_block_len_per_layer == [24]  # blocks-first halves it
+        assert worker.kv_block_len_per_layer == [48]  # one region per raw page
         assert worker.kv_caches_base_addr == [tensor.data_ptr()]
         # One MR: (engine handle, storage ptr, storage nbytes).
         conn_env.flagcx_lib.flagcxP2pRegister.assert_called_once_with(
@@ -778,8 +775,7 @@ def test_worker_register_kv_caches_producer_starts_sender_thread(conn_env):
 
 
 def test_worker_register_kv_caches_mla_uses_page_size(conn_env):
-    """MLA layers take kv_block_len from the spec's page_size_bytes instead
-    of halving the block length."""
+    """MLA registers exactly the bytes in a contiguous page view."""
 
     class _MLASpec(MLAAttentionSpec):
         page_size_bytes = 4096
@@ -802,7 +798,7 @@ def test_worker_register_kv_caches_mla_uses_page_size(conn_env):
         worker.register_kv_caches(
             {"model.layers.0.self_attn.attn": torch.zeros(2, 3, 4)}
         )
-        assert worker.kv_block_len_per_layer == [4096]
+        assert worker.kv_block_len_per_layer == [48]
         assert worker.block_len_per_layer == [48]
     finally:
         worker.shutdown()
@@ -853,9 +849,8 @@ def test_worker_register_kv_caches_dedups_shared_storage(conn_env):
 # ---------------------------------------------------------------------------
 
 
-def test_worker_get_transfer_regions_splits_blocks_first(conn_env):
-    """The worker's region builder splits K/V for blocks-first layouts with
-    non-MLA, non-mamba layers and passes the group indices through."""
+def test_worker_get_transfer_regions_keeps_heads_together(conn_env):
+    """In LBHNC a head's K and V travel together, without crossing stride padding."""
     worker = conn_env.make_worker(role="kv_consumer")
     try:
         worker.kv_topo = _SplitTopo()
@@ -863,10 +858,9 @@ def test_worker_get_transfer_regions_splits_blocks_first(conn_env):
         regions = worker._get_transfer_regions(
             [1000], [64], [32], ["model.layers.0.self_attn.attn"], [0], [0]
         )
-        # Oracle: K at base, V at base + kv_block_len.
+        # One 32-byte page with a 64-byte stride.
         assert [(r.base_addr, r.kv_block_len, r.group_index) for r in regions] == [
             (1000, 32, 0),
-            (1032, 32, 0),
         ]
         assert worker._producer_cache_is_replicated() is True
     finally:

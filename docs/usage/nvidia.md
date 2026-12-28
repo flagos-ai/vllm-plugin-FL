@@ -23,9 +23,12 @@ backend and the native communication library.
 ## Run the published image
 
 The [Harbor repository](https://harbor.baai.ac.cn/harbor/projects/59/repositories/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts-tab) contains a ready-to-serve Linux x86-64
-image built with the plugin from [112ff19](https://github.com/cyber-pioneer/vllm-plugin-FL/commit/112ff1907f0d8a408646b57f9e2150a9adf04b7e) (2026-12-27 UTC).
+image built with the plugin from [112ff19](https://github.com/flagos-ai/vllm-plugin-FL/commit/112ff1907f0d8a408646b57f9e2150a9adf04b7e) (2026-12-27 UTC).
 The [artifact metadata](https://harbor.baai.ac.cn/api/v2.0/projects/plugin/repositories/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts/202612271818) lists the registry digest. The image
-includes the plugin, its dependencies and the `vllm serve` entry point.
+includes `vllm-plugin-fl 0.36.0.dev0+g112ff19` and its serving dependencies.
+The manifest SHA-256 is `b7a7939e5288355fe5853a234410269bfa531ca20a7917ff081cf2f10990ab22`.
+For the updated FlagCX KV connector and IO tracing, install the checkout
+as described [below](#test-a-local-checkout).
 Supply a complete, trusted local checkpoint. No weights are bundled.
 
 For two Hopper GPUs, set `MODEL_DIR` to the absolute path of the BF16
@@ -50,13 +53,33 @@ Check `curl -f http://127.0.0.1:8000/health` after initial kernel compilation.
 Omit `--enforce-eager` for CUDA Graph mode. Use a fresh cache for a new
 runtime. For multi-node or model-specific options, see the notes below.
 
+### Scope of the Qwen4 example
+
+The example targets two H100 80 GB HBM3 GPUs, driver 580.126.20, CUDA
+13.2.1 in the container and the BF16 checkpoint. These settings do not
+apply automatically to Qwen3.6 or to other GPU sizes.
+
+| Option | Effect for this run |
+|---|---|
+| TP 2 and `--trust-remote-code` | Shard weights over both GPUs and allow code from this trusted checkpoint. The default TP size is one. |
+| Length 32768 and 128 sequences | Bound KV use and scheduling concurrency. The H20 cases specify 262144 tokens. The high-memory H100 serving default allows up to 1024 sequences. |
+| Memory utilization 0.90 | Reserve more headroom for allocations outside the engine than the standard 0.92 setting. Recheck capacity after changing this fraction. |
+| NVFP4 KV and FP8 indexer | Override automatic selection. The BF16 model normally uses BF16 KV and the NVIDIA QSA indexer resolves to BF16. Lower precision reduces storage and can affect token selection. Recheck accuracy. |
+| Prefix caching and FlashInfer | Keep prefix reuse enabled. Disable FlashInfer autotuning explicitly to bound startup work independently of optimization level. Other providers may still tune. |
+| Eager | Disable graph capture for bring-up. Remove the flag to exercise graph capture and replay, then check available KV memory again. |
+| Image processor | Override the checkpoint's resize budgets with 2,359,296 and 16,777,216 **pixels per image**. These are areas. Larger images can consume more visual tokens and KV space. |
+| Qwen4 parsers | Enable automatic tool choices and parse tool calls and reasoning separately. Match the parsers to the checkpoint and chat template. |
+
 ## NVIDIA CI
 
 The workflow uses one device matrix and the existing unit, functional
 and task-based E2E jobs. It targets the NVIDIA upgrade branch and uses the
 [tagged Harbor image](../../.github/configs/nvidia.yml) with vLLM 0.36.0.
-Setup installs the checkout offline over the bundled wheel. Version differences
-produce warnings. Missing dependencies, incorrect import paths or plugin entry
+Before installing the checkout offline over the bundled wheel, setup requires
+Python 3.11–3.14 and a non-prerelease vLLM with base version 0.36.0. The
+editable plugin follows the checked-out commit. Record `git rev-parse HEAD`
+and `python3 -m pip show vllm-plugin-fl` for each job. Differences in
+the other listed package versions produce warnings. Missing dependencies, incorrect import paths or plugin entry
 points, and an unavailable FlagCX backend still fail setup. The test extra
 accepts the platform's preinstalled vLLM distribution. Install the tested
 vLLM build first when setting up a new environment.
@@ -155,6 +178,38 @@ and runtime dispatch counts. For MTP, compare the pre-request and post-request
 draft and acceptance counters in `/metrics`. The [Qwen4 H100 recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=h100&variant=bf16)
 uses three speculative tokens and shared indexing.
 
+### Audio coverage on A100
+
+The runtime has TorchCodec `0.17.0+cu132`. A WAV decode alone only checks
+the decoder. The image lacks `av`, `scipy`, `soundfile` and `soxr`. To test
+the model processor and generation, mount MiniCPM-O 4.5 at `/data/models/MiniCPM`
+with the original audio fixtures available and run the existing TP4 case.
+
+```bash
+python3 tests/run.py --platform nvidia --device a100 --scope e2e \
+  --task inference --model minicpm --case o45_tp4
+```
+
+Check all [three prompts](../../tests/models/minicpm/o45_tp4.yaml). Expect
+`2` with no clip, `mary` and `lamb` with one clip, and `baseball`, `mary`
+and `lamb` with two. Record any missing import before installing extras.
+This gate still needs the checkpoint and four GPUs.
+
+### Qwen4 expert parity and weight sources
+
+The [expert parity test](../../tests/functional_tests/ops/test_nvidia_moe_parity.py)
+uses synthetic weights and a per-token Torch reference. It covers BF16
+and dynamic INT8 W8A8 in eager mode and graph replay. It needs no model files.
+
+Both quantized model experiments started from the BF16 Qwen4-35B-A3B
+checkpoint. [FlagOS-Compressor fef714c](https://github.com/flagos-ai/FlagOS-Compressor/tree/fef714c0102fb2ae85d7d60f87540f9dc44e6169)
+searched 200 weight candidates using mean squared error without activation
+calibration. W8A8 used per-output-channel INT8 weights with FP32 scales and
+dynamic per-token INT8 activations. W4A8 used a separate local exporter
+extension for packed INT4 groups of 128, BF16 scales and per-token FP8
+activations on SM90 CUTLASS. The stock exporter rejects that combination.
+The extension and checkpoints are outside this repository and image.
+
 ## Operator compatibility
 
 - [FlagGems-vllm #2161](https://github.com/flagos-ai/FlagGems-vllm/issues/2161)
@@ -178,6 +233,43 @@ Recheck these workarounds before changing the pinned sources. Keep the
 [dispatch policy](../../vllm_fl/dispatch/config/nvidia.yaml) with the checkout
 and check the worker logs for actual provider selection.
 
+### Preserving the im2col exclusion
+
+Both NVIDIA policies exclude `im2col`. To add another exclusion while
+keeping that protection, use the additive setting with the default policy.
+
+```bash
+export VLLM_FL_FLAGOS_BLACKLIST_APPEND=abs
+python3 -m pytest -q tests/unit_tests/worker/test_nvidia_worker.py -k im2col_registration
+```
+
+The test inspects the active FlagGems registry in fresh processes. It
+checks both the default and additive paths and demonstrates that replacing
+the blacklist with `add` alone registers `im2col` again. It does not run
+the unsafe kernel. Keep `im2col` in any replacement list or custom policy.
+
+### MiniMax-M3 index top-k
+
+For [FlagTree #2116](https://github.com/flagos-ai/FlagTree/issues/2116),
+set the environment in **each worker launcher before importing Triton**.
+An old on-disk winner can survive an AABS change. Use a new directory per
+worker and keep its path for the warm run.
+
+```bash
+export FLAGTREE_AABS=0
+export TRITON_CACHE_DIR="$(mktemp -d)"
+export TRITON_CACHE_AUTOTUNING=1
+export TRITON_PRINT_AUTOTUNING=1
+```
+
+Run the affected index top-k shape in a fresh process. Check the selected
+tile against the kernel constraint (`K > 16`), reject an all-infinite
+timing table and compare the indices with the reference. Repeat in a new
+process using the same directory without rerunning `mktemp`. Check the
+result again when the cached configuration is loaded. After the upstream
+fix merges, repeat both runs with AABS at its default and another empty
+directory before retiring the workaround.
+
 ## Upgrading the CUDA integration
 
 Keep the native worker responsible for model loading, KV ownership, graph
@@ -190,7 +282,19 @@ each dependency update.
 | Native worker IO | Ordinary calls use the decorated upstream methods. Only active IO tracing replaces the outer inference context. Check the method signatures and decorator order in both the worker and runner. Disable tracing if the interface changes. |
 | FlagCX | When selected, verify Torch backend registration before distributed initialization. Test collective capture, replay and shutdown. Do not retry a partially executed collective on another backend. |
 | [FlagGems #13067](https://github.com/flagos-ai/FlagGems/issues/13067) | Both NVIDIA policies leave im2col to ATen. Before removing the entry, compare every autotune candidate against Torch with prefilled output buffers and rerun the affected model gates. Explicit whitelist or blacklist overrides replace the defaults. Use VLLM_FL_FLAGOS_BLACKLIST_APPEND for additive exclusions. |
-| [FlagTree #2116](https://github.com/flagos-ai/FlagTree/issues/2116) | If affected by the top-k compiler failure, set FLAGTREE_AABS=0 for that workload and use a fresh Triton cache. Retest with a cold cache before removing the setting. |
+| [FlagTree #2116](https://github.com/flagos-ai/FlagTree/issues/2116) | If affected by the top-k compiler failure, set FLAGTREE_AABS=0 for that workload and use a fresh Triton cache. Verify cold and warm runs as described above. |
+
+The NVIDIA worker imports the IO bridge at the dispatch boundary. The
+NVIDIA registration patch runs only on the NVIDIA path before enabling
+FlagGems. Keeping these helpers beside their callers avoids importing the
+CUDA backend registry during plugin discovery. The shared MoE transform
+`prepare_fused_routes` only prepares tensors. The CUDA capability checks
+load their vLLM dependencies lazily.
+
+For [disaggregated serving](../../examples/disaggregated_serving_xpyd/run_flagcx_connector.md),
+validate KV page transfers separately from TP collectives. For IO tracing,
+each accepted call consumes its slot on input and keeps its matching
+output even at a positive call limit. A zero limit means unlimited calls.
 
 Keep provider selection and observed operator execution separate when
 reporting results. An end-to-end pass alone cannot certify operator coverage.
@@ -206,6 +310,14 @@ and the plugin revision can change the resulting digest. CI always pulls
 the published image directly. The source revisions and toolchain pins below
 reproduce the published binary stack. The FlagTree build uses LLVM [5f07f818](https://github.com/llvm/llvm-project/commit/5f07f818b51b786b0a87b4e514882600ecba112f) (2026-08-17 UTC).
 These are build inputs for this recipe. Runtime dispatch uses API checks.
+
+The builder uses CMake below 4, Ninja and lit for native builds. CMake is
+absent from the serving image. The pip install steps use the configured
+Python package index. The published environment contained SQLAlchemy 2.0.59,
+decorator 5.3.2, ModelScope 1.37.1, setuptools 80.10.2, setuptools-scm 9.2.2,
+wheel 0.48.0, pybind11 3.1.0 and scikit-build-core 0.11.0. These observed
+versions document the build helpers and runtime dependencies. The recipe
+below allows pip to resolve compatible versions for several helpers.
 
 Run the following block in Bash at the repository root. It creates a private
 build context containing only committed files and the build instructions.

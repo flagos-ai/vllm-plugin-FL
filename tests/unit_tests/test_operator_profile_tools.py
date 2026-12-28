@@ -264,7 +264,9 @@ def test_serve_script_uses_supported_vllm_profiler_config(tmp_path):
     assert argv[:4] == ["serve", "/model", "--served-model-name", "model"]
     assert argv[4] == "--profiler-config"
     assert argv[6:] == ["--tensor-parallel-size", "2", "--enforce-eager"]
-    config = profiler_config_type(**json.loads(argv[5]))
+    raw_config = json.loads(argv[5])
+    assert "capture_torch_profiler" not in raw_config
+    config = profiler_config_type(**raw_config)
     assert config.profiler == "torch"
     assert config.torch_profiler_dir == str(run_dir / "profile")
     assert config.torch_profiler_record_shapes
@@ -272,7 +274,6 @@ def test_serve_script_uses_supported_vllm_profiler_config(tmp_path):
     assert not config.torch_profiler_with_stack
     assert not config.torch_profiler_with_memory
     assert not config.torch_profiler_dump_cuda_time_total
-    assert not config.capture_torch_profiler
     assert config.delay_iterations == config.max_iterations == 0
     assert config.warmup_iterations == 0
     assert recorded["oplist"] == str(run_dir / "flaggems_enable_oplist.txt")

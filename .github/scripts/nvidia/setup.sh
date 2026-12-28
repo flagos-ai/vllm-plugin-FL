@@ -8,6 +8,19 @@ if [[ ! -f /opt/fl-runtime/triton/__init__.py || ! -f /opt/fl-runtime/flagcx/lib
     echo "Missing NVIDIA runtime. Use the Harbor image pinned in .github/configs/nvidia.yml." >&2
     exit 1
 fi
+# Check the native worker API before installing the editable checkout.
+python3 - <<'CHECK'
+import sys
+from importlib.metadata import version
+from packaging.version import Version
+
+if not (3, 11) <= sys.version_info[:2] <= (3, 14):
+    sys.exit(f"NVIDIA CI requires Python 3.11–3.14, got {sys.version.split()[0]}")
+native = version("vllm")
+if Version(native).base_version != "0.36.0" or Version(native).is_prerelease:
+    sys.exit(f"NVIDIA CI requires vLLM 0.36.0, got {native}")
+CHECK
+
 git config --global --add safe.directory "$(pwd)"
 
 export PYTHONPATH="/opt/fl-runtime${PYTHONPATH:+:$PYTHONPATH}"
@@ -42,7 +55,6 @@ for group, target in (("vllm.platform_plugins", "register"), ("vllm.general_plug
 # FlagGems snapshot (2026-12-26 UTC):
 # https://github.com/flagos-ai/FlagGems/commit/bc97c4f42c34327472d233561a4b5c3b924a5059
 for package, expected in {
-    "vllm": "0.36.0",
     "torch": "2.14.0",
     "flag-gems": "5.6.0.dev0+gbc97c4f42",
     "flaggems-vllm": "0.3.0.dev1",

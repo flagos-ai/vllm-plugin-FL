@@ -767,8 +767,10 @@ def init_io_dump_from_env(eager: bool) -> None:
 def dump_before(op_name: str, args: tuple, kwargs: dict,
                 exec_order: Optional[int] = None,
                 module_tag: Optional[str] = None,
-                op_tag: Optional[str] = None) -> None:
+                op_tag: Optional[str] = None) -> bool:
     """Dump operator inputs and optionally capture them for print logging.
+
+    Return whether this call owns an output or cleanup hook.
 
     Args:
         exec_order: Pre-allocated execution order shared across subsystems.
@@ -778,17 +780,17 @@ def dump_before(op_name: str, args: tuple, kwargs: dict,
             When *None*, generated internally.
     """
     if guard_active():
-        return
+        return False
     if not _rank_ok():
-        return
+        return False
     if not _should_dump(op_name, args):
-        return
+        return False
 
     # Summary-only mode: just record the op for summary, skip per-op dump
     if not _with_metas:
         record_seen(op_name, args)
         _record_op_summary(op_name, None)
-        return
+        return False
 
     label = make_label(op_name, args)
     # Always build structured module_tag from current hook context
@@ -811,6 +813,7 @@ def dump_before(op_name: str, args: tuple, kwargs: dict,
             _push_print_pairing(op_name, label, order, input_lines, _op_tag)
     finally:
         set_guard(False)
+    return True
 
 
 def dump_after(op_name: str, args: tuple, result: Any) -> None:
@@ -819,8 +822,8 @@ def dump_after(op_name: str, args: tuple, result: Any) -> None:
         return
     if not _rank_ok():
         return
-    if not _should_dump(op_name, args):
-        return
+    # Admission was decided before _dump_input incremented the call count.
+    # Rechecking max_calls here would drop the final admitted output.
     if not _with_metas:
         return
     set_guard(True)

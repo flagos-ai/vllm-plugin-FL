@@ -34,8 +34,7 @@ def test_nvidia_platform_keeps_native_cuda_semantics():
     assert not platform.is_out_of_tree()
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_nvidia_platform_selects_target_version_worker_wrapper(monkeypatch, use_v2):
+def test_nvidia_platform_selects_target_version_worker_wrapper(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -48,7 +47,6 @@ def test_nvidia_platform_selects_target_version_worker_wrapper(monkeypatch, use_
         disable_custom_all_reduce=True,
     )
     vllm_config = SimpleNamespace(
-        use_v2_model_runner=use_v2,
         parallel_config=parallel_config,
         compilation_config=SimpleNamespace(
             pass_config=SimpleNamespace(fuse_allreduce_rms=False)
@@ -63,7 +61,6 @@ def test_nvidia_platform_selects_target_version_worker_wrapper(monkeypatch, use_
 
         assert NvidiaPlatformFL.dist_backend == CudaPlatform.dist_backend
 
-    assert vllm_config.use_v2_model_runner is use_v2
     assert parallel_config.worker_cls == "vllm_fl.worker.nvidia_worker.NvidiaWorkerFL"
     assert parallel_config.disable_custom_all_reduce is True
     native_update.assert_called_once_with(vllm_config)
@@ -338,8 +335,7 @@ def test_nvidia_compilation_preserves_supported_passes_and_graphs(monkeypatch, f
     assert compilation.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_qsa_patch_runs_after_native_device_selection(monkeypatch, use_v2):
+def test_qsa_patch_runs_after_native_device_selection(monkeypatch):
     from types import SimpleNamespace
 
     import torch
@@ -350,7 +346,6 @@ def test_qsa_patch_runs_after_native_device_selection(monkeypatch, use_v2):
     from vllm_fl.worker.nvidia_worker import NvidiaWorkerFL
 
     worker = object.__new__(NvidiaWorkerFL)
-    worker.use_v2_model_runner = use_v2
     worker.local_rank = 0
     worker.model_config = SimpleNamespace(
         architecture="Qwen4ExpForConditionalGeneration"
@@ -360,7 +355,6 @@ def test_qsa_patch_runs_after_native_device_selection(monkeypatch, use_v2):
 
     def native_init(actual_worker):
         assert actual_worker is worker
-        assert actual_worker.use_v2_model_runner is use_v2
         calls.append("native")
         actual_worker.local_rank = 3
         actual_worker.device = torch.device("cuda:3")
@@ -378,7 +372,6 @@ def test_qsa_patch_runs_after_native_device_selection(monkeypatch, use_v2):
     monkeypatch.setattr(qsa_cache_hint, "patch_qsa_cache_hint", install)
     worker.init_device()
     assert calls == ["native", "qsa"]
-    assert worker.use_v2_model_runner is use_v2
     assert worker.model_runner is runner
     assert NvidiaWorkerFL.load_model is NativeGPUWorker.load_model
 
@@ -586,3 +579,111 @@ def test_incompatible_runner_is_left_unchanged():
     with pytest.raises(RuntimeError, match="sample_tokens"):
         _install_native_runner_io_methods(runner)
     assert "execute_model" not in vars(runner)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("limit,expected", [(0, 3), (1, 1), (2, 2)])
+def test_native_runner_io_pairs_at_call_limit(tmp_path, monkeypatch, limit, expected):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_fl.dispatch import io_dumper
+    from vllm_fl.dispatch.manager import OpManager
+    from vllm_fl.worker.nvidia_worker import NvidiaWorkerFL
+
+    worker = object.__new__(NvidiaWorkerFL)
+    worker.model_config = SimpleNamespace(enforce_eager=True)
+    worker.vllm_config = SimpleNamespace(is_mm_encoder_only=False)
+    worker.device = torch.device("cuda:0")
+    worker._fl_io_dump_initialized = False
+    with patch.object(GPUModelRunner, "__init__", return_value=None):
+        assert isinstance(worker._make_model_runner(), GPUModelRunner)
+
+    class Runner:
+        def get_model(self):
+            return torch.nn.Identity()
+
+        @torch.inference_mode()
+        def execute_model(self, x):
+            return [
+                OpManager._call_with_hooks(None, "probe", lambda y: y + 1, (x,), {})
+                for _ in range(3)
+            ]
+
+    @torch.inference_mode()
+    def step(self, x):
+        return self.model_runner.execute_model(x)
+
+    worker.model_runner = Runner()
+    monkeypatch.setattr(Worker, "execute_model", step)
+    x = torch.tensor([1.0, 2.0], device=worker.device)
+    io_dumper.enable_io_dump(
+        dump_dir=str(tmp_path),
+        ops=["probe"],
+        max_calls=limit,
+        with_metas=True,
+        with_values=True,
+        with_print=False,
+        with_torch_funcs=False,
+    )
+    try:
+        outputs = worker.execute_model(x)
+    finally:
+        io_dumper.disable_io_dump()
+    assert len(outputs) == 3
+    for result in outputs:
+        torch.testing.assert_close(result, x + 1)
+    calls = [f"call_{i + 1}" for i in range(expected)]
+    for kind in ("input", "output"):
+        (path,) = tmp_path.rglob(f"{kind}.json")
+        assert [
+            key for line in path.read_text().splitlines() for key in json.loads(line)
+        ] == calls
+        assert sorted(p.name for p in tmp_path.rglob(f"*_{kind}.pt")) == [
+            f"{call}_{kind}.pt" for call in calls
+        ]
+
+
+@pytest.mark.parametrize(
+    "env_key,operator,should_register",
+    [
+        (None, None, False),
+        ("VLLM_FL_FLAGOS_BLACKLIST_APPEND", "abs", False),
+        ("VLLM_FL_FLAGOS_BLACKLIST", "add", True),
+    ],
+)
+@pytest.mark.serial
+@pytest.mark.gpu
+def test_nvidia_im2col_registration(env_key, operator, should_register):
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_FL_FLAGOS_")}
+    env["USE_FLAGGEMS"] = "1"
+    if env_key:
+        env[env_key] = operator
+    # Do not run im2col with an unsafe override. Check actual registration
+    # in a clean worker, including context-wide FlagGems dispatch keys.
+    code = """
+import flag_gems
+import sys
+from vllm_fl.worker.runtime import _initialize_fl_runtime
+_initialize_fl_runtime(0)
+registered = flag_gems.all_registered_keys()
+assert registered
+assert ("im2col" in registered) == (sys.argv[1] == "True")
+assert ("im2col" in flag_gems.all_registered_ops()) == (sys.argv[1] == "True")
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(should_register)],
+        env=env,
+        check=True,
+        timeout=180,
+    )
