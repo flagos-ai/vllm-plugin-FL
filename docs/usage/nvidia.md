@@ -233,20 +233,32 @@ Recheck these workarounds before changing the pinned sources. Keep the
 [dispatch policy](../../vllm_fl/dispatch/config/nvidia.yaml) with the checkout
 and check the worker logs for actual provider selection.
 
-### Preserving the im2col exclusion
+### NVIDIA operator exclusions
 
-Both NVIDIA policies exclude `im2col`. To add another exclusion while
-keeping that protection, use the additive setting with the default policy.
+Both NVIDIA policies leave `im2col` and out-of-place `mul` to ATen.
+[FlagGems #13090](https://github.com/flagos-ai/FlagGems/issues/13090)
+reports a CUDA Graph replay failure on Hopper with native matrix operations
+and FlagGems multiplication. The `mul` exclusion is a temporary precaution.
+The failing kernel has not been identified. The exclusion covers
+`mul.Tensor` and `mul.Scalar` and leaves in-place `mul_` unchanged.
+
+Install this checkout for the updated defaults. On the published
+`202612271818` image with its bundled plugin, append `mul` to the default
+policy before starting the server.
 
 ```bash
-export VLLM_FL_FLAGOS_BLACKLIST_APPEND=abs
-python3 -m pytest -q tests/unit_tests/worker/test_nvidia_worker.py -k im2col_registration
+export VLLM_FL_FLAGOS_BLACKLIST_APPEND=mul
 ```
 
-The test inspects the active FlagGems registry in fresh processes. It
-checks both the default and additive paths and demonstrates that replacing
-the blacklist with `add` alone registers `im2col` again. It does not run
-the unsafe kernel. Keep `im2col` in any replacement list or custom policy.
+To check the updated checkout, run the registry test in the CI environment.
+
+```bash
+python3 -m pytest -q tests/unit_tests/worker/test_nvidia_worker.py -k nvidia_exclusion_registration
+```
+
+The test checks the default and additive paths in fresh processes.
+Replacing the blacklist with `add` alone registers both excluded operators
+again. Keep `im2col` and `mul` in any replacement list or custom policy.
 
 ### MiniMax-M3 index top-k
 
@@ -282,6 +294,7 @@ each dependency update.
 | Native worker IO | Ordinary calls use the decorated upstream methods. Only active IO tracing replaces the outer inference context. Check the method signatures and decorator order in both the worker and runner. Disable tracing if the interface changes. |
 | FlagCX | When selected, verify Torch backend registration before distributed initialization. Test collective capture, replay and shutdown. Do not retry a partially executed collective on another backend. |
 | [FlagGems #13067](https://github.com/flagos-ai/FlagGems/issues/13067) | Both NVIDIA policies leave im2col to ATen. Before removing the entry, compare every autotune candidate against Torch with prefilled output buffers and rerun the affected model gates. Explicit whitelist or blacklist overrides replace the defaults. Use VLLM_FL_FLAGOS_BLACKLIST_APPEND for additive exclusions. |
+| [FlagGems #13090](https://github.com/flagos-ai/FlagGems/issues/13090) | Before restoring `mul`, verify actual FlagGems dispatch on both ranks and full graph replay with the affected Qwen4 BF16 TP2 workload on a corrected build. |
 | [FlagTree #2116](https://github.com/flagos-ai/FlagTree/issues/2116) | If affected by the top-k compiler failure, set FLAGTREE_AABS=0 for that workload and use a fresh Triton cache. Verify cold and warm runs as described above. |
 
 The NVIDIA worker imports the IO bridge at the dispatch boundary. The

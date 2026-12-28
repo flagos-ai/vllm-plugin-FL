@@ -181,6 +181,7 @@ def test_hopper_optimization_is_disabled_by_default(monkeypatch):
     assert config["flagos_blacklist"] == [
         "index_backward",
         "im2col",
+        "mul",
         "pad",
         "constant_pad_nd",
         "fill_scalar_",
@@ -205,7 +206,7 @@ def test_hopper_uses_architecture_specific_config_when_enabled(monkeypatch):
     assert path is not None
     assert path.name == "nvidia_hopper.yaml"
     assert config["op_backends"]["attention_backend"][0] == "vendor"
-    assert {"mm", "mm_out", "im2col"}.issubset(config["flagos_blacklist"])
+    assert {"mm", "mm_out", "im2col", "mul"}.issubset(config["flagos_blacklist"])
 
 
 def test_non_hopper_nvidia_keeps_vendor_wide_config(monkeypatch):
@@ -233,7 +234,7 @@ def test_capability_probe_failure_falls_back_to_vendor_config(monkeypatch):
     assert path.name == "nvidia.yaml"
 
 
-def test_nvidia_im2col_policy_respects_explicit_overrides(monkeypatch):
+def test_nvidia_exclusions_respect_explicit_overrides(monkeypatch):
     from vllm_fl.utils import get_flag_gems_whitelist_blacklist
 
     for key in ("CONFIG", "FLAGOS_WHITELIST", "FLAGOS_BLACKLIST"):
@@ -243,6 +244,6 @@ def test_nvidia_im2col_policy_respects_explicit_overrides(monkeypatch):
     with patch("vllm.platforms.current_platform", platform):
         whitelist, blacklist = get_flag_gems_whitelist_blacklist()
         assert whitelist is None
-        assert {"im2col", "abs"}.issubset(blacklist)
+        assert {"im2col", "mul", "abs"}.issubset(blacklist)
         monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST", "add")
         assert get_flag_gems_whitelist_blacklist() == (None, ["add", "abs"])

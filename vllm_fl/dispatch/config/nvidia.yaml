@@ -54,6 +54,9 @@ flagos_blacklist:
   # FlagGems #13067: some autotune candidates leave output tiles unwritten.
   # Select ATen before dispatch, since silent corruption cannot trigger retry.
   - im2col
+  # FlagGems #13090: keep out-of-place multiplication on ATen while
+  # the CUDA Graph replay failure is under investigation.
+  - mul
   # FlagGems #13062 and FlagTree #2115 track failures lowering E8M0
   # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
   # native implementations for padding, scalar fill, and advanced indexing.
