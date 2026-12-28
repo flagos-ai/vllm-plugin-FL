@@ -7,6 +7,7 @@ and observation fan-out, with vLLM and the metrics factory stubbed at the
 module boundary.
 """
 
+import copy
 import pickle
 import threading
 
@@ -355,3 +356,45 @@ def test_prom_metrics_observe_handles_missing_columns(stats_env):
     counters = {key: entry[0] for entry, key in prom._counters}
     assert counters["num_failed_transfers"].values == [1, 1]
     assert counters["num_transfers"].values == [0]
+
+
+class TestFlagCXKVConnectorStatsIncrements:
+    """Serialization, aggregation, and mapping contracts."""
+
+    def test_getstate_strips_lock(self, stats_env):
+        stats = stats_env.FlagCXKVConnectorStats()
+        state = stats.__getstate__()
+        assert "_lock" not in state
+        assert state["data"] == stats.data
+
+    def test_deepcopy_snapshot_is_independent(self, stats_env):
+        stats = stats_env.FlagCXKVConnectorStats()
+        stats.record_transfer(0.1, 8, 1)
+        clone = copy.deepcopy(stats)
+        clone.record_failed_recv()
+        assert stats.data["num_failed_recvs"] == []
+        assert clone.data["num_failed_recvs"] == [1]
+
+    def test_aggregate_extends_columns(self, stats_env):
+        acc = stats_env.FlagCXKVConnectorStats()
+        acc.record_transfer(0.1, 8, 1)
+        other = stats_env.FlagCXKVConnectorStats()
+        other.record_transfer(0.2, 16, 2)
+        other.record_failed_recv()
+
+        acc.aggregate(other)
+
+        assert acc.data["transfer_duration"] == [0.1, 0.2]
+        assert acc.data["bytes_transferred"] == [8, 16]
+        assert acc.data["num_descriptors"] == [1, 2]
+        assert acc.data["num_failed_recvs"] == [1]
+        assert acc.num_successful_transfers == 2
+
+    def test_to_dict_returns_data(self):
+        # to_dict is inherited from vLLM and is absent from the test stub.
+        pytest.importorskip("vllm", reason="requires the real KVConnectorStats base")
+        from vllm_fl.distributed.kv_transfer.flagcx_stats import FlagCXKVConnectorStats
+
+        stats = FlagCXKVConnectorStats()
+        stats.record_failed_transfer()
+        assert stats.to_dict() is stats.data

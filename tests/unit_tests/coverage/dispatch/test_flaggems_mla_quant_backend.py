@@ -39,6 +39,7 @@ Known source quirks pinned here (documented, not mocked away):
 import contextlib
 import logging
 import sys
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Generic, TypeVar
@@ -1299,8 +1300,9 @@ class TestFlagGemsBackendDelegates:
 
     def test_rms_norm_delegates_with_residual(self, flaggems_backend, monkeypatch):
         """The rms_norm delegate forwards (obj, x, residual) to the impl."""
-        import vllm_fl.dispatch.backends.flaggems.impl.normalization as norm_impl
-
+        norm_impl = import_module(
+            "vllm_fl.dispatch.backends.flaggems.impl.normalization"
+        )
         captured = {}
 
         def fake_flaggems_norm(obj, x, residual):
@@ -1316,8 +1318,7 @@ class TestFlagGemsBackendDelegates:
 
     def test_rotary_embedding_delegates(self, flaggems_backend, monkeypatch):
         """The rotary delegate forwards every argument by position/kw."""
-        import vllm_fl.dispatch.backends.flaggems.impl.rotary as rotary_impl
-
+        rotary_impl = import_module("vllm_fl.dispatch.backends.flaggems.impl.rotary")
         captured = {}
 
         def fake_rotary(
