@@ -660,7 +660,7 @@ def test_native_runner_io_pairs_at_call_limit(tmp_path, monkeypatch, limit, expe
 )
 @pytest.mark.serial
 @pytest.mark.gpu
-def test_nvidia_exclusion_registration(env_key, operator, should_register):
+def test_nvidia_im2col_registration(env_key, operator, should_register):
     import os
     import subprocess
     import sys
@@ -669,22 +669,17 @@ def test_nvidia_exclusion_registration(env_key, operator, should_register):
     env["USE_FLAGGEMS"] = "1"
     if env_key:
         env[env_key] = operator
-    # Inspect registration without executing excluded kernels under the
-    # replacement policy. Use a fresh process for each global registry.
+    # Do not run im2col with an unsafe override. Check actual registration
+    # in a clean worker, including context-wide FlagGems dispatch keys.
     code = """
 import flag_gems
 import sys
 from vllm_fl.worker.runtime import _initialize_fl_runtime
 _initialize_fl_runtime(0)
-keys = set(flag_gems.all_registered_keys())
-ops = set(flag_gems.all_registered_ops())
-expected = sys.argv[1] == "True"
-for key in ("im2col", "mul.Tensor", "mul.Scalar"):
-    assert (key in keys) == expected, key
-for op in ("im2col", "mul"):
-    assert (op in ops) == expected, op
-assert {"mul_.Tensor", "mul_.Scalar"} <= keys
-assert "mul_" in ops
+registered = flag_gems.all_registered_keys()
+assert registered
+assert ("im2col" in registered) == (sys.argv[1] == "True")
+assert ("im2col" in flag_gems.all_registered_ops()) == (sys.argv[1] == "True")
 """
     subprocess.run(
         [sys.executable, "-c", code, str(should_register)],

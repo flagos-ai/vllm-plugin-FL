@@ -250,15 +250,14 @@ policy before starting the server.
 export VLLM_FL_FLAGOS_BLACKLIST_APPEND=mul
 ```
 
-To check the updated checkout, run the registry test in the CI environment.
+The registration test uses `im2col` to check the default policy, an
+appended exclusion and a replacement list in fresh processes.
 
 ```bash
-python3 -m pytest -q tests/unit_tests/worker/test_nvidia_worker.py -k nvidia_exclusion_registration
+python3 -m pytest -q tests/unit_tests/worker/test_nvidia_worker.py -k nvidia_im2col_registration
 ```
 
-The test checks the default and additive paths in fresh processes.
-Replacing the blacklist with `add` alone registers both excluded operators
-again. Keep `im2col` and `mul` in any replacement list or custom policy.
+Keep `im2col` and `mul` in any replacement list or custom policy.
 
 ### MiniMax-M3 index top-k
 
