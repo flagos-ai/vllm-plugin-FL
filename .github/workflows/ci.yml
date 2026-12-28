@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Pull request CI workflow
+# Pull request & 0.5.0-dev post-merge CI workflow
 #
 # Stage design (PR labels narrow the hardware stages; default is full):
 #   lint + build  — always run, no hardware required
@@ -20,6 +20,9 @@
 #   ci-functional — functional only
 #   ci-e2e        — functional + e2e smoke
 #   ci-full       — full (explicit form of the default)
+#   push (0.5.0-dev) — functional only across all enabled platforms (updates
+#                      FlagCICD coverage with FLAGCICD_API_TOKEN without
+#                      consuming E2E/benchmark GPU runners)
 #
 # Platform routing: diff-based — only platforms whose trigger_paths match the
 # PR diff are tested. Changes to shared code (see global_trigger_paths in
@@ -44,6 +47,15 @@ on:
       - "LICENSE"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE.md"
+  push:
+    branches: [0.5.0-dev]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "examples/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
   workflow_dispatch:
 
 concurrency:
@@ -56,12 +68,17 @@ jobs:
   # ============================================================
   lint:
     if: |
-      github.event_name != 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
       (
         github.repository == 'flagos-ai/vllm-plugin-FL' &&
-        !github.event.pull_request.draft &&
-        !contains(github.event.pull_request.title, 'WIP') &&
-        !contains(github.event.pull_request.title, 'wip')
+        (
+          github.event_name == 'push' ||
+          (
+            !github.event.pull_request.draft &&
+            !contains(github.event.pull_request.title, 'WIP') &&
+            !contains(github.event.pull_request.title, 'wip')
+          )
+        )
       )
     uses: ./.github/workflows/_lint.yml
 
@@ -84,9 +101,10 @@ jobs:
       # Stage selection from PR labels. Default (no tier label) and
       # workflow_dispatch run the full stack; tier labels narrow it:
       # ci-functional = functional only, ci-e2e adds e2e smoke, ci-full
-      # keeps the full stack (explicit).
-      run_e2e: ${{ github.event_name == 'workflow_dispatch' || !(contains(github.event.pull_request.labels.*.name, 'ci-functional') || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full') }}
-      run_benchmark: ${{ github.event_name == 'workflow_dispatch' || !(contains(github.event.pull_request.labels.*.name, 'ci-functional') || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) || contains(github.event.pull_request.labels.*.name, 'ci-full') }}
+      # keeps the full stack (explicit). Post-merge push on 0.5.0-dev runs
+      # functional only to upload FlagCICD coverage without occupying E2E/bench.
+      run_e2e: ${{ github.event_name != 'push' && (github.event_name == 'workflow_dispatch' || !(contains(github.event.pull_request.labels.*.name, 'ci-functional') || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) }}
+      run_benchmark: ${{ github.event_name != 'push' && (github.event_name == 'workflow_dispatch' || !(contains(github.event.pull_request.labels.*.name, 'ci-functional') || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) || contains(github.event.pull_request.labels.*.name, 'ci-full')) }}
     steps:
       - name: Checkout (attempt 1)
         id: checkout1
@@ -129,7 +147,7 @@ jobs:
             cat /tmp/changed_files.txt
           else
             echo "file=" >> "$GITHUB_OUTPUT"
-            echo "workflow_dispatch — no diff filtering"
+            echo "${{ github.event_name }} — no diff filtering"
           fi
       - id: detect
         run: |
