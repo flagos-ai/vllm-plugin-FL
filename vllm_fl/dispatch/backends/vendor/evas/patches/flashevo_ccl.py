@@ -8,6 +8,10 @@ is disabled and ``CommunicatorFL`` falls back to ``torch.distributed`` with the
 flashevo's XCCL ops consume row-split double-die tensors directly, so route LPU
 TP collectives through them when FlagCX is disabled.  Non-LPU devices and
 working FlagCX communicators keep the upstream implementation.
+
+Group capability is agreed unanimously over a gloo control group before any
+XCCL init.  Once XCCL init is attempted, any failure cleans up and aborts the
+job; fallback to torch.distributed is restricted to layouts zccl handles safely.
 """
 
 from __future__ import annotations
@@ -29,6 +33,9 @@ _FLASHEVO_CCL_PATCHED = False
 _FLASH_EVO_DIST_INITIALIZED = False
 _FLASH_EVO_DIST_GROUP: tuple[int, int] | None = None
 _FLASH_EVO_CLEANUP_REGISTERED = False
+_FLASH_EVO_DIST_FAILED = False
+_FLASH_EVO_PRECHECK_GROUP = None
+_FLASH_EVO_STREAM_OVERRIDDEN: set = set()
 
 
 def _flash_evo_dist():
@@ -40,21 +47,108 @@ def _flash_evo_dist():
         return None
 
 
-def _set_flash_evo_stream(fe) -> None:
-    """Point flash_evo's global xccl stream at torch.lpu's current stream."""
-    fe.LIB.set_stream(torch.lpu.current_stream().lpu_stream)
+def _prepare_fe_stream(fe) -> None:
+    """Keep default g_stream in eager; bind capture stream only inside LPUGraph capture.
+
+    flashevo's C++ collectives launch on global g_stream (default nullptr), not
+    the current torch stream. Official CCL smoke keeps default g_stream and calls
+    torch.lpu.synchronize() after every collective.
+    """
+    if torch.lpu.is_current_stream_capturing():
+        fe.LIB.set_stream(torch.lpu.current_stream().lpu_stream)
+        _FLASH_EVO_STREAM_OVERRIDDEN.add(1)
+    elif _FLASH_EVO_STREAM_OVERRIDDEN:
+        fe.LIB.set_stream(0)
+        _FLASH_EVO_STREAM_OVERRIDDEN.clear()
 
 
 def _after_collective() -> None:
-    """Drain only for non-default streams; skip during LPUGraph capture."""
-    if torch.lpu.is_current_stream_capturing():
-        return
-    if torch.lpu.current_stream() != torch.lpu.default_stream():
+    if not torch.lpu.is_current_stream_capturing():
         torch.lpu.synchronize()
 
 
+def _precheck_control_group(world_size: int):
+    """Return a cached gloo CPU group for pre-init capability exchange."""
+    global _FLASH_EVO_PRECHECK_GROUP
+    if _FLASH_EVO_PRECHECK_GROUP is None:
+        import torch.distributed as dist
+
+        if not dist.is_available() or not dist.is_initialized():
+            return None
+        if dist.get_world_size() != world_size:
+            raise RuntimeError(
+                f"flashevo XCCL precheck requires default-group size {world_size}, "
+                f"but torch.distributed world_size is {dist.get_world_size()}"
+            )
+        _FLASH_EVO_PRECHECK_GROUP = dist.new_group(
+            ranks=list(range(world_size)), backend="gloo"
+        )
+    return _FLASH_EVO_PRECHECK_GROUP
+
+
+def _gather_group_capability(local_status: tuple[bool, str], world_size: int) -> list:
+    """Exchange pre-init readiness over gloo so all ranks take one decision."""
+    statuses: list[tuple[bool, str]] = [None] * world_size  # type: ignore[list-item]
+    group = _precheck_control_group(world_size)
+    if group is None:
+        raise RuntimeError(
+            "torch.distributed is not initialized; cannot agree flashevo XCCL "
+            "capability across ranks"
+        )
+    torch.distributed.all_gather_object(statuses, local_status, group=group)
+    return statuses
+
+
+def _local_xccl_precheck(fe, rank: int, world_size: int) -> tuple[bool, str]:
+    if fe is None:
+        return False, "flash_evo is not importable"
+    for attr in ("dist_all_reduce", "dist_all_gather"):
+        if not callable(getattr(fe, attr, None)):
+            return False, f"flash_evo.{attr} is unavailable"
+    lib = getattr(fe, "LIB", None)
+    for attr in ("set_stream", "dist_init_process_group"):
+        if not callable(getattr(lib, attr, None)):
+            return False, f"flash_evo.LIB.{attr} is unavailable"
+    if world_size < 1 or rank < 0 or rank >= world_size:
+        return False, f"invalid rank/world_size ({rank}, {world_size})"
+    try:
+        torch.lpu.current_device()
+    except Exception as exc:  # noqa: BLE001 -- precheck must report, not throw
+        return False, f"torch.lpu.current_device failed: {exc}"
+    return True, "ok"
+
+
+def _fallback_layout_safe(tensor: torch.Tensor) -> bool:
+    """Reject row-split double-die tensors on zccl.
+
+    Non-activation tensors (1D integers, empty tensors, non-floating dtypes)
+    never route to flashevo and keep using torch.distributed as before.
+    """
+    return not _dd_is_row_split(tensor)
+
+
+def _require_fallback_safe(tensor: torch.Tensor, op_name: str) -> None:
+    if not _fallback_layout_safe(tensor):
+        raise RuntimeError(
+            f"flashevo XCCL unavailable for {op_name}; refusing torch.distributed "
+            "fallback on an unverified layout "
+            f"(shape={tuple(tensor.shape)}, dtype={tensor.dtype}, "
+            f"split_dim={getattr(tensor, 'split_dim', lambda: -1)()})"
+        )
+
+
 def _ensure_flash_evo_dist(rank: int, world_size: int) -> bool:
-    """Initialize the process-global flash_evo XCCL communicator once."""
+    """Initialize flashevo XCCL once after pre-vote and post-init group vote.
+
+    Returns False only on a unanimous pre-init capability decline.  Any local or
+    peer failure after XCCL init starts cleans up and raises on every rank.
+    """
+    global _FLASH_EVO_DIST_FAILED
+    if _FLASH_EVO_DIST_FAILED:
+        raise RuntimeError(
+            "flashevo XCCL dist init previously failed on this rank; "
+            "refusing to reinitialize or silently fall back"
+        )
     if _FLASH_EVO_DIST_INITIALIZED:
         if (rank, world_size) != _FLASH_EVO_DIST_GROUP:
             raise RuntimeError(
@@ -63,16 +157,50 @@ def _ensure_flash_evo_dist(rank: int, world_size: int) -> bool:
                 f"(rank={rank}, world_size={world_size})"
             )
         return True
+
     fe = _flash_evo_dist()
-    if fe is None:
+    statuses = _gather_group_capability(
+        _local_xccl_precheck(fe, rank, world_size), world_size
+    )
+    if len(statuses) != world_size or not all(ok for ok, _ in statuses):
+        logger.warning(
+            "flashevo XCCL precheck declined on group (rank=%d, statuses=%s)",
+            rank,
+            statuses,
+        )
         return False
+
+    init_error = None
     try:
-        current_device = torch.lpu.current_device()
-        fe.LIB.vllm_fusedop_init(current_device)
         fe.LIB.dist_init_process_group(rank, world_size, "")
-    except Exception as exc:  # noqa: BLE001 -- report and fall back
-        logger.warning("flashevo XCCL dist init failed: %s", exc)
-        return False
+    except Exception as exc:  # noqa: BLE001 -- report to group vote before raising
+        init_error = exc
+
+    try:
+        results = _gather_group_capability(
+            (init_error is None, str(init_error) if init_error else ""), world_size
+        )
+        group_ok = len(results) == world_size and all(ok for ok, _ in results)
+    except Exception as vote_exc:  # noqa: BLE001 -- fail closed if vote cannot agree
+        init_error = init_error or vote_exc
+        group_ok = False
+
+    if init_error is not None or not group_ok:
+        globals()["_FLASH_EVO_DIST_FAILED"] = True
+        with contextlib.suppress(Exception):
+            fe.LIB.dist_destroy_process_group()
+        with contextlib.suppress(Exception):
+            torch.lpu.synchronize()
+        logger.error(
+            "flashevo XCCL dist init failed on group (rank=%d, world_size=%d): %s",
+            rank,
+            world_size,
+            init_error,
+        )
+        raise RuntimeError(
+            f"flashevo XCCL dist init failed on group at rank {rank}/{world_size}; "
+            "cleaned up and aborting group"
+        ) from init_error
     globals()["_FLASH_EVO_DIST_INITIALIZED"] = True
     globals()["_FLASH_EVO_DIST_GROUP"] = (rank, world_size)
     logger.info(
@@ -138,6 +266,16 @@ def _ensure_row_split(t: torch.Tensor) -> torch.Tensor:
     return torch.ops.lpu.clone_with_split_dim(t, split_dim=0)
 
 
+def _check_flashevo_layout(t: torch.Tensor, op_name: str) -> None:
+    # C++ AllReduce/AllGather read die0/die1 LPUStorageImpl addresses with count=numel/2.
+    if not _dd_is_row_split(t) or not t.is_contiguous() or t.numel() % 2 != 0:
+        raise RuntimeError(
+            f"flashevo {op_name} requires contiguous row-split tensor with even numel "
+            f"(got split_dim={getattr(t, 'split_dim', lambda: -1)()}, "
+            f"shape={tuple(t.shape)}, contiguous={t.is_contiguous()})"
+        )
+
+
 def _dd_cast_back(dd: torch.Tensor, orig_dtype: torch.dtype) -> torch.Tensor:
     return dd.to(orig_dtype) if orig_dtype != dd.dtype else dd
 
@@ -198,9 +336,10 @@ def _dd_all_gather_rowsplit(
     orig_rows = input_.shape[0]
     odd = orig_rows % 2 == 1
     src = torch.cat([input_, input_], dim=0) if odd else input_
-    src = _ensure_row_split(src)
     t, orig_dtype = _to_flashevo_dtype(src)
-    bs_logical = src.shape[0]
+    t = _ensure_row_split(t)
+    _check_flashevo_layout(t, "all_gather")
+    bs_logical = t.shape[0]
 
     import torch_lpu
 
@@ -213,7 +352,7 @@ def _dd_all_gather_rowsplit(
     fe = _flash_evo_dist()
     if fe is None or not _ensure_flash_evo_dist(global_rank, global_world_size):
         return None
-    _set_flash_evo_stream(fe)
+    _prepare_fe_stream(fe)
     fe.dist_all_gather(out_dd, t)
     _after_collective()
     out_dd = _dd_cast_back(out_dd, orig_dtype)
@@ -247,9 +386,10 @@ def _fe_all_reduce_sum(fe, input_: torch.Tensor) -> torch.Tensor:
         src = input_.clone()
     else:
         src = input_
-    src = _ensure_row_split(src)
     t, orig_dtype = _to_flashevo_dtype(src)
-    _set_flash_evo_stream(fe)
+    t = _ensure_row_split(t)
+    _check_flashevo_layout(t, "all_reduce")
+    _prepare_fe_stream(fe)
     fe.dist_all_reduce(t, t, "sum")
     _after_collective()
     out = _dd_cast_back(t, orig_dtype)
@@ -260,6 +400,7 @@ def _lpu_all_reduce(self, input_):
     fe = _flash_evo_for(self, input_)
     if fe is not None:
         return _fe_all_reduce_sum(fe, input_)
+    _require_fallback_safe(input_, "all_reduce")
     out = input_.clone()
     torch.distributed.all_reduce(out, group=self.device_group)
     return out
@@ -269,7 +410,7 @@ def _lpu_reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
     world_size = self.world_size
     if dim < 0:
         dim += input_.dim()
-    input_tensor = input_.movedim(0, dim).contiguous()
+    input_tensor = input_.movedim(dim, 0).contiguous()
     assert input_tensor.shape[0] % world_size == 0
     chunk_size = input_tensor.shape[0] // world_size
     offset = self.rank_in_group * chunk_size
@@ -281,6 +422,7 @@ def _lpu_reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         out = _fe_all_reduce_sum(fe, input_tensor)[offset : offset + chunk_size]
         return out.movedim(0, dim).contiguous()
 
+    _require_fallback_safe(input_, "reduce_scatter")
     reduced = input_tensor.clone()
     torch.distributed.all_reduce(reduced, group=self.device_group)
     out = reduced[offset : offset + chunk_size]
@@ -293,7 +435,7 @@ def _lpu_reduce_scatterv(
     world_size = self.world_size
     if dim < 0:
         dim += input_.dim()
-    input_tensor = input_.movedim(0, dim).contiguous()
+    input_tensor = input_.movedim(dim, 0).contiguous()
     if sizes is not None:
         assert len(sizes) == world_size
         assert input_tensor.shape[0] == sum(sizes)
@@ -309,6 +451,7 @@ def _lpu_reduce_scatterv(
         out = _fe_all_reduce_sum(fe, input_tensor)[offset : offset + chunk_size]
         return out.movedim(0, dim).contiguous()
 
+    _require_fallback_safe(input_, "reduce_scatterv")
     reduced = input_tensor.clone()
     torch.distributed.all_reduce(reduced, group=self.device_group)
     out = reduced[offset : offset + chunk_size]
@@ -331,6 +474,7 @@ def _lpu_all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
                 + (world_size * input_size[dim],)
                 + input_size[dim + 1 :]
             )
+    _require_fallback_safe(input_, "all_gather")
     from vllm.distributed.device_communicators.base_device_communicator import (
         DeviceCommunicatorBase,
     )
@@ -358,6 +502,7 @@ def _lpu_all_gatherv(
                 )
                 if rm is not None:
                     return rm
+            _require_fallback_safe(inp, "all_gatherv")
             out = torch.empty(
                 (inp.shape[0] * world_size,) + inp.shape[1:],
                 dtype=inp.dtype,
@@ -386,6 +531,7 @@ def _lpu_all_gatherv(
                     ],
                     dim=0,
                 )
+        _require_fallback_safe(inp, "all_gatherv")
         gathered = torch.empty(
             (max_rows * world_size,) + inp.shape[1:],
             dtype=inp.dtype,

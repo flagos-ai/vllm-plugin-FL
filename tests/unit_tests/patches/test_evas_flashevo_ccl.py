@@ -24,6 +24,7 @@ def _restore_module_state(monkeypatch):
         SimpleNamespace(
             current_device=lambda: 0,
             is_current_stream_capturing=lambda: False,
+            synchronize=lambda: None,
         ),
         raising=False,
     )
@@ -31,6 +32,19 @@ def _restore_module_state(monkeypatch):
     monkeypatch.setattr(mod, "_FLASH_EVO_DIST_INITIALIZED", False)
     monkeypatch.setattr(mod, "_FLASH_EVO_DIST_GROUP", None)
     monkeypatch.setattr(mod, "_FLASH_EVO_CLEANUP_REGISTERED", False)
+    monkeypatch.setattr(mod, "_FLASH_EVO_DIST_FAILED", False)
+    monkeypatch.setattr(mod, "_FLASH_EVO_PRECHECK_GROUP", None)
+    monkeypatch.setattr(mod, "_FLASH_EVO_STREAM_OVERRIDDEN", set())
+    monkeypatch.setattr(
+        mod,
+        "_gather_group_capability",
+        lambda status, world_size: [status] * world_size,
+    )
+
+
+def _mark_row_split(t):
+    t.split_dim = lambda: 0
+    return t
 
 
 def _fake_comm(
@@ -76,16 +90,15 @@ def fake_fe(monkeypatch):
         dist_all_gather=dist_all_gather,
         LIB=SimpleNamespace(
             set_stream=lambda s: None,
-            vllm_fusedop_init=lambda d: calls.append(("init_dev", d)),
             dist_init_process_group=lambda r, w, s: calls.append(("init_pg", r, w)),
             dist_destroy_process_group=lambda: calls.append(("destroy_pg",)),
         ),
         _calls=calls,
     )
     monkeypatch.setattr(mod, "_flash_evo_dist", lambda: fe)
-    monkeypatch.setattr(mod, "_set_flash_evo_stream", lambda f: None)
+    monkeypatch.setattr(mod, "_prepare_fe_stream", lambda f: None)
     monkeypatch.setattr(mod, "_after_collective", lambda: None)
-    monkeypatch.setattr(mod, "_ensure_row_split", lambda t: t)
+    monkeypatch.setattr(mod, "_ensure_row_split", _mark_row_split)
     return fe
 
 
@@ -158,17 +171,102 @@ def test_flash_evo_for_skips_non_activation_and_rejects_subgroup(fake_fe):
     assert fake_fe._calls == []
 
 
-def test_dist_init_failure_disables_gracefully(monkeypatch):
-    def boom(dev):
-        raise RuntimeError("no fabric")
-
-    fe = SimpleNamespace(LIB=SimpleNamespace(vllm_fusedop_init=boom))
+def test_precheck_declined_by_one_rank_skips_init_and_falls_back(monkeypatch):
+    init_calls = []
+    fe = SimpleNamespace(
+        dist_all_reduce=lambda *a: None,
+        dist_all_gather=lambda *a: None,
+        LIB=SimpleNamespace(
+            set_stream=lambda s: None,
+            dist_init_process_group=lambda r, w, s: init_calls.append(("pg", r, w)),
+        ),
+    )
     monkeypatch.setattr(mod, "_flash_evo_dist", lambda: fe)
     monkeypatch.setattr(
-        mod.torch, "lpu", SimpleNamespace(current_device=lambda: 0), raising=False
+        mod,
+        "_gather_group_capability",
+        lambda status, ws: (
+            [(True, "ok"), (False, "fabric missing")] + [(True, "ok")] * (ws - 2)
+        ),
     )
     assert mod._ensure_flash_evo_dist(0, 4) is False
+    assert init_calls == []
     assert mod._FLASH_EVO_DIST_INITIALIZED is False
+
+
+def test_dist_init_failure_aborts_after_cleanup_and_latches(monkeypatch):
+    calls = []
+
+    def boom_pg(rank, ws, addr):
+        calls.append(("init_pg", rank))
+        raise RuntimeError("xccl fabric timeout")
+
+    fe = SimpleNamespace(
+        dist_all_reduce=lambda *a: None,
+        dist_all_gather=lambda *a: None,
+        LIB=SimpleNamespace(
+            set_stream=lambda s: None,
+            dist_init_process_group=boom_pg,
+            dist_destroy_process_group=lambda: calls.append(("destroy_pg",)),
+        ),
+    )
+    monkeypatch.setattr(mod, "_flash_evo_dist", lambda: fe)
+    monkeypatch.setattr(
+        mod.torch,
+        "lpu",
+        SimpleNamespace(current_device=lambda: 0, synchronize=lambda: None),
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="aborting group"):
+        mod._ensure_flash_evo_dist(0, 4)
+    assert mod._FLASH_EVO_DIST_INITIALIZED is False
+    assert mod._FLASH_EVO_DIST_FAILED is True
+    assert ("destroy_pg",) in calls
+    init_count = sum(1 for c in calls if c[0] == "init_pg")
+    # Latched failure refuses re-init and never falls back.
+    with pytest.raises(RuntimeError, match="previously failed"):
+        mod._ensure_flash_evo_dist(0, 4)
+    assert sum(1 for c in calls if c[0] == "init_pg") == init_count
+
+
+def test_peer_init_failure_aborts_local_success_before_any_collective(
+    monkeypatch, fake_fe
+):
+    votes = iter(
+        [
+            [(True, "ok")] * 4,
+            [(True, "ok"), (False, "peer xccl timeout"), (True, "ok"), (True, "ok")],
+        ]
+    )
+    monkeypatch.setattr(mod, "_gather_group_capability", lambda status, ws: next(votes))
+    with pytest.raises(RuntimeError, match="aborting group"):
+        mod._ensure_flash_evo_dist(0, 4)
+    kinds = [c[0] for c in fake_fe._calls]
+    assert "init_pg" in kinds
+    assert "destroy_pg" in kinds
+    assert "all_reduce" not in kinds and "all_gather" not in kinds
+    assert mod._FLASH_EVO_DIST_INITIALIZED is False
+    assert mod._FLASH_EVO_DIST_FAILED is True
+    with pytest.raises(RuntimeError, match="previously failed"):
+        mod._ensure_flash_evo_dist(0, 4)
+
+
+def test_commit_vote_transport_error_fails_closed_and_cleans_up(monkeypatch, fake_fe):
+    calls = iter([[(True, "ok")] * 4, TimeoutError("gloo vote timeout")])
+
+    def fake_gather(status, ws):
+        item = next(calls)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(mod, "_gather_group_capability", fake_gather)
+    with pytest.raises(RuntimeError, match="aborting group") as excinfo:
+        mod._ensure_flash_evo_dist(0, 4)
+    assert isinstance(excinfo.value.__cause__, TimeoutError)
+    assert ("destroy_pg",) in fake_fe._calls
+    assert mod._FLASH_EVO_DIST_INITIALIZED is False
+    assert mod._FLASH_EVO_DIST_FAILED is True
 
 
 def test_dist_mismatched_group_rejected(monkeypatch):
@@ -217,3 +315,216 @@ def test_dd_all_gather_odd_rows_returns_rank_major_shape(fake_fe, monkeypatch):
     assert torch.all(out[0:3] == 0.0)
     assert torch.all(out[3:6] == 1.0)
     assert torch.all(out[6:9] == 2.0)
+
+
+def _two_rank_sum(t):
+    # Simulate summing rank-0 and rank-1 payloads across the communicator group.
+    return t + t * 10.0
+
+
+@pytest.mark.parametrize("use_fe", [True, False])
+@pytest.mark.parametrize("dim", [0, 1, 2, -1])
+def test_reduce_scatter_dim_last_matches_reference(monkeypatch, use_fe, dim):
+    # Rank-1 input is 10x rank-0; expected rank r slice after reduction is sum slice.
+    x0 = torch.arange(2 * 4 * 6, dtype=torch.float32).reshape(2, 4, 6)
+    x1 = x0 * 10.0
+    ws = 2
+    for rank in range(ws):
+        comm = _fake_comm(rank=rank, world=ws, global_world=ws)
+        comm.rank_in_group = rank
+        if use_fe:
+            monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: object())
+            monkeypatch.setattr(
+                mod, "_fe_all_reduce_sum", lambda fe, t: _two_rank_sum(t)
+            )
+        else:
+            monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: None)
+            monkeypatch.setattr(
+                torch.distributed,
+                "all_reduce",
+                lambda out, group=None: out.mul_(11.0),
+            )
+        out = mod._lpu_reduce_scatter(comm, x0.clone(), dim=dim)
+        d = dim % x0.dim()
+        full = x0 + x1
+        moved = full.movedim(d, 0)
+        chunk = moved.shape[0] // ws
+        expected = moved[rank * chunk : (rank + 1) * chunk].movedim(0, d)
+        assert out.shape == expected.shape
+        assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("use_fe", [True, False])
+def test_reduce_scatterv_nonuniform_sizes_last_dim(monkeypatch, use_fe):
+    x0 = torch.arange(2 * 4 * 6, dtype=torch.float32).reshape(2, 4, 6)
+    sizes = [2, 4]
+    for rank in range(2):
+        comm = _fake_comm(rank=rank, world=2, global_world=2)
+        comm.rank_in_group = rank
+        if use_fe:
+            monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: object())
+            monkeypatch.setattr(
+                mod, "_fe_all_reduce_sum", lambda fe, t: _two_rank_sum(t)
+            )
+        else:
+            monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: None)
+            monkeypatch.setattr(
+                torch.distributed,
+                "all_reduce",
+                lambda out, group=None: out.mul_(11.0),
+            )
+        out = mod._lpu_reduce_scatterv(comm, x0.clone(), dim=-1, sizes=sizes)
+        expected = (
+            (x0 + x0 * 10.0)
+            .movedim(2, 0)[sum(sizes[:rank]) : sum(sizes[: rank + 1])]
+            .movedim(0, 2)
+        )
+        assert out.shape == expected.shape
+        assert torch.equal(out, expected)
+
+
+def test_fallback_refuses_row_split_layout(monkeypatch):
+    monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: None)
+    monkeypatch.setattr(mod, "_dd_is_row_split", lambda t: True)
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda *a, **k: pytest.fail("zccl called")
+    )
+    with pytest.raises(RuntimeError, match="unverified layout"):
+        mod._lpu_all_reduce(_fake_comm(), torch.ones(4, 8))
+
+
+def test_non_activation_1d_int_tensor_still_uses_torch_distributed(monkeypatch):
+    # Non-activation tensors are not routed to flashevo even when it is healthy;
+    # fallback safety guard must not block their normal zccl path.
+    monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: None)
+    reduced = []
+
+    def fake_all_reduce(out, group=None):
+        reduced.append((tuple(out.shape), out.dtype))
+        out.add_(1)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    inp = torch.tensor([3, 4], dtype=torch.int64)
+    out = mod._lpu_all_reduce(_fake_comm(), inp)
+    assert out.tolist() == [4, 5]
+    assert inp.tolist() == [3, 4]
+    assert reduced == [((2,), torch.int64)]
+
+
+def test_precheck_rejects_non_default_world_size(monkeypatch):
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    with pytest.raises(RuntimeError, match="default-group size"):
+        mod._precheck_control_group(4)
+
+
+def test_empty_tensor_fallback_keeps_torch_distributed(monkeypatch):
+    monkeypatch.setattr(mod, "_flash_evo_for", lambda c, t: None)
+    called = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda out, group=None: called.append(out.shape),
+    )
+    out = mod._lpu_all_reduce(_fake_comm(), torch.empty(0, 4))
+    assert out.shape == (0, 4)
+    assert called == [torch.Size([0, 4])]
+
+
+def _make_real_stream_fe(streams, inits):
+    return SimpleNamespace(
+        dist_all_reduce=lambda out, inp, op: out.copy_(inp * 4),
+        dist_all_gather=lambda *a: None,
+        LIB=SimpleNamespace(
+            set_stream=lambda st: streams.append(st),
+            dist_init_process_group=lambda r, w, s: inits.append(("pg", r, w)),
+            dist_destroy_process_group=lambda: inits.append(("destroy",)),
+        ),
+    )
+
+
+def test_init_and_eager_collective_never_touch_fusedop_init_or_gstream(monkeypatch):
+    streams, inits, syncs = [], [], []
+    fe = _make_real_stream_fe(streams, inits)
+    fe.LIB.vllm_fusedop_init = lambda d: (_ for _ in ()).throw(
+        AssertionError("vllm_fusedop_init must not be called for CCL")
+    )
+    monkeypatch.setattr(mod, "_flash_evo_dist", lambda: fe)
+    monkeypatch.setattr(mod, "_ensure_row_split", _mark_row_split)
+    monkeypatch.setattr(
+        mod.torch,
+        "lpu",
+        SimpleNamespace(
+            current_device=lambda: 0,
+            is_current_stream_capturing=lambda: False,
+            synchronize=lambda: syncs.append(1),
+        ),
+        raising=False,
+    )
+    assert mod._ensure_flash_evo_dist(0, 4) is True
+    assert inits == [("pg", 0, 4)]
+    assert streams == []
+    out = mod._fe_all_reduce_sum(fe, torch.ones(4, 4))
+    assert torch.allclose(out, torch.full((4, 4), 4.0))
+    assert streams == [], "eager collective must leave default g_stream untouched"
+    assert len(syncs) == 1, "eager collective must torch.lpu.synchronize() once"
+
+
+def test_dtype_conversion_precedes_row_split_and_layout_guard_blocks_bad_layout(
+    fake_fe, monkeypatch
+):
+    order = []
+    real_dt = mod._to_flashevo_dtype
+    real_rs = mod._ensure_row_split
+
+    def traced_dt(t):
+        order.append("dtype")
+        return real_dt(t)
+
+    def traced_rs(t):
+        order.append("row_split")
+        return real_rs(t)
+
+    monkeypatch.setattr(mod, "_to_flashevo_dtype", traced_dt)
+    monkeypatch.setattr(mod, "_ensure_row_split", traced_rs)
+    mod._fe_all_reduce_sum(fake_fe, torch.ones(4, 4, dtype=torch.bfloat16))
+    assert order == ["dtype", "row_split"]
+
+    monkeypatch.setattr(mod, "_ensure_row_split", lambda t: t)
+    fake_fe._calls.clear()
+    with pytest.raises(RuntimeError, match="contiguous row-split"):
+        mod._fe_all_reduce_sum(fake_fe, torch.ones(4, 4))
+    assert fake_fe._calls == []
+
+
+def test_lpugraph_capture_uses_capture_stream_and_restores_default_for_eager(
+    monkeypatch,
+):
+    streams, inits, syncs = [], [], []
+    fe = _make_real_stream_fe(streams, inits)
+    state = {"cap": True}
+    monkeypatch.setattr(mod, "_flash_evo_dist", lambda: fe)
+    monkeypatch.setattr(mod, "_ensure_row_split", _mark_row_split)
+    monkeypatch.setattr(
+        mod.torch,
+        "lpu",
+        SimpleNamespace(
+            is_current_stream_capturing=lambda: state["cap"],
+            current_stream=lambda: SimpleNamespace(lpu_stream=4242),
+            synchronize=lambda: syncs.append(1),
+        ),
+        raising=False,
+    )
+    mod._fe_all_reduce_sum(fe, torch.ones(4, 4))
+    assert streams == [4242]
+    assert syncs == [], "never synchronize device during graph capture"
+    assert mod._FLASH_EVO_STREAM_OVERRIDDEN
+
+    state["cap"] = False
+    mod._fe_all_reduce_sum(fe, torch.ones(4, 4))
+    assert streams == [4242, 0]
+    assert syncs == [1]
+    assert not mod._FLASH_EVO_STREAM_OVERRIDDEN

@@ -42,14 +42,31 @@ def test_w8a16_arm_is_scoped_to_the_moe_call_site():
 
 
 def test_group_quant_redirect_binds_the_shared_gems_op():
-    """MoE and dense block-quant must resolve the same operator."""
+    """MoE and dense block-quant must resolve the same operator, without leaking."""
     from vllm.model_executor.layers.fused_moe import utils as fused_moe_utils
 
     from vllm_fl.dispatch.backends.vendor.evas.local.gems_ops import get_gems_op
+    from vllm_fl.dispatch.backends.vendor.evas.patches._patch_utils import (
+        undo_mark,
+        undo_to,
+    )
 
-    _redirect_group_quant()
-    bound = fused_moe_utils.per_token_group_quant_fp8
-    assert bound is get_gems_op("per_token_group_quant_fp8")
+    orig_fp8_quantize = fused_moe_utils._fp8_quantize
+    orig_group_quant = fused_moe_utils.per_token_group_quant_fp8
+    mark = undo_mark()
+    try:
+        _redirect_group_quant()
+        bound = fused_moe_utils.per_token_group_quant_fp8
+        assert bound is get_gems_op("per_token_group_quant_fp8")
+        assert fused_moe_utils._fp8_quantize is not orig_fp8_quantize
+    finally:
+        undo_to(mark)
+
+    # Order regression: subsequent non-EVAS callers in the same process keep
+    # the original vLLM bindings and must not inherit the EVAS marker.
+    assert fused_moe_utils._fp8_quantize is orig_fp8_quantize
+    assert fused_moe_utils.per_token_group_quant_fp8 is orig_group_quant
+    assert not getattr(fused_moe_utils, "_lpu_group_quant_patched", False)
 
 
 def test_block_quant_uses_evas_triton_only():
