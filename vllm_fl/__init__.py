@@ -430,8 +430,16 @@ def register_model():
         # Import registers the ModelSlim quantization config before model
         # configuration resolution in worker processes.
         from vllm.model_executor.models import ModelRegistry
+        from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
+        from vllm_fl.configs.qwen4_moe import Qwen4MoeConfig
         from vllm_fl.quantization import modelslim_w8a8  # noqa: F401
+
+        _CONFIG_REGISTRY.setdefault("qwen4_moe", Qwen4MoeConfig)
+        ModelRegistry.register_model(
+            "Qwen4MoeForConditionalGeneration",
+            "vllm_fl.models.qwen4_moe:Qwen4MoeForConditionalGeneration",
+        )
 
         # Reuse vLLM's DeepSeek-V4 model and loader with an Ascend-only
         # attention/cache adapter for the torch_npu empty build.

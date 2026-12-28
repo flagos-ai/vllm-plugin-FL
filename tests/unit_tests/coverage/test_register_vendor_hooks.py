@@ -425,7 +425,10 @@ class TestRegisterModelVendors:
         _install(monkeypatch, "vllm.model_executor.models", ModelRegistry=fake_registry)
         _install(monkeypatch, "vllm_fl.quantization.modelslim_w8a8")
         fl.register_model()
-        # Both vendor models registered with their adapter paths.
+        assert (
+            "Qwen4MoeForConditionalGeneration",
+            "vllm_fl.models.qwen4_moe:Qwen4MoeForConditionalGeneration",
+        ) in registered
         assert (
             "DeepseekV4ForCausalLM",
             "vllm_fl.models.deepseek_v4:DeepseekV4ForCausalLM",
