@@ -59,12 +59,12 @@ devices:
       - Linux
       - X64
       - flagcicd-a100
-  h20:
+  h100:
     runner_labels:
       - self-hosted
       - Linux
       - X64
-      - flagcicd-h20
+      - flagcicd-h100
     container_options: >-
       --privileged
       --gpus all

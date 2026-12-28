@@ -61,6 +61,16 @@ device_overrides:
     tolerance:
       inference:
         default: {rtol: 1e-4, atol: 1e-7}
+    cases:
+      - qwen3_6/27b_tp2_eager
+      - qwen3_6/27b_tp2_graph
+      - qwen3_6/35b_a3b_tp2_eager
+      - qwen3_6/35b_a3b_tp2_graph
+    llm:
+      max_model_len: 262144
+    serve:
+      stream: true
+      max_tokens: 1024
   h20:
     cases:
       - qwen3_6/27b_tp2_eager
@@ -126,8 +136,8 @@ a100:
         enabled: true
         types: ["throughput", "latency", "serve"]
 
-h20:
-  name: "h20"
+h100:
+  name: "h100"
   tests:
     unit:
       include: "*"
