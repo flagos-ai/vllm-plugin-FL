@@ -10,6 +10,24 @@ import pytest
 import torch
 
 
+@pytest.mark.gpu
+def test_nvidia_bf16_silu_rounding():
+    from tests.utils.device_utils import get_backend
+
+    if get_backend() != "nvidia":
+        pytest.skip("Requires the native vLLM CUDA activation")
+
+    from vllm_fl.dispatch.backends.flaggems.impl.activation import silu_and_mul_flaggems
+
+    # Qwen4 FP8 experts use BF16 activations with a 512-wide intermediate.
+    rng = torch.Generator().manual_seed(719)
+    x = torch.randn((76, 1024), generator=rng, dtype=torch.bfloat16).cuda()
+    expected = x.new_empty((76, 512))
+    torch.ops._C.silu_and_mul(expected, x)
+    actual = silu_and_mul_flaggems(None, x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("mode", ["bf16", "w8a8"])
 @pytest.mark.gpu
 def test_nvidia_moe_parity(mode):
