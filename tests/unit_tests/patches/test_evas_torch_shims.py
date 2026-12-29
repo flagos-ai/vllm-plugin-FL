@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+import sys
 import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -10,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
 from vllm_fl.dispatch.backends.vendor.evas.patches import (
@@ -472,3 +475,50 @@ def test_structured_output_torch_contract(monkeypatch):
     assert torch.equal(logits[1], torch.zeros(4))
     assert torch.isneginf(logits[2, 1]) and torch.isneginf(logits[2, 3])
     assert logits[2, 0].item() == 0.0 and logits[2, 2].item() == 0.0
+
+
+@pytest.mark.skipif(
+    sys.version_info >= (3, 13), reason="sre_constants removed in Python 3.13"
+)
+def test_py310_re_compat_aliases_resolve_sre_symbols(monkeypatch):
+    monkeypatch.setattr(sys, "version_info", (3, 10, 20))
+    monkeypatch.delattr(re, "_constants", raising=False)
+    monkeypatch.delattr(re, "_parser", raising=False)
+    monkeypatch.delitem(sys.modules, "re._constants", raising=False)
+    monkeypatch.delitem(sys.modules, "re._parser", raising=False)
+
+    structured_output._ensure_re_compat_modules()
+
+    import sre_constants
+    import sre_parse
+
+    _constants = re._constants
+    _parser = re._parser
+
+    assert _constants is sre_constants
+    assert _parser is sre_parse
+    assert _constants.MAXREPEAT == sre_constants.MAXREPEAT
+    assert _parser.parse("a+b") is not None
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="guards the >=3.11 no-op path")
+def test_py311_plus_re_compat_is_noop(monkeypatch):
+    sentinel_c, sentinel_p = object(), object()
+    monkeypatch.setattr(re, "_constants", sentinel_c, raising=False)
+    monkeypatch.setattr(re, "_parser", sentinel_p, raising=False)
+    monkeypatch.setattr(sys, "version_info", (3, 11, 0))
+
+    structured_output._ensure_re_compat_modules()
+
+    assert re._constants is sentinel_c
+    assert re._parser is sentinel_p
+
+
+def test_patch_structured_output_calls_re_compat(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        structured_output, "_ensure_re_compat_modules", lambda: calls.append(1)
+    )
+    monkeypatch.setattr(structured_output, "_PATCHED", True)
+    structured_output.patch_structured_output()
+    assert calls == [1]

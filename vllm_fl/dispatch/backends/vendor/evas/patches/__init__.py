@@ -53,7 +53,7 @@ _PATCH_MODULES = (
     ("moe_weight_batch", "patch_moe_weight_batch"),
     ("mm_pos_embed", "patch_mm_pos_embed_host"),
     ("mm_attn", "patch_mm_attn"),
-    ("flashevo_ccl", "patch_flashevo_ccl"),
+    ("ccl", "patch_ccl"),
 )
 
 _applied = False

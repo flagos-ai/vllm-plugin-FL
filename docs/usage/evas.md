@@ -38,8 +38,8 @@ tag above runs on four-card E100 servers with host driver `2.0.4`.
 
 ### Components inside the base image
 
-Links point to upstream repositories for reference. `apache-tvm-ffi` is the distribution
-providing the `tvm_ffi` package; the table reports what is actually installed in the image.
+Links point to upstream repositories for reference; the table reports what is actually
+installed in the image.
 
 | Component | Version in image | Upstream source |
 |---|---|---|
@@ -52,8 +52,6 @@ providing the `tvm_ffi` package; the table reports what is actually installed in
 | FlagGems-vLLM | `0.3.0rc1.post20261226` | [flagos-ai/FlagGems-vllm](https://github.com/flagos-ai/FlagGems-vllm) |
 | PyTorch / torchvision / torchaudio | `2.11.0+cpu` / `0.26.0+cpu` / `2.11.0+cpu` | [pytorch/pytorch](https://github.com/pytorch/pytorch) |
 | `torch_lpu` | `2.11.0+tag.cxx11.abi` | [Release Info](https://flagos-ai.github.io/release-info/runtime/evas-e200-0.2.6.65/) |
-| `torch_c_dlpack_ext` / `apache-tvm-ffi` | `0.1.4+lpu` / `0.1.16` | [Release Info](https://flagos-ai.github.io/release-info/runtime/evas-e200-0.2.6.65/) |
-| `flash-evo` (XCCL + kernels) | `2.6.64` | [Release Info](https://flagos-ai.github.io/release-info/runtime/evas-e200-0.2.6.65/) |
 | `epu` (MLIR `fc-opt` / `fc-translate`) | `0.7.0` | [Release Info](https://flagos-ai.github.io/release-info/runtime/evas-e200-0.2.6.65/) |
 | NumPy | `1.26.4` | [numpy/numpy](https://github.com/numpy/numpy) |
 
@@ -185,11 +183,9 @@ After either path, confirm the plugin and the preinstalled stack:
 ```bash
 docker exec evas-serve python3 -c '
 from importlib.metadata import version
-import tvm_ffi
 from vllm_fl.version import __version__, git_version
 print("plugin:", __version__, "git_version:", git_version)
 print("vllm:", version("vllm"), "flag_gems:", version("flag_gems"), "flaggems_vllm:", version("flaggems_vllm"))
-print("tvm_ffi:", tvm_ffi.__version__, "apache-tvm-ffi:", version("apache-tvm-ffi"), "torch_c_dlpack_ext:", version("torch-c-dlpack-ext"))
 '
 ```
 
@@ -205,17 +201,6 @@ What to check in the output:
   `setuptools_scm` stamps `0.0.0`).
 - `vllm`, `flag_gems` and `flaggems_vllm` report the image versions listed in the
   [Components inside the base image](#components-inside-the-base-image) table.
-  `torch_c_dlpack_ext` reports `0.1.4+lpu`.
-- **`tvm_ffi` check:** `tvm_ffi` (and `version("apache-tvm-ffi")`) should be
-  `0.1.7+lpu`, the LPU build required by `flash-evo` chip-mode operators
-  (including XCCL collectives) for tensor `StorageImpl` handling, and
-  `import xgrammar` should succeed (the preinstalled `xgrammar` loader passes
-  `extra_lib_paths` to `libinfo.load_lib_module`, which requires a compatible
-  loader). This release image as shipped reports `0.1.16`: an upstream
-  `apache-tvm-ffi 0.1.16` layer overwrote the LPU build during image assembly,
-  and `tvm_ffi` `0.1.16` breaks `flash-evo` chip-mode operators (invalid LPU
-  storage data pointer). Request a corrected base image with `tvm_ffi`
-  `0.1.7+lpu` from the image maintainer.
 
 Why the install flags and mounts:
 
@@ -301,7 +286,7 @@ and the matching KV flags from the table below, then run the start command:
 ```bash
 MODEL=/models/Qwen3.6-27B     # also: Qwen3.6-35B-A3B / Qwen3.6-27B-FP8 / Qwen3.6-35B-A3B-FP8
 
-docker exec -d evas-serve bash -c 'exec vllm-serve "$@" > /work/tp4.serve.log 2>&1' _ \
+docker exec -d -e LOGF=/work/tp4.serve.log evas-serve bash -lc 'export LD_LIBRARY_PATH=/opt/evas/base_env/xccl_tp4_v2_fullmesh/lib:$LD_LIBRARY_PATH; exec /flagos/bin/python -m vllm.entrypoints.openai.api_server "$@" > "$LOGF" 2>&1' _ \
   --model "$MODEL" --served-model-name "$MODEL" \
   --host "$HOST" --port 8000 --tensor-parallel-size 4 \
   --disable-custom-all-reduce \
@@ -312,6 +297,12 @@ docker exec -d evas-serve bash -c 'exec vllm-serve "$@" > /work/tp4.serve.log 2>
   --trust-remote-code --no-enable-flashinfer-autotune --no-enable-prefix-caching \
   --gpu-memory-utilization 0.80
 ```
+
+For TP4, `LD_LIBRARY_PATH` is set after `bash -lc` profile scripts run, and the
+Python module is exec'd directly rather than through `vllm-serve` (which
+re-sources `/etc/bash_env.sh` and resets `LD_LIBRARY_PATH`). This makes both
+`libtorch_lpu` and the plugin load the single SDK fullmesh `libxccl.so` build at
+`/opt/evas/base_env/xccl_tp4_v2_fullmesh/lib/libxccl.so`.
 
 Replace the last line with the model's row from this table, and add
 `--enforce-eager` at the end for eager mode (omit for graph mode). Give each arm
@@ -364,18 +355,20 @@ Reasons for the LPU-specific values:
 
 ### Parallel collectives (TP)
 
-- When FlagCX is disabled (`FLAGCX_PATH` unset, `PyFlagcxCommunicator` disabled),
-  `patches/flashevo_ccl.py` routes `CommunicatorFL` `all_reduce`,
+- When FlagCX is disabled (`FLAGCX_PATH` unset, `PyFlagcxCommunicator` disabled)
+  and `world_size > 1`, `patches/ccl.py` routes `CommunicatorFL` `all_reduce`,
   `reduce_scatter`/`reduce_scatterv` and `all_gather`/`all_gatherv` on the global
-  LPU group through flashevo XCCL. `--disable-custom-all-reduce` disables vLLM's
-  custom all-reduce, not this XCCL path.
+  LPU group through XCCL (`libxccl`) called directly via `ctypes`.
+  `--disable-custom-all-reduce` disables vLLM's custom all-reduce, not this XCCL
+  path. TP1 (`world_size == 1`) uses the original `CommunicatorFL` methods
+  unchanged.
 - Non-activation tensors (such as 1D integers) use `torch.distributed` directly.
   Activation tensors use XCCL only after all ranks agree over a gloo CPU group
   that XCCL is available; only when every rank's precheck declines does the group
   fall back to `torch.distributed` (refused on row-split tensors).
 - Once XCCL init starts, a failure cleans up, latches a failure flag and raises,
   so the job aborts instead of mixing XCCL and `torch.distributed` across ranks.
-  Successful init logs `flashevo XCCL dist initialized (rank=..., world_size=4)`.
+  Successful init logs `XCCL dist initialized via libxccl ctypes (rank=..., world_size=4, ...)`.
 
 ## 5. Verify inference
 
@@ -384,7 +377,7 @@ With the TP4 defaults above (`PORT=8000`, log `/work/tp4.serve.log`, served mode
 
 ```bash
 # Run on the host; serve log is in $WORK_DIR:
-docker exec evas-serve bash -lc 'grep -E "Using V2 Model Runner|flashevo XCCL dist initialized|Application startup complete" /work/tp4.serve.log | tail -5'
+docker exec evas-serve bash -lc 'grep -E "Using V2 Model Runner|XCCL dist initialized via libxccl|Application startup complete" /work/tp4.serve.log | tail -5'
 
 curl --fail --silent --show-error http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -515,11 +508,11 @@ plugin package installed (non-editable install into `site-packages`, section 3).
 the official adaptation gate ([Serving adaptation gate](#serving-adaptation-gate-5-scenarios-26-requests-per-mode):
 5 scenarios, 26 requests per mode, `max_model_len=8192`, `REQUEST_TIMEOUT=1800`).
 
-Environment note: as shipped, the release image reports `tvm_ffi` `0.1.16` (section 3), so
-the containers used for these runs had the LPU `tvm_ffi` `0.1.7+lpu` package files and an
-`extra_lib_paths` compatibility update to `libinfo.load_lib_module` restored inside the
-container writable layer only (base image unchanged); we verified that `tvm_ffi` reported
-`0.1.7+lpu` and that `import xgrammar` succeeded in those containers.
+Environment note: every container used for these runs was a fresh instance of the
+release base image with only this plugin package installed; TP4 collectives used the
+SDK fullmesh `libxccl.so` selected by `LD_LIBRARY_PATH` in section 4 (verified as the
+only `libxccl` mapped in each server process). Containers shared a common Triton
+kernel cache to avoid recompiling identical kernels.
 
 Every run completed in a clean, uncontended window with no competing jobs on the cards and a
 single continuous server process (no restarts).
@@ -537,8 +530,9 @@ single continuous server process (no restarts).
 
 Notes on the rows above:
 
-- For FP8 rows, standalone OCR reran `test_image.py::test_image_single` once more on the same server (`REQUEST_TIMEOUT=1800`); the JSON summary reported `passed` (1/1 request) and the returned text contained `HELLO` and `VLLM`.
-- Supplementary unit checks (outside this adaptation gate): in the same image, `FL_TEST_PLATFORM=evas python3 -m pytest tests/unit_tests -k "test_evas" --ignore=tests/unit_tests/coverage` gave `380 passed, 30 skipped`, and the canonical flashevo smoke and a same-PGID `mp.spawn` XCCL probe passed.
+- Every row also passed a live `response_format` `json_schema` request on the same server, returning a JSON object with the required `name` and `city` fields.
+- For FP8 rows, standalone OCR reran `test_image.py::test_image_single` once more on the same server (`REQUEST_TIMEOUT=1800`, `rc=0`) and reported `passed` (1/1 request) with the required OCR terms present.
+- Supplementary checks (outside the adaptation gate, run in a fresh container of the same release image): applying the evas patches completed with `PATCH_ERRORS` empty, and `tests/unit_tests/patches/test_evas_ccl.py` gave `42 passed`.
 
 ## Troubleshooting
 
@@ -570,7 +564,7 @@ Notes on the rows above:
   them to release the cards. If cards stay occupied with no owning process
   after an abnormal exit, capture `ev-smi` and the serve log and escalate to
   the cluster administrator for recovery rather than running device resets.
-- **Flashevo XCCL init fails at startup:** by design, an XCCL init failure
+- **XCCL init aborts startup:** by design, an XCCL init failure
   aborts startup instead of falling back mid-run. Confirm cards `0-3` are idle
   in `ev-smi` with no other job running, then restart the arm in a fresh
   container. If XCCL init still fails on idle cards, keep the serve log and
