@@ -96,6 +96,7 @@ where = ["."]
 include = ["vllm_fl*"]
 
 [tool.setuptools.package-data]
+"vllm_fl.models.deepseek_v4_k7b.kernels" = ["*.cpp", "*.json", "ds_full_cache_bf16/LICENSE"]
 "vllm_fl.dispatch.config" = ["*.yaml"]
 
 [tool.pytest.ini_options]

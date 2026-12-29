@@ -5,15 +5,29 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
+import sys
 from importlib import metadata
 from pathlib import Path
 
 CONTEXTS = {"short": 8192, "mid": 17408, "long": 66560}
 ARCHITECTURE = "DeepseekV4ProFLForCausalLM"
 PLUGIN = "fl_deepseek_v4_pro"
+
+
+def verify_k7b_checkpoint(model: Path) -> None:
+    """Guard against similarly named W8A8 exports and a changed tokenizer."""
+    digests = {
+        "config.json": "10cd3e0fbcc9e9d6c78a0797df280d71ab49f2d531f4578e0a7f115c5ae9a4ec",
+        "model.safetensors.index.json": "3f1a3f69a08c26b80111edf11714119a9aa284e21cc632518e8f2731e5c3518e",
+        "tokenizer.json": "8421075aceec0741baf15179b6c337f443f9029e53ea88d8c1e909dd0d69b70b",
+    }
+    for name, expected in digests.items():
+        if hashlib.sha256((model / name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Wrong revision of DeepSeek-V4-Pro-0813-W8A8: {name}")
 
 
 def check_checkpoint(model: Path) -> None:
@@ -109,6 +123,48 @@ def launch_plan(args: argparse.Namespace) -> tuple[dict[str, str], list[str]]:
         # Keep the vendor sparse attention path in single-token query mode.
         "long-prefill-token-threshold": 1,
     }
+    if args.mode == "k7b":
+        # Static PP headers require the vendor model's original architecture.
+        del options["hf-overrides"]
+        # The V1 scheduler validates 128 during construction and reads its
+        # 256-token chunk limit before admitting the first request.
+        options["long-prefill-token-threshold"] = 128
+        options["served-model-name"] = "deepseek-v4-pro-0813-perf"
+        if args.trace_dir:
+            env["DSV4_CAPTURE_ARM"] = "E"
+            env["DSV4_CAPTURE_SESSION"] = args.trace_dir.name
+            env["DSV4_CAPTURE_ROOT"] = str(args.trace_dir.resolve())
+            options["profiler-config"] = json.dumps(
+                {
+                    "profiler": "torch",
+                    "torch_profiler_dir": str(args.trace_dir.resolve()),
+                    "ignore_frontend": True,
+                    "torch_profiler_with_stack": False,
+                    "torch_profiler_record_shapes": True,
+                    "torch_profiler_with_memory": False,
+                    "torch_profiler_dump_cuda_time_total": False,
+                    "torch_profiler_use_gzip": True,
+                    "delay_iterations": 0,
+                    "max_iterations": 0,
+                }
+            )
+        if args.registration_dir:
+            env["FL_DSV4_RANKS"] = str(args.registration_dir.resolve())
+        options["compilation-config"] = json.dumps(
+            {
+                "mode": 0,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [*range(1, 17), 24, 29, 32, 48, 64],
+            }
+        )
+        env.update(
+            USE_FLAGTUNE_COST_MODEL="0", DSV4_PP_DECODE_BATCH="16", OMP_NUM_THREADS="1"
+        )
+        if args.runtime_dir:
+            inherited = os.environ.get("PYTHONPATH")
+            env["PYTHONPATH"] = os.pathsep.join(
+                filter(None, (str(args.runtime_dir.resolve()), inherited))
+            )
     if args.profile == "long":
         options["kv-cache-memory-bytes"] = 4 * 1024**3
 
@@ -122,13 +178,26 @@ def launch_plan(args: argparse.Namespace) -> tuple[dict[str, str], list[str]]:
             "--enable-chunked-prefill",
             "--no-enable-flashinfer-autotune",
             "--no-async-scheduling",
-            "--enforce-eager",
         ]
     )
+    if args.mode == "eager":
+        argv.append("--enforce-eager")
     if args.node_rank:
         argv.append("--headless")
     if args.trust_remote_code:
         argv.append("--trust-remote-code")
+    if args.mode == "k7b":
+        prepare = (
+            Path(__file__).resolve().parents[1]
+            / "vllm_fl"
+            / "models"
+            / "deepseek_v4_k7b"
+            / "prepare.py"
+        )
+        prefix = [sys.executable, str(prepare), "--profile", args.profile]
+        if args.prepare_only:
+            prefix.append("--prepare-only")
+        argv = [*prefix, "--", *argv]
     return env, argv
 
 
@@ -145,7 +214,26 @@ def main() -> None:
     )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--profile", choices=CONTEXTS, default="short")
-    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--mode", choices=("eager", "k7b"), default="eager")
+    parser.add_argument(
+        "--runtime-dir", type=Path, help="Optional exported K7b dependencies"
+    )
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Check native sources and build the K7b dispatcher without serving",
+    )
+    parser.add_argument(
+        "--registration-dir",
+        type=Path,
+        help="A fresh per-host directory for rank receipts",
+    )
+    parser.add_argument(
+        "--trace-dir",
+        type=Path,
+        help="Enable the opt-in torch profiler on a short-profile server",
+    )
+    parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument(
         "--dry-run",
@@ -153,6 +241,16 @@ def main() -> None:
         help="Print a plan without accessing weights or accelerators",
     )
     args = parser.parse_args()
+    if args.trace_dir and (args.mode != "k7b" or args.profile != "short"):
+        parser.error("Trace capture requires --mode k7b --profile short")
+    if args.registration_dir and args.mode != "k7b":
+        parser.error("Worker receipts require --mode k7b")
+    if args.mode == "eager" and (args.runtime_dir or args.prepare_only):
+        parser.error("--runtime-dir and --prepare-only require --mode k7b")
+    if args.max_num_seqs is None:
+        args.max_num_seqs = 64 if args.mode == "k7b" else 16
+    if args.mode == "k7b" and args.max_num_seqs != 64:
+        parser.error("K7b uses 64 sequence slots and a separate decode quota")
     if not 1 <= args.max_num_seqs <= 64:
         parser.error("--max-num-seqs must be in [1, 64]")
     if (
@@ -170,10 +268,15 @@ def main() -> None:
         return
 
     try:
-        check_checkpoint(args.model)
+        if not args.prepare_only:
+            check_checkpoint(args.model)
+            if args.mode == "k7b":
+                verify_k7b_checkpoint(args.model)
         check_runtime()
     except (ValueError, OSError, metadata.PackageNotFoundError) as error:
         parser.error(str(error))
+    if args.registration_dir and not args.prepare_only:
+        args.registration_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.execvpe(argv[0], argv, {**os.environ, **env})
 
 

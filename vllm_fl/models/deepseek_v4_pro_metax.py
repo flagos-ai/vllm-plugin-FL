@@ -20,6 +20,18 @@ def register() -> None:
     if type(current_platform).__module__.split(".")[0] != "vllm_metax":
         raise RuntimeError("DeepSeek-V4-Pro W8A8 requires the native metax platform")
 
+    if os.environ.get("FL_DSV4_K7B_ROOT"):
+        # PP scheduling and the metadata graph use the canonical architecture.
+        # The K7b runner installs FL dispatch after native model.load_weights().
+        from vllm_fl.models.deepseek_v4_k7b.worker import (
+            check_runtime,
+            register_components,
+        )
+
+        check_runtime()
+        register_components()
+        return
+
     ModelRegistry.register_model(
         ARCHITECTURE, f"vllm_fl.models.deepseek_v4_pro_metax_model:{ARCHITECTURE}"
     )
