@@ -91,10 +91,6 @@ device_overrides:
           kv_cache_dtype: nvfp4
           attention_config:
             indexer_kv_dtype: fp8
-          mm_processor_kwargs:
-            size:
-              shortest_edge: 2359296
-              longest_edge: 16777216
         serve:
           served_model_name: "Qwen4-35B-A3B"
           extra_args:

@@ -48,7 +48,6 @@ docker run --rm --gpus '"device=0,1"' --shm-size=32g \
   --max-num-seqs 128 --gpu-memory-utilization 0.90 --trust-remote-code \
   --enable-prefix-caching --no-enable-flashinfer-autotune --kv-cache-dtype nvfp4 \
   --attention-config.indexer_kv_dtype fp8 --enable-auto-tool-choice \
-  --mm-processor-kwargs '{"size":{"shortest_edge":2359296,"longest_edge":16777216}}' \
   --tool-call-parser qwen4 --reasoning-parser qwen4 --enforce-eager
 ```
 
@@ -72,7 +71,6 @@ apply automatically to Qwen3.6 or to other GPU sizes.
 | NVFP4 KV and FP8 indexer | Override automatic selection. The BF16 model normally uses BF16 KV and the NVIDIA QSA indexer resolves to BF16. Lower precision reduces storage and can affect token selection. Recheck accuracy. |
 | Prefix caching and FlashInfer | Keep prefix reuse enabled. Disable FlashInfer autotuning explicitly to bound startup work independently of optimization level. Other providers may still tune. |
 | Eager | Disable graph capture for bring-up. Remove the flag to exercise graph capture and replay, then check available KV memory again. |
-| Image processor | Override the checkpoint's resize budgets with 2,359,296 and 16,777,216 **pixels per image**. These are areas. Larger images can consume more visual tokens and KV space. |
 | Qwen4 parsers | Enable automatic tool choices and parse tool calls and reasoning separately. Match the parsers to the checkpoint and chat template. |
 
 ## NVIDIA CI

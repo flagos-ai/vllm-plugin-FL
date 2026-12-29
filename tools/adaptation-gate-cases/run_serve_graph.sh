@@ -31,14 +31,9 @@ if [[ -z ${VLLM_PLUGINS+x} ]]; then
 fi
 printf '%s\n' "$$" >"${SERVER_PID_FILE:-$script_dir/.server.pid}"
 
-# Match the Qwen4 image processor settings in tests/platforms/nvidia.yaml.
-# The checkpoint default gives inconsistent text detection in mixed-size batches.
-model_args=(--trust-remote-code)
-if [[ "/${model_path%/}" == */Qwen4-35B-A3B ]]; then
-    model_args+=(--mm-processor-kwargs '{"size":{"shortest_edge":2359296,"longest_edge":16777216}}')
-fi
+compilation_args=()
 if [[ -n ${GRAPH_COMPILATION_CONFIG:-} ]]; then
-    model_args+=(--compilation-config "$GRAPH_COMPILATION_CONFIG")
+    compilation_args+=(--compilation-config "$GRAPH_COMPILATION_CONFIG")
 fi
 
 exec vllm serve "$model_path" \
@@ -48,4 +43,5 @@ exec vllm serve "$model_path" \
     --tensor-parallel-size "${TENSOR_PARALLEL_SIZE:-2}" \
     --max-model-len "${MAX_MODEL_LEN:-32768}" \
     --allowed-local-media-path "$script_dir/images" \
-    "${model_args[@]}"
+    --trust-remote-code \
+    "${compilation_args[@]}"
