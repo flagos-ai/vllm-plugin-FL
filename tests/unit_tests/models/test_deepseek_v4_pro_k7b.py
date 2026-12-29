@@ -63,6 +63,46 @@ class TestK7b(unittest.TestCase):
             if line.startswith("ARG "):
                 self.assertRegex(line, r"@sha256:[a-f0-9]{64}$")
 
+    def test_public_runtime_uses_exact_public_inputs(self):
+        sources = runpy.run_path(str(CLIENTS / "install_public.py"))
+        pins = sources["pins"]()
+        self.assertIn("vllm-0.28.0.tar.gz", pins)
+        self.assertIn(
+            "vllm_metax-0.28.0+g666b8f.d20260929.maca3.8.2.401.torch2.10.0"
+            "-cp312-cp312-linux_x86_64.whl",
+            pins,
+        )
+        public = (CLIENTS / "Dockerfile.public").read_text()
+        self.assertNotIn("METAX_IMAGE", public)
+        self.assertNotIn("cr.metax-tech.com", public)
+        args = [line for line in public.splitlines() if line.startswith("ARG ")]
+        self.assertEqual(len(args), 2)
+        for line in args:
+            self.assertIn("/flagrelease-public/", line)
+            self.assertIn(line, (CLIENTS / "Dockerfile").read_text())
+
+    def test_offline_release_check_is_fail_closed(self):
+        from hashlib import sha256
+
+        sources = runpy.run_path(str(CLIENTS / "install_public.py"))
+        stage = sources["stage"]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "releases.txt"
+            wheel = root / "test.whl"
+            wheel.write_bytes(b"mock")
+            digest = sha256(wheel.read_bytes()).hexdigest()
+            line = f"https://files.pythonhosted.org/test.whl#sha256={digest}"
+            lock.write_text(line)
+            with patch.dict(stage.__globals__, RELEASES=lock, urlopen=None):
+                self.assertEqual(stage(root, offline=True), [wheel])
+                wheel.write_bytes(b"other")
+                with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                    stage(root, offline=True)
+                lock.write_text(line.replace("pythonhosted.org", "example.org"))
+                with self.assertRaisesRegex(ValueError, "Invalid release"):
+                    stage(root, offline=True)
+
     def test_component_export_separates_native_compiler(self):
         from importlib import metadata
 

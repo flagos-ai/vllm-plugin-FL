@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
+# CPython 3.12 x86_64. Only install into the exact public image pinned in Dockerfile.public.
+https://repos.metax-tech.com/r/maca-pypi/packages/apache-tvm-ffi/0.1.11+maca/apache_tvm_ffi-0.1.11+maca-cp312-abi3-linux_x86_64.whl#sha256=5697543c68d0e0769950e0571302ef00ccd51d12a29ba04e0b2f3a1a7faacc8f
+https://files.pythonhosted.org/packages/35/63/6edf0415b072fff0bf8b546074dea3f0f9b148e49b601ac98bdc60a76c68/compressed_tensors-0.17.0-py3-none-any.whl#sha256=4a1b89b508f7efb8ffb4eee8a6e69e0452d9b080cae130146025c64fbe9fa9aa
+https://repos.metax-tech.com/r/maca-pypi/packages/deep-gemm/0.2.0+maca0.4.13.929/deep_gemm-0.2.0+maca0.4.13.929-py3-none-any.whl#sha256=c5a7db0eaed6908e69227331abca5df64373aa9201d389855c8b276775ac9f94
+https://files.pythonhosted.org/packages/80/07/cdecb7aa976f34328372f1c4efd6c9dc1b039b3cc8d3f38787d640009a25/fastrlock-0.8.3-cp312-cp312-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_28_x86_64.whl#sha256=5f13ec08f1adb1aa916c384b05ecb7dbebb8df9ea81abd045f60941c6283a670
+https://files.pythonhosted.org/packages/1b/cf/d98dd561d6d0d7b7d7a64d1563f8aaaa7c235daee41c1c9bcc3da62420ed/huggingface_hub-1.32.0-py3-none-any.whl#sha256=b0c7c80561969d9cdacdd55fce67ba9584cca0b9d4ea80957a3a5c1445fac5c8
+https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.13+gcdc10b7.maca3.8.2.6.torch2.10/mcoplib-0.4.13+gcdc10b7.maca3.8.2.6.torch2.10-cp312-cp312-linux_x86_64.whl#sha256=1e917afab49f0ddbcfb1493b68d7a9b818f33ffe2911b91bc2b14b86599b5d15
+https://repos.metax-tech.com/r/maca-pypi/packages/mcpy/12.0.0+b3.8.2.4.c600u/mcpy-12.0.0+b3.8.2.4.c600u-cp312-cp312-linux_x86_64.whl#sha256=96ebd2af2cdae74c2279fc706a0889939174ed4be6b401c092008bcf82af01db
+https://files.pythonhosted.org/packages/57/bc/5b80a0ca4069a6b5ba6c7d48ae7a4f8176b2c0bde0bebccdb867472ec6f6/openai-3.17.0-py3-none-any.whl#sha256=712bc2982a6da1af10f6948a1d2d9ff5ce3ee3604ded88002a53765a77cf5ae5
+https://files.pythonhosted.org/packages/6a/23/8146aad7d88f4fcb3a6218f41a60f6c2d4e3a72de72da1825dc7c8f7877c/semantic_version-2.10.0-py2.py3-none-any.whl#sha256=de78a3b8e0feda74cabc54aab2da702113e33ac9d9eb9d2389bcf1f58b7d9177
+https://files.pythonhosted.org/packages/a3/dc/17031897dae0efacfea57dfd3a82fdd2a2aeb58e0ff71b77b87e44edc772/setuptools-80.9.0-py3-none-any.whl#sha256=062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922
+https://files.pythonhosted.org/packages/f9/7b/d05b1778f2d4e354d103e3421c6267d923032fefcc5ca5b7df0cb21cefd0/setuptools_rust-1.12.0-py3-none-any.whl#sha256=7e7db90547f224a835b45f5ad90c983340828a345554a9a660bdb2de8605dcdd
+https://files.pythonhosted.org/packages/ab/ac/8f96ba9b4cfe3e4ea201f23f4f97165862395e9331a424ed325ae37024a8/setuptools_scm-8.3.1-py3-none-any.whl#sha256=332ca0d43791b818b841213e76b1971b7711a960761c5bea5fc5cdb5196fbce3
+https://files.pythonhosted.org/packages/51/11/9976ad86980a00cdef05e730a0127a2578a1bc6d11644d8d47246de2eb26/tiktoken-0.14.0-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=7896eea257fe497a2b7134474d909156c6744ce8da35bce88011a960e008aa0d
+https://repos.metax-tech.com/r/maca-pypi/packages/tilelang/0.1.12+maca/tilelang-0.1.12+maca-cp39-abi3-linux_x86_64.whl#sha256=db7c995d60c8033d1125333a7d15bda9597e3adcb9f17411451b47e9a8809169
+https://files.pythonhosted.org/packages/2c/ca/ca6b93c7820df123b2662a9469e8facc826ccc94e98fdd0d615f6431e73a/tokenizers-0.23.2-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl#sha256=41c2f84d172449b4dadb9cdc508e3e364076613c35b16e76ecfe47a60d1e3305
+https://files.pythonhosted.org/packages/e8/d0/c502b60d684adbd98a8dc7d5bb866842772b816ac4354e4608be240041ae/transformers-5.17.0-py3-none-any.whl#sha256=78ec1ce21579b38dfb83950a0658cd119f87212a2fcfdff478096ce9d6c03801
+https://files.pythonhosted.org/packages/22/39/096d88cfe34ee43a8b6e7c957d1ad6338fa5256474d6ff9a32008c6f8cd6/vllm-0.28.0.tar.gz#sha256=ac96dd0ec5be9c13f2aa4bfb50498c4727110406f6e4980b58a4097e4d18634a
+https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.28.0+g666b8f.d20260929.maca3.8.2.401.torch2.10.0/vllm_metax-0.28.0+g666b8f.d20260929.maca3.8.2.401.torch2.10.0-cp312-cp312-linux_x86_64.whl#sha256=20604d187928212e6523694d0b19abcae74e2c1bd8cfd271aef203d1f066910c
+https://files.pythonhosted.org/packages/87/22/b76d483683216dde3d67cba61fb2444be8d5be289bf628c13fc0fd90e5f9/wheel-0.46.3-py3-none-any.whl#sha256=4b399d56c9d9338230118d705d9737a2a468ccca63d5e813e2a4fc7815d8bc4d
+https://files.pythonhosted.org/packages/9d/f2/cb90cfbcca316b3fa98b0928ec989f3fb75f6439bc5269c5c2121d361301/xgrammar-0.2.7-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl#sha256=e4397798f73512ab5abccbadf0a7b6aaf0753ccc4f3171c43b14c4d22df1ed28

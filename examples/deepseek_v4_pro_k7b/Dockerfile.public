@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
+# Public build: bash examples/deepseek_v4_pro_k7b/build.sh --public
+# The source digest and every wheel digest are pinned in public-releases.txt.
+ARG FLAGOS_IMAGE=harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa791993ed5a67e1fc30eae952813ce4c27ef67b6d38abac574b53e1b
+ARG COMPILER_IMAGE=harbor.baai.ac.cn/flagrelease-public/deepseekv4-flash-metax001-gems5.5.0-tree0.7.0-cxnone-plugin0.3.0-vllm0.24.0-sglangnone-sglangflnone-cp312-pt210-maca38-x64-3.8.1@sha256:70c61a83528977a4de8070a9a9bc20ea702ab08abaea52e8a894ea25688e6562
+FROM ${FLAGOS_IMAGE} AS operators
+WORKDIR /opt
+COPY examples/deepseek_v4_pro_k7b/export_runtime.py /opt/export_runtime.py
+RUN /opt/conda/bin/python -B /opt/export_runtime.py /opt/k7b-runtime --group operators
+
+# This image supplies only the C550 system and compiler stack. Replace
+# both its original vLLM and its preinstalled plugin before using this PR.
+FROM ${COMPILER_IMAGE}
+ENV PATH=/opt/conda/bin:$PATH PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
+WORKDIR /opt/k7b-plugin
+COPY examples/deepseek_v4_pro_k7b/public-releases.txt examples/deepseek_v4_pro_k7b/install_public.py /opt/k7b-bootstrap/
+RUN K7B_IMAGE_BUILD=1 /opt/conda/bin/python -B /opt/k7b-bootstrap/install_public.py
+COPY --from=operators /opt/k7b-runtime /opt/k7b-runtime
+ENV PYTHONPATH=/opt/k7b-runtime
+COPY LICENSE README.md setup.py pyproject.toml ./
+COPY vllm_fl/ vllm_fl/
+COPY examples/deepseek_v4_pro_metax.py examples/
+COPY examples/deepseek_v4_pro_k7b/ examples/deepseek_v4_pro_k7b/
+# No installation-time network access; build/ABI checks need no inference device.
+RUN SETUPTOOLS_SCM_PRETEND_VERSION=0.4.0.dev0 python -m pip install --no-deps --no-index --no-build-isolation -e . \
+    && python examples/deepseek_v4_pro_metax.py --mode k7b --prepare-only --profile short \
+       --model /model --master-addr localhost --node-ip localhost --node-rank 0
+ENTRYPOINT ["python", "examples/deepseek_v4_pro_metax.py", "--mode", "k7b", "--model", "/model"]

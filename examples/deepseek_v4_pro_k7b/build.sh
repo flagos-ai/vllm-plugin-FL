@@ -8,7 +8,10 @@
 set -euo pipefail
 if [[ ${1:-} == --help ]]; then
     cat <<'HELP'
-Run bash examples/deepseek_v4_pro_k7b/build.sh in the PR checkout.
+Use bash examples/deepseek_v4_pro_k7b/build.sh --public in the PR checkout.
+Public mode downloads pinned PyPI and MetaX packages into the 0.24 C550
+toolchain and replaces vLLM with 0.28. No native container login required.
+For a fully offline build using the vendor 0.28 release, omit --public.
 Use an authorized MetaX account if cr.metax-tech.com requires login.
 Official image selection: https://developer.metax-tech.com/llm-inference/vllmdocs/latest/getting_started/quick_start.html
 Vendor release: cr.metax-tech.com/public-ai-release/maca/vllm-metax:0.28.0-maca.ai3.8.2.401-torch2.10-py312-ubuntu22.04-amd64
@@ -20,10 +23,17 @@ The manifest/config IDs are checked before building from the local images.
 HELP
     exit 0
 fi
-[[ $# == 0 ]]
+flavor=native
+if [[ $# == 1 && $1 == --public ]]; then
+    flavor=public
+elif [[ $# != 0 ]]; then
+    echo "Use build.sh [--public] or build.sh --help" >&2
+    exit 2
+fi
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 recipe=examples/deepseek_v4_pro_k7b/Dockerfile
 commit=$(git rev-parse --verify HEAD)
+if [[ $flavor == public ]]; then recipe+=.public; fi
 get_base() {
     set -e
     local key=$1 config=$2 public ref tarfile expected id tag
@@ -74,12 +84,16 @@ get_base() {
     fi
     echo "$tag"
 }
-native=$(get_base METAX sha256:0bc5a58ee4c691503466787ba9f45410fbdd1f3e77fb2f1ce097edbd9da3c555)
+options=(--network default)
+if [[ $flavor == native ]]; then
+    native=$(get_base METAX sha256:0bc5a58ee4c691503466787ba9f45410fbdd1f3e77fb2f1ce097edbd9da3c555)
+    options=(--network none --build-arg "METAX_IMAGE=$native")
+fi
 operators=$(get_base FLAGOS sha256:bb8098013eadb25ed4fc7eec4f29f641f3dc1a574a8f01ddbb33235a9545759e)
 compiler=$(get_base COMPILER sha256:590a7f7dd0481b8a61662dcbe6f2cb457df9c826c082eb9834d07af4827be14c)
 git archive "$commit" LICENSE README.md setup.py pyproject.toml vllm_fl \
     examples/deepseek_v4_pro_metax.py examples/deepseek_v4_pro_k7b |
-    docker build --pull=false --network none --build-arg "FLAGOS_IMAGE=$operators" \
-        --build-arg "COMPILER_IMAGE=$compiler" --build-arg "METAX_IMAGE=$native" \
+    docker build --pull=false "${options[@]}" --build-arg "FLAGOS_IMAGE=$operators" \
+        --build-arg "COMPILER_IMAGE=$compiler" \
         --label "org.opencontainers.image.revision=$commit" \
         --file "$recipe" --tag "${K7B_IMAGE:-fl-deepseek-v4-pro:k7b}" -
