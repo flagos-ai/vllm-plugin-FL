@@ -60,8 +60,9 @@ export PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 # Keep build backends out of both the base and the inference venv.
 python -m pip install --no-deps --target "$inputs/build" \
     "$inputs"/downloads/{semantic_version,setuptools_rust,setuptools,setuptools_scm,wheel}-*.whl
-PYTHONPATH="$inputs/build" VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.28.0 CARGO_NET_OFFLINE=true \
+PYTHONPATH="$inputs/build" VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.28.0+empty CARGO_NET_OFFLINE=true \
     python -m pip install --no-deps --no-build-isolation --target "$engine" "$src"
+test -s "$engine/vllm-0.28.0+empty.dist-info/METADATA"
 (
     cd "$inputs/FlagTree"
     export FLAGTREE_BACKEND=metax FLAGTREE_WHEEL_VERSION=0.7.0+metax
