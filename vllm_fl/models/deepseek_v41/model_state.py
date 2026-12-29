@@ -18,6 +18,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .compressor_metadata import prepare_compressor_metadata
+from .indexer_entry import SHORT_CONTEXT_LIMIT
 
 
 @triton.jit
@@ -169,6 +170,23 @@ class DeepseekV41ModelState(DefaultModelState):
             and self.supports_mm_inputs
             else None
         )
+        self.indexer_entry_route = None
+        if (
+            getattr(current_platform, "vendor_name", None) == "metax"
+            and vllm_config.parallel_config.tensor_parallel_size == 8
+        ):
+            from .attention import DeepseekV41Indexer
+            from .indexer_entry import IndexerEntryRoute
+
+            indexers = [
+                m
+                for m in model.modules()
+                if isinstance(m, DeepseekV41Indexer) and hasattr(m, "original_ops")
+            ]
+            if indexers:
+                self.indexer_entry_route = IndexerEntryRoute()
+                for indexer in indexers:
+                    indexer.indexer_entry_route = self.indexer_entry_route
         depth = model.token_lookback_depth
         if depth not in (0, 3):
             raise NotImplementedError("V4.1 currently supports 4-gram Engram only")
@@ -213,6 +231,22 @@ class DeepseekV41ModelState(DefaultModelState):
             if depth or capacity
             else None
         )
+
+    def prepare_attn(self, input_batch, *args, **kwargs):
+        route = self.indexer_entry_route
+        if route is not None and route.capture is None:
+            # The host-side original prompt lengths are available even on the first
+            # chunk. The current context bound also handles long continuations.
+            count = input_batch.num_reqs
+            route.runtime = bool(
+                count
+                and (
+                    input_batch.prefill_len_np[:count].max() > SHORT_CONTEXT_LIMIT
+                    or input_batch.seq_lens_cpu_upper_bound[:count].max().item()
+                    > SHORT_CONTEXT_LIMIT
+                )
+            )
+        return super().prepare_attn(input_batch, *args, **kwargs)
 
     def add_request(self, req_index, new_req_data):
         if self.compressor_state_capacity:

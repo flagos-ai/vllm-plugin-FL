@@ -7,9 +7,10 @@ from inspect import signature
 
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_ep_group
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager, ModelCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 logger = init_logger(__name__)
@@ -57,6 +58,54 @@ def _wrap_replay(original):
     return replay
 
 
+class EntryGraph:
+    """Short and long target graphs share the native I/O buffers."""
+
+    def __init__(self, route, original, long_graph):
+        self.route = route
+        self.original = original
+        self.long_graph = long_graph
+
+    def replay(self):
+        graph = self.long_graph if self.route.long else self.original
+        return graph.replay()
+
+
+def _wrap_target_capture(native_capture):
+    @wraps(native_capture)
+    def capture(self, model, model_state, *args, **kwargs):
+        route = getattr(model_state, "indexer_entry_route", None)
+        if route is None or not any(
+            getattr(m, "indexer_entry_route", None) is route for m in model.modules()
+        ):
+            return native_capture(self, model, model_state, *args, **kwargs)
+        if self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or self.graphs:
+            raise RuntimeError(
+                "Indexer capture requires fresh FULL_DECODE_ONLY descriptors"
+            )
+        previous = route.capture
+        try:
+            route.capture = False
+            native_capture(self, model, model_state, *args, **kwargs)
+            short = dict(self.graphs)
+            self.graphs.clear()
+            route.capture = True
+            native_capture(self, model, model_state, *args, **kwargs)
+            long_graphs = dict(self.graphs)
+            if not short or short.keys() != long_graphs.keys():
+                raise RuntimeError("Short and long Indexer capture descriptors differ")
+
+            for desc, original in short.items():
+                self.graphs[desc] = EntryGraph(route, original, long_graphs[desc])
+        except BaseException:
+            self.release_graphs()
+            raise
+        finally:
+            route.capture = previous
+
+    return capture
+
+
 def prepare():
     """Validate both native boundaries before constructing any replacements."""
     targets = (
@@ -84,4 +133,11 @@ def prepare():
             replacement = wrap(original)
             setattr(replacement, marker, True)
             bindings.append((target, name, replacement))
+    capture = ModelCudaGraphManager.capture
+    if list(signature(capture).parameters)[:3] != ["self", "model", "model_state"]:
+        raise RuntimeError("unsupported native V4.1 graph boundary: capture")
+    if not getattr(capture, "_fl_v41_indexer_entries", False):
+        replacement = _wrap_target_capture(capture)
+        replacement._fl_v41_indexer_entries = True
+        bindings.append((ModelCudaGraphManager, "capture", replacement))
     return bindings

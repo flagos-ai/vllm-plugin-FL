@@ -40,7 +40,8 @@ from .config import (
     indexer_workspace_tokens,
     partition_indexer_queries,
 )
-from .metax_tuning import USE_C550_DP8_1K_TUNING
+from .indexer_entry import SHORT_CONTEXT_LIMIT
+from .metax_tuning import USE_C550_DP2_64K_TUNING, USE_C550_DP8_1K_TUNING
 from .projections import V41FP32Projection, V41OutputProjection
 from .query_sharding import query_shard, restore_interleaved_queries
 from .rope import build_deepseek_v4_rope
@@ -174,6 +175,18 @@ class DeepseekV41Indexer(nn.Module):
             )
         }
 
+        self.indexer_entry_route = None
+        config = vllm_config.additional_config or {}
+        self.dense_pair_plan = config.get("deepseek_v41_dense_query_tiles") or {}
+        self.compact_reindex_tile = config.get("deepseek_v41_compact_reindex_tile", 0)
+        self.compact_decode_tile = config.get("deepseek_v41_compact_decode_tile", 0)
+        if USE_C550_DP2_64K_TUNING and self.query_tp_size == 8:
+            self.original_ops = dict(
+                self.ops,
+                paged_mqa_logits=resolve_op("v41_original_paged_mqa_logits"),
+                persistent_topk=resolve_op("v41_original_persistent_topk"),
+            )
+
     def _score_width(self, rows, bound):
         # V2 supplies the worst-case model length when recording decode graphs.
         # The candidate writer also masks blocks beyond each row's valid end;
@@ -184,7 +197,11 @@ class DeepseekV41Indexer(nn.Module):
         return min(self.max_length, max(self.topk, 1 << (needed - 1).bit_length()))
 
     def forward(self, hidden, qr, latent, positions, rope, metadata):
-        ops = self.ops
+        # Choose before Q/K projection. Long and short graphs own separate
+        # score/selection callables but share the cache and query layout.
+        route = self.indexer_entry_route
+        short = route is not None and not route.long
+        ops = self.original_ops if short else self.ops
         if self.owns_k:
             if latent is None:
                 raise ValueError("index cache owner requires the compressor latent")
@@ -272,12 +289,32 @@ class DeepseekV41Indexer(nn.Module):
             pages.shape[1] == 64 or local_rows <= 48 or n >= 256
         )
         width = self._score_width(n, metadata.max_seq_len_bound)
-        score_options = {"block_kv": 128} if use_small_tile else {}
+        if short and self.ratio in (1, 2) and n in (32, 64, 8192):
+            width = min(width, (SHORT_CONTEXT_LIMIT + self.ratio - 1) // self.ratio)
+        long_batch = (
+            not short
+            and USE_C550_DP2_64K_TUNING
+            and local_rows >= 256
+            and width >= 32768
+        )
+        score_options = (
+            {"block_kv": 512 if long_batch else 128} if use_small_tile else {}
+        )
         candidates = None
         if self.candidate_blocks is not None:
             candidates = self.candidate_blocks[selection]
             if interleaved:
                 candidates = candidates.contiguous()
+        restrict_score = (
+            not short
+            and (long_batch or (self.compact_decode_tile and local_rows in (4, 8)))
+            and width >= 65536
+            and candidates is not None
+            and not self.candidate_write
+            and candidates.shape[1] == 2048
+            and self.block_size == 8
+            and pages.shape[1] == 64
+        )
         output = self.indices[selection]
         if interleaved:
             output = torch.empty(
@@ -285,6 +322,24 @@ class DeepseekV41Indexer(nn.Module):
                 device=self.indices.device,
                 dtype=self.indices.dtype,
             )
+        if (
+            not short
+            and not restrict_score
+            and local_rows >= 256
+            and width >= 32768
+            and self.heads == 32
+        ):
+            pair_option = self.dense_pair_plan.get(str(pages.shape[1]))
+            if pair_option is not None:
+                score_options["query_pair_plan"] = pair_option
+        if restrict_score:
+            score_options["selected_blocks"] = candidates
+        compact_tile = (
+            self.compact_reindex_tile if long_batch else self.compact_decode_tile
+        )
+        compact = restrict_score and compact_tile in (1, 2, 32, 64, 128, 256)
+        if compact:
+            score_options.update(compact_output=output, compact_tile=compact_tile)
         logits = ops["paged_mqa_logits"](
             (query if early_shard else query[selection], None),
             pages,
@@ -308,19 +363,20 @@ class DeepseekV41Indexer(nn.Module):
                 )
                 if interleaved:
                     self.candidate_blocks[selection].copy_(candidates)
-            else:
+            elif not restrict_score:
                 ops["deepseek_v41_apply_candidate_mask"](
                     logits, None, lengths, candidates, self.block_size
                 )
-        ops["persistent_topk"](
-            logits,
-            lengths,
-            output,
-            self.workspace,
-            self.topk,
-            width,
-            stable=True,
-        )
+        if not compact:
+            ops["persistent_topk"](
+                logits,
+                lengths,
+                output,
+                self.workspace,
+                self.topk,
+                width,
+                stable=True,
+            )
         if shard:
             gathered = get_tp_group().all_gatherv(output, dim=0, sizes=sizes)
             if interleaved:

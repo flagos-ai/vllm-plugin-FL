@@ -146,6 +146,15 @@ V41_PUBLIC_OPERATORS = {
 if USE_C550_DP8_1K_TUNING:
     V41_PUBLIC_OPERATORS["paged_mqa_logits"].add("block_kv")
 if USE_C550_DP2_64K_TUNING:
+    V41_PUBLIC_OPERATORS["v41_original_paged_mqa_logits"] = set(
+        V41_PUBLIC_OPERATORS["paged_mqa_logits"]
+    )
+    V41_PUBLIC_OPERATORS["v41_original_persistent_topk"] = set(
+        V41_PUBLIC_OPERATORS["persistent_topk"]
+    )
+    V41_PUBLIC_OPERATORS["paged_mqa_logits"].update(
+        ("selected_blocks", "compact_output", "compact_tile", "query_pair_plan")
+    )
     V41_PUBLIC_OPERATORS["mhc_pre_delayed"].add("projection_precision")
 
 
