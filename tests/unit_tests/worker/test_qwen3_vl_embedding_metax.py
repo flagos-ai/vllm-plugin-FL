@@ -71,6 +71,51 @@ class Tensor:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_container_local_launcher(self):
+        script = LAUNCH.with_name("serve.sh")
+        for args, env in (
+            (["native"], {}),
+            (["archive", "retrieval"], {}),
+            ([], {"GPU": "0,1"}),
+            ([], {"PORT": "65536"}),
+        ):
+            result = subprocess.run(
+                ["bash", str(script), *args],
+                env={**os.environ, **env},
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 2)
+
+    def test_installed_plugin_and_distribution(self):
+        preflight = load(LAUNCH.with_name("preflight.py"))
+        site = ROOT / ".qwen-e1"
+        path = site / "vllm_fl/__init__.py"
+        plugin = SimpleNamespace(
+            __file__=str(path), register=object(), register_model=object()
+        )
+        functions = {
+            "vllm.platform_plugins": plugin.register,
+            "vllm.general_plugins": plugin.register_model,
+        }
+
+        def entries(group):
+            return [SimpleNamespace(name="fl", load=lambda: functions[group])]
+
+        with (
+            patch.dict(os.environ, {"E1_SITE": str(site)}),
+            patch.dict(sys.modules, {"vllm_fl": plugin}),
+            patch.object(preflight.metadata, "entry_points", entries),
+            patch.object(preflight.metadata, "distribution") as dist,
+        ):
+            dist.return_value.locate_file.return_value = site
+            self.assertEqual(preflight.fl(), path)
+            dist.return_value.locate_file.return_value = ROOT
+            with self.assertRaisesRegex(RuntimeError, "distribution"):
+                preflight.fl()
+            plugin.__file__ = str(ROOT / "vllm_fl/__init__.py")
+            with self.assertRaisesRegex(RuntimeError, "Wrong plugin"):
+                preflight.fl()
+
     def test_prepare_pinned_inputs(self):
         prepare = load(LAUNCH.with_name("prepare.py"))
         with (

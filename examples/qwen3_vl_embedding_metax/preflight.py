@@ -28,8 +28,14 @@ def fl():
     import vllm_fl
 
     plugin = Path(vllm_fl.__file__).resolve()
-    if plugin != Path("/plugin/vllm_fl/__init__.py"):
+    site = Path(os.environ.get("E1_SITE", "/plugin")).resolve()
+    if plugin != site / "vllm_fl/__init__.py":
         raise RuntimeError(f"Wrong plugin source: {plugin}")
+    if "E1_SITE" in os.environ:
+        for package in ("vllm-plugin-fl", "transformers"):
+            root = Path(metadata.distribution(package).locate_file("")).resolve()
+            if root != site:
+                raise RuntimeError(f"Incorrect {package} distribution: {root}")
     for group, func in (
         ("vllm.platform_plugins", "register"),
         ("vllm.general_plugins", "register_model"),

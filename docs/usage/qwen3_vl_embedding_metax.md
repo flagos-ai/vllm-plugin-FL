@@ -5,7 +5,52 @@ FlagGems and this plugin checkout installed. Supply a local official model
 directory with configuration, tokenizer, template and BF16 weights. No
 checkpoint or evaluation corpus is included.
 
-## Serve and query
+## Install the checkout inside the release image
+
+On the Linux host choose an assigned idle C550 and a free TCP port. Mount
+a complete checkpoint, including any files referenced by symlinks.
+
+```bash
+MODEL_PATH=/data/models/Qwen3-VL-Embedding-8B
+IMAGE=harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa791993ed5a67e1fc30eae952813ce4c27ef67b6d38abac574b53e1b
+docker run --rm -it --init --name qwen-e1 --network host --shm-size 16g \
+  --device /dev/mxcd --device /dev/dri -e GPU=0 -e PORT=18971 \
+  --mount "type=bind,src=$MODEL_PATH,dst=/model,readonly" \
+  -w /src --entrypoint /bin/bash "$IMAGE"
+```
+
+Inside the container fetch the reviewed PR, then install and start it.
+
+```bash
+export PATH=/opt/conda/bin:$PATH
+git init -q /src/qwen
+cd /src/qwen
+git fetch --depth=1 https://github.com/flagos-ai/vllm-plugin-FL.git refs/pull/997/head
+git checkout --detach FETCH_HEAD
+git rev-parse HEAD
+APP=examples/qwen3_vl_embedding_metax
+bash "$APP/install.sh"
+bash "$APP/serve.sh"
+```
+
+The installer builds the plugin without changing the image's hardware
+stack and installs its hash-pinned Transformers wheel alongside it. For
+offline installation mount a directory containing that wheel at `/wheels`.
+No plugin bind mount is used. Check `http://127.0.0.1:18971/health` on the
+host. The archive preset keeps the measured processor budgets, while all
+evaluation inputs are text.
+
+Use a second shell in the same container and checkout to run
+`bash examples/qwen3_vl_embedding_metax/evaluate.sh profile` and then
+`bash examples/qwen3_vl_embedding_metax/evaluate.sh bench`. To test
+retrieval instead, stop the service with Ctrl+C, run
+`python3 "$APP/prepare.py" retrieval /mteb` and
+`bash "$APP/serve.sh" retrieval` in the first shell and run
+`bash examples/qwen3_vl_embedding_metax/evaluate.sh retrieval` in the
+second shell. Copy results from `/work` before exiting the container.
+The host-side `container.sh` launcher remains available.
+
+## Serve and query with the text-only preset
 
 Run inside the prepared runtime from the repository root. Choose an idle
 device and an unused port. Add `--dry-run` to inspect the CLI without loading

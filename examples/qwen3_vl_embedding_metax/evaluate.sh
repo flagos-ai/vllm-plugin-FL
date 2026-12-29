@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-export PATH=/opt/conda/bin:$PATH
-if [[ $E1_PRESET != native ]]; then export PYTHONPATH="/plugin:/work/deps${PYTHONPATH:+:$PYTHONPATH}"; fi
+here=$(cd "$(dirname "$0")" && pwd -P)
+export PATH=/opt/conda/bin:/flagos/bin:$PATH
+if [[ -d "$here/../../.qwen-e1" ]]; then
+    cd /work
+    export PYTHONPATH="$(cd "$here/../.." && pwd -P)/.qwen-e1${PYTHONPATH:+:$PYTHONPATH}"
+    export PORT=${PORT:-18971} E1_PRESET=archive
+    if [[ ${1:-} == retrieval ]]; then export E1_PRESET=retrieval; fi
+elif [[ $E1_PRESET != native ]]; then
+    export PYTHONPATH="/plugin:/work/deps${PYTHONPATH:+:$PYTHONPATH}"
+fi
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 export OPENBLAS_NUM_THREADS=5
-exec python3 -B /example/evaluate.py "$@"
+exec python3 -B "$here/evaluate.py" "$@"
