@@ -3,6 +3,7 @@
 # Use the same Harbor tag as NVIDIA CI so CUDA extensions, Torch and
 # FlagTree come from one tested binary stack across all four build targets.
 # See docs/usage/nvidia.md for the dated source revisions and rebuild steps.
+# The image tag identifies the FlagGems commit from 2026-12-26 UTC.
 FROM harbor.baai.ac.cn/plugin/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612271818 AS base
 WORKDIR /workspace
 

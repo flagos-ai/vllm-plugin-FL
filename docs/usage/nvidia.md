@@ -22,10 +22,11 @@ backend and the native communication library.
 
 ## Run the published image
 
+The Harbor tag includes the short ID of the FlagGems commit from 2026-12-26 UTC.
 The [Harbor repository](https://harbor.baai.ac.cn/harbor/projects/59/repositories/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts-tab) contains a ready-to-serve Linux x86-64
 image built with the plugin from [112ff19](https://github.com/flagos-ai/vllm-plugin-FL/commit/112ff1907f0d8a408646b57f9e2150a9adf04b7e) (2026-12-27 UTC).
 The [artifact metadata](https://harbor.baai.ac.cn/api/v2.0/projects/plugin/repositories/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1/artifacts/202612271818) lists the registry digest. The image
-includes `vllm-plugin-fl 0.36.0.dev0+g112ff19` and its serving dependencies.
+includes `vllm-plugin-fl 0.36.0.dev0+g112ff19` (2026-12-27 UTC) and its serving dependencies.
 The manifest SHA-256 is `b7a7939e5288355fe5853a234410269bfa531ca20a7917ff081cf2f10990ab22`.
 For the updated FlagCX KV connector and IO tracing, install the checkout
 as described [below](#test-a-local-checkout).
@@ -35,6 +36,7 @@ For two Hopper GPUs, set `MODEL_DIR` to the absolute path of the BF16
 Qwen4-35B-A3B checkpoint. Use Docker with NVIDIA Container Toolkit.
 
 ```bash
+# FlagGems commit dated 2026-12-26 UTC.
 IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-triton3.8.0-cx0.15.0rc1-plugin0.36.0.dev0-vllm0.36.0-cp314-pt214-x64-cu13.2.1:202612271818'
 docker pull "$IMAGE"
 docker run --rm --gpus '"device=0,1"' --shm-size=32g \
@@ -202,7 +204,7 @@ uses synthetic weights and a per-token Torch reference. It covers BF16
 and dynamic INT8 W8A8 in eager mode and graph replay. It needs no model files.
 
 Both quantized model experiments started from the BF16 Qwen4-35B-A3B
-checkpoint. [FlagOS-Compressor fef714c](https://github.com/flagos-ai/FlagOS-Compressor/tree/fef714c0102fb2ae85d7d60f87540f9dc44e6169)
+checkpoint. [FlagOS-Compressor fef714c](https://github.com/flagos-ai/FlagOS-Compressor/tree/fef714c0102fb2ae85d7d60f87540f9dc44e6169) (2026-12-18 UTC)
 searched 200 weight candidates using mean squared error without activation
 calibration. W8A8 used per-output-channel INT8 weights with FP32 scales and
 dynamic per-token INT8 activations. W4A8 used a separate local exporter
@@ -391,12 +393,14 @@ build_wheel() {
 unset SETUPTOOLS_SCM_PRETEND_VERSION SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS
 git clone --filter=blob:none --single-branch --branch master --no-checkout \
     https://github.com/flagos-ai/FlagGems.git FlagGems-git
+# FlagGems commit dated 2026-12-26 UTC.
 git -C FlagGems-git checkout --detach bc97c4f42c34327472d233561a4b5c3b924a5059
 test "$(git -C FlagGems-git rev-parse --is-shallow-repository)" = false
 derived=$(cd FlagGems-git && python3 -m setuptools_scm)
 test -n "$derived"
 mkdir FlagGems
 git -C FlagGems-git archive --format=tar HEAD | tar -xf - -C FlagGems
+# FlagGems-vllm commit dated 2026-12-26 UTC.
 source_tree FlagGems-vllm ced601d4cd0f037aacb7019293571924070fc220 \
     748768b768b8a4ee33a87fc6588fe0ecdb9c1494623495bccfdde1c5d8f06799
 # FlagGems has separate setuptools constraints. Use PEP 517 build isolation.
@@ -405,8 +409,10 @@ SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS="$derived" \
 build_wheel ./FlagGems-vllm
 build_wheel PyYAML==6.0.1
 
+# FlagTree commit dated 2026-12-07 UTC.
 source_tree FlagTree 488322f7505f0241cb47832f90b50ceecdad43f8 \
     faad573b89ab41a9758402991400f7f9f8108b4522812f5260155baefade26d5
+# LLVM commit dated 2026-08-17 UTC.
 llvm="llvm-5f07f818-ubuntu-x64-1"
 deps=build-deps-triton_3.8.x-linux-x64.tar.gz
 fetch "https://oaitriton.blob.core.windows.net/public/llvm-builds/$llvm.tar.gz" llvm.tar.gz \
@@ -424,6 +430,7 @@ tar -xf llvm.tar.gz
 )
 
 git clone --branch v0.15.0rc1 --depth 1 https://github.com/flagos-ai/FlagCX.git
+# FlagCX commit dated 2026-12-07 UTC.
 test "$(git -C FlagCX rev-parse HEAD)" = 181edc2747bc3f8460e49538a3b533f44e53c958
 git -C FlagCX submodule update --init third-party/json
 nvidia=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia")')

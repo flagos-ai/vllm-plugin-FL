@@ -51,7 +51,7 @@ assert current_platform.dist_backend == "flagcx"
 # Warn once on drift from the tested image. FlagTree supplies the active Triton.
 versions = [
     ("torch", version("torch").split("+")[0], "2.14.0"),
-    ("flag-gems", version("flag-gems"), "5.6.0.dev0+gbc97c4f42"),
+    ("flag-gems", version("flag-gems"), "5.6.0.dev0+gbc97c4f42"),  # 2026-12-26 UTC
     ("flaggems-vllm", version("flaggems-vllm"), "0.3.0.dev1"),
     ("flagtree", version("flagtree"), "0.8.0"),
     ("flagcx", version("flagcx"), "0.15.0rc1"),
@@ -60,10 +60,10 @@ versions = [
 # The image wheels may omit VCS metadata. Keep their build pins distinct
 # from commits actually recovered from the installed packages.
 pins = {
-    "flag-gems": "bc97c4f42c34327472d233561a4b5c3b924a5059",
-    "flaggems-vllm": "ced601d4cd0f037aacb7019293571924070fc220",
-    "flagtree": "488322f7505f0241cb47832f90b50ceecdad43f8",
-    "flagcx": "181edc2747bc3f8460e49538a3b533f44e53c958",
+    "flag-gems": "bc97c4f42c34327472d233561a4b5c3b924a5059",  # 2026-12-26 UTC
+    "flaggems-vllm": "ced601d4cd0f037aacb7019293571924070fc220",  # 2026-12-26 UTC
+    "flagtree": "488322f7505f0241cb47832f90b50ceecdad43f8",  # 2026-12-07 UTC
+    "flagcx": "181edc2747bc3f8460e49538a3b533f44e53c958",  # 2026-12-07 UTC
 }
 checkout = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
 commits = {
