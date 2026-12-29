@@ -3485,9 +3485,11 @@ class ModelRunnerFL(
                     local_len = num_tokens // tp
                     v = get_tp_group().all_gather(v[:local_len], dim=0)
 
-                self.intermediate_tensors[k][:num_tokens].copy_(
-                    v[:num_tokens], non_blocking=True
-                )
+                target = self.intermediate_tensors[k][:num_tokens]
+                if topk is not None and k == "streams" and target.is_set_to(v):
+                    # HY4 Final already gathered PP streams into the graph input.
+                    continue
+                target.copy_(v[:num_tokens], non_blocking=True)
         elif topk is not None:
             # The last dummy forward may have overwritten this aliased input.
             topk[:num_tokens].fill_(-1)

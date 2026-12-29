@@ -235,7 +235,16 @@ class Indexer(nn.Module):
             # The FP8 layout stores one FP32 scale per quantization block.
             cache_width += self.head_dim // self.quant_block_size * 4
             cache_dtype = torch.uint8
-        self.k_cache = DeepseekV32IndexerCache(
+        cache_cls = DeepseekV32IndexerCache
+        if self.bf16_indexer:
+            from .compact915 import final_enabled
+            from vllm_fl.utils import use_flaggems_op
+
+            if final_enabled() and use_flaggems_op("sub"):
+                from .c550.indexer_metadata import FinalIndexerCache
+
+                cache_cls = FinalIndexerCache
+        self.k_cache = cache_cls(
             head_dim=cache_width,
             dtype=cache_dtype,
             prefix=f"{prefix}.k_cache",

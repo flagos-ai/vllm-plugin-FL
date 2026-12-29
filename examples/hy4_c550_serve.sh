@@ -74,7 +74,11 @@ case "${HY4_PROFILE:-eager}" in
             --enforce-eager "$@"
         ;;
     compact915|compact915-final)
+        graph_sizes='[1,2,4,8,16,19,32,64]'
         if [[ $HY4_PROFILE == compact915-final ]]; then
+            # PP2 splits 33 resident decodes into 17 and 16. Capture both
+            # sizes exactly instead of padding every other step to 19.
+            graph_sizes='[1,2,4,8,16,17,19,32,64]'
             export VLLM_FL_HY4_FINAL=1
             export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
             export MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"
@@ -92,7 +96,7 @@ case "${HY4_PROFILE:-eager}" in
             --kv-cache-dtype auto --max-model-len "${MAX_MODEL_LEN:-66560}" \
             --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.915}" \
             --watermark 0.20 --async-scheduling \
-            --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,19,32,64]}' \
+            --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":'"$graph_sizes"'}' \
             "$@"
         if [[ -r "$MODEL_DIR/chat_template.jinja" ]]; then
             set -- --chat-template "$MODEL_DIR/chat_template.jinja" "$@"

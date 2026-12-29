@@ -257,8 +257,34 @@ def align(topk_ids, block_size, num_experts, expert_map, pad_sorted_ids=False):
     return sorted_ids, group_ids, total
 
 
+def _ep_scratch(hidden, workspace, count):
+    # vLLM 0.24 aliases workspace13 with fused_out. Its separate workspace2
+    # is scratch for this call and is large enough for both GEMMs in Final.
+    if (
+        workspace is not None
+        and workspace.device == hidden.device
+        and workspace.dtype == hidden.dtype
+        and workspace.is_contiguous()
+        and workspace.numel() >= count
+    ):
+        return workspace.view(-1)[:count]
+    return hidden.new_empty((count,))
+
+
 def run_ep(
-    output, hidden, w1, w2, weights, ids, expert_map, config, clamp, scale_input
+    output,
+    hidden,
+    w1,
+    w2,
+    weights,
+    ids,
+    expert_map,
+    config,
+    clamp,
+    scale_input,
+    *,
+    fallback_experts=None,
+    workspace=None,
 ):
     """Use the pinned provider's GEMMs without changing its global dispatch."""
     from flaggems_vllm.ops.fused_moe import (
@@ -266,14 +292,13 @@ def run_ep(
         try_get_optimal_moe_config,
     )
     from flaggems_vllm.ops.moe_sum import moe_sum
-    from flaggems_vllm.ops.silu_and_mul_with_clamp import silu_and_mul_with_clamp_out
 
     from .quant import dynamic, fuse
 
     rows, routes = ids.shape
     local, width, _ = w1.shape
     projected = w2.shape[1]
-    scratch = hidden.new_empty((rows * routes * max(width, projected),))
+    scratch = _ep_scratch(hidden, workspace, rows * routes * max(width, projected))
     first = scratch[: rows * routes * width].view(rows, routes, width)
     second = scratch[: rows * routes * projected].view(rows, routes, projected)
     tuning = try_get_optimal_moe_config(
@@ -285,8 +310,28 @@ def run_ep(
         local,
         device_index=hidden.device.index,
     )
-    order = align(ids, tuning["BLOCK_SIZE_M"], 256, expert_map)
-    x, scale = dynamic(hidden)
+    if fallback_experts is None:
+        order = align(ids, tuning["BLOCK_SIZE_M"], 256, expert_map)
+        compute_type = tl.bfloat16
+        quantize = dynamic
+    else:
+        from flaggems_vllm.ops.fused_moe import moe_kernel_quantize_input
+        from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
+
+        count = local if fallback_experts == -1 else fallback_experts
+        order = moe_align_block_size(
+            ids.contiguous(), tuning["BLOCK_SIZE_M"], count, expert_map
+        )
+        compute_type = {
+            torch.bfloat16: tl.bfloat16,
+            torch.float16: tl.float16,
+            torch.float32: tl.float32,
+        }[hidden.dtype]
+
+        def quantize(x):
+            return moe_kernel_quantize_input(x, None, torch.int8, True)
+
+    x, scale = quantize(hidden)
     invoke_fused_moe_triton_kernel(
         x,
         w1,
@@ -298,7 +343,7 @@ def run_ep(
         scale_input,
         routes,
         tuning,
-        tl.bfloat16,
+        compute_type,
         use_int8_w8a8=True,
         per_channel_quant=True,
         B_bias=config.w1_bias,
@@ -308,14 +353,13 @@ def run_ep(
     if clamp is not None and clamp > 0:
         # Only routed experts carry the checkpoint clamp. A dense SiLU here
         # would silently change scores even if shapes and dtypes matched.
-        gate, up = gate_up.chunk(2, dim=-1)
-        activated = torch.empty_like(gate, memory_format=torch.contiguous_format)
-        silu_and_mul_with_clamp_out(gate, up, activated, float(clamp))
-        x, scale = dynamic(activated)
+        from .clamp import packed_clamp
+
+        x, scale = quantize(packed_clamp(gate_up, float(clamp)))
     else:
         x, scale = fuse(gate_up)
 
-    # Nonlocal experts were filtered by align(). Their rows must contribute
+    # Nonlocal experts were filtered by routing. Their rows must contribute
     # exactly zero, including when a TP rank owns no selected experts.
     second.zero_()
     invoke_fused_moe_triton_kernel(
@@ -329,9 +373,14 @@ def run_ep(
         not scale_input,
         1,
         tuning,
-        tl.bfloat16,
+        compute_type,
         use_int8_w8a8=True,
         per_channel_quant=True,
         B_bias=config.w2_bias,
     )
-    moe_sum(second, output)
+    if output.is_contiguous():
+        moe_sum(second, output)
+    else:
+        result = torch.empty_like(hidden)
+        moe_sum(second, result)
+        output.copy_(result)

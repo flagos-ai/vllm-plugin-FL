@@ -253,7 +253,7 @@ class FlagGemsW8A8Experts(TritonExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ) -> None:
-        del workspace13, workspace2, expert_tokens_meta
+        del workspace13, expert_tokens_meta
 
         quant_config = self.quant_config
         if not quant_config.use_int8_w8a8:
@@ -296,8 +296,10 @@ class FlagGemsW8A8Experts(TritonExperts):
 
         from vllm_fl.models.hy4.compact915 import final_enabled
 
-        if (
-            final_enabled()
+        final = final_enabled()
+        limit = self.hy4_clamp_limit if final else None
+        fast_ep = (
+            final
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and global_num_experts == 256
@@ -313,7 +315,10 @@ class FlagGemsW8A8Experts(TritonExperts):
             and w1.shape[1:] == (4096, 6144)
             and w2.shape[1:] == (6144, 2048)
             and output.is_contiguous()
-        ):
+        )
+        # The functional experts API cannot carry the checkpoint limit.
+        # Keep the explicit activation even if the local alignment is ineligible.
+        if fast_ep or (limit is not None and limit > 0 and hidden_states.shape[0]):
             from vllm_fl.models.hy4.c550.experts import run_ep
 
             run_ep(
@@ -325,8 +330,10 @@ class FlagGemsW8A8Experts(TritonExperts):
                 topk_ids,
                 expert_map,
                 quant_config,
-                self.hy4_clamp_limit,
+                limit,
                 apply_router_weight_on_input,
+                fallback_experts=None if fast_ep else global_num_experts,
+                workspace=workspace2,
             )
             return
         result = _flaggems_fused_experts_impl(

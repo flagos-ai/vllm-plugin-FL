@@ -24,3 +24,5 @@ examples/hy4_c550/sources/**
 !examples/hy4_c550/sources/src.tgz
 !examples/hy4_c550/sources/operators.tgz
 !examples/hy4_c550/sources/json.hpp
+!examples/hy4_c550/sources/hy4_final_topk.py
+!examples/hy4_c550/sources/hy4_final_prefill.py

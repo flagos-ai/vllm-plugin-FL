@@ -38,6 +38,10 @@ case ${1:-} in
         mkdir "$dest"
         tar --no-same-owner -xzf "$sources/operators.tgz" --strip-components=1 -C "$dest"
         test -s "$dest/src/flaggems_vllm/ops/fused_moe.py"
+        python -B examples/hy4_c550/prepare_topk.py decode \
+            "$sources/hy4_final_topk.py" "$dest/src/hy4_final_topk.py"
+        python -B examples/hy4_c550/prepare_topk.py prefill \
+            "$sources/hy4_final_prefill.py" "$dest/src/hy4_final_prefill.py"
         ;;
     --plugin)
         unset VLLM_VENDOR

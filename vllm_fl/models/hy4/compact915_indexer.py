@@ -103,6 +103,15 @@ def check_bf16_paged_scores(scorer, device):
 def _replace_negative_infinity(logits, indices, starts=0):
     if logits.shape[1] == 0:
         return
+    if indices.is_cuda and final_enabled() and indices.shape[1] == TOPK:
+        from .c550.scores import mask_selected
+
+        # Only for providers without the inline mask. Preserve the row-relative
+        # output and avoid allocating several full-size indices and score copies.
+        offsets = None if isinstance(starts, int) else starts
+        if offsets is not None or starts == 0:
+            mask_selected(logits, indices, offsets)
+            return
     columns = indices.to(torch.int64) + starts
     valid = (indices >= 0) & (columns >= 0) & (columns < logits.shape[1])
     scores = logits.gather(1, columns.clamp(0, logits.shape[1] - 1))
@@ -124,13 +133,41 @@ class Compact915Indexer(nn.Module):
         self.store = operations["qsa_store_cache_rows"]
         self.paged_scores = operations["bf16_paged_mqa_logits"]
         if final_enabled() and output.is_cuda:
-            from .c550.scores import prewarm
+            from vllm.distributed import get_pp_group
+
+            from .c550.fill import prewarm
+            from .c550.prewarm import prewarm_linear, prewarm_routes
 
             prewarm(output.device, max_length, max_sequences)
+            prewarm_linear(
+                output.device, min(output.shape[0], 2048), get_pp_group().is_last_rank
+            )
+            prewarm_routes(
+                output.device,
+                min(output.shape[0], 2048),
+                operations.get("concat_mla_q"),
+            )
         self.budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
         from vllm_fl.dispatch.backends.flaggems.impl.mla_ops import get_operator
 
-        decode_provider = get_operator("top_k_per_row_decode")
+        if final_enabled() and output.is_cuda and max_length >= 65536:
+            # Keep the archived selection order and avoid specializing on
+            # the number of rows as the scheduler changes the microbatch.
+            import hy4_final_prefill
+            import hy4_final_topk
+
+            if hy4_final_topk.HAS_TLE or hy4_final_prefill.HAS_TLE:
+                raise RuntimeError("HY4 Final requires non-TLE TopK selectors")
+            decode_provider = hy4_final_topk.top_k_per_row_decode
+            prefill_provider = hy4_final_prefill.top_k_per_row_prefill
+            self.decode_topk = decode_provider
+            self.prefill_topk = prefill_provider
+        else:
+            decode_provider = get_operator("top_k_per_row_decode")
+            prefill_provider = get_operator("top_k_per_row_prefill")
+        self.prefill_masks_negative_infinity = (
+            "mask_negative_infinity" in signature(prefill_provider).parameters
+        )
         self.decode_masks_negative_infinity = (
             "mask_negative_infinity" in signature(decode_provider).parameters
         )
@@ -148,6 +185,11 @@ class Compact915Indexer(nn.Module):
         decode = decode_rows * (self.max_length * 4 + SELECTOR_BYTES_PER_ROW)
         reserved = torch.empty(max(prefill, decode), device=device, dtype=torch.uint8)
         del reserved
+        if device.type == "cuda" and final_enabled() and self.max_length > 2048:
+            from .c550.workspace import reserve_prefill_workspace
+
+            # Reserve before vLLM locks its workspace. One worker serves all layers.
+            reserve_prefill_workspace(min(rows, 2048), self.max_length, device)
 
     @staticmethod
     def _gather_window(cache, chunk, first, count):
@@ -229,11 +271,24 @@ class Compact915Indexer(nn.Module):
                         logits[:, first : first + count].copy_(scores)
                         del scores, keys
                 indices = self.output[rows, :TOPK]
-                self.prefill_topk(
-                    logits, low, high, indices, logits.shape[0], *logits.stride(), TOPK
+                args = (
+                    logits,
+                    low,
+                    high,
+                    indices,
+                    logits.shape[0],
+                    *logits.stride(),
+                    TOPK,
                 )
-                _replace_negative_infinity(logits, indices, low.unsqueeze(1))
-                del logits
+                if self.prefill_masks_negative_infinity:
+                    self.prefill_topk(*args, mask_negative_infinity=True)
+                else:
+                    self.prefill_topk(*args)
+                    _replace_negative_infinity(logits, indices, low.unsqueeze(1))
+                # args[0] owns logits until explicitly released. Avoid keeping
+                # a second score tile live across regions or metadata chunks.
+                del args, logits
+            del whole
 
     def _decode(self, cache, metadata, rows, q, weights):
         if (

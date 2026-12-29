@@ -207,6 +207,22 @@ class MetaXCudaCommunicator(CudaCommunicator):
             super().destroy()
 
 
+def gather_hy4_streams(tp, output, shard):
+    """Gather PP1's independent receive shard into the fixed TP8 graph input."""
+    comm = tp.device_communicator
+    if (
+        isinstance(comm, MetaXCudaCommunicator)
+        and comm._hy4_collectives
+        and comm._flagcx_all_gather is not None
+    ):
+        if comm.device_group is not tp.device_group:
+            raise RuntimeError("HY4 PP gather must use the local TP communicator")
+        comm._flagcx_all_gather.gather(output, shard)
+    else:
+        # The PP group joins hosts. Only the local TP group owns these shards.
+        dist.all_gather_into_tensor(output.view(-1), shard, group=tp.device_group)
+
+
 def configure_hy4_collectives(vllm_config):
     """Configure the TP group at model initialization, before graph capture."""
     if compact915_enabled(vllm_config):

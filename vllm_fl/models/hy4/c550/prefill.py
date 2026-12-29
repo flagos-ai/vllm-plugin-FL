@@ -198,6 +198,155 @@ def _qpack_causal(
 
 
 @triton.jit
+def _mark(
+    indices,
+    table,
+    requests,
+    refs,
+    words,
+    physical,
+    lengths,
+    SQ,
+    NREQ,
+    NCOLS,
+    NBLOCKS,
+    WIDTH,
+    HQ: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pack = tl.program_id(0)
+    slot = tl.program_id(1)
+    req = tl.load(requests + pack)
+    query = tl.load(refs + pack * 32 + slot * HQ)
+    if (query >= 0) & (query < SQ) & (req >= 0) & (req < NREQ):
+        col = tl.arange(0, BLOCK)
+        token = tl.load(indices + query * TOPK + col, mask=col < TOPK, other=-1)
+        valid = (col < TOPK) & (token >= 0) & (token // 64 < NCOLS)
+        # W2 counts valid logical addresses, then consumes that original prefix.
+        length = tl.sum(valid.to(tl.int32), 0)
+        tl.store(lengths + query, length)
+        block = tl.load(
+            table + req.to(tl.int64) * NCOLS + tl.maximum(token, 0) // 64,
+            mask=valid,
+            other=-1,
+        )
+        addr = block * 64 + token % 64
+        keep = (
+            valid
+            & (col < length)
+            & (addr >= 0)
+            & (addr < NBLOCKS * 64)
+            & (token < WIDTH)
+        )
+        tl.store(
+            physical + query * TOPK + col, tl.where(keep, addr, -1), mask=col < TOPK
+        )
+        safe_token = tl.where(keep, token, 0)
+        tl.atomic_or(
+            words + pack * (WIDTH // 32) + safe_token // 32,
+            1 << (safe_token % 32),
+            mask=keep,
+            sem="relaxed",
+        )
+
+
+@triton.jit
+def _sum16(p):
+    rows: tl.constexpr = p.shape[0]
+    a, b = tl.split(tl.permute(tl.reshape(p, (rows, 2, 8)), (0, 2, 1)))
+    c, d = tl.split(tl.permute(tl.reshape(a + b, (rows, 2, 4)), (0, 2, 1)))
+    e, f = tl.split(tl.permute(tl.reshape(c + d, (rows, 2, 2)), (0, 2, 1)))
+    g, h = tl.split(e + f)
+    return g + h
+
+
+@triton.jit
+def _ordinal_pv(
+    kv,
+    indices,
+    physical,
+    lengths,
+    refs,
+    scores,
+    sink,
+    out,
+    mx,
+    lse,
+    first_pack,
+    SQ,
+    WIDTH,
+    HQ: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    local_pack = tl.program_id(0)
+    slot = tl.program_id(1)
+    qi = tl.load(refs + (first_pack + local_pack) * 32 + slot * HQ)
+    if (qi >= 0) & (qi < SQ):
+        h = tl.arange(0, 16)
+        lane = tl.arange(0, 16)
+        d = tl.arange(0, 256)
+        length = tl.load(lengths + qi)
+        maximum = tl.full((16,), float("-inf"), tl.float32)
+        denominator = tl.zeros((16,), tl.float32)
+        a0 = tl.zeros((16, 256), tl.float32)
+        a1 = tl.zeros((16, 256), tl.float32)
+        base = (local_pack * 32 + slot * HQ + h[:, None]) * WIDTH
+        for ck in range(tl.cdiv(length, 16)):
+            ordinal = ck * 16 + lane
+            addr = tl.load(
+                physical + qi * TOPK + ordinal, mask=ordinal < length, other=-1
+            )
+            valid = addr >= 0
+            token = tl.load(indices + qi * TOPK + ordinal, mask=valid, other=0)
+            raw = tl.load(
+                scores + base + token[None, :],
+                mask=(h < HQ)[:, None] & valid[None, :],
+                other=0.0,
+            )
+            qk = tl.where(valid[None, :], raw * 0.0625, float("-inf"))
+            next_max = tl.maximum(maximum, tl.max(qk, 1))
+            safe = tl.where(next_max == float("-inf"), 0.0, next_max)
+            p = tl.math.exp(qk - safe[:, None])
+            alpha = tl.math.exp(maximum - safe)
+            denominator = tl.fma(denominator, alpha, _sum16(p))
+            vp = kv + tl.maximum(addr, 0).to(tl.int64)[:, None] * 576 + d[None, :]
+            value0 = tl.load(vp, mask=valid[:, None], other=0.0)
+            value1 = tl.load(vp + 256, mask=valid[:, None], other=0.0)
+            a0 = tl.dot(
+                p.to(tl.bfloat16), value0, a0 * alpha[:, None], out_dtype=tl.float32
+            )
+            a1 = tl.dot(
+                p.to(tl.bfloat16), value1, a1 * alpha[:, None], out_dtype=tl.float32
+            )
+            maximum = next_max
+        live = maximum != float("-inf")
+        logsum = maximum + tl.math.log(denominator)
+        tl.store(mx + qi * HQ + h, maximum, mask=h < HQ)
+        tl.store(lse + qi * HQ + h, tl.where(live, logsum, float("inf")), mask=h < HQ)
+        s = tl.load(sink + h, mask=h < HQ, other=0.0)
+        origin = tl.maximum(maximum, s)
+        num = tl.math.exp(maximum - origin)
+        stable = num / (denominator * num + tl.math.exp(s - origin))
+        stable = tl.where(s == float("inf"), 0.0, stable)
+        den = tl.math.exp(logsum) + tl.math.exp(s)
+        factor = tl.where(
+            (den > 0.0) & (den < float("inf")), tl.math.exp(maximum) / den, stable
+        )
+        op = out + (qi * HQ + h[:, None]) * 512 + d[None, :]
+        tl.store(
+            op,
+            tl.where(live[:, None], a0 * factor[:, None], 0.0).to(tl.bfloat16),
+            mask=(h < HQ)[:, None],
+        )
+        tl.store(
+            op + 256,
+            tl.where(live[:, None], a1 * factor[:, None], 0.0).to(tl.bfloat16),
+            mask=(h < HQ)[:, None],
+        )
+
+
+@triton.jit
 def _compact_page_qk(
     q,
     kv,
@@ -593,17 +742,84 @@ def run_prefill(step, q, kv, indices, sink, scale, decode_prefix):
         )
         return out
 
-    lengths = indices.new_empty((rows,))
-    if plan.path == "spatial":
-        # Reuse the same score storage for each wave. 64 packs x 32 heads x
-        # 4096 positions x 4 bytes keeps the score scratch at or below 32 MiB.
-        wave = min(64, packs)
-        words = indices.new_zeros((packs, width // 32))
-        counts = indices.new_empty((wave, 4, width))
-        scores = sink.new_empty((wave, 32, width))
-        tiles = torch.empty((packs, width // 128), dtype=torch.uint8, device=q.device)
+    if plan.path == "union":
+        from .workspace import union_workspace
+
+        lengths, words, physical, scores, tiles = union_workspace(
+            rows, packs, width, q.device
+        )
+        # Prefix rows were handled by decode_prefix. Only pack members from
+        # the prefill suffix write the bitmap and replay the original TopK order.
+        _mark[(packs, 4)](
+            indices,
+            table,
+            req,
+            refs,
+            words,
+            physical,
+            lengths,
+            rows,
+            nreq,
+            cols,
+            blocks,
+            width,
+            HQ=8,
+            TOPK=2048,
+            BLOCK=2048,
+            num_warps=4,
+            num_stages=1,
+        )
+        wave = scores.shape[0]
         for first in range(0, packs, wave):
             count = min(wave, packs - first)
+            _compact_page_qk[(width // 128, count)](
+                q,
+                kv,
+                table,
+                req,
+                refs,
+                words,
+                scores,
+                tiles,
+                first,
+                rows,
+                cols,
+                width,
+                HQ=8,
+                num_warps=2,
+                num_stages=1,
+            )
+            _ordinal_pv[(count, 4)](
+                kv,
+                indices,
+                physical,
+                lengths,
+                refs,
+                scores,
+                sink,
+                out,
+                mx,
+                lse,
+                first,
+                rows,
+                width,
+                HQ=8,
+                TOPK=2048,
+                num_warps=2,
+                num_stages=1,
+            )
+        return out
+
+    if plan.path == "spatial":
+        from .workspace import spatial_workspace
+
+        lengths, words, counts, scores, tiles = spatial_workspace(
+            rows, packs, width, q.device
+        )
+        wave = counts.shape[0]
+        for first in range(0, packs, wave):
+            count = min(wave, packs - first)
+            # The last wave can be shorter. Only its active rows are read.
             counts[:count].zero_()
             _mark_counted_pages[(count, 4)](
                 indices,
@@ -663,7 +879,10 @@ def run_prefill(step, q, kv, indices, sink, scale, decode_prefix):
             )
         return out
 
-    physical = torch.empty_like(indices)
+    from .workspace import direct_workspace
+
+    physical, lengths, partial, stats = direct_workspace(rows, rows - prefix, q.device)
+    wave = partial.shape[0]
     _translate_topk_slots[(packs, 4)](
         indices,
         table,
@@ -681,9 +900,6 @@ def run_prefill(step, q, kv, indices, sink, scale, decode_prefix):
         num_warps=4,
         num_stages=1,
     )
-    wave = min(64, rows - prefix)
-    partial = sink.new_empty((wave, 32, 8, 512))
-    stats = sink.new_empty((wave, 32, 8, 2))
     for first in range(prefix, rows, wave):
         last = min(rows, first + wave)
         part = slice(first, last)

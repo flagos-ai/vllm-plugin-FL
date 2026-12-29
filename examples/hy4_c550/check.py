@@ -32,6 +32,22 @@ def runtime():
         paths = list(spec.submodule_search_locations or []) if spec else []
         if not paths or Path(paths[0]).resolve() != (folder / key).resolve():
             raise RuntimeError(f"{key}: expected {folder / key}, got {paths}")
+    for name, digest in (
+        (
+            "hy4_final_topk",
+            "c75f3189e48137c0ee4f1a51caa1c95beaeb2e6e6167a2d7fcc3a875c2eb2e42",
+        ),
+        (
+            "hy4_final_prefill",
+            "c8cb2db6650496849ab38fdb41746eae232b2d6580dba3f55d6b5192039a9fda",
+        ),
+    ):
+        provider = Path("/opt/hy4-operators/src") / f"{name}.py"
+        spec = importlib.util.find_spec(name)
+        if not spec or not spec.origin or Path(spec.origin).resolve() != provider:
+            raise RuntimeError(f"Expected {name} at {provider}")
+        if hashlib.sha256(provider.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"Unexpected {name} digest")
     for group in ("vllm.platform_plugins", "vllm.general_plugins"):
         (ep,) = meta.entry_points(group=group, name="fl")
         if not ep.value.startswith("vllm_fl:"):

@@ -67,7 +67,7 @@ from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_fl.dispatch.io_common import managed_inference_mode
-from vllm_fl.models.hy4.compact915 import compact915_enabled
+from vllm_fl.models.hy4.compact915 import compact915_enabled, final_enabled
 from vllm_fl.utils import get_flag_gems_whitelist_blacklist
 
 logger = init_logger(__name__)
@@ -1034,10 +1034,20 @@ class WorkerFL(WorkerBase):
             # Each TP rank computes different indices for its own PP peer.
             all_gather_tensors["hy4_topk"] = False
         if forward_pass and not get_pp_group().is_first_rank:
-            tensor_dict = get_pp_group().recv_tensor_dict(
-                all_gather_group=get_tp_group(),
-                all_gather_tensors=all_gather_tensors,
-            )
+            if final_enabled() and "hy4_topk" in all_gather_tensors:
+                from vllm_fl.worker.hy4_pp_receive import receive_final
+
+                tensor_dict = receive_final(
+                    self.model_runner,
+                    get_pp_group(),
+                    get_tp_group(),
+                    all_gather_tensors,
+                )
+            else:
+                tensor_dict = get_pp_group().recv_tensor_dict(
+                    all_gather_group=get_tp_group(),
+                    all_gather_tensors=all_gather_tensors,
+                )
             assert tensor_dict is not None
             intermediate_tensors = IntermediateTensors(tensor_dict)
 

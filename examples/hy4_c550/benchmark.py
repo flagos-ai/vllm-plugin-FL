@@ -226,7 +226,10 @@ def run_long_native_cli():
     runpy.run_module("vllm.entrypoints.cli.main", run_name="__main__")
 
 
-def summarize(root):
+REFERENCE = {1024: 2489.825, 4096: 2412.765, 16384: 2640.11, 65536: 2062.79}
+
+
+def summarize(root, prompts=tuple(REFERENCE)):
     keys = (
         "total_token_throughput",
         "mean_ttft_ms",
@@ -237,12 +240,8 @@ def summarize(root):
     print(
         "input | total tok/s | Mean TTFT (ms) | P99 TTFT (ms) | Mean TPOT (ms) | output toks/s | pass"
     )
-    for length, reference in (
-        (1024, 2489.825),
-        (4096, 2412.765),
-        (16384, 2640.11),
-        (65536, 2062.79),
-    ):
+    for length in prompts:
+        reference = REFERENCE[length]
         meta = json.loads((root / f"p{length}/formal-1-verified.json").read_text())
         data = json.loads((root / meta["result"]).read_text())
         values = [data[key] for key in keys]
@@ -262,9 +261,19 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--lengths",
+        nargs="+",
+        type=int,
+        choices=list(REFERENCE),
+        default=list(REFERENCE),
+        help="Input lengths to run in order (default: all four)",
+    )
     opts = p.parse_args()
     output = opts.output.resolve()
-    prompts = [1024, 4096, 16384, 65536]
+    prompts = opts.lengths
+    if len(set(prompts)) != len(prompts):
+        p.error("Select each input length only once")
     if opts.dry_run:
         print(
             json.dumps(
@@ -279,4 +288,4 @@ if __name__ == "__main__":
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.environ.update(HF_HUB_OFFLINE="1", VLLM_PLUGINS="")
     drive(output, prompts)
-    summarize(output)
+    summarize(output, prompts)

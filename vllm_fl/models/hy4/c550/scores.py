@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Page-aware BF16 indexer kernels and load-balanced decode scheduling."""
 
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
@@ -45,6 +43,46 @@ def hy4_mqa_schedule_metadata(
 PAGE = 64
 WIDTH = 128
 HEADS = 32
+
+
+@triton.jit
+def _mask_selected(
+    Scores,
+    Indices,
+    Starts,
+    columns,
+    score_row,
+    score_col,
+    index_row,
+    index_col,
+    start_stride,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(1).to(tl.int64)
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    dest = Indices + row * index_row + lane * index_col
+    index = tl.load(dest)
+    col = index.to(tl.int64)
+    if Starts is not None:
+        col += tl.load(Starts + row * start_stride)
+    valid = (index >= 0) & (col >= 0) & (col < columns)
+    score = tl.load(Scores + row * score_row + col * score_col, mask=valid, other=0.0)
+    tl.store(dest, -1, mask=valid & (score == -float("inf")))
+
+
+def mask_selected(logits, indices, starts):
+    """Compatibility path for 2048-column HY4 selectors without built-in masking."""
+    _mask_selected[(8, indices.shape[0])](
+        logits,
+        indices,
+        starts,
+        logits.shape[1],
+        *logits.stride(),
+        *indices.stride(),
+        0 if starts is None else starts.stride(0),
+        BLOCK=256,
+        num_warps=4,
+    )
 
 
 @triton.jit
@@ -518,12 +556,6 @@ def paged_scores(
 ):
     # Keep the public provider ABI so the startup numerical check exercises
     # exactly the implementation used by single-token decode.
-    return decode_logits(q[:, 0].contiguous(), cache, weights.contiguous(), lengths, table, maximum)
-
-
-@lru_cache(maxsize=4)
-def prewarm(device, max_len, rows):
-    """Move the FlagGems float fill tuning outside of graph capture."""
-    for count in range(1, min(rows, 64) + 1):
-        torch.full((count, max_len), -torch.inf, device=device, dtype=torch.float32)
-    torch.cuda.synchronize(device)
+    return decode_logits(
+        q[:, 0].contiguous(), cache, weights.contiguous(), lengths, table, maximum
+    )

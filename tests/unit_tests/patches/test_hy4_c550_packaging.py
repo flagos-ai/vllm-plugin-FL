@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,23 @@ class TestPackaging(unittest.TestCase):
             self.assertEqual(args[args.index("--max-concurrency") + 1], "64")
             self.assertEqual(args[args.index("--num-prompts") + 1], "128")
 
+    def test_selected_lengths_keep_original_benchmark_commands(self):
+        with tempfile.TemporaryDirectory() as work:
+            args = [
+                sys.executable,
+                str(EXAMPLE / "benchmark.py"),
+                "--output",
+                work,
+                "--dry-run",
+            ]
+            full = json.loads(subprocess.check_output(args))
+            partial = args + ["--lengths", "1024", "4096"]
+            self.assertEqual(json.loads(subprocess.check_output(partial)), full[:4])
+            for bad in ("1024", "5"):
+                result = subprocess.run(partial + [bad], capture_output=True)
+                self.assertEqual(result.returncode, 2)
+            self.assertFalse(list(Path(work).iterdir()))
+
     def test_checklist_needs_a_complete_independent_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "review.csv"
@@ -84,7 +102,13 @@ class TestPackaging(unittest.TestCase):
 
     def test_corrupt_sources_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ("src.tgz", "json.hpp", "operators.tgz"):
+            for name in (
+                "src.tgz",
+                "json.hpp",
+                "operators.tgz",
+                "hy4_final_topk.py",
+                "hy4_final_prefill.py",
+            ):
                 (Path(tmp) / name).write_text("invalid")
             proc = subprocess.run(
                 ["bash", str(EXAMPLE / "sources.sh"), "check", tmp],

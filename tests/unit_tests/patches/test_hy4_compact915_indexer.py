@@ -116,3 +116,61 @@ def test_provider_self_check_accepts_paged_reference_and_rejects_wrong_scores():
         assert "failed the startup numerical check" in str(error)
     else:
         raise AssertionError("A numerically incorrect provider was accepted")
+
+
+def test_prefill_uses_provider_mask_only_when_supported():
+    from unittest.mock import Mock, patch
+
+    from vllm_fl.models.hy4 import compact915_indexer as module
+
+    op = Compact915Indexer.__new__(Compact915Indexer)
+    torch.nn.Module.__init__(op)
+    op.output = torch.empty((2, 2048), dtype=torch.int32)
+    op.max_length = op.max_gather = 64
+    op.budget = MAX_SCORE_BYTES
+    op._gather_window = Mock(return_value=None)
+    scores = torch.zeros((2, 64))
+    op._score_window = Mock(return_value=scores)
+    starts = torch.tensor([3, 11], dtype=torch.int32)
+    chunk = SimpleNamespace(
+        token_start=0,
+        token_end=2,
+        total_seq_lens=64,
+        cu_seqlen_ks=starts,
+        cu_seqlen_ke=starts + 15,
+    )
+    for supported in (False, True):
+        op.prefill_masks_negative_infinity = supported
+        op.prefill_topk = Mock()
+        with patch.object(module, "_replace_negative_infinity") as post:
+            op._prefill(None, SimpleNamespace(chunks=[chunk]), scores, scores)
+        assert op.prefill_topk.call_count == 1
+        if supported:
+            assert op.prefill_topk.call_args.kwargs == {"mask_negative_infinity": True}
+            post.assert_not_called()
+        else:
+            assert not op.prefill_topk.call_args.kwargs
+            assert post.call_count == 1
+            assert torch.equal(post.call_args.args[2], starts[:, None])
+
+
+def test_selected_score_fallback_on_device():
+    import pytest
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires C550 runtime")
+    from vllm_fl.models.hy4.c550.scores import mask_selected
+
+    scores = torch.zeros((3, 130), device="cuda")[:, ::2]
+    scores[:, 7] = -torch.inf
+    scores[:, 8] = torch.inf
+    scores[:, 9] = torch.nan
+    for starts in (None, torch.tensor([3, 7, 0], device="cuda", dtype=torch.int32)):
+        ids = torch.full((3, 2048), -1, device="cuda", dtype=torch.int32)
+        ids[:2, :9] = torch.tensor([0, 1, 2, 4, 5, 6, 7, 7, 65], device="cuda")
+        ref = ids.cpu()
+        _replace_negative_infinity(
+            scores.cpu(), ref, 0 if starts is None else starts.cpu()[:, None]
+        )
+        mask_selected(scores, ids, starts)
+        assert torch.equal(ids.cpu(), ref)

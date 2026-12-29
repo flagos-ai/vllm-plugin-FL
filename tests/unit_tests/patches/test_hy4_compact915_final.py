@@ -27,7 +27,7 @@ class TestFinal(unittest.TestCase):
 
     def test_decode_prefix_does_not_inflate_prefill_bound(self):
         step = plan_prefill([0, 1, 6, 8], [66560, 2048, 2], 8, 1040)
-        self.assertEqual((step.decode, step.path), (1, "causal"))
+        self.assertEqual((step.decode, step.path, step.width), (1, "union", 2048))
         self.assertEqual(step.requests, [1, 1, 2])
         self.assertEqual(
             [row[::8] for row in step.refs],
@@ -35,6 +35,19 @@ class TestFinal(unittest.TestCase):
         )
         for row in step.refs:
             self.assertEqual(row, [idx for idx in row[::8] for _ in range(8)])
+
+    def test_mixed_prefix_switches_route_without_widening_prefill(self):
+        for decode, prefill, route, width in (
+            (2048, 2048, "causal", 2048),
+            (2049, 2048, "union", 2048),
+            (66560, 2, "union", 512),
+            (66560, 2049, "spatial", 2560),
+            (66560, 4097, "direct", 4608),
+        ):
+            plan = plan_prefill([0, 1, 2, 4, 4], [8, decode, prefill, 0], 4, 1040)
+            self.assertEqual((plan.decode, plan.path, plan.width), (2, route, width))
+            self.assertEqual(plan.requests, [2])
+            self.assertEqual(plan.refs[0][::8], [2, 3, -1, -1])
 
     def test_boundaries(self):
         for length, route, width in (
@@ -114,9 +127,14 @@ class TestFinal(unittest.TestCase):
                     )
                     self.assertEqual(args[args.index("--max-model-len") + 1], "66560")
                     cfg = json.loads(args[args.index("--compilation-config") + 1])
+                    expected = [1, 2, 4, 8, 16, 19, 32, 64]
+                    if name == "compact915-final":
+                        expected.insert(5, 17)
+                    self.assertEqual(cfg["cudagraph_capture_sizes"], expected)
                     self.assertEqual(
-                        cfg["cudagraph_capture_sizes"], [1, 2, 4, 8, 16, 19, 32, 64]
+                        args[args.index("--gpu-memory-utilization") + 1], "0.915"
                     )
+                    self.assertEqual(args[args.index("--watermark") + 1], "0.20")
 
     def test_real_cli_handoff_without_hardware(self):
         with tempfile.TemporaryDirectory() as folder:
