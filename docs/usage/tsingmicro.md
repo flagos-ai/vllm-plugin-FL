@@ -7,52 +7,56 @@ containing the TXDA 0.32 adaptation described here.
 ## Execution scope
 
 - The FL/V1 model runner is the default at every tensor-parallel size. The
-  upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` and the
-  adaptations in `vendor/txda/patches/`; both are validated with
-  `--enforce-eager`. Decode graph capture (`cudagraph_mode` `FULL_DECODE_ONLY`)
-  is validated for Qwen3.6-27B and Qwen3.6-35B-A3B; see the graph command in
-  the adaptation gate section below.
+upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` and the
+adaptations in `vendor/txda/patches/`; both are validated with
+`--enforce-eager`. Decode graph capture (`cudagraph_mode` `FULL_DECODE_ONLY`)
+is validated for Qwen3.6-27B and Qwen3.6-35B-A3B; see the graph command in
+the adaptation gate section below.
 - Multi-device execution, including the TP8 examples below, requires a valid
-  `FLAGCX_PATH`. Native TCCL remains the single-device fallback.
+`FLAGCX_PATH`. Native TCCL remains the single-device fallback.
 - Prefill and decode context parallel sizes must both be 1.
 - Speculative decoding is unsupported because the fused speculative Mamba
-  state-copy path is not available on TXDA. Omit `--speculative-config`.
+state-copy path is not available on TXDA. Omit `--speculative-config`.
 - Attention runs through the FlagGems TSINGMIC attention kernel
-  (`AttentionFLBackend`, `flag_gems.flash_attn_varlen_func`); MLA uses
-  `MLAFLBackend`. Sparse attention is unsupported.
+(`AttentionFLBackend`, `flag_gems.flash_attn_varlen_func`); MLA uses
+`MLAFLBackend`. Sparse attention is unsupported.
 - Normalization (`rms_norm`) uses a pure-torch fallback
-  (`vendor/txda/impl/normalization.py`): the FlagGems Triton kernel exceeds
-  the TXDA shared-memory limit.
+(`vendor/txda/impl/normalization.py`): the FlagGems Triton kernel exceeds
+the TXDA shared-memory limit.
 - MoE uses the FlagGems TX81-native compact-grouped MoE fast path in
-  `TritonExpertsFL`; the generic Triton `fused_moe_kernel` (tl.dot) produces
-  wrong values on TXDA.
+`TritonExpertsFL`; the generic Triton `fused_moe_kernel` (tl.dot) produces
+wrong values on TXDA.
 - Memory-movement ops (copy/cat/index_select/...) are kept on TXDA-native
-  kernels via `flagos_blacklist` in `tsingmicro.yaml`; compute ops
-  (mm/rms_norm/attention/rotary/moe) go through FlagGems.
+kernels via `flagos_blacklist` in `tsingmicro.yaml`; compute ops
+(mm/rms_norm/attention/rotary/moe) go through FlagGems.
 - Validation covers Qwen3.6-27B and Qwen3.6-35B-A3B at TP4 in both eager and
-  `FULL_DECODE_ONLY` decode-graph modes (five scenarios and 26 requests per
-  model and mode). The command examples below use bounded smoke-test settings,
-  not recommended production capacity limits.
+`FULL_DECODE_ONLY` decode-graph modes (five scenarios and 26 requests per
+model and mode). The command examples below use bounded smoke-test settings,
+not recommended production capacity limits.
+
+
 
 ## Reference environment
 
 The starting image comes from the 2026-11-30 vLLM 0.32.0 inference record:
 
 ```text
-harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640
+ harbor.baai.ac.cn/plugin/flagos2.3-tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v5.6.3.1223:20261229
 ```
 
-| Component | Reference image |
-| --- | --- |
-| Driver | V260610164501.01 |
-| Python | 3.12 |
-| PyTorch | 2.13.0+cpu with torch_txda |
-| torch_txda | 0.1.0+20261109.4367a021 |
-| Triton | 3.7.1+git7ea4b5be |
-| FlagGems | 5.5.0.dev1+g5296a32ed.d20261124 |
-| FlagGems-vLLM | 0.3.0.dev1 |
-| FlagCX | 0.1.0, TXDA vendor build |
-| Target vLLM | 0.32.0, empty build |
+
+| Component     | Reference image                 |
+| ------------- | ------------------------------- |
+| Driver        | V5.6.3.1223                     |
+| Python        | 3.12                            |
+| PyTorch       | 2.13.0+cpu with torch_txda      |
+| torch_txda    | 0.1.0+20261109.4367a021         |
+| Triton        | 3.7.1+git7ea4b5be               |
+| FlagGems      | 5.5.0.dev1+g5296a32ed.d20261124 |
+| FlagGems-vLLM | 0.3.0.dev1                      |
+| FlagCX        | 0.1.0, TXDA vendor build        |
+| Target vLLM   | 0.32.0, empty build             |
+
 
 Keep the image's vendor PyTorch, `torch_txda`, Triton, FlagGems and FlagCX
 packages when installing the target vLLM and plugin. The standard CUDA wheels do
@@ -72,37 +76,41 @@ newer. The installation steps under "Install the target software" below call
 out the extra `flag-gems` upgrade that the pinned provider installer does not
 perform.
 
-| Component | Validated version |
-| --- | --- |
-| vLLM | `0.32.0+empty` (source tag `v0.32.0`) |
-| Triton | `3.7.1+git7ea4b5be` |
-| FlagGems | `5.5.0.dev1+g5296a32ed` |
-| FlagGems-vLLM | `0.3.0.dev1` |
-| torch | Vendor TXDA build, `2.13.0+cpu` |
-| torch_txda | `0.1.0+20261109.4367a021` |
-| FlagCX | `0.1.0`, TXDA vendor build |
-| Host driver / firmware | `V0.33777.1` (runtime/ML library/SMI `V0.33777.1.01`) |
-| Model runner | FL/V1 (`VLLM_USE_V2_MODEL_RUNNER=0`) by default; the upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` |
+
+| Component              | Validated version                                                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| vLLM                   | `0.32.0+empty` (source tag `v0.32.0`)                                                                                  |
+| Triton                 | `3.7.1+git7ea4b5be`                                                                                                    |
+| FlagGems               | `5.5.0.dev1+g5296a32ed`                                                                                                |
+| FlagGems-vLLM          | `0.3.0.dev1`                                                                                                           |
+| torch                  | Vendor TXDA build, `2.13.0+cpu`                                                                                        |
+| torch_txda             | `0.1.0+20261109.4367a021`                                                                                              |
+| FlagCX                 | `0.1.0`, TXDA vendor build                                                                                             |
+| Host driver / firmware | `V0.33777.1` (runtime/ML library/SMI `V0.33777.1.01`)                                                                  |
+| Model runner           | FL/V1 (`VLLM_USE_V2_MODEL_RUNNER=0`) by default; the upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` |
+
 
 Two stack properties the code depends on:
 
 - The MoE fast path is reached only through the *published* FlagGems-vLLM entry
-  point `flaggems_vllm.fused_experts_impl`; the plugin does not import FlagGems'
-  private `runtime.backend._tsingmicro` tree. The gate is capability-based: if
-  the provider exports that symbol the fast path is used, otherwise it logs a
-  warning and rejects the configuration before any compute (the generic Triton
-  `tl.dot` kernel produces wrong values on TXDA, so there is no silent fallback).
+point `flaggems_vllm.fused_experts_impl`; the plugin does not import FlagGems'
+private `runtime.backend._tsingmicro` tree. The gate is capability-based: if
+the provider exports that symbol the fast path is used, otherwise it logs a
+warning and rejects the configuration before any compute (the generic Triton
+`tl.dot` kernel produces wrong values on TXDA, so there is no silent fallback).
 - `rms_norm` runs on the reference implementation; the FlagGems Triton kernel
-  cannot run on TXDA (shared-memory limit), so `tsingmicro.yaml` selects the
-  vendor entry before any compute rather than relying on error fallback.
+cannot run on TXDA (shared-memory limit), so `tsingmicro.yaml` selects the
+vendor entry before any compute rather than relying on error fallback.
 
 Non-default settings used by the examples below:
 
 - `--kv-cache-memory-bytes`: TXDA cannot profile peak allocation safely, so the
-  KV budget is set explicitly instead of being derived from
-  `--gpu-memory-utilization`.
+KV budget is set explicitly instead of being derived from
+`--gpu-memory-utilization`.
 - `--max-num-seqs` / `--max-num-batched-tokens`: bounded to keep the smoke tests
-  small; raise them for production capacity.
+small; raise them for production capacity.
+
+
 
 ## Create an isolated container
 
@@ -120,7 +128,7 @@ docker run -d --init --name codex-tsingmicro-028 --network host --ipc=host --pri
   -v "$plugin_checkout:/work/vllm-plugin-FL" \
   -v "$task_root:/work/task" \
   -w /work/vllm-plugin-FL \
-  harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640 \
+   harbor.baai.ac.cn/plugin/flagos2.3-tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v5.6.3.1223:20261229 \
   tail -f /dev/null
 ```
 
@@ -201,16 +209,18 @@ The builder image supplies the matching toolchain at
 plus `tx8_deps`. Two gaps have to be filled by hand, and the container has no
 outbound network, so stage these from the host first:
 
-| Gap | Why | What to stage |
-| --- | --- | --- |
-| `flir`, `FlagPrism` | cloned by `setup.py`; required for the tsingmicro backend | clone both into one directory, pass it as `FLAGTREE_OFFLINE_BUILD_DIR` |
-| nlohmann/json headers | required, fetched over the network otherwise | unpack `include.zip` from json `v3.11.3`, pass it as `JSON_SYSPATH` |
-| no `python` on `PATH` | image provides `python3` only | call `python3` explicitly |
-| `pybind11` missing | metadata generation fails before compiling | `pip install pybind11` into the builder |
+
+| Gap                   | Why                                                       | What to stage                                                          |
+| --------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `flir`, `FlagPrism`   | cloned by `setup.py`; required for the tsingmicro backend | clone both into one directory, pass it as `FLAGTREE_OFFLINE_BUILD_DIR` |
+| nlohmann/json headers | required, fetched over the network otherwise              | unpack `include.zip` from json `v3.11.3`, pass it as `JSON_SYSPATH`    |
+| no `python` on `PATH` | image provides `python3` only                             | call `python3` explicitly                                              |
+| `pybind11` missing    | metadata generation fails before compiling                | `pip install pybind11` into the builder                                |
+
 
 ```bash
 # inside the builder container
-L=/root/.flagtree/tsingmicro/tsingmicro-llvm22
+L=/root/.flagtree/tsingmicro/tsingmicro-llvm23
 export LLVM_SYSPATH="$L" LLVM_INCLUDE_DIRS="$L/include" LLVM_LIBRARY_DIR="$L/lib"
 export PATH="$L/bin:$PATH" CC="$L/bin/clang" CXX="$L/bin/clang++"
 export FLAGTREE_BACKEND=tsingmicro
@@ -246,13 +256,15 @@ directory from the builder's `dist-packages` into the serving container.
 FlagTree has been exercised with FlagGems `main` on TX8110 and is **not** at
 parity with the stock-Triton configuration. What was verified:
 
-| Case | Status |
-| --- | --- |
-| Build, import, tsingmicro backend load | works |
-| Single-device FlagGems operators | works |
-| TP2 server startup and single-request inference | works |
-| TP2 multi-request inference | fails: corrupted `logits_indices` → `IndexError` |
-| TP4 / TP8 startup | fails: hang, or `HPGR: failed to submit compute job` |
+
+| Case                                            | Status                                               |
+| ----------------------------------------------- | ---------------------------------------------------- |
+| Build, import, tsingmicro backend load          | works                                                |
+| Single-device FlagGems operators                | works                                                |
+| TP2 server startup and single-request inference | works                                                |
+| TP2 multi-request inference                     | fails: corrupted `logits_indices` → `IndexError`     |
+| TP4 / TP8 startup                               | fails: hang, or `HPGR: failed to submit compute job` |
+
 
 Use `--enforce-eager` as everywhere else on TXDA. For multi-request or
 multi-device serving, use the stock-Triton configuration until the upstream
@@ -289,10 +301,12 @@ Set the list to the allocated devices before starting the engine.
 These two variables only affect the TXDA backend; both default to the value the
 validated stack was tested with, so leave them unset unless you are debugging.
 
-| Variable | Default | Effect | When to change it |
-| --- | --- | --- | --- |
-| `VLLM_FL_TXDA_AUX_STREAM` | unset (`0`) | Unset: `aux_stream()` returns `None`, so vLLM's shared-expert/router overlap runs synchronously on the current stream (same as MUSA). Set to `1`: returns a dedicated `torch.txda.Stream`, restoring CUDA-style overlap. | Only on a MoE model after verifying the overlap produces correct output; not covered by the TP8 gate. |
-| `VLLM_FL_TXDA_NOOP_DEVICE_GUARD` | unset (`1`) | `1`: replaces `torch.txda.device` / `_exchange_device` with the skip-if-already-current guard needed for graph capture. `0`: keeps the upstream guard verbatim. | Set `0` only if you hit a cross-device bug; the capture path assumes the default. |
+
+| Variable                         | Default     | Effect                                                                                                                                                                                                                   | When to change it                                                                                     |
+| -------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `VLLM_FL_TXDA_AUX_STREAM`        | unset (`0`) | Unset: `aux_stream()` returns `None`, so vLLM's shared-expert/router overlap runs synchronously on the current stream (same as MUSA). Set to `1`: returns a dedicated `torch.txda.Stream`, restoring CUDA-style overlap. | Only on a MoE model after verifying the overlap produces correct output; not covered by the TP8 gate. |
+| `VLLM_FL_TXDA_NOOP_DEVICE_GUARD` | unset (`1`) | `1`: replaces `torch.txda.device` / `_exchange_device` with the skip-if-already-current guard needed for graph capture. `0`: keeps the upstream guard verbatim.                                                          | Set `0` only if you hit a cross-device bug; the capture path assumes the default.                     |
+
 
 Both are read at worker start; changing them requires a restart. There is no
 inference-time override.
@@ -352,6 +366,8 @@ curl http://127.0.0.1:8099/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
+
+
 
 ## Adaptation acceptance gate
 
@@ -440,7 +456,7 @@ driver/firmware `V0.33777.1`, runtime/ML library/SMI `V0.33777.1.01`
 `torch_txda 0.1.0+20261109.4367a021`, vendor `torch 2.13.0+cpu`, Triton
 `3.7.1+git7ea4b5be`, FlagGems `5.5.0.dev1+g5296a32ed`, FlagGems-vLLM
 `0.3.0.dev1`, FlagCX `0.1.0`. The prebuilt base image used was
-`harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640@sha256:1b056fb773d8bca74e54a12d5d5a19f27e75de085cf9473c024e3c8324d78305`;
+`harbor.baai.ac.cn/plugin/flagos2.3-tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v5.6.3.1223:20261229`;
 the validated 0.32 stack above was installed on top of that base image with the
 steps in "Install the target software" (the base image alone still carries the
 reference vendor packages, not the upgraded vLLM/FlagGems/plugin tree).
@@ -460,10 +476,12 @@ five-scenario run with unchanged 512/128-token budgets, fixtures and assertions.
 Both used TP8, the default asynchronous scheduler, 4096-token context, at most
 eight sequences, a 512-token scheduling batch and 1 GiB of KV cache per worker.
 
-| Model | Historical snapshot | Scenarios | Requests |
-| --- | --- | --- | --- |
-| Qwen3.6-27B | R6d eager | 5/5 PASS | 26/26 PASS |
-| Qwen3.6-35B-A3B | R9 eager | 5/5 PASS | 26/26 PASS |
+
+| Model           | Historical snapshot | Scenarios | Requests   |
+| --------------- | ------------------- | --------- | ---------- |
+| Qwen3.6-27B     | R6d eager           | 5/5 PASS  | 26/26 PASS |
+| Qwen3.6-35B-A3B | R9 eager            | 5/5 PASS  | 26/26 PASS |
+
 
 These historical runs total **10 scenarios and 52 requests**. On the
 `0.5.0-dev` TXDA follow-ups, the adaptation gate passed in both eager and graph
@@ -476,26 +494,30 @@ disabled; text values are steady-state after one warmup request, image values
 are the first cold request on a fresh server because back-to-back image
 requests showed a device-state decode slowdown) measured:
 
-| Model | Case (prompt / output tokens) | Mode | TTFT (s) | TPOT (ms) | E2E (s) | Output tok/s |
-| --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.6-27B | text_single (65 / 32) | graph | 6.59 | 2266.35 | 76.85 | 0.416 |
-| Qwen3.6-27B | text_single (65 / 32) | eager | 7.49 | 4758.13 | 154.99 | 0.206 |
-| Qwen3.6-27B | image_single (1062 / 16) | graph | 180.30 | 2400.42 | 216.31 | 0.074 |
-| Qwen3.6-27B | image_single (1062 / 16) | eager | 183.54 | 5958.95 | 272.92 | 0.059 |
-| Qwen3.6-35B-A3B | text_single (65 / 32) | graph | 3.85 | 1888.94 | 62.41 | 0.513 |
-| Qwen3.6-35B-A3B | text_single (65 / 32) | eager | 5.66 | 2601.93 | 86.32 | 0.371 |
-| Qwen3.6-35B-A3B | image_single (1062 / 16) | graph | 162.67 | 2045.71 | 193.35 | 0.083 |
-| Qwen3.6-35B-A3B | image_single (1062 / 16) | eager | 193.87 | 3250.03 | 242.62 | 0.066 |
+
+| Model           | Case (prompt / output tokens) | Mode  | TTFT (s) | TPOT (ms) | E2E (s) | Output tok/s |
+| --------------- | ----------------------------- | ----- | -------- | --------- | ------- | ------------ |
+| Qwen3.6-27B     | text_single (65 / 32)         | graph | 6.59     | 2266.35   | 76.85   | 0.416        |
+| Qwen3.6-27B     | text_single (65 / 32)         | eager | 7.49     | 4758.13   | 154.99  | 0.206        |
+| Qwen3.6-27B     | image_single (1062 / 16)      | graph | 180.30   | 2400.42   | 216.31  | 0.074        |
+| Qwen3.6-27B     | image_single (1062 / 16)      | eager | 183.54   | 5958.95   | 272.92  | 0.059        |
+| Qwen3.6-35B-A3B | text_single (65 / 32)         | graph | 3.85     | 1888.94   | 62.41   | 0.513        |
+| Qwen3.6-35B-A3B | text_single (65 / 32)         | eager | 5.66     | 2601.93   | 86.32   | 0.371        |
+| Qwen3.6-35B-A3B | image_single (1062 / 16)      | graph | 162.67   | 2045.71   | 193.35  | 0.083        |
+| Qwen3.6-35B-A3B | image_single (1062 / 16)      | eager | 193.87   | 3250.03   | 242.62  | 0.066        |
+
 
 The merged R12 candidate passed
 458 CPU regression tests in the reference environment; 17 tests were skipped
 under their original conditions (475 collected, pytest exit code 0). This CPU
 result does not constitute a rerun of the historical hardware requests.
 
-| Historical snapshot | Candidate archive SHA256 |
-| --- | --- |
-| R6d | `ab6df28db9181968848db71a7093a6197ccf62f112b13d9b2a190994fa81943e` |
-| R9 | `d44944533f73613d3cce500dd2bfec41c13e2f17ba5a0360428db894a6093fb7` |
+
+| Historical snapshot | Candidate archive SHA256                                           |
+| ------------------- | ------------------------------------------------------------------ |
+| R6d                 | `ab6df28db9181968848db71a7093a6197ccf62f112b13d9b2a190994fa81943e` |
+| R9                  | `d44944533f73613d3cce500dd2bfec41c13e2f17ba5a0360428db894a6093fb7` |
+
 
 R6d selected add/mul for Dense; the R9 MoE run used the additional four MoE
 selectors listed in the backend configuration. The conservative dispatch
