@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 # CPython 3.12 x86_64. Only install into the exact public image pinned in Dockerfile.public.
-https://repos.metax-tech.com/r/maca-pypi/packages/apache-tvm-ffi/0.1.11+maca/apache_tvm_ffi-0.1.11+maca-cp312-abi3-linux_x86_64.whl#sha256=6c72705957e889a66966dc428e12ece6e60582820adf91a3db25a6604c7542e4
+https://repos.metax-tech.com/r/maca-pypi/packages/apache-tvm-ffi/0.1.11+maca/apache_tvm_ffi-0.1.11+maca-cp312-abi3-linux_x86_64.whl#sha256=66be74e7c885e7827b4a4558c5ff792dfab5c279fdfec690d1fc26e6f70a7ebb
 https://files.pythonhosted.org/packages/35/63/6edf0415b072fff0bf8b546074dea3f0f9b148e49b601ac98bdc60a76c68/compressed_tensors-0.17.0-py3-none-any.whl#sha256=4a1b89b508f7efb8ffb4eee8a6e69e0452d9b080cae130146025c64fbe9fa9aa
 https://repos.metax-tech.com/r/maca-pypi/packages/deep-gemm/0.2.0+maca0.4.13.929/deep_gemm-0.2.0+maca0.4.13.929-py3-none-any.whl#sha256=c5a7db0eaed6908e69227331abca5df64373aa9201d389855c8b276775ac9f94
 https://files.pythonhosted.org/packages/80/07/cdecb7aa976f34328372f1c4efd6c9dc1b039b3cc8d3f38787d640009a25/fastrlock-0.8.3-cp312-cp312-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_28_x86_64.whl#sha256=5f13ec08f1adb1aa916c384b05ecb7dbebb8df9ea81abd045f60941c6283a670

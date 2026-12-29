@@ -15,6 +15,18 @@ fi
 cd "$(dirname "$0")/../.."
 export PATH="/opt/conda/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
 export PYTHONPATH=/opt/k7b-src/FlagGems/src:/opt/k7b-src/FlagGems-vllm/src
+# Honor the compiler installed by Dockerfile.tree without inheriting arbitrary paths.
+if [[ -d /opt/k7b-tree ]]; then
+    export PYTHONPATH="/opt/k7b-tree:$PYTHONPATH"
+    python -B - <<'TREE'
+from importlib import metadata, util
+from pathlib import Path
+spec = util.find_spec("triton")
+if (metadata.version("flagtree") != "0.7.0+metax" or not spec or not spec.origin
+        or not Path(spec.origin).resolve().is_relative_to("/opt/k7b-tree/triton")):
+    raise RuntimeError("Expected the archived Triton package in /opt/k7b-tree")
+TREE
+fi
 export MACA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export MCCL_IB_HCA="$ROCE_HCA" NCCL_IB_HCA="$ROCE_HCA"
 export MCCL_IB_GID_INDEX="${GID_INDEX:-3}" NCCL_IB_GID_INDEX="${GID_INDEX:-3}"

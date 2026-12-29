@@ -222,6 +222,45 @@ esac
                     source.call_args.args[0].get_header("Range"), "bytes=3-"
                 )
 
+    def test_tvm_build_is_bound_to_source_and_mode(self):
+        from hashlib import sha256
+
+        src = runpy.run_path(str(CLIENTS / "install_public.py"))
+        stage = src["stage"]
+        url = src["TVM_URL"]
+        name = url.rsplit("/", 1)[1]
+        self.assertEqual(src["pins"]()[name], (url, src["TVM_CURRENT"]))
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            wheel = work / name
+            wheel.write_bytes(b"old")
+            old = sha256(b"old").hexdigest()
+            new = sha256(b"new").hexdigest()
+            pins = {name: (url, new)}
+            with patch.dict(
+                stage.__globals__,
+                pins=lambda: pins,
+                TVM_CURRENT=new,
+                TVM_PREVIOUS=old,
+                urlopen=None,
+            ):
+                self.assertEqual(stage(work, offline=True), [wheel])
+                with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                    stage(work)
+                for other in (
+                    ("https://files.pythonhosted.org/" + name, new),
+                    (url, "0" * 64),
+                ):
+                    pins[name] = other
+                    with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                        stage(work, offline=True)
+                pins[name] = (url, new)
+                wheel.write_bytes(b"new")
+                self.assertEqual(stage(work), [wheel])
+                wheel.write_bytes(b"unrecognized")
+                with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                    stage(work, offline=True)
+
     def test_offline_release_check_is_fail_closed(self):
         from hashlib import sha256
 

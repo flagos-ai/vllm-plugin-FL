@@ -99,6 +99,16 @@ def public_url(url):
     return url
 
 
+# The upstream server replaced this wheel at the same URL and version.
+# Only an existing offline set may contain the previous exact build.
+TVM_URL = (
+    "https://repos.metax-tech.com/r/maca-pypi/packages/apache-tvm-ffi/0.1.11+maca/"
+    "apache_tvm_ffi-0.1.11+maca-cp312-abi3-linux_x86_64.whl"
+)
+TVM_CURRENT = "66be74e7c885e7827b4a4558c5ff792dfab5c279fdfec690d1fc26e6f70a7ebb"
+TVM_PREVIOUS = "6c72705957e889a66966dc428e12ece6e60582820adf91a3db25a6604c7542e4"
+
+
 def stage(directory, offline=False):
     releases = pins()
 
@@ -108,9 +118,16 @@ def stage(directory, offline=False):
         if not offline and not path.exists():
             download(public_url(url), path)
         with path.open("rb") as src:
-            if file_digest(src, "sha256").hexdigest() != expected:
-                raise ValueError(f"Digest mismatch: {name}")
-        print("Checked", name, flush=True)
+            actual = file_digest(src, "sha256").hexdigest()
+        previous = (
+            offline
+            and url == TVM_URL
+            and expected == TVM_CURRENT
+            and actual == TVM_PREVIOUS
+        )
+        if actual != expected and not previous:
+            raise ValueError(f"Digest mismatch: {name}")
+        print("Checked", name, actual, flush=True)
         return path
 
     with ThreadPoolExecutor(max_workers=4) as pool:
