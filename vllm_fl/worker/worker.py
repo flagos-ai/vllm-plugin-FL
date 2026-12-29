@@ -387,7 +387,10 @@ class WorkerFL(WorkerBase):
         ) == "kunlunxin" and _is_hybrid_kv_model(vllm_config):
             os.environ.setdefault("USE_RESHAPE_AND_CACHE_FLASH", "1")
 
-        _initialize_fl_runtime(self.rank)
+        from vllm_fl.models.qwen3_vl_embedding import use_text_profile
+
+        self._defer_embedding_aten = use_text_profile(vllm_config, current_platform)
+        _initialize_fl_runtime(self.rank, defer_aten=self._defer_embedding_aten)
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -759,6 +762,14 @@ class WorkerFL(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=20),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+
+        # The checkpoint reader uses CPU tensors. Only the opt-in embedding
+        # worker delays ATen dispatch until loading succeeds, before profiling.
+        if getattr(self, "_defer_embedding_aten", False):
+            from vllm_fl.worker.runtime import _enable_flaggems_aten
+
+            _enable_flaggems_aten(self.rank)
+            self._defer_embedding_aten = False
 
         if (
             self.use_v2_model_runner

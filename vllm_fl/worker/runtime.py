@@ -11,7 +11,7 @@ from vllm_fl.utils import get_flag_gems_whitelist_blacklist
 logger = init_logger(__name__)
 
 
-def _initialize_fl_runtime(rank: int) -> None:
+def _initialize_fl_runtime(rank: int, *, defer_aten: bool = False) -> None:
     """Install FL dispatch hooks before model/operator construction."""
     from vllm_fl.ops.custom_ops import register_oot_ops
     from vllm.platforms import current_platform
@@ -30,9 +30,13 @@ def _initialize_fl_runtime(rank: int) -> None:
     patch_mm_encoder_attention()
     register_oot_ops()
 
-    if not fl_envs.USE_FLAGGEMS:
+    if not fl_envs.USE_FLAGGEMS or defer_aten:
         return
+    _enable_flaggems_aten(rank)
 
+
+def _enable_flaggems_aten(rank: int) -> None:
+    """Install process-wide ATen handlers independently of model construction."""
     import flag_gems
 
     whitelist, blacklist = get_flag_gems_whitelist_blacklist()
