@@ -23,7 +23,12 @@ python3 -m pip install --break-system-packages --no-index --no-build-isolation -
 
 # Check editable resolution without prepending the working directory to sys.path.
 python3 -P - <<'CHECK'
-from importlib.metadata import entry_points, version
+import json
+import os
+import subprocess
+import sys
+from importlib.metadata import distribution, entry_points, version
+from importlib.util import find_spec
 from pathlib import Path
 
 import flagcx
@@ -52,6 +57,43 @@ versions = [
     ("flagcx", version("flagcx"), "0.15.0rc1"),
     ("triton", triton.__version__, "3.8.0"),
 ]
+# The image wheels may omit VCS metadata. Keep their build pins distinct
+# from commits actually recovered from the installed packages.
+pins = {
+    "flag-gems": "bc97c4f42c34327472d233561a4b5c3b924a5059",
+    "flaggems-vllm": "ced601d4cd0f037aacb7019293571924070fc220",
+    "flagtree": "488322f7505f0241cb47832f90b50ceecdad43f8",
+    "flagcx": "181edc2747bc3f8460e49538a3b533f44e53c958",
+}
+checkout = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+commits = {
+    "vllm-plugin-fl": checkout.stdout.strip() if checkout.returncode == 0 else None,
+    "vllm": os.getenv("VLLM_BUILD_COMMIT"),
+    "torch": torch.version.git_version,
+}
+modules = {"vllm-plugin-fl": "vllm_fl", "flagtree": "triton"}
+stack = {"python": sys.version.split()[0], "cuda": torch.version.cuda, "packages": {}}
+for name in ["vllm-plugin-fl", "vllm", *(item[0] for item in versions)]:
+    provider = "flagtree" if name == "triton" else name
+    dist = distribution(provider)
+    spec = find_spec(modules.get(name, name.replace("-", "_")))
+    vcs = json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info", {})
+    stack["packages"][name] = {
+        "version": triton.__version__ if name == "triton" else dist.version,
+        "path": str(Path(spec.origin).resolve()) if spec and spec.origin else None,
+        "commit": commits.get(name) or vcs.get("commit_id"),
+        "image_pin": pins.get(provider),
+    }
+report = json.dumps(stack, indent=2)
+print("NVIDIA runtime manifest", report, sep="\n")
+if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+    with open(summary, "a", encoding="utf-8") as stream:
+        print("### NVIDIA runtime", "~~~json", report, "~~~", sep="\n", file=stream)
+    # The E2E workflow already archives this directory.
+    path = Path("test-results/logs/nvidia-runtime.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(report + "\n", encoding="utf-8")
+
 drift = [f"{name} {got} (tested {ref})" for name, got, ref in versions if got != ref]
 if drift:
     print("::warning::NVIDIA dependency versions differ: " + ", ".join(drift))

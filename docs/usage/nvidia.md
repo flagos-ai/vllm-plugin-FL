@@ -226,6 +226,12 @@ The extension and checkpoints are outside this repository and image.
   affect E8M0 scale copies. The clone adapter copies raw bytes and restores the
   original dtype, preserving the requested memory format.
 
+NVIDIA setup prints the resolved runtime manifest in the job log and
+GitHub step summary. E2E artifacts include `test-results/logs/nvidia-runtime.json`.
+Each package entry distinguishes an observed source commit (null when
+unavailable) from the reference image pin. FlagTree provides the loaded
+Triton module.
+
 The pre-existing QSA cache hint workaround targets FlagTree Triton 3.6.
 It stays inactive on the Triton 3.8 runtime described here.
 
