@@ -112,10 +112,40 @@ def indexer_workspace_tokens(config):
 
 
 LOCAL_SHARED_EXPERT = "deepseek_v41_local_shared_expert"
+NODE_EXPERT_PLAN = "deepseek_v41_node_expert_plan"
+
+
+def uses_node_experts(config):
+    """Shared eligibility for request scheduling, sampler and graph replay."""
+    options = getattr(config, "additional_config", None) or {}
+    if not options.get(NODE_EXPERT_PLAN):
+        return False
+    p = config.parallel_config
+    spec = getattr(config, "speculative_config", None)
+    return (
+        config.model_config.hf_config.model_type == "deepseek_v41"
+        and p.data_parallel_size == 2
+        and p.tensor_parallel_size == 8
+        and p.pipeline_parallel_size == 1
+        and p.enable_expert_parallel
+        and not getattr(p, "enable_eplb", False)
+        and getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "num_speculative_tokens", None) == 1
+    )
 
 
 def local_expert_config(config):
-    enabled = _dp2_option(config, LOCAL_SHARED_EXPERT)
-    if enabled and not residual_sequence_parallel(config):
+    options = getattr(config, "additional_config", None) or {}
+    local_shared = _dp2_option(config, LOCAL_SHARED_EXPERT)
+    if local_shared and not residual_sequence_parallel(config):
         raise ValueError(f"{LOCAL_SHARED_EXPERT} requires {RESIDUAL_SEQUENCE_PARALLEL}")
-    return enabled
+    plan = options.get(NODE_EXPERT_PLAN)
+    if NODE_EXPERT_PLAN in options:
+        if not isinstance(plan, str) or not plan.strip():
+            raise ValueError(f"{NODE_EXPERT_PLAN} requires a nonempty placement path")
+        if not local_shared or not uses_node_experts(config):
+            raise ValueError(
+                "Node-local experts require V4.1 DP2/TP8/PP1, static EP16, "
+                "a local shared expert and one DSpark draft token"
+            )
+    return local_shared, plan

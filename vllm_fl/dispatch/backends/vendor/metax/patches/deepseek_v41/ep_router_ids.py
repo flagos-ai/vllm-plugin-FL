@@ -116,8 +116,15 @@ def _wrap_forward_impl(original):
         if self.gate is not None and token_shard is None:
             router_logits, _ = self.gate(hidden_states)
         with self._sequence_parallel_context():
+            from vllm_fl.models.deepseek_v41 import node_experts
+
             use_ht = image_route and deepep_ht is not None and deepep_ht.eligible(self)
-            _eager_ep_fence()
+            use_node = (
+                use_ht
+                and getattr(self.routed_experts, "node_experts", None) is not None
+            )
+            if not use_node:
+                _eager_ep_fence()
             if token_shard is not None and not use_ht:
                 raise NotImplementedError(
                     "residual SP requires the common eager HT step"
@@ -134,6 +141,18 @@ def _wrap_forward_impl(original):
                     # Shared experts already require this same full input.
                     shared_experts_input = full_gate_input
                     shared_input_is_full = True
+            if use_node:
+                return node_experts.forward(
+                    self,
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    overlapping,
+                    replica,
+                    token_shard,
+                    deepep_ht._scope,
+                )
             if use_ht:
                 return deepep_ht.forward(
                     self,

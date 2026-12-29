@@ -217,7 +217,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             raise NotImplementedError("V4.1 text uses score routing on every layer")
         self.config = c
         self.residual_sp_enabled = residual_sequence_parallel(vllm_config)
-        self.local_shared_enabled = local_expert_config(vllm_config)
+        self.local_shared_enabled, self.node_expert_plan = local_expert_config(
+            vllm_config
+        )
         if not vllm_config.use_v2_model_runner:
             raise NotImplementedError("V4.1 text requires the V2 GPU model runner")
         if c.hc_mult != 4 or c.num_hidden_layers != 40 or c.hidden_size != 5120:

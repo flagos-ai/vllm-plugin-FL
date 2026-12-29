@@ -200,4 +200,11 @@ def load_text_model_weights(model, weights, *, draft=False):
             replica = layer.ffn.shared_experts.local_replica
             if len(replica.loaded) != 6:
                 raise ValueError(f"incomplete shared-expert replica: {replica.loaded}")
+    plan = getattr(core, "node_expert_plan", None)
+    if plan is not None and not draft:
+        if not local_shared:
+            raise ValueError("node-local experts require W4A8 and local shared experts")
+        from .node_experts import attach
+
+        attach(core, plan)
     return loaded

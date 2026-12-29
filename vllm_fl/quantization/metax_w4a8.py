@@ -118,6 +118,9 @@ class MetaXCompressedTensorsW4A8Method(FusedMoEMethodBase):
                     value.transpose(1, 2).contiguous(), requires_grad=False
                 ),
             )
+        mirror = getattr(layer, "node_experts", None)
+        if mirror is not None:
+            mirror.bind_processed(layer)
         layer._metax_w4a8_processed = True
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
 
