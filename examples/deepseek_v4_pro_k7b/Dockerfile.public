@@ -15,6 +15,7 @@ FROM ${COMPILER_IMAGE}
 ENV PATH=/opt/conda/bin:$PATH PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
 WORKDIR /opt/k7b-plugin
 COPY examples/deepseek_v4_pro_k7b/public-releases.txt examples/deepseek_v4_pro_k7b/install_public.py /opt/k7b-bootstrap/
+ARG K7B_PYPI=pypi
 RUN K7B_IMAGE_BUILD=1 /opt/conda/bin/python -B /opt/k7b-bootstrap/install_public.py
 COPY --from=operators /opt/k7b-runtime /opt/k7b-runtime
 ENV PYTHONPATH=/opt/k7b-runtime

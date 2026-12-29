@@ -167,11 +167,35 @@ esac
         public = (CLIENTS / "Dockerfile.public").read_text()
         self.assertNotIn("METAX_IMAGE", public)
         self.assertNotIn("cr.metax-tech.com", public)
-        args = [line for line in public.splitlines() if line.startswith("ARG ")]
+        args = [
+            line
+            for line in public.splitlines()
+            if line.startswith("ARG ") and "_IMAGE=" in line
+        ]
         self.assertEqual(len(args), 2)
         for line in args:
             self.assertIn("/flagrelease-public/", line)
             self.assertIn(line, (CLIENTS / "Dockerfile").read_text())
+
+    def test_optional_mirror_only_transports_pypi_files(self):
+        import os
+
+        public = runpy.run_path(str(CLIENTS / "install_public.py"))
+        url = public["public_url"]
+        source = "https://files.pythonhosted.org/packages/foo.whl"
+        vendor = "https://repos.metax-tech.com/test.whl"
+        with patch.dict(os.environ, K7B_PYPI="tuna"):
+            self.assertEqual(
+                url(source), "https://pypi.tuna.tsinghua.edu.cn/packages/foo.whl"
+            )
+            self.assertEqual(url(vendor), vendor)
+        with patch.dict(os.environ, K7B_PYPI="pypi"):
+            self.assertEqual(url(source), source)
+        with (
+            patch.dict(os.environ, K7B_PYPI="untrusted"),
+            self.assertRaises(ValueError),
+        ):
+            url(source)
 
     def test_public_download_continues_at_verified_offset(self):
         from io import BytesIO

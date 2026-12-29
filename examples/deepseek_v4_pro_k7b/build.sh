@@ -21,6 +21,7 @@ Use --download with an absolute path only if authorized to obtain 1.66 TB.
 Optional environment:
   METAX_IMAGE / FLAGOS_IMAGE / COMPILER_IMAGE   trusted local or mirror references
   METAX_ARCHIVE / FLAGOS_ARCHIVE / COMPILER_ARCHIVE   matching authorized Docker-save archives
+  K7B_PYPI    pypi (default) or tuna for the same SHA-verified public packages
   K7B_IMAGE   output image tag (default fl-deepseek-v4-pro:k7b)
 The manifest/config IDs are checked before building from the local images.
 HELP
@@ -89,7 +90,7 @@ get_base() {
     fi
     echo "$tag"
 }
-options=(--network default)
+options=(--network default --build-arg "K7B_PYPI=${K7B_PYPI:-pypi}")
 if [[ $flavor == native ]]; then
     native=$(get_base METAX sha256:0bc5a58ee4c691503466787ba9f45410fbdd1f3e77fb2f1ce097edbd9da3c555)
     options=(--network none --build-arg "METAX_IMAGE=$native")

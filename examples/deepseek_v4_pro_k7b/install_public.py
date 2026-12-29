@@ -78,6 +78,19 @@ def download(url, path):
                 time.sleep(2)
 
 
+def public_url(url):
+    # The optional TUNA mirror only transports the exact PyPI artifacts.
+    # Both hosts must match the same release lock before installation.
+    choice = os.environ.get("K7B_PYPI", "pypi")
+    if choice not in ("pypi", "tuna"):
+        raise ValueError("K7B_PYPI must be pypi or tuna")
+    if choice == "tuna" and urlsplit(url).netloc == "files.pythonhosted.org":
+        return url.replace(
+            "https://files.pythonhosted.org/", "https://pypi.tuna.tsinghua.edu.cn/", 1
+        )
+    return url
+
+
 def stage(directory, offline=False):
     releases = pins()
 
@@ -85,7 +98,7 @@ def stage(directory, offline=False):
         url, expected = releases[name]
         path = directory / name
         if not offline and not path.exists():
-            download(url, path)
+            download(public_url(url), path)
         with path.open("rb") as src:
             if file_digest(src, "sha256").hexdigest() != expected:
                 raise ValueError(f"Digest mismatch: {name}")
