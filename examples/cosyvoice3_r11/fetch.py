@@ -9,6 +9,7 @@ import tarfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -52,7 +53,9 @@ def download(url):
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
                 return response.read()
-        except OSError:
+        # A short response body raises HTTPException, not OSError. Discard
+        # partial bytes and retry the same URL before verifying the digest.
+        except (OSError, IncompleteRead):
             if attempt == 2:
                 raise
             time.sleep(2**attempt)

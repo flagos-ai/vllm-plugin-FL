@@ -8,6 +8,7 @@ import runpy
 import tarfile
 import tempfile
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,33 @@ FETCH = runpy.run_path(str(ROOT / "examples/cosyvoice3_r11/fetch.py"))
 
 
 class TestCosyVoiceBuild(unittest.TestCase):
+    @patch("time.sleep")
+    @patch("urllib.request.urlopen")
+    def test_retry_incomplete_read(self, request, sleep):
+        response = request.return_value.__enter__.return_value
+        response.read.side_effect = [IncompleteRead(b"partial"), b"complete"]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "archive"
+            expected = hashlib.sha256(b"complete").hexdigest()
+            FETCH["fetch"](target, "test-url", expected)
+            self.assertEqual(target.read_bytes(), b"complete")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+        sleep.assert_called_once_with(1)
+
+    @patch("time.sleep")
+    @patch("urllib.request.urlopen")
+    def test_partial_archive_never_published(self, request, sleep):
+        response = request.return_value.__enter__.return_value
+        response.read.side_effect = IncompleteRead(b"partial")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "archive"
+            with self.assertRaises(IncompleteRead):
+                FETCH["fetch"](target, "test-url", "missing")
+            self.assertFalse(target.exists())
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
     def test_digest_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "file"
