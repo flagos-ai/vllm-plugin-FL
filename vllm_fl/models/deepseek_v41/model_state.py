@@ -18,6 +18,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .compressor_metadata import prepare_compressor_metadata
+from .config import uses_node_experts
 from .indexer_entry import SHORT_CONTEXT_LIMIT
 
 
@@ -231,6 +232,17 @@ class DeepseekV41ModelState(DefaultModelState):
             if depth or capacity
             else None
         )
+
+    def custom_sampler(self, sampler):
+        # Native V2 invokes this hook after creating the base sampler and
+        # before constructing its rejection sampler. Keep both native objects.
+        if getattr(
+            current_platform, "vendor_name", None
+        ) == "metax" and uses_node_experts(self.vllm_config):
+            from .sampling import stage_sampling_metadata
+
+            stage_sampling_metadata(sampler.sampling_states)
+        return super().custom_sampler(sampler)
 
     def prepare_attn(self, input_batch, *args, **kwargs):
         route = self.indexer_entry_route

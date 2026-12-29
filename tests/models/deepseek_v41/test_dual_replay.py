@@ -70,3 +70,32 @@ def test_replay_uses_agreed_graph_and_current_input(rows, cpu_group):
         bias = 3 if unanimous else 2 if long_entry else 1
         expected = torch.full((rows, 512), 100 * i + bias, dtype=torch.float32)
         torch.testing.assert_close(y.cpu(), expected, rtol=0, atol=0)
+
+
+def test_device_sampling_views_track_reused_request_slots(cpu_group):
+    from vllm.v1.worker.gpu import buffer_utils
+    from vllm.v1.worker.gpu.sample.states import SamplingStates
+
+    from vllm_fl.models.deepseek_v41.sampling import (
+        DeviceSamplingTensor,
+        stage_sampling_metadata,
+    )
+
+    if not buffer_utils.is_uva_available():
+        pytest.skip("the tested profile requires host UVA")
+    state = SamplingStates(max_num_reqs=32, vocab_size=129280)
+    pools = (state.temperature.pool, state.seeds.pool)
+    stage_sampling_metadata(state)
+    assert isinstance(state.temperature, DeviceSamplingTensor)
+    assert isinstance(state.seeds, DeviceSamplingTensor)
+    assert (state.temperature.pool, state.seeds.pool) == pools
+    for i in range(4):
+        temperature = torch.arange(32, dtype=torch.float32) * 0.25 + i
+        seeds = torch.arange(32, dtype=torch.int64) + 2**40 + i
+        state.temperature.cpu.copy_(temperature)
+        state.seeds.cpu.copy_(seeds)
+        state.apply_staged_writes()
+        torch.testing.assert_close(
+            state.temperature.gpu.cpu(), temperature, atol=0, rtol=0
+        )
+        assert torch.equal(state.seeds.gpu.cpu(), seeds)
