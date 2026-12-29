@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
-# Build from the repository root with --build-arg FLAGOS_IMAGE=<authorized FlagOS 0.28 image>.
+# From the PR checkout root on each C550 host:
+# docker build -f examples/deepseek_v4_pro_k7b/Dockerfile -t fl-deepseek-v4-pro:k7b .
+# For authorized mirrors, set --build-arg FLAGOS_IMAGE=<repo>@<same digest>
+# and --build-arg METAX_IMAGE=<repo>@<same digest> as needed.
 # Only the operator and compiler packages listed in export_runtime.py cross stages.
-ARG FLAGOS_IMAGE
+ARG FLAGOS_IMAGE=harbor.baai.ac.cn/flagos-inner-models-release/metax-for-vllm-plugin-fl-0.28@sha256:34dfb5c72b60cf0a7c2c1ff0d73c24cc8bc4314b3b0deb36c51306000d85b6f1
 ARG METAX_IMAGE=cr.metax-tech.com/public-ai-release/maca/vllm-metax@sha256:96bbee871d4ea038b123276eacd65f77825b093b9255157938e0b1628e121f0b
 FROM ${FLAGOS_IMAGE} AS operators
 COPY examples/deepseek_v4_pro_k7b/export_runtime.py /opt/export_runtime.py

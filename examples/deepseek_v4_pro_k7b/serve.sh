@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
-# Run once per node. Each process serves one local TP8 pipeline stage.
+# From this PR's root, build the image as shown in the adjacent Dockerfile.
+# Set MODEL_DIR, NODE_RANK, NODE_IP, MASTER_ADDR, IFACE and ROCE_HCA on each
+# node, then start the same profile on all four hosts (one local TP8 per host):
+# PROFILE=short bash examples/deepseek_v4_pro_k7b/serve.sh
+# On the first stage, check /health and /v1/models on 127.0.0.1:${PORT:-8000}.
+# For an independent profiling deployment pass --trace-dir /output/profile.
+# Set RUN_DIR to a new directory when repeating an earlier profile.
 set -euo pipefail
 : "${MODEL_DIR:?Absolute DeepSeek-V4-Pro-0813-W8A8 directory}"
 : "${NODE_RANK:?Select one pipeline stage (0..3)}"

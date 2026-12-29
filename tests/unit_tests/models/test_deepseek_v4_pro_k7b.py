@@ -53,6 +53,14 @@ def launcher(profile, rank):
 
 
 class TestK7b(unittest.TestCase):
+    def test_component_and_native_images_are_pinned(self):
+        recipes = (CLIENTS / "Dockerfile").read_text().splitlines()
+        names = [line.split("=", 1)[0] for line in recipes if line.startswith("ARG ")]
+        self.assertEqual(names, ["ARG FLAGOS_IMAGE", "ARG METAX_IMAGE"])
+        for line in recipes:
+            if line.startswith("ARG "):
+                self.assertRegex(line, r"@sha256:[a-f0-9]{64}$")
+
     def test_plan(self):
         for profile, ctx in (("short", 8192), ("mid", 17408), ("long", 66560)):
             for rank in range(4):
