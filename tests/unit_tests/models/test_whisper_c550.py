@@ -100,7 +100,9 @@ def args(tmp_path, monkeypatch):
 def test_launch_selects_only_one_gpu_and_preserves_caller(args, monkeypatch):
     monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", "custom_op")
     original = os.environ.copy()
-    cmd, env = serve.build_command(args + ["--port", "8033", "--enforce-eager"])
+    cmd, env = serve.build_command(
+        args + ["--port", "8033", "--enforce-eager", "--profile", "conv"]
+    )
     assert cmd[cmd.index("serve") + 1] == str(Path(args[1]).resolve())
     assert cmd[cmd.index("--port") + 1] == "8033"
     assert cmd[cmd.index("--dtype") + 1] == "float16"
@@ -213,3 +215,60 @@ def test_lazy_registration_is_opt_in(monkeypatch, vendor, opted_in):
         }
     else:
         assert not registered
+
+
+def test_default_wc81a(args, monkeypatch):
+    monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", "stack")
+    _, env = serve.build_command(args)
+    assert env["FL_WHISPER_WC81A"] == "1"
+    assert env["OMP_NUM_THREADS"] == "16"
+    assert "stack" not in env["VLLM_FL_FLAGOS_BLACKLIST_APPEND"].split(",")
+
+
+wc = _load("whisper_wc81a", "vllm_fl/models/whisper_wc81a.py")
+
+
+def test_wc81a_registrar_preserves_fallback():
+    def stack(tensors, dim):
+        return torch.stack(tensors, dim)
+
+    def norm(*args):
+        return args
+
+    cfg = (("stack", stack), ("native_layer_norm", norm), ("untouched", stack))
+    reg = wc.wc81a_registrar(lambda config: config)(cfg)
+    assert reg[2] == cfg[2] and cfg[0][1] is stack
+    assert reg[0][1].__name__ == "stack" and reg[1][1].__name__ == "norm"
+    x = torch.arange(20).view(5, 4).T
+    assert torch.equal(reg[0][1]([x, x], 1), torch.stack([x, x], 1))
+    assert reg[1][1](x, (4,))[0] is x
+    with pytest.raises(RuntimeError):
+        wc.wc81a_registrar(lambda config: config)(cfg[1:])
+
+
+def test_slot_bounds_layout_and_dtype():
+    from types import SimpleNamespace
+
+    def fake(*shape, dtype=torch.float16):
+        return SimpleNamespace(
+            device="cuda",
+            dtype=dtype,
+            layout=torch.strided,
+            shape=shape,
+            ndim=len(shape),
+            is_cuda=True,
+            is_neg=lambda: False,
+            is_conj=lambda: False,
+            numel=lambda: shape[0],
+        )
+
+    key = fake(6, 20, 64)
+    kc = fake(3, 16, 20, 64)
+
+    def check(n, kind=torch.int64, mode="auto"):
+        return wc.supports_kv(key, key, kc, kc, fake(n, dtype=kind), mode, torch)
+
+    assert check(0) and check(5) and check(6, torch.int32)
+    assert not check(7) and not check(5, torch.float32) and not check(4, mode="fp8")
+    kc.shape = (2, 16, 8, 128)
+    assert not check(1)
