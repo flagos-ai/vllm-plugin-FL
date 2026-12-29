@@ -10,25 +10,7 @@ import pytest
 import torch
 
 
-@pytest.mark.gpu
-def test_nvidia_bf16_silu_rounding():
-    from tests.utils.device_utils import get_backend
-
-    if get_backend() != "nvidia":
-        pytest.skip("Requires the native vLLM CUDA activation")
-
-    from vllm_fl.dispatch.backends.flaggems.impl.activation import silu_and_mul_flaggems
-
-    # Qwen4 FP8 experts use BF16 activations with a 512-wide intermediate.
-    rng = torch.Generator().manual_seed(719)
-    x = torch.randn((76, 1024), generator=rng, dtype=torch.bfloat16).cuda()
-    expected = x.new_empty((76, 512))
-    torch.ops._C.silu_and_mul(expected, x)
-    actual = silu_and_mul_flaggems(None, x)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("mode", ["bf16", "w8a8"])
+@pytest.mark.parametrize("mode", ["bf16", "w8a8", "silu"])
 @pytest.mark.gpu
 def test_nvidia_moe_parity(mode):
     from tests.utils.device_utils import get_backend
@@ -43,6 +25,24 @@ def test_nvidia_moe_parity(mode):
         timeout=360,
         env=dict(os.environ, USE_FLAGGEMS="1"),
     )
+
+
+def _check_silu_rounding():
+    import vllm._C_stable_libtorch  # noqa: F401
+
+    from vllm_fl.dispatch.backends.flaggems.impl.activation import silu_and_mul_flaggems
+    from vllm_fl.worker.runtime import _initialize_fl_runtime
+
+    # Qwen4 FP8 experts use BF16 activations with a 512-wide intermediate.
+    torch.cuda.set_device(0)
+    rng = torch.Generator().manual_seed(719)
+    x = torch.randn((76, 1024), generator=rng, dtype=torch.bfloat16).cuda()
+    expected = x.new_empty((76, 512))
+    torch.ops._C.silu_and_mul(expected, x)
+
+    _initialize_fl_runtime(0)
+    actual = silu_and_mul_flaggems(None, x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _check_experts(quantized):
@@ -276,4 +276,7 @@ def _check_experts(quantized):
 
 
 if __name__ == "__main__":
-    _check_experts(sys.argv[1] == "w8a8")
+    if sys.argv[1] == "silu":
+        _check_silu_rounding()
+    else:
+        _check_experts(sys.argv[1] == "w8a8")
