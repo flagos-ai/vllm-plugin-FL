@@ -41,6 +41,7 @@ IMAGE='harbor.baai.ac.cn/plugin/nvidia001-gems5.6.0.dev0.gbc97c4f-tree0.8.0-trit
 docker pull "$IMAGE"
 docker run --rm --gpus '"device=0,1"' --shm-size=32g \
   -p 127.0.0.1:8000:8000 -e HF_HUB_OFFLINE=1 \
+  -e VLLM_FL_FLAGOS_BLACKLIST_APPEND=mul \
   -v "${MODEL_DIR:?Set MODEL_DIR}:/models/Qwen4-35B-A3B:ro" \
   "$IMAGE" /models/Qwen4-35B-A3B --served-model-name Qwen4-35B-A3B \
   --host 0.0.0.0 --port 8000 --tensor-parallel-size 2 --max-model-len 32768 \
@@ -52,8 +53,10 @@ docker run --rm --gpus '"device=0,1"' --shm-size=32g \
 ```
 
 Check `curl -f http://127.0.0.1:8000/health` after initial kernel compilation.
-Omit `--enforce-eager` for CUDA Graph mode. Use a fresh cache for a new
-runtime. For multi-node or model-specific options, see the notes below.
+Omit `--enforce-eager` for CUDA Graph mode. Keep the appended
+[`mul` exclusion](#nvidia-operator-exclusions) in both modes with this image.
+Use a fresh cache for a new runtime. See below for multi-node and
+model-specific options.
 
 ### Scope of the Qwen4 example
 
