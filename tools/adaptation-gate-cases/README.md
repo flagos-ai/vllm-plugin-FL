@@ -4,8 +4,8 @@
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `Qwen3.6-27B` | eager  | 1 | 1 | 8 | 8 | 4+4 | 26 |
 | `Qwen3.6-27B` | graph  | 1 | 1 | 8 | 8 | 4+4 | 26 |
-| `Qwen3.6-35B-A3B` | eager | 1 | 1 | 8 | 8 |  4+4 | 26 |
-| `Qwen3.6-35B-A3B` | graph | 1 | 1 | 8 | 8 |  4+4 | 26 |
+| `Qwen4-35B-A3B` | eager | 1 | 1 | 8 | 8 |  4+4 | 26 |
+| `Qwen4-35B-A3B` | graph | 1 | 1 | 8 | 8 |  4+4 | 26 |
 
 Each mode contains five pytest scenarios and sends 26 requests in total. The
 table counts requests; each concurrent scenario sends eight requests.
@@ -78,7 +78,7 @@ once with eager execution and once with graph execution; stop the current
 service before switching modes:
 
 - `/models/Qwen3.6-27B`
-- `/models/Qwen3.6-35B-A3B`
+- `/models/Qwen4-35B-A3B`
 - `eager`
 - `graph`
 
