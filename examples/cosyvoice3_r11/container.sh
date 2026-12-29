@@ -39,6 +39,14 @@ PY
 echo "5e88a8bee5ade9caabda73170f3a1db0d899d2bd674be2d6a2756c6cbdd3e0f8  /root/.flagtree/metax/metaxTritonPlugin.so" | sha256sum -c -
 mkdir "$CV3_ENV" "$inputs"
 cat requirements/cosyvoice3-*.txt > "$inputs/overlay.txt"
+# vLLM imports setuptools_rust during metadata generation even for the empty target.
+cat >> "$inputs/overlay.txt" <<'BUILD'
+semantic-version==2.10.0
+setuptools-rust==1.12.0
+setuptools==80.9.0
+setuptools-scm==8.3.1
+wheel==0.46.3
+BUILD
 python -B examples/cosyvoice3_r11/fetch.py "$inputs" --lock "$inputs/overlay.txt"
 mv "$inputs/CosyVoice" "$CV3_ENV/CosyVoice"
 
@@ -49,7 +57,10 @@ curl -fLsS --retry 3 --connect-timeout 20 "https://pypi.tuna.tsinghua.edu.cn/$pa
     curl -fLsS --retry 3 "https://files.pythonhosted.org/$path" -o "$src"
 echo "ac96dd0ec5be9c13f2aa4bfb50498c4727110406f6e4980b58a4097e4d18634a  $src" | sha256sum -c -
 export PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.28.0 CARGO_NET_OFFLINE=true \
+# Keep build backends out of both the base and the inference venv.
+python -m pip install --no-deps --target "$inputs/build" \
+    "$inputs"/downloads/{semantic_version,setuptools_rust,setuptools,setuptools_scm,wheel}-*.whl
+PYTHONPATH="$inputs/build" VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.28.0 CARGO_NET_OFFLINE=true \
     python -m pip install --no-deps --no-build-isolation --target "$engine" "$src"
 (
     cd "$inputs/FlagTree"
