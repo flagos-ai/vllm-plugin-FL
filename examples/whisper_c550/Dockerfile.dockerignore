@@ -15,3 +15,5 @@ examples/**
 **/.env*
 **/*.key
 **/*.pem
+!wheels/
+!wheels/*.whl

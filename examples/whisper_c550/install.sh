@@ -19,7 +19,7 @@ for name, expected in {"vllm":"0.32.0+empty", "torch":"2.10.0+metax3.9.0.8",
     if actual != expected:
         raise SystemExit(f"{name} {actual} != {expected}. Use the pinned Dockerfile.")
 PY
-python -m pip install --no-deps -r examples/whisper_c550/requirements.txt
+python -m pip install --no-deps --only-binary=:all: --no-cache-dir --require-hashes -r examples/whisper_c550/requirements.txt
 python -m pip install --no-deps --no-build-isolation --force-reinstall .
 python - <<'PY'
 from importlib.metadata import entry_points
