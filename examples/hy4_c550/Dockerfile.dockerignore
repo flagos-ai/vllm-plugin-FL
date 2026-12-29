@@ -19,8 +19,8 @@ examples/**
 **/*.key
 **/*.pem
 **/.env*
-!hy4-sources/
-hy4-sources/**
-!hy4-sources/src.tgz
-!hy4-sources/operators.tgz
-!hy4-sources/json.hpp
+!examples/hy4_c550/sources/
+examples/hy4_c550/sources/**
+!examples/hy4_c550/sources/src.tgz
+!examples/hy4_c550/sources/operators.tgz
+!examples/hy4_c550/sources/json.hpp

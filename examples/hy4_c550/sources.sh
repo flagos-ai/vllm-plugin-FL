@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Fetch the same three public build inputs on any connected host.
-# Copy only these files to hy4-sources/ in the PR checkout for a networkless RUN.
+# Copy only these files to examples/hy4_c550/sources/ in the PR checkout for a networkless RUN.
 set -euo pipefail
 action=${1:-fetch}
 dest=${2:?Usage: sources.sh fetch|check DESTINATION}

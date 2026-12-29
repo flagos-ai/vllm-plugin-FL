@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 case ${1:-} in
     --providers)
-        sources=${2:?Expected the BuildKit source directory}
+        sources=${2:?Expected the provider source directory}
         if [[ -d $sources ]]; then
             bash examples/hy4_c550/sources.sh check "$sources"
         else
