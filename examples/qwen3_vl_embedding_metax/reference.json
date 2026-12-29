@@ -1,0 +1,56 @@
+{
+  "workloads": {
+    "1024": {
+      "total": 1068031,
+      "lengths": "ec3a44e146aa17c322e567e377eab03c424ed383d2b84c1ebfdbf3f5d104f8c8",
+      "warmup": "515f237b34ce08716a85e85a31d2ae38966e799e3f8990d2ed5d16b1c41e14cb",
+      "profiled": "3170417e8d408ea802eda97db7d81fd815f876e9d7791308e053dccbd219f960"
+    },
+    "4096": {
+      "total": 4213759,
+      "lengths": "a66a300f4d6ea5735bdeaaadf17335b1351d09e031ac193c5724cd3320b4f4e1",
+      "warmup": "3109d049eb64e83ca441aa077ea457d5f416f40dd5d9f256e7fe6505bfc013d0",
+      "profiled": "64ebf2f367c33d3482813d2eb710d217c7c3848dc773c9ae69cccc0c7680fd0f"
+    },
+    "16384": {
+      "total": 16796671,
+      "lengths": "1c46a9aec6398f79f271fa9b2f5894776b291ad234f57306c0eb820707f5547c",
+      "warmup": "d91385edb6ef9028771a5a3bdee99d94b64f9cd5ee9beb0e8acdcf56d2484e88",
+      "profiled": "99daf975f4d2e372a39525552111273a16227a3f2e662e54a9bb1ff089396b1c"
+    }
+  },
+  "operators": {
+    "1": "aten::mm",
+    "2": "FlashAttnVarlenFunc",
+    "3": "vllm.model_executor.layers.activation.SiluAndMul.forward_native",
+    "4": "_C::fused_add_rms_norm",
+    "5": "aten::addmm",
+    "6": "vllm.model_executor.layers.rotary_embedding.common.ApplyRotaryEmb.forward_static",
+    "7": "_C::rms_norm",
+    "8": "_C_cache_ops::reshape_and_cache_flash",
+    "9": "vllm.model_executor.layers.rotary_embedding.mrope.MRotaryEmbedding.forward_native",
+    "10": "aten::gather",
+    "11": "vllm.model_executor.layers.rotary_embedding.common.ApplyRotaryEmb.forward_static",
+    "12": "FlashAttnVarlenFunc",
+    "13": "_C::rms_norm",
+    "14": "aten::copy_",
+    "15": "aten::fill_",
+    "16": "aten::index",
+    "17": "aten::cumsum",
+    "18": "aten::add",
+    "19": "aten::sub",
+    "20": "vllm.v1.worker.block_table.ComputeSlotMappingKernel.kernel",
+    "21": "aten::div",
+    "22": "aten::linalg_vector_norm",
+    "23": "vllm.model_executor.layers.rotary_embedding.mrope.MRotaryEmbedding.forward_native",
+    "24": "aten::clamp_min"
+  },
+  "datasets": {
+    "scifact/corpus.jsonl": "f0d32db0d156b526d75921ed7a76f2cb912902631c87248c5c97c617bad0b60c",
+    "scifact/queries.jsonl": "9db7df096f7414435d52bafcbacf814c30cea50eb565c1e8fa6d11440759bba8",
+    "scifact/qrels/test.jsonl": "da33fc0edc7447d43908ea92bf11de010e361ac43228295f09bdcd33ce14730c",
+    "arguana/corpus.jsonl": "c5cb4da0f464e93f19577bf4cfb18e9833c3725da12631eb53554628013b0aa9",
+    "arguana/queries.jsonl": "963c899dd307c9d32416ef47d0701f0be778daeac610af71d735df0d789371a4",
+    "arguana/qrels/test.jsonl": "391101246d5b5c404222b6ea408fa3924f0b6c6569c99aac028e29c882174b77"
+  }
+}

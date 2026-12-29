@@ -41,13 +41,36 @@ print(json.dumps({
 }, separators=(",", ":")))
 PY
 )
+# Use the measured processor budget only on the E1 reproduction path.
+# All evaluation batches contain text, including the chat benchmarks.
+name=Qwen3-VL-Embedding-8B
+mm=(--limit-mm-per-prompt '{"image":0,"video":0}')
+case ${E1_PRESET:-text} in
+    text) ;;
+    archive|retrieval)
+        mm=(--limit-mm-per-prompt '{"image":2,"video":1}'
+            --mm-processor-kwargs '{"min_pixels":4096,"max_pixels":802816,"max_frames":8}')
+        if [[ $E1_PRESET == retrieval ]]; then name=Qwen/$name; fi ;;
+    *) echo 'E1_PRESET must be text, archive or retrieval' >&2; exit 2 ;;
+esac
 cmd=(python3 -m vllm.entrypoints.cli.main serve "$MODEL_DIR"
-     --host 127.0.0.1 --port "$PORT" --served-model-name Qwen3-VL-Embedding-8B
+     --host 127.0.0.1 --port "$PORT" --served-model-name "$name"
      --runner pooling --convert embed --dtype bfloat16 --kv-cache-dtype auto
      --tensor-parallel-size 1 --block-size 16 --max-model-len 73728
      --max-num-seqs 512 --max-num-batched-tokens 2048 --seed 0
      --enable-chunked-prefill --no-enable-prefix-caching
-     --limit-mm-per-prompt '{"image":0,"video":0}' --compilation-config "$graph")
+     "${mm[@]}" --compilation-config "$graph")
+if [[ -n ${E1_TRACE_DIR:-} ]]; then
+    conf=$(python3 -B - "$E1_TRACE_DIR" <<'PYTHON'
+import json
+import sys
+print(json.dumps(dict(profiler="torch", torch_profiler_dir=sys.argv[1],
+                      torch_profiler_with_stack=False,
+                      torch_profiler_record_shapes=True, ignore_frontend=True)))
+PYTHON
+)
+    cmd+=(--profiler-config "$conf")
+fi
 if [[ ${1:-} == --dry-run ]]; then
     printf '%q ' "${cmd[@]}"
     printf '\n'

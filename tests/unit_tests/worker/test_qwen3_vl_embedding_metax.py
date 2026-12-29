@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Standalone CPU contracts and an optional C550 write check."""
 
+import csv
+import hashlib
 import importlib.util
 import json
 import math
@@ -8,6 +10,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -29,6 +32,8 @@ def load(path):
 
 
 profile = load(MODEL)
+evaluate = load(LAUNCH.with_name("evaluate.py"))
+retrieval = load(LAUNCH.with_name("retrieval.py"))
 
 
 class Tensor:
@@ -160,6 +165,130 @@ class ProfileTests(unittest.TestCase):
             result = subprocess.run(args, env={**env, **invalid}, capture_output=True)
             self.assertEqual(result.returncode, 2)
 
+    def test_presets(self):
+        args = ["bash", str(LAUNCH), "--dry-run"]
+        for preset, model in (
+            ("archive", evaluate.MODEL),
+            ("retrieval", "Qwen/" + evaluate.MODEL),
+        ):
+            env = dict(
+                os.environ,
+                MODEL_DIR="/model",
+                PORT="12345",
+                GPU="0",
+                E1_PRESET=preset,
+                E1_TRACE_DIR="/work/traces",
+            )
+            command = shlex.split(subprocess.check_output(args, env=env, text=True))
+            self.assertEqual(command[command.index("--served-model-name") + 1], model)
+            self.assertEqual(
+                json.loads(command[command.index("--limit-mm-per-prompt") + 1]),
+                dict(image=2, video=1),
+            )
+            self.assertEqual(
+                json.loads(command[command.index("--profiler-config") + 1])[
+                    "torch_profiler_dir"
+                ],
+                "/work/traces",
+            )
+            self.assertEqual(
+                command[command.index("--max-num-batched-tokens") + 1], "2048"
+            )
+
+    def test_workload_checks(self):
+        for length in (1024, 4096, 16384):
+            with patch.dict(os.environ, PORT="12345"):
+                cmd = evaluate.benchmark_command(length, Path("/results"))
+            for flag, expected in (
+                ("--max-concurrency", "8"),
+                ("--random-input-len", str(length)),
+                ("--num-prompts", "1024"),
+            ):
+                self.assertEqual(cmd[cmd.index(flag) + 1], expected)
+        sizes = [1043] * 1024
+        sizes[0] -= 1
+        ref = dict(
+            total=sum(sizes), lengths=hashlib.sha256(evaluate.encode(sizes)).hexdigest()
+        )
+        response = dict(
+            num_prompts=1024,
+            completed=1024,
+            max_concurrency=8,
+            model_id=evaluate.MODEL,
+            tokenizer_id="/model",
+            total_input_tokens=sum(sizes),
+            errors=[""] * 1024,
+            backend=evaluate.BACKEND,
+            input_lens=sizes,
+            latencies=[0.125] * 1024,
+            duration=16,
+            mean_e2el_ms=125,
+            p99_e2el_ms=125,
+            total_token_throughput=sum(sizes) / 16,
+        )
+        with patch.dict(evaluate.REFERENCE["workloads"], {"1024": ref}):
+            self.assertTrue(evaluate.benchmark_metrics(1024, response)["passed"])
+            for invalid in (
+                dict(input_lens=sizes[::-1]),
+                dict(completed=1023),
+                dict(mean_e2el_ms=100),
+                dict(errors=[""] * 1023 + ["failed"]),
+            ):
+                with self.assertRaises(ValueError):
+                    evaluate.benchmark_metrics(1024, {**response, **invalid})
+
+    def test_self_match_and_missing_target(self):
+        self.assertEqual(retrieval.ndcg("same", ["same", "y"], {"y"}, True), 1)
+        self.assertAlmostEqual(
+            retrieval.ndcg("same", ["same", "y"], {"y"}, False), 1 / math.log2(3)
+        )
+        self.assertEqual(retrieval.ndcg("x", ["y"], {"absent"}, True), 0)
+        self.assertEqual(retrieval.ndcg("x", list(range(11)), {10}, False), 0)
+
+    def test_batched_vectors(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("requires numpy")
+
+        def local_reply(endpoint, body):
+            self.assertEqual(endpoint, "v1/embeddings")
+            batch = json.loads(body)["input"]
+            data = []
+            for i, text in enumerate(batch):
+                vector = [0.0] * 4096
+                vector[int(text)] = 1.0
+                data.append(dict(index=i, embedding=vector))
+            return json.dumps(dict(model="test", data=data[::-1])).encode()
+
+        receipts = []
+        texts = [str(i) for i in range(17)]
+        result = retrieval.embed(texts, "test", local_reply, receipts)
+        np.testing.assert_array_equal(result.argmax(axis=1), np.arange(17))
+        self.assertEqual([r["batch"] for r in receipts], [16, 1])
+        with self.assertRaises(ValueError):
+            retrieval.embed(["0"], "different", local_reply, [])
+
+    def test_review_rejects_missing_or_unproven_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "review.csv"
+
+            def table(count, evidence):
+                with path.open("w", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["id", "function", "decision", "evidence"])
+                    for k, v in list(evaluate.REFERENCE["operators"].items())[:count]:
+                        writer.writerow(
+                            [k, v, "hit" if int(k) <= 19 else "mixed", evidence]
+                        )
+
+            table(24, "test evidence")
+            self.assertFalse(evaluate.review(path)["passed"])
+            for count, evidence in ((23, "incomplete"), (24, " ")):
+                table(count, evidence)
+                with self.assertRaises(ValueError):
+                    evaluate.review(path)
+
     def test_store_address_math(self):
         # Replay each lane of the actual Triton function with scalar stand-ins.
         # Compare the entire allocation, including holes and both guard pages.
@@ -177,9 +306,10 @@ class ProfileTests(unittest.TestCase):
 
         tl = ModuleType("triton.language")
         tl.int64 = int
+        tl.constexpr = int
         tl.load = lambda p: p.data[p.offset]
         tl.store = lambda p, x: p.data.__setitem__(p.offset, x)
-        tl.program_id = lambda axis: tl.token
+        tl.program_id = lambda axis: tl.token if axis == 0 else tl.head
         tl.arange = lambda start, end: tl.lane
         triton = ModuleType("triton")
         triton.language = tl
@@ -200,7 +330,7 @@ class ProfileTests(unittest.TestCase):
         for token, slot in enumerate(slots):
             tl.token = token
             for col in range(1024):
-                tl.lane = col
+                tl.head, tl.lane = divmod(col, 128)
                 store(
                     Pointer(k),
                     Pointer(v),
@@ -243,6 +373,38 @@ class ProfileTests(unittest.TestCase):
             if slot >= 0:
                 expected[1 + slot // 16, slot % 16] = torch.cat((key[i], value[i]), -1)
         self.assertTrue(torch.equal(buf, expected))
+
+    @unittest.skipUnless(os.getenv("RUN_C550_TESTS") == "1", "requires C550")
+    def test_cached_graph_reads_current_slots(self):
+        import torch
+
+        self.assertIn("metax", torch.__version__.lower())
+        writer = load(KERNEL).write_packed
+        raw = torch.randn(304, 3, 8, 128, device="cuda", dtype=torch.bfloat16)
+        key, value = raw[:, 1], raw[:, 2]
+        view = torch.zeros(22, 16, 8, 256, device="cuda", dtype=torch.bfloat16)
+        kc = view[1:-1, :, :, :128]
+        mapping = torch.arange(297, dtype=torch.long, device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            writer(key, value, kc, mapping)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            writer(key, value, kc, mapping)
+        for shift in (0, 7):
+            slots = [-1 if i % 11 == 0 else (i + shift) % 297 for i in range(297)]
+            view.zero_()
+            mapping.copy_(torch.tensor(slots, device="cuda", dtype=torch.long))
+            graph.replay()
+            expected = torch.zeros_like(view)
+            valid = mapping >= 0
+            dst = mapping[valid]
+            expected[1 + dst // 16, dst % 16] = torch.cat(
+                (key[:297][valid], value[:297][valid]), dim=-1
+            )
+            self.assertTrue(torch.equal(view, expected))
 
 
 if __name__ == "__main__":
