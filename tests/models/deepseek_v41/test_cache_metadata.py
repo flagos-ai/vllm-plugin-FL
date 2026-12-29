@@ -79,7 +79,10 @@ def test_real_query_metadata_pads_and_clears_previous_batch():
         actual.for_num_tokens(41)
 
 
-def test_causal_205_rows_after_full_batch():
+def test_causal_205_rows_after_full_batch(monkeypatch):
+    from vllm_fl.models.deepseek_v41 import cache
+
+    monkeypatch.setattr(cache, "USE_C550_DP8_1K_TUNING", True)
     device = torch.device("cuda")
     spec = SlidingWindowMLASpec(
         block_size=64,
@@ -118,7 +121,13 @@ def test_causal_205_rows_after_full_batch():
         )
         return builder.build(0, c)
 
-    build(256)
+    full = build(256)
+    assert full.prefill_spans == ((0, 0, 256),)
+    expected_lengths = torch.arange(1, 257, dtype=torch.int32).clamp(max=128)
+    torch.testing.assert_close(full.scan_lengths.cpu(), expected_lengths)
+    torch.testing.assert_close(
+        full.context_lens.cpu(), torch.arange(1, 257, dtype=torch.int32)
+    )
     actual = build(205).for_num_tokens(256)
     torch.testing.assert_close(
         actual.slot_mapping[:205].cpu(),
@@ -127,6 +136,8 @@ def test_causal_205_rows_after_full_batch():
         atol=0,
     )
     assert (actual.token_to_req[:205] == 0).all()
+    assert actual.scan_lengths is None
+    assert actual.prefill_spans is None
     assert (actual.slot_mapping[205:] == -1).all()
     assert (actual.token_to_req[205:] == -1).all()
     assert (actual.swa_indices[205:] == -1).all()

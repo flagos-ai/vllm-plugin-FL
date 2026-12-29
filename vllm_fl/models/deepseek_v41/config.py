@@ -2,6 +2,28 @@
 """Workspace sizes for the V4.1 sparse indexer."""
 
 INDEXER_LIMIT = "deepseek_v41_indexer_max_context"
+SHARE_INDEXER_WORKSPACE = "deepseek_v41_share_indexer_workspace"
+SMALL_HEAD_ATTENTION = "deepseek_v41_small_head_attention"
+
+
+def small_head_attention(config):
+    return _dp2_option(config, SMALL_HEAD_ATTENTION)
+
+
+def share_indexer_workspace(config):
+    return _dp2_option(config, SHARE_INDEXER_WORKSPACE)
+
+
+def _dp2_option(config, name):
+    enabled = (getattr(config, "additional_config", None) or {}).get(name, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"{name} must be a bool")
+    if enabled and (
+        config.parallel_config.tensor_parallel_size != 8
+        or config.parallel_config.data_parallel_size != 2
+    ):
+        raise ValueError(f"{name} is restricted to the DP2/TP8 deployment")
+    return enabled
 
 
 def indexer_max_context(config):

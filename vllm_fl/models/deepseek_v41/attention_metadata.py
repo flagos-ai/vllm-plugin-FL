@@ -59,7 +59,7 @@ def pad_cache_metadata(slots, positions, lengths, requests, swa, tables, valid_r
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ACTIVE_ROWS"])
 def _cache_metadata_kernel(
     POS,
     QUERY,
@@ -70,6 +70,7 @@ def _cache_metadata_kernel(
     SLOTS,
     GROUP_POS,
     LENGTHS,
+    SCAN_LENGTHS,
     SWA,
     TOKEN_TABLES,
     ACTUAL,
@@ -79,6 +80,7 @@ def _cache_metadata_kernel(
     TABLE_COLUMNS: tl.constexpr,
     SWA_STRIDE: tl.constexpr,
     TOKEN_TABLE_STRIDE: tl.constexpr,
+    TOKEN_TABLE_COLUMNS: tl.constexpr,
     LOGICAL_BLOCK: tl.constexpr,
     RATIO: tl.constexpr,
     HAS_POS: tl.constexpr,
@@ -88,9 +90,33 @@ def _cache_metadata_kernel(
     CAUSAL: tl.constexpr,
     SWA_WIDTH: tl.constexpr,
     SWA_TILE: tl.constexpr,
+    SCAN_WIDTH: tl.constexpr,
+    REQUEST_OUT=None,
+    ACTIVE_ROWS=0,
+    BUILDER_PADDING: tl.constexpr = False,
+    PAD_TABLE_TILE: tl.constexpr = 1,
 ):
     token = tl.program_id(0).to(tl.int64)
+    if BUILDER_PADDING:  # noqa: SIM102 - constexpr eliminates the entire branch
+        if token >= ACTIVE_ROWS:
+            tl.store(SLOTS + token, -1)
+            tl.store(GROUP_POS + token, 0)
+            tl.store(LENGTHS + token, 0)
+            tl.store(REQUEST_OUT + token, -1)
+            if HAS_SWA:
+                columns = tl.arange(0, SWA_TILE)
+                tl.store(SWA + token * SWA_STRIDE + columns, -1, columns < SWA_WIDTH)
+            if HAS_TABLES:
+                columns = tl.arange(0, PAD_TABLE_TILE)
+                tl.store(
+                    TOKEN_TABLES + token * TOKEN_TABLE_STRIDE + columns,
+                    -1,
+                    columns < TOKEN_TABLE_STRIDE,
+                )
+            return
     request = tl.load(REQUESTS + token).to(tl.int64)
+    if BUILDER_PADDING:
+        tl.store(REQUEST_OUT + token, request)
     raw_slot = tl.load(ORIGINAL_SLOTS + token)
     valid = (token < ACTUAL) & (raw_slot >= 0) & (request >= 0) & (request < NREQS)
     begin = tl.load(QUERY + request, valid, other=0).to(tl.int64)
@@ -112,7 +138,10 @@ def _cache_metadata_kernel(
     closed = (position + 1) % RATIO == 0
     tl.store(SLOTS + token, tl.where(valid & closed, physical, -1))
     tl.store(GROUP_POS + token, tl.where(valid, position // RATIO * RATIO, 0))
-    tl.store(LENGTHS + token, tl.where(valid, (position + 1) // RATIO, 0))
+    context = tl.where(valid, (position + 1) // RATIO, 0)
+    tl.store(LENGTHS + token, context)
+    if SCAN_WIDTH:
+        tl.store(SCAN_LENGTHS + token, tl.minimum(context, SCAN_WIDTH))
     if HAS_SWA:
         offset = tl.arange(0, SWA_TILE)
         seq_len = tl.load(SEQ + request, valid, other=0).to(tl.int64)
@@ -141,14 +170,14 @@ def _cache_metadata_kernel(
         cols = tl.arange(0, TABLE_TILE)
         block = tl.load(
             TABLE + request * TABLE_STRIDE + cols,
-            valid & (cols < TABLE_COLUMNS),
+            valid & (cols < TOKEN_TABLE_COLUMNS),
             other=-1,
         )
         block = tl.where((block >= 0) & (block < NBLOCKS), block, -1)
         tl.store(
             TOKEN_TABLES + token * TOKEN_TABLE_STRIDE + cols,
             block,
-            cols < TABLE_COLUMNS,
+            cols < TOKEN_TABLE_COLUMNS,
         )
 
 
@@ -200,20 +229,22 @@ def _vector(value, length, dtypes, device, name):
 
 
 def _no_alias(outputs, inputs):
-    for index, output in enumerate(outputs):
+    # Storage identity is sufficient for this contract. Compute each pointer
+    # once, including when multiple views of an input share the same storage.
+    seen = {
+        item.untyped_storage().data_ptr()
+        for item in inputs
+        if item is not None and item.numel()
+    }
+    for output in outputs:
         if output is None or not output.numel():
             continue
-        others = inputs + outputs[:index] + outputs[index + 1 :]
-        if any(
-            other is not None
-            and other.numel()
-            and output.untyped_storage().data_ptr()
-            == other.untyped_storage().data_ptr()
-            for other in others
-        ):
+        ptr = output.untyped_storage().data_ptr()
+        if ptr in seen:
             raise ValueError(
                 "metadata output buffers must not alias any input or each other"
             )
+        seen.add(ptr)
 
 
 def prepare_cache_metadata(
@@ -234,7 +265,10 @@ def prepare_cache_metadata(
     *,
     swa_indices_out=None,
     token_tables_out=None,
+    scan_lengths_out=None,
+    scan_width=0,
     causal=True,
+    _builder_requests=None,
 ):
     """Fill stable caller-owned cache addresses, grouped positions and context lengths.
 
@@ -296,6 +330,11 @@ def prepare_cache_metadata(
     _vector(slot_out, n, (torch.int64,), device, "slot_out")
     _vector(group_positions_out, n, (torch.int64,), device, "group_positions_out")
     _vector(lengths_out, n, (torch.int32,), device, "lengths_out")
+    if scan_lengths_out is not None:
+        _scalar(scan_width, "scan_width", 1)
+        if not causal:
+            raise ValueError("per-query scan lengths require causal metadata")
+        _vector(scan_lengths_out, n, (torch.int32,), device, "scan_lengths_out")
     if swa_indices_out is not None:
         if (
             not isinstance(swa_indices_out, torch.Tensor)
@@ -318,14 +357,16 @@ def prepare_cache_metadata(
             )
     if token_tables_out is not None and (
         not isinstance(token_tables_out, torch.Tensor)
-        or token_tables_out.shape != (n, block_table.shape[1])
+        or token_tables_out.ndim != 2
+        or token_tables_out.shape[0] != n
+        or not 0 < token_tables_out.shape[1] <= block_table.shape[1]
         or token_tables_out.dtype != torch.int32
         or (token_tables_out.device != device)
         or (token_tables_out.stride(1) != 1)
-        or (token_tables_out.stride(0) < block_table.shape[1])
+        or (token_tables_out.stride(0) < token_tables_out.shape[1])
     ):
         raise ValueError(
-            "per-token table output must be padded-row INT32 [N,table_columns]"
+            "per-token table output must be padded-row INT32 [N,prefix_columns]"
         )
     inputs = [
         positions,
@@ -339,13 +380,15 @@ def prepare_cache_metadata(
         slot_out,
         group_positions_out,
         lengths_out,
+        scan_lengths_out,
         swa_indices_out,
         token_tables_out,
     ]
     _no_alias(outputs, inputs)
-    if n:
+    capacity = n if _builder_requests is None else _builder_requests.numel()
+    if capacity:
         with torch.cuda.device(device):
-            _cache_metadata_kernel[(n,)](
+            _cache_metadata_kernel[(capacity,)](
                 positions if positions is not None else original_slots,
                 query_start_loc,
                 seq_lens,
@@ -355,6 +398,7 @@ def prepare_cache_metadata(
                 slot_out,
                 group_positions_out,
                 lengths_out,
+                scan_lengths_out if scan_lengths_out is not None else lengths_out,
                 swa_indices_out if swa_indices_out is not None else slot_out,
                 token_tables_out if token_tables_out is not None else slot_out,
                 num_actual_tokens,
@@ -364,18 +408,30 @@ def prepare_cache_metadata(
                 block_table.shape[1],
                 swa_indices_out.stride(0) if swa_indices_out is not None else 1,
                 token_tables_out.stride(0) if token_tables_out is not None else 1,
+                token_tables_out.shape[1] if token_tables_out is not None else 0,
                 logical_block_size,
                 compress_ratio,
                 positions is not None,
                 swa_indices_out is not None,
                 token_tables_out is not None,
-                triton.next_power_of_2(block_table.shape[1]),
+                triton.next_power_of_2(token_tables_out.shape[1])
+                if token_tables_out is not None
+                else 1,
                 causal,
                 swa_indices_out.shape[-1] if swa_indices_out is not None else 128,
                 (
                     triton.next_power_of_2(swa_indices_out.shape[-1])
                     if swa_indices_out is not None
                     else 128
+                ),
+                scan_width if scan_lengths_out is not None else 0,
+                REQUEST_OUT=_builder_requests,
+                ACTIVE_ROWS=n if _builder_requests is not None else 0,
+                BUILDER_PADDING=_builder_requests is not None,
+                PAD_TABLE_TILE=(
+                    triton.next_power_of_2(token_tables_out.stride(0))
+                    if _builder_requests is not None and token_tables_out is not None
+                    else 1
                 ),
             )
     return slot_out

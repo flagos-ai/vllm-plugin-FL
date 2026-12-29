@@ -26,6 +26,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.block_table import get_block_table_width
 
 from .attention_metadata import pad_cache_metadata, prepare_cache_metadata
+from .config import (
+    indexer_workspace_tokens,
+    share_indexer_workspace,
+    small_head_attention,
+)
+from .metax_tuning import USE_C550_DP2_64K_TUNING, USE_C550_DP8_1K_TUNING
 
 
 @dataclass
@@ -40,6 +46,12 @@ class DeepseekV41CacheMetadata:
     compress_ratio: int
     storage_block_size: int
     padding_buffers: tuple | None = None
+    max_seq_len_bound: int | None = None
+    scan_lengths: torch.Tensor | None = None
+    request_lens: torch.Tensor | None = None
+    prefill_spans: tuple[tuple[int, int, int], ...] | None = None
+
+    request_bounds: tuple[int, ...] | None = None
 
     def for_num_tokens(self, num_tokens):
         """Expose initialized padding when DP aligns a draft's eager token count."""
@@ -64,6 +76,7 @@ class DeepseekV41CacheMetadata:
             self.compress_ratio,
             self.storage_block_size,
             self.padding_buffers,
+            self.max_seq_len_bound,
         )
 
 
@@ -250,8 +263,21 @@ class DeepseekV41CacheMetadataBuilder(
             else ("index" if kv_cache_spec.head_size == 132 else "compressed")
         )
         self.max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.prefill_scan_limit = (
+            indexer_workspace_tokens(vllm_config)
+            if small_head_attention(vllm_config)
+            else 32768
+        )
         max_blocks = (vllm_config.model_config.max_model_len + 63) // 64
         self.table_width = get_block_table_width(max_blocks, 64)
+        self.token_table_width = self.table_width
+        if self.kind == "index" and share_indexer_workspace(vllm_config):
+            # Preserve the native full request table for KV slot mapping.
+            # Only its expanded per-query prefix is bounded by admission.
+            blocks = (indexer_workspace_tokens(vllm_config) + 63) // 64
+            self.token_table_width = min(
+                self.table_width, get_block_table_width(blocks, 64)
+            )
         self.owner = vllm_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
@@ -259,6 +285,11 @@ class DeepseekV41CacheMetadataBuilder(
         self.slots = torch.empty(self.max_tokens, device=device, dtype=torch.int64)
         self.group_positions = torch.empty_like(self.slots)
         self.lengths = torch.empty(self.max_tokens, device=device, dtype=torch.int32)
+        self.scan_lengths = (
+            torch.empty_like(self.lengths)
+            if USE_C550_DP8_1K_TUNING and self.causal and self.kind != "index"
+            else None
+        )
         self.swa = (
             torch.empty(
                 (self.max_tokens, 1, 128 if self.causal else 192),
@@ -270,11 +301,32 @@ class DeepseekV41CacheMetadataBuilder(
         )
         self.tables = (
             torch.empty(
-                (self.max_tokens, self.table_width), device=device, dtype=torch.int32
+                (self.max_tokens, self.token_table_width),
+                device=device,
+                dtype=torch.int32,
             )
             if self.kind == "index"
             else None
         )
+
+        self._last_view_key = None
+        self._last_views = None
+
+    def _output_views(self, rows, columns):
+        # Only views of builder-owned allocations are reusable. Block tables,
+        # lengths, positions and request-specific bounds are supplied afresh.
+        key = (rows, columns)
+        if self._last_view_key != key:
+            self._last_views = (
+                self.slots[:rows],
+                self.group_positions[:rows],
+                self.lengths[:rows],
+                self.requests[:rows],
+                None if self.swa is None else self.swa[:rows],
+                None if self.tables is None else self.tables[:rows, :columns],
+            )
+            self._last_view_key = key
+        return self._last_views
 
     def build(
         self,
@@ -289,43 +341,39 @@ class DeepseekV41CacheMetadataBuilder(
         if n > self.max_tokens or common.block_table_tensor.shape[1] > self.table_width:
             raise ValueError("V4.1 metadata exceeds frozen token/table capacity")
         mapped_requests = common.token_to_req_indices(self.requests)
-        # A different attention builder may already own the native cached map.
-        # Retain this builder's stable buffer for metadata and graph replay.
-        if mapped_requests.data_ptr() != self.requests.data_ptr():
-            self.requests[: mapped_requests.numel()].copy_(mapped_requests)
-        # Native eager drafting builds metadata for real query rows while DP
-        # may run the model at a larger common shape. Never expose stale rows.
-        pad_cache_metadata(
-            self.slots,
-            self.group_positions,
-            self.lengths,
-            self.requests,
-            self.swa,
-            self.tables,
-            n,
-        )
-        # Native mapping may return only actual rows. Padding is guarded by
-        # original_slots and zero context lengths, so keep the full stable view.
-        requests = self.requests[:n]
-        slots, groups, lengths = (
-            self.slots[:n],
-            self.group_positions[:n],
-            self.lengths[:n],
-        )
-        swa = self.swa[:n] if self.swa is not None else None
-        tables = (
-            self.tables[:n, : common.block_table_tensor.shape[1]]
-            if self.tables is not None
-            else None
-        )
+        fused = USE_C550_DP2_64K_TUNING and n > 0 and mapped_requests.numel() == n
+        if not fused:
+            if mapped_requests.data_ptr() != self.requests.data_ptr():
+                self.requests[: mapped_requests.numel()].copy_(mapped_requests)
+            pad_cache_metadata(
+                self.slots,
+                self.group_positions,
+                self.lengths,
+                self.requests,
+                self.swa,
+                self.tables,
+                n,
+            )
+        columns = min(common.block_table_tensor.shape[1], self.token_table_width)
+        slots, groups, lengths, requests, swa, tables = self._output_views(n, columns)
         positions = common.positions[:n] if common.positions is not None else None
         cache = self.owner.kv_cache
         blocks = cache.shape[0] if cache.ndim == 3 else 0
+        scan = None
+        # A FULL decode graph keeps its fixed loop and noncausal draft rows use
+        # a different window. Only the measured causal eager batches opt in.
+        if (
+            self.scan_lengths is not None
+            and n >= 256
+            and common.max_query_len > 1
+            and 0 < common.max_seq_len <= self.prefill_scan_limit
+        ):
+            scan = self.scan_lengths[:n]
         prepare_cache_metadata(
             positions,
             common.query_start_loc,
             common.seq_lens,
-            requests,
+            mapped_requests if fused else requests,
             common.block_table_tensor,
             common.slot_mapping,
             common.num_actual_tokens,
@@ -338,8 +386,19 @@ class DeepseekV41CacheMetadataBuilder(
             lengths,
             swa_indices_out=swa,
             token_tables_out=tables,
+            scan_lengths_out=scan,
+            scan_width=swa.shape[-1] if swa is not None else 512,
             causal=self.causal,
+            _builder_requests=self.requests if fused else None,
         )
+        prefill_spans = None
+        if scan is not None and self.kind == "swa":
+            offsets = common.query_start_loc_cpu[: common.num_reqs + 1].tolist()
+            prefill_spans = tuple(
+                (request, start, stop)
+                for request, (start, stop) in enumerate(zip(offsets, offsets[1:]))
+                if stop - start >= 256
+            )
         return DeepseekV41CacheMetadata(
             slots,
             groups,
@@ -358,4 +417,11 @@ class DeepseekV41CacheMetadataBuilder(
                 self.swa,
                 self.tables,
             ),
+            common.max_seq_len,
+            scan,
+            common.seq_lens if scan is not None else None,
+            prefill_spans,
+            tuple(common.seq_lens_cpu_upper_bound[: common.num_reqs].tolist())
+            if prefill_spans and common.seq_lens_cpu_upper_bound is not None
+            else None,
         )
