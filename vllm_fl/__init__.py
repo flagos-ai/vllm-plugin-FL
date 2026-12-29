@@ -426,6 +426,14 @@ def register_model():
         # frontend and spawned workers, for both upstream model runners.
         patch_minicpmo_audio_budget()
 
+    if vendor_name == "metax" and os.getenv("FL_WHISPER_C550") == "1":
+        from vllm.model_executor.models import ModelRegistry
+
+        ModelRegistry.register_model(
+            "WhisperForConditionalGeneration",
+            "vllm_fl.models.whisper_c550:WhisperForConditionalGeneration",
+        )
+
     if vendor_name == "ascend":
         # Import registers the ModelSlim quantization config before model
         # configuration resolution in worker processes.
