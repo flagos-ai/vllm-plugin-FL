@@ -71,6 +71,28 @@ class Tensor:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_prepare_pinned_inputs(self):
+        prepare = load(LAUNCH.with_name("prepare.py"))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(prepare, "fetch") as fetch,
+        ):
+            folder = Path(tmp)
+            prepare.model(folder, True)
+            self.assertEqual(fetch.call_count, 19)
+            prepare.retrieval(folder, True)
+            self.assertEqual(fetch.call_count, 25)
+            for call in fetch.call_args_list:
+                url, path, sha, check = call.args
+                self.assertTrue(check)
+                self.assertRegex(
+                    url, r"^https://huggingface.co/.+/resolve/[a-f0-9]{40}/"
+                )
+                self.assertRegex(sha, r"^[a-f0-9]{64}$")
+                self.assertTrue(path.is_relative_to(folder))
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FileNotFoundError):
+            prepare.model(Path(tmp), True)
+
     def test_opt_in(self):
         with patch.object(profile, "E1_ENABLED", False):
             self.assertFalse(profile.use_text_profile(None, None))

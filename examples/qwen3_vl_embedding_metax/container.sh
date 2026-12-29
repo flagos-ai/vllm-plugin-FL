@@ -9,6 +9,8 @@ base=harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa79
 mode=${1:-archive}
 if [[ $mode == --help ]]; then
     cat <<'HELP'
+python3 prepare.py model /model/path
+python3 prepare.py retrieval /mteb/path  # retrieval only
 MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|retrieval]
 Use a BF16 checkpoint and one idle C550. Set WHEELHOUSE for offline wheel install.
 Set OUTPUT_DIR to a writable directory for logs and results.
@@ -34,6 +36,7 @@ port=${PORT:-8000}
 [[ $gpu =~ ^[0-7]$ && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]]
 model=$(realpath "${MODEL_DIR:?Set MODEL_DIR to the BF16 checkpoint directory}")
 test -d "$model"
+(cd "$model" && sha256sum --quiet -c "$root/examples/qwen3_vl_embedding_metax/checkpoint.sha256")
 parent=${OUTPUT_DIR:-$HOME/qwen3-vl-e1}
 mkdir -p "$parent"
 work=$(mktemp -d "$(realpath "$parent")/$preset.XXXXXXXX")
