@@ -1,0 +1,14 @@
+{
+  "vllm": {
+    "repository": "https://github.com/cshujie131-bot/vllm.git",
+    "revision": "923cc22121a45efddc102bc610ae441736bb111b"
+  },
+  "FlagGems": {
+    "repository": "https://github.com/cshujie131-bot/FlagGems.git",
+    "revision": "603534d6aec0a7fccfaf1bf12aba78cabef585db"
+  },
+  "FlagGems-vllm": {
+    "repository": "https://github.com/cshujie131-bot/FlagGems-vllm.git",
+    "revision": "14d72b205285e4b08a40404d6f24032858973d40"
+  }
+}

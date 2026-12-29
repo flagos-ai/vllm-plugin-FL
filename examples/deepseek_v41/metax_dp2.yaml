@@ -1,0 +1,60 @@
+# W4A8 on two C550 TP8 domains, one model replica per domain.
+served-model-name: dsv41-flash-eco-metax
+tensor-parallel-size: 8
+pipeline-parallel-size: 1
+data-parallel-size: 2
+data-parallel-size-local: 1
+nnodes: 2
+enable-expert-parallel: true
+all2all-backend: allgather_reducescatter
+distributed-executor-backend: mp
+engram-config:
+  cpu_offload: true
+  embedding_across_dp: true
+  dp_shared_memory: false
+dtype: bfloat16
+load-format: safetensors
+generation-config: auto
+mm-encoder-attn-backend: TORCH_SDPA
+kv-cache-dtype: fp8_ds_mla
+block-size: 64
+gpu-memory-utilization: 0.78
+max-model-len: 1048576
+max-num-batched-tokens: 8192
+max-num-seqs: 32
+max-num-active-seqs: 32
+enable-chunked-prefill: true
+async-scheduling: true
+no-enable-prefix-caching: true
+disable-custom-all-reduce: true
+seed: 1017
+cudagraph-metrics: true
+speculative-config:
+  method: dspark
+  num_speculative_tokens: 1
+  draft_sample_method: probabilistic
+  rejection_sample_method: standard
+  enable_adaptive_verification: true
+compilation-config:
+  mode: 0
+  cudagraph_mode: FULL_DECODE_ONLY
+  cudagraph_capture_sizes:
+  - 1
+  - 2
+  - 4
+  - 6
+  - 8
+  - 12
+  - 16
+  - 20
+  - 24
+  - 32
+  - 40
+  - 48
+  - 56
+  - 64
+  cudagraph_num_of_warmups: 1
+reasoning-parser: deepseek_v4
+prefill-schedule-interval: 3
+kv-cache-memory-bytes: 6979321856
+scheduler-cls: vllm_fl.models.deepseek_v41.scheduler.DeepseekV41AsyncScheduler

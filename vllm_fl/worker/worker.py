@@ -356,6 +356,7 @@ class WorkerFL(WorkerBase):
         if (
             vllm_config.num_speculative_tokens == 1
             and vllm_config.scheduler_config.async_scheduling
+            and getattr(vllm_config.scheduler_config, "scheduler_cls", None) is None
         ):
             vllm_config.scheduler_config.scheduler_cls = (
                 "vllm_fl.worker.scheduler_fl.AsyncSchedulerFL"
