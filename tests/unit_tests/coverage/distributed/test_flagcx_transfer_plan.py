@@ -2569,10 +2569,19 @@ def test_missing_decode_peer_expires_without_freeing_inflight_blocks(conn_env):
         worker.kv_topo = Fanout()
         worker._sender_thread = lambda *args: None
         _registered_local_layer(worker)
-        send = _armed_send_meta(fc, "t1", [[1, 2, 3]])
+        # Start with scheduler-armed blocks, before the first handshake has
+        # established the decode fan-out. TP2 consumes half a TP1 KV row.
+        send = fc.SendBlockMeta(
+            p_req_id="p1",
+            transfer_id="t1",
+            local_block_ids=[[1, 2, 3]],
+            ready=threading.Event(),
+        )
+        send.ready.set()
         worker.reqs_need_send.reqs["t1"] = send
-        meta = _agent_meta(fc)
+        meta = _agent_meta(fc, remote_tp_size=2, block_lens=[32], kv_block_lens=[32])
         worker._send_kv_to_decode(meta)
+        assert send.need_send == 2 and send.sent_ranks == {0}
         assert send.expire_time < float("inf")
         assert not worker.get_transfer_results().finished_sending
         with pytest.raises(ValueError, match="Duplicate decode rank"):
