@@ -13,6 +13,25 @@ USE_C550_DP8_1K_TUNING = os.environ.get("VLLM_FL_METAX_V41_TUNING_PROFILE") in (
 DEFAULT_SCALED_MM = (16, 32, 128)
 
 
+def use_native_grouped_projection(rows, input_width, weight_shape, groups):
+    return (
+        USE_C550_DP8_1K_TUNING
+        and 1 <= rows <= 8192
+        and groups == 4
+        and input_width == 16384
+        and weight_shape == (4096, 4096)
+    )
+
+
+def use_native_fp32_projection(rows, width, channels):
+    return (
+        USE_C550_DP8_1K_TUNING
+        and 1 <= rows <= 8192
+        and width == 5120
+        and channels in (384, 512, 1024)
+    )
+
+
 def use_native_int8_projection(rows, width, channels):
     """Measured C550 eager-prefill shapes; small decode keeps its tuned path."""
     # The public FG tiled copy retains row-major decode weights while making

@@ -60,10 +60,31 @@ def register_builtins(registry) -> None:
 
     backend = MacaBackend()
     is_avail = backend.is_available
+    from .impl.v41_projections import (
+        bf16_linear_fp32,
+        grouped_bf16_linear,
+        is_available as projections_available,
+    )
     from .impl.w4a8_moe import is_available as w4a8_available, w4a8_moe_experts
     from .impl.w8a8_linear import is_available as w8a8_available, w8a8_scaled_mm
 
     impls = [
+        OpImpl(
+            op_name="grouped_bf16_linear",
+            impl_id="vendor.metax",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(grouped_bf16_linear, projections_available),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        ),
+        OpImpl(
+            op_name="bf16_linear_fp32",
+            impl_id="vendor.metax",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(bf16_linear_fp32, projections_available),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        ),
         OpImpl(
             op_name="w8a8_scaled_mm",
             impl_id="vendor.metax",
