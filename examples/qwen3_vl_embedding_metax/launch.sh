@@ -24,13 +24,18 @@ if [[ ${1:-} != --dry-run && ! -r "$MODEL_DIR/config.json" ]]; then
 fi
 
 export MACA_VISIBLE_DEVICES="$GPU" CUDA_VISIBLE_DEVICES="$GPU"
-export GEMS_VENDOR=metax VLLM_PLUGINS=fl VLLM_USE_V2_MODEL_RUNNER=0
-export USE_FLAGGEMS=1 VLLM_FL_USE_FLAGGEMS_VLLM=1 USE_FLAGTUNE=0
-export VLLM_FL_PREFER_ENABLED=1 VLLM_FL_PREFER=flagos VLLM_FL_OOT_ENABLED=1
+export VLLM_USE_V2_MODEL_RUNNER=0
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export VLLM_FL_QWEN3_VL_EMBEDDING_E1=1
-unset VLLM_FL_FLAGOS_BLACKLIST VLLM_FL_FLAGOS_BLACKLIST_APPEND
-export VLLM_FL_FLAGOS_WHITELIST=add,sub,copy_,fill_scalar_,fill_tensor_,cumsum,cumsum_out,gather,index,index_select,vector_norm,clamp_min,true_divide,true_divide_out
+if [[ ${E1_PRESET:-text} == native ]]; then
+    export VLLM_PLUGINS=metax,metax_attn_backends,metax_enhanced_model,metax_out_of_tree
+else
+    export GEMS_VENDOR=metax VLLM_PLUGINS=fl
+    export USE_FLAGGEMS=1 VLLM_FL_USE_FLAGGEMS_VLLM=1 USE_FLAGTUNE=0
+    export VLLM_FL_PREFER_ENABLED=1 VLLM_FL_PREFER=flagos VLLM_FL_OOT_ENABLED=1
+    export VLLM_FL_QWEN3_VL_EMBEDDING_E1=1
+    unset VLLM_FL_FLAGOS_BLACKLIST VLLM_FL_FLAGOS_BLACKLIST_APPEND
+    export VLLM_FL_FLAGOS_WHITELIST=add,sub,copy_,fill_scalar_,fill_tensor_,cumsum,cumsum_out,gather,index,index_select,vector_norm,clamp_min,true_divide,true_divide_out
+fi
 graph=$(python3 -B - <<'PY'
 import json
 print(json.dumps({
@@ -47,11 +52,11 @@ name=Qwen3-VL-Embedding-8B
 mm=(--limit-mm-per-prompt '{"image":0,"video":0}')
 case ${E1_PRESET:-text} in
     text) ;;
-    archive|retrieval)
+    archive|retrieval|native)
         mm=(--limit-mm-per-prompt '{"image":2,"video":1}'
             --mm-processor-kwargs '{"min_pixels":4096,"max_pixels":802816,"max_frames":8}')
         if [[ $E1_PRESET == retrieval ]]; then name=Qwen/$name; fi ;;
-    *) echo 'E1_PRESET must be text, archive or retrieval' >&2; exit 2 ;;
+    *) echo 'E1_PRESET must be text, archive, retrieval or native' >&2; exit 2 ;;
 esac
 cmd=(python3 -m vllm.entrypoints.cli.main serve "$MODEL_DIR"
      --host 127.0.0.1 --port "$PORT" --served-model-name "$name"

@@ -265,6 +265,9 @@ def capture(length, out):
         raise ValueError("Profiler returned an empty trace")
     return dict(
         length=length,
+        mode=os.environ["E1_PRESET"],
+        warmup_sha256=digest(out / "warmup.json"),
+        requests_sha256=digest(out / "requests.json"),
         trace=str(trace.relative_to(TRACES)),
         sha256=digest(trace),
         requests=len(result),
@@ -297,6 +300,30 @@ def review(file):
     )
 
 
+def verify_capture(run, mode):
+    traces = (run / "traces").resolve(strict=True)
+    profile = run / "results/profile"
+    checks = json.loads((profile / "summary.json").read_bytes())
+    if [c["length"] for c in checks] != list(RATES):
+        raise ValueError("Missing trace window")
+    requests = []
+    for c in checks:
+        if c["mode"] != mode or c["requests"] != 16:
+            raise ValueError(f"Expected a complete {mode} capture")
+        trace = (traces / c["trace"]).resolve(strict=True)
+        if not trace.is_relative_to(traces) or digest(trace) != c["sha256"]:
+            raise ValueError("Trace has changed since capture")
+        for name, count in (("warmup", 8), ("requests", 16)):
+            receipt = profile / str(c["length"]) / f"{name}.json"
+            if digest(receipt) != c[f"{name}_sha256"]:
+                raise ValueError("Request receipts changed since capture")
+            rows = json.loads(receipt.read_bytes())
+            if [r["index"] for r in rows] != list(range(count)):
+                raise ValueError("Incomplete or unordered receipt list")
+            requests.extend(r["request"] for r in rows)
+    return requests
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -307,17 +334,24 @@ def main():
         ),
     )
     parser.add_argument("action", choices=("bench", "profile", "retrieval", "review"))
-    action = parser.parse_args().action
+    parser.add_argument("--run", type=Path, help="FL run directory for offline review")
+    parser.add_argument(
+        "--native",
+        type=Path,
+        help="Also verify a separate native capture and match request identities",
+    )
+    args = parser.parse_args()
+    action = args.action
     out = RESULTS / action
+    if action != "review" and (args.run or args.native):
+        parser.error("--run and --native apply to review only")
     if action == "review":
-        checks = json.loads((RESULTS / "profile/summary.json").read_bytes())
-        if [c["length"] for c in checks] != list(RATES):
-            raise ValueError("Missing trace window")
-        for c in checks:
-            trace = (TRACES / c["trace"]).resolve(strict=True)
-            if not trace.is_relative_to(TRACES) or digest(trace) != c["sha256"]:
-                raise ValueError("Trace has changed since capture")
-        report = review(RESULTS / "profile/review.csv")
+        run = args.run or RESULTS.parent
+        requests = verify_capture(run, "archive")
+        if args.native and verify_capture(args.native, "native") != requests:
+            raise ValueError("Mismatched native and FL request hashes")
+        report = review(run / "results/profile/review.csv")
+        report["verified_native_pair"] = args.native is not None
         print(json.dumps(report))
         return int(not report["passed"])
     mode = os.environ["E1_PRESET"]
@@ -342,7 +376,7 @@ def main():
                 (folder / "summary.json").write_bytes(encode(row))
                 summary.append(row)
                 print(json.dumps(row), flush=True)
-            if action == "profile":
+            if action == "profile" and mode == "archive":
                 with (out / "review.csv").open("x", newline="") as f:
                     writer = csv.writer(f)
                     writer.writerow(["id", "function", "decision", "evidence"])

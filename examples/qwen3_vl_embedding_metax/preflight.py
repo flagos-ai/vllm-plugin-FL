@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from importlib import metadata
 from pathlib import Path
 
@@ -23,9 +24,7 @@ def checkpoint(model):
     return names
 
 
-def main():
-    import torch
-
+def fl():
     import vllm_fl
 
     plugin = Path(vllm_fl.__file__).resolve()
@@ -38,6 +37,21 @@ def main():
         entries = [e for e in metadata.entry_points(group=group) if e.name == "fl"]
         if len(entries) != 1 or entries[0].load() is not getattr(vllm_fl, func):
             raise RuntimeError(f"Invalid plugin entry point: {group}")
+    return plugin
+
+
+def main():
+    import torch
+
+    native = os.environ.get("E1_PRESET") == "native"
+    if native:
+        if not metadata.version("vllm-metax").startswith("0.32.0+g0962c87."):
+            raise RuntimeError("Build Dockerfile.native for the reference profiler")
+        plugin = "vllm_metax"
+        extra = ("vllm-metax", "triton")
+    else:
+        plugin = fl()
+        extra = ("flag-gems", "flaggems-vllm", "flagtree")
     if torch.cuda.device_count() != 1 or "C550" not in torch.cuda.get_device_name(0):
         raise RuntimeError("Expected a single visible C550")
     versions = {
@@ -46,9 +60,7 @@ def main():
             "torch",
             "vllm",
             "transformers",
-            "flag-gems",
-            "flaggems-vllm",
-            "flagtree",
+            *extra,
             "numpy",
         )
     }

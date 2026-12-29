@@ -11,9 +11,15 @@ if [[ $mode == --help ]]; then
     cat <<'HELP'
 python3 prepare.py model /model/path
 python3 prepare.py retrieval /mteb/path  # retrieval only
-MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|retrieval]
+MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|retrieval|native]
 Use a BF16 checkpoint and one idle C550. Set WHEELHOUSE for offline wheel install.
 Set OUTPUT_DIR to a writable directory for logs and results.
+native: rebuild an independent MetaX reference for the same three profile windows:
+    docker build --pull -t qwen-e1-native -f Dockerfile.native .
+    MODEL_DIR=/model/path GPU=0 bash container.sh native
+    docker exec CONTAINER bash /example/evaluate.sh profile
+Stop before switching modes. Fill the FL review.csv and verify the pair on the host:
+    python3 evaluate.py review --run /archive/run --native /native/run
 check: validate /health and stop immediately. No inference requests.
 archive: keep the E1 server up. Use the printed container ID in another terminal:
     docker exec CONTAINER bash /example/evaluate.sh profile
@@ -28,8 +34,9 @@ HELP
 fi
 case "$mode" in
     archive|check) preset=archive ;;
+    native) preset=native; base=${E1_NATIVE_IMAGE:-qwen-e1-native} ;;
     retrieval) preset=retrieval ;;
-    *) echo 'Use archive, retrieval, or check' >&2; exit 2 ;;
+    *) echo 'Use archive, retrieval, native or check' >&2; exit 2 ;;
 esac
 gpu=${GPU:-0}
 port=${PORT:-8000}
@@ -42,7 +49,8 @@ mkdir -p "$parent"
 work=$(mktemp -d "$(realpath "$parent")/$preset.XXXXXXXX")
 mkdir -p "$work"/{tmp,cache,results,traces}
 echo "Run directory: $work"
-printf '%s\n' "$base" > "$work/image.txt"
+if [[ $mode != native ]] && ! docker image inspect "$base" >/dev/null 2>&1; then docker pull "$base"; fi
+docker image inspect --format '{{.Id}}' "$base" > "$work/image.txt"
 (cd "$root" && find vllm_fl examples/qwen3_vl_embedding_metax -type f \
     \( -name '*.py' -o -name '*.sh' -o -name '*.txt' -o -name '*.json' \) \
     -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$work/source.sha256"
@@ -57,7 +65,10 @@ if [[ $preset == retrieval ]]; then
     test -d "$MTEB_DIR/arguana"
     args+=(--mount "type=bind,src=$(realpath "$MTEB_DIR"),dst=/mteb,readonly")
 fi
-if ! docker image inspect "$base" >/dev/null 2>&1; then docker pull "$base"; fi
+if [[ $mode != native ]]; then
+    args+=(--mount "type=bind,src=$root/vllm_fl,dst=/plugin/vllm_fl,readonly"
+           -e GEMS_VENDOR=metax -e VLLM_PLUGINS=fl -e USE_FLAGGEMS=1 -e USE_FLAGTUNE=0)
+fi
 # Reject active cards. Expose just this PCI device to the container as GPU 0.
 mx-smi > "$work/cards.txt"
 pci=$(awk -F'|' -v g="$gpu" '
@@ -87,7 +98,6 @@ listeners=$(ss -H -lnt "sport = :$port")
 id=$(docker run --pull=never --detach --init --network host --shm-size 16g \
     --device /dev/mxcd "${devices[@]}" "${args[@]}" --workdir /work \
     --mount "type=bind,src=$model,dst=/model,readonly" \
-    --mount "type=bind,src=$root/vllm_fl,dst=/plugin/vllm_fl,readonly" \
     --mount "type=bind,src=$root/examples/qwen3_vl_embedding_metax,dst=/example,readonly" \
     --mount "type=bind,src=$work,dst=/work" \
     --mount "type=bind,src=$work/tmp,dst=/tmp" \
@@ -95,9 +105,9 @@ id=$(docker run --pull=never --detach --init --network host --shm-size 16g \
     -e MACA_VISIBLE_DEVICES=0 -e CUDA_VISIBLE_DEVICES=0 -e GPU=0 \
     -e PORT="$port" -e MODEL_DIR=/model -e E1_PRESET="$preset" \
     -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 \
-    -e GEMS_VENDOR=metax -e VLLM_PLUGINS=fl -e VLLM_NO_USAGE_STATS=1 \
+    -e VLLM_NO_USAGE_STATS=1 \
     -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800 -e VLLM_USE_V2_MODEL_RUNNER=0 \
-    -e USE_FLAGGEMS=1 -e USE_FLAGTUNE=0 -e HF_HUB_OFFLINE=1 \
+    -e HF_HUB_OFFLINE=1 \
     --entrypoint /bin/bash "$base" /example/entrypoint.sh)
 [[ $id =~ ^[0-9a-f]{64}$ ]]
 printf '%s\n' "$id" >"$work/cid"

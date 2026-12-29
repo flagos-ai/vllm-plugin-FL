@@ -187,10 +187,47 @@ class ProfileTests(unittest.TestCase):
             result = subprocess.run(args, env={**env, **invalid}, capture_output=True)
             self.assertEqual(result.returncode, 2)
 
+    def test_trace_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "traces"
+            logs.mkdir()
+            profile_dir = root / "results/profile"
+            checks = []
+            for size in evaluate.RATES:
+                folder = profile_dir / str(size)
+                folder.mkdir(parents=True)
+                trace = logs / f"{size}.json"
+                trace.write_text("trace")
+                item = dict(
+                    length=size,
+                    mode="native",
+                    trace=trace.name,
+                    requests=16,
+                    sha256=evaluate.digest(trace),
+                )
+                for name, count in (("warmup", 8), ("requests", 16)):
+                    receipt = folder / f"{name}.json"
+                    receipt.write_text(
+                        json.dumps(
+                            [dict(index=i, request=str(i)) for i in range(count)]
+                        )
+                    )
+                    item[name + "_sha256"] = evaluate.digest(receipt)
+                checks.append(item)
+            (profile_dir / "summary.json").write_text(json.dumps(checks))
+            self.assertEqual(len(evaluate.verify_capture(root, "native")), 72)
+            with self.assertRaises(ValueError):
+                evaluate.verify_capture(root, "archive")
+            receipt.write_text("[]")
+            with self.assertRaises(ValueError):
+                evaluate.verify_capture(root, "native")
+
     def test_presets(self):
         args = ["bash", str(LAUNCH), "--dry-run"]
         for preset, model in (
             ("archive", evaluate.MODEL),
+            ("native", evaluate.MODEL),
             ("retrieval", "Qwen/" + evaluate.MODEL),
         ):
             env = dict(
