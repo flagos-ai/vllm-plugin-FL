@@ -33,7 +33,8 @@ if(USE_MACA AND USE_PRECOMPILED_KERNEL)
     HINTS "$ENV{CUDA_PATH}" "$ENV{CUCC_PATH}" "${MACA_PATH}"
     PATH_SUFFIXES lib lib64 lib/stubs lib64/stubs)
   Python_add_library(cumem_allocator MODULE USE_SABI 3.8 WITH_SOABI csrc/cumem_allocator.cpp)
-  target_include_directories(cumem_allocator PRIVATE "${DRIVER_INCLUDE}")
+  target_include_directories(cumem_allocator PRIVATE "${DRIVER_INCLUDE}"
+    "${MACA_PATH}/include" "${MACA_PATH}/include/mcr")
   target_link_libraries(cumem_allocator PRIVATE "${DRIVER_SO}")
   install(TARGETS cumem_allocator LIBRARY DESTINATION vllm_metax COMPONENT cumem_allocator)
   return()
