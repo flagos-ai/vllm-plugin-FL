@@ -1,0 +1,6 @@
+**
+!examples/
+!examples/deepseek_v4_pro_k7b/
+!examples/deepseek_v4_pro_k7b/install_public.py
+!examples/deepseek_v4_pro_k7b/compile_tree.py
+!examples/deepseek_v4_pro_k7b/Dockerfile.tree
