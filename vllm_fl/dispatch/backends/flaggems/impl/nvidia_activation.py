@@ -8,6 +8,7 @@ import triton.language as tl
 from flaggems_vllm.utils import pointwise_dynamic
 
 
+# https://github.com/flagos-ai/FlagGems-vllm/issues/2196
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def silu_and_mul_bf16(gate, up):

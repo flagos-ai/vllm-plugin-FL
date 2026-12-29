@@ -12,9 +12,8 @@ def configure_pointwise_codegen() -> None:
     """Use strided stores when Triton represents block pointers as aggregates."""
     from triton.language import core
 
-    # FlagGems-vllm #2161 reads bptr.type.element_ty. Aggregate block
-    # pointers lack that attribute. Use strided stores when the pointer
-    # API is missing or has the aggregate representation.
+    # Use strided stores when bptr.type.element_ty is unavailable.
+    # https://github.com/flagos-ai/FlagGems-vllm/issues/2161
     block_ptr = getattr(core, "_block_ptr", None)
     if callable(getattr(core, "make_block_ptr", None)) and not getattr(
         block_ptr, "__triton_aggregate__", False
@@ -29,8 +28,10 @@ def configure_pointwise_codegen() -> None:
 
 
 def _clone_scale_bytes(clone):
-    # Triton 3.8 cannot bind E8M0 pointers. Clone the storage through the
-    # same FlagGems kernel, without converting scales or changing their layout.
+    # Triton 3.8 cannot bind E8M0 pointers. Clone raw bytes with FlagGems
+    # to preserve the scale bits and layout without a numeric conversion.
+    # https://github.com/flagos-ai/FlagGems/issues/13062
+    # https://github.com/flagos-ai/FlagTree/issues/2115
     @wraps(clone)
     def clone_with_scales(tensor, *args, **kwargs):
         if tensor.dtype == torch.float8_e8m0fnu:
@@ -46,13 +47,14 @@ def inference_registrar(base):
 
     class NvidiaInferenceRegistrar(base):
         def register_impl(self, key, fn, extra_dispatch_keys=()):
-            # AutogradCUDA precedes the FakeTensor Python key in Torch 2.14.
-            # Installing a device implementation there dereferences fake data
-            # while tracing (e.g. rotary sin and DeepGEMM pow.Scalar).
             specs = extra_dispatch_keys
             if len(specs) == 2 and callable(specs[1]):
-                # FlagGems may supply index_backward as a single pair (#13061).
+                # Wrap a single index_backward pair so its callable is not a key.
+                # https://github.com/flagos-ai/FlagGems/issues/13061
                 specs = (specs,)
+            # Keep AutogradCUDA with Torch so sin and pow.Scalar tracing
+            # reaches FakeTensor dispatch before any device kernel runs.
+            # https://github.com/flagos-ai/FlagGems/issues/13063
             keep = tuple(
                 spec
                 for spec in specs

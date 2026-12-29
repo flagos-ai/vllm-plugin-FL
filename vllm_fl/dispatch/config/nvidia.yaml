@@ -43,23 +43,35 @@ op_backends:
     - vendor
     - reference
 
+# MiniMax-M3 index top-k can reuse an invalid AABS tuning result. Set
+# FLAGTREE_AABS=0 and a fresh TRITON_CACHE_DIR before each worker imports
+# Triton. The ATen topk exclusion below does not cover this custom kernel.
+# https://github.com/flagos-ai/FlagTree/issues/2116
+#
+# Dynamic prefill can still trigger repeated linear and broadcast mul tuning
+# on Hopper. The mul exclusion below only guards graph replay.
+# https://github.com/flagos-ai/FlagGems/issues/13089
+
 # Operator-wide exclusions across NVIDIA stacks.
 # These include historical failures on earlier dependency versions;
 # these operator-wide exclusions also cover inputs that pass. The historical
 # scatter_.src concurrent-model failure still needs separate revalidation.
 flagos_blacklist:
-  # FlagGems #13061 tracks a malformed Autograd pair for this backward
-  # overload. Leave it to Torch, including in direct use_gems contexts.
+  # Use Torch to avoid a malformed Autograd key even in direct use_gems calls.
+  # https://github.com/flagos-ai/FlagGems/issues/13061
   - index_backward
-  # FlagGems #13067: some autotune candidates leave output tiles unwritten.
-  # Select ATen before dispatch, since silent corruption cannot trigger retry.
+  # Some tuned im2col tiles leave vision outputs unwritten without raising.
+  # https://github.com/flagos-ai/FlagGems/issues/13067
+  # https://github.com/flagos-ai/FlagGems/issues/5224
   - im2col
-  # FlagGems #13090: keep out-of-place multiplication on ATen while
-  # the CUDA Graph replay failure is under investigation.
+  # Keep out-of-place mul on ATen pending diagnosis of the Qwen4 CUDA Graph
+  # replay fault. In-place mul_ stays on FlagGems.
+  # https://github.com/flagos-ai/FlagGems/issues/13090
   - mul
-  # FlagGems #13062 and FlagTree #2115 track failures lowering E8M0
-  # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
-  # native implementations for padding, scalar fill, and advanced indexing.
+  # Use native padding, fill and indexing for MXFP8/MXFP4 scale storage
+  # because Triton cannot lower E8M0 pointers.
+  # https://github.com/flagos-ai/FlagGems/issues/13062
+  # https://github.com/flagos-ai/FlagTree/issues/2115
   - pad
   - constant_pad_nd
   - fill_scalar_
