@@ -206,6 +206,10 @@ def test_hopper_uses_architecture_specific_config_when_enabled(monkeypatch):
     assert path.name == "nvidia_hopper.yaml"
     assert config["op_backends"]["attention_backend"][0] == "vendor"
     assert {"mm", "mm_out", "im2col"}.issubset(config["flagos_blacklist"])
+    monkeypatch.delenv("VLLM_FL_HOPPER_LONG_CONTEXT_OPT")
+    with patch("vllm.platforms.current_platform", platform):
+        defaults = load_platform_config("nvidia")
+    assert set(defaults["flagos_blacklist"]) <= set(config["flagos_blacklist"])
 
 
 def test_non_hopper_nvidia_keeps_vendor_wide_config(monkeypatch):

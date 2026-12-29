@@ -53,6 +53,13 @@ flagos_blacklist:
   # explicit dtype. NaViT position-bin boundaries then become all zeros,
   # corrupting MiniCPM-V 4.7 image and video embeddings.
   - arange_start
+  # Preserve the default NVIDIA correctness exclusions when opting into
+  # Hopper attention. See nvidia.yaml for the affected shapes and dtypes.
+  - topk
+  - _scaled_dot_product_attention_math
+  - maximum
+  - true_divide
+  - scatter_
   # Inherited exclusions: current per-item correctness evidence is pending.
   - index_put_
   - index_put

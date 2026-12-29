@@ -86,7 +86,16 @@ def test_w8a8_requires_standard_layout(layout):
     assert _uses_standard_layout(cfg) == (layout == FusedMoEActivationFormat.Standard)
 
 
-def test_grouped_router_masks_padded_rows(monkeypatch):
+@pytest.mark.parametrize(
+    "vendor, masked_id",
+    [("nvidia", -1), ("metax", -1), ("kunlunxin", 0), ("ascend", 0), ("other", 0)],
+)
+def test_grouped_router_masks_padded_rows(monkeypatch, vendor, masked_id):
+    import vllm.platforms as platforms
+
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(vendor_name=vendor)
+    )
     weights = torch.tensor([[0.7, 0.3], [0.6, 0.4]])
     ids = torch.tensor([[0, 3], [1, 2]], dtype=torch.int32)
     monkeypatch.setattr(router, "_fl_grouped_topk", lambda **kw: (weights, ids))
@@ -109,7 +118,7 @@ def test_grouped_router_masks_padded_rows(monkeypatch):
     )
     torch.testing.assert_close(w[0], weights[0])
     torch.testing.assert_close(i[0], ids[0])
-    assert (w[1] == 0).all() and (i[1] == -1).all()
+    assert (w[1] == 0).all() and (i[1] == masked_id).all()
 
 
 @pytest.mark.parametrize("preweighted", [False, True])
@@ -242,3 +251,43 @@ def test_cuda_int8_linear_uses_native_candidates(monkeypatch):
         quantization="int8",
     )
     assert selected is original[0]
+
+
+@pytest.mark.parametrize("vendor", ["other_cuda", "kunlunxin", "ascend"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "swiglu_limit",
+        "swiglu_alpha",
+        "swiglu_beta",
+        "activation_situ_beta",
+        "activation_situ_linear_beta",
+        "activation",
+    ],
+)
+def test_w8a8_unsupported_activation_uses_native_oracle(
+    monkeypatch, cuda_oracle, vendor, field
+):
+    import vllm.platforms as platforms
+
+    from vllm_fl.quantization.w8a8 import moe as adapter
+
+    if vendor == "ascend" and field == "swiglu_limit":
+        # Clamp is implemented by Ascend. Exercise a combined override instead.
+        cuda_oracle[0].swiglu_alpha = 2.0
+    config, native = cuda_oracle
+    setattr(config, field, MoEActivation.GELU if field == "activation" else 2.0)
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(vendor_name=vendor)
+    )
+    setattr(native, adapter._ADAPTER_MARKER, False)
+    oracle = SimpleNamespace(select_int8_moe_backend=native)
+    scheme = SimpleNamespace()
+    monkeypatch.setattr(
+        adapter,
+        "import_module",
+        {adapter._ORACLE_MODULE: oracle, adapter._SCHEME_MODULE: scheme}.__getitem__,
+    )
+    adapter.install_fl_w8a8_moe_selector()
+    assert scheme.select_int8_moe_backend(config) is native.return_value
+    native.assert_called_once_with(config, weight_key=None, activation_key=None)

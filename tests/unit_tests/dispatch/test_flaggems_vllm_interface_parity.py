@@ -22,6 +22,7 @@ pytestmark = [pytest.mark.gpu, pytest.mark.flaggems]
     [
         (True, True, True, False),
         (True, False, True, True),
+        (True, None, True, False),
         (False, False, True, False),
         (True, True, False, False),
         (True, True, None, None),
@@ -40,7 +41,10 @@ def test_pointwise_store_selection(
         config.prefer_block_pointer = preferred
     monkeypatch.setattr(codegen_config_utils, "get_codegen_config", lambda: config)
     pointer = SimpleNamespace(__triton_aggregate__=aggregate)
-    monkeypatch.setattr(core, "_block_ptr", pointer, raising=False)
+    if aggregate is None:
+        monkeypatch.delattr(core, "_block_ptr", raising=False)
+    else:
+        monkeypatch.setattr(core, "_block_ptr", pointer, raising=False)
     if has_api:
         monkeypatch.setattr(core, "make_block_ptr", lambda: None, raising=False)
     else:
@@ -48,6 +52,24 @@ def test_pointwise_store_selection(
     configure_pointwise_codegen()
     configure_pointwise_codegen()
     assert getattr(config, "prefer_block_pointer", None) is expected
+
+
+def test_nvidia_pointwise_real_block_pointer_api(backend, monkeypatch):
+    if backend != "nvidia":
+        pytest.skip("NVIDIA codegen policy")
+    from flaggems_vllm.utils.codegen_config_utils import get_codegen_config
+    from triton.language import core
+
+    from vllm_fl.patches.nvidia_gems import configure_pointwise_codegen
+
+    config = get_codegen_config()
+    monkeypatch.setattr(config, "prefer_block_pointer", True)
+    configure_pointwise_codegen()
+    pointer = getattr(core, "_block_ptr", None)
+    if pointer is None or getattr(pointer, "__triton_aggregate__", False):
+        assert not config.prefer_block_pointer
+    elif callable(getattr(core, "make_block_ptr", None)):
+        assert config.prefer_block_pointer
 
 
 @pytest.fixture(scope="module")

@@ -435,8 +435,19 @@ class FlagGemsW8A8Experts(TritonExperts):
             quant_config.w2_bias,
         )
 
-        clamp_limit = self.activation_config.clamp_limit
-        if _is_ascend_npu_tensor(hidden_states):
+        # Quantization metadata can override the model after oracle selection.
+        config = self.activation_config
+        clamp_limit = config.clamp_limit
+        ascend = _is_ascend_npu_tensor(hidden_states)
+        if (
+            (not ascend and clamp_limit is not None)
+            or getattr(config, "alpha", 1.0) != 1.0
+            or getattr(config, "beta", 0.0) != 0.0
+            or getattr(config, "activation_situ_beta", None) is not None
+            or getattr(config, "activation_situ_linear_beta", None) is not None
+        ):
+            raise NotImplementedError("Unsupported FlagGems W8A8 activation parameters")
+        if ascend:
             # Ascend policy selects the provider. The vendor provider checks
             # the checkpoint's bias contract before using grouped CANN matmul.
             from vllm_fl.dispatch import call_op
@@ -459,15 +470,12 @@ class FlagGemsW8A8Experts(TritonExperts):
                 clamp_limit=clamp_limit,
             )
         else:
-            from vllm.platforms import current_platform
+            from vllm_fl.ops.fused_moe.provider_inputs import prepare_fused_routes
 
-            if getattr(current_platform, "vendor_name", None) == "nvidia":
-                from vllm_fl.ops.fused_moe.provider_inputs import prepare_fused_routes
-
-                topk_weights, topk_ids = prepare_fused_routes(
-                    topk_weights, topk_ids, apply_router_weight_on_input
-                )
-                apply_router_weight_on_input = False
+            topk_weights, topk_ids = prepare_fused_routes(
+                topk_weights, topk_ids, apply_router_weight_on_input
+            )
+            apply_router_weight_on_input = False
             result = _flaggems_fused_experts_impl(
                 hidden_states=hidden_states,
                 w1=w1,

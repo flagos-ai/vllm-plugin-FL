@@ -15,8 +15,11 @@ def configure_pointwise_codegen() -> None:
     # Use strided stores when bptr.type.element_ty is unavailable.
     # https://github.com/flagos-ai/FlagGems-vllm/issues/2161
     block_ptr = getattr(core, "_block_ptr", None)
-    if callable(getattr(core, "make_block_ptr", None)) and not getattr(
-        block_ptr, "__triton_aggregate__", False
+    # A factory alone does not establish the legacy element type contract.
+    if (
+        callable(getattr(core, "make_block_ptr", None))
+        and block_ptr is not None
+        and not getattr(block_ptr, "__triton_aggregate__", False)
     ):
         return
 

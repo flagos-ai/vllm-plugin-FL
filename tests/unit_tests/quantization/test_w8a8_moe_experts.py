@@ -896,3 +896,20 @@ def test_functional_experts_rejects_incompatible_weight_scale(
 
     with pytest.raises((TypeError, ValueError), match="weight scales|scale must"):
         moe_experts.FlagGemsW8A8Experts.apply(instance, **_apply_arguments())
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "clamp_limit",
+        "alpha",
+        "beta",
+        "activation_situ_beta",
+        "activation_situ_linear_beta",
+    ],
+)
+def test_flaggems_w8a8_rejects_quantization_activation_override(field):
+    instance = _experts_instance()
+    setattr(instance.activation_config, field, 2.0)
+    with pytest.raises(NotImplementedError, match="activation parameters"):
+        moe_experts.FlagGemsW8A8Experts.apply(instance, **_apply_arguments())

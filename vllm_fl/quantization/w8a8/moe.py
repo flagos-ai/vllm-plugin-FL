@@ -69,7 +69,27 @@ def install_fl_w8a8_moe_selector() -> bool:
             kInt8StaticChannelSym,
         ) and activation_key in (None, kInt8DynamicTokenSym)
 
-        nvidia = getattr(current_platform, "vendor_name", None) == "nvidia"
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        vendor = getattr(current_platform, "vendor_name", None)
+        # Both functional bridges implement plain SiLU. Only the Ascend
+        # grouped provider accepts a clamp. Let the native oracle decide
+        # before selecting an expert that would silently drop a parameter.
+        if (
+            getattr(config, "activation", MoEActivation.SILU) != MoEActivation.SILU
+            or (
+                vendor != "ascend" and getattr(config, "swiglu_limit", None) is not None
+            )
+            or getattr(config, "swiglu_alpha", None) is not None
+            or getattr(config, "swiglu_beta", None) is not None
+            or getattr(config, "activation_situ_beta", None) is not None
+            or getattr(config, "activation_situ_linear_beta", None) is not None
+        ):
+            return current_selector(
+                config, weight_key=weight_key, activation_key=activation_key
+            )
+
+        nvidia = vendor == "nvidia"
         if nvidia and hasattr(config, "activation_format"):
             from vllm_fl.ops.fused_moe.provider_inputs import (
                 cuda_moe_enabled,
