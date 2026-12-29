@@ -285,3 +285,56 @@ def test_sender_quantization_uses_shared_sizes(monkeypatch, sizes, expected):
     )
     assert patch._use_sender_quantization(True) == expected
     assert patch._use_sender_quantization(False) is False
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_mirror_dispatch_does_not_retry_after_a_failure(monkeypatch, mode):
+    from vllm_fl.models.deepseek_v41 import node_experts, residual_sp
+
+    calls = []
+
+    def fail(*a, **kw):
+        calls.append(mode)
+        raise RuntimeError("local execution failed")
+
+    def forbidden(*a, **kw):
+        pytest.fail("an in-flight collective may not be retried")
+
+    runner = SimpleNamespace(
+        _quant_method=type("MetaXCompressedTensorsW4A8Method", (), {})(),
+        do_naive_dispatch_combine=True,
+        router=SimpleNamespace(
+            bias_vl=torch.ones(2), image_sentinel_lo=patch.IMAGE_SENTINEL_BASE_ID
+        ),
+        moe_config=SimpleNamespace(pcp_size=1, is_sequence_parallel=False),
+        _fse_fuse_gate=False,
+        routed_experts=SimpleNamespace(
+            _ensure_moe_quant_config_init=lambda: None, node_experts=object()
+        ),
+        _shared_experts=None,
+        gate=None,
+        _sequence_parallel_context=nullcontext,
+    )
+    monkeypatch.setattr(residual_sp, "active_token_shard", lambda: None)
+    monkeypatch.setattr(
+        patch,
+        "deepep_ht",
+        SimpleNamespace(
+            eligible=lambda runner: True, forward=forbidden, _scope=object()
+        ),
+    )
+    monkeypatch.setattr(patch, "_eager_ep_fence", forbidden)
+    monkeypatch.setattr(
+        node_experts, "forward", fail if mode == "prefill" else forbidden
+    )
+    monkeypatch.setattr(node_experts, "decode", fail if mode == "decode" else forbidden)
+    ctx = node_experts.local_decode_capture() if mode == "decode" else nullcontext()
+    with ctx, pytest.raises(RuntimeError, match="local execution failed"):
+        patch._wrap_forward_impl(forbidden)(
+            runner,
+            torch.zeros(56, 4),
+            torch.zeros(56, 384),
+            None,
+            torch.zeros(56, dtype=torch.int32),
+        )
+    assert calls == [mode]

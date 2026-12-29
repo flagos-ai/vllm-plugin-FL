@@ -3,6 +3,8 @@
 """Node-local execution of the V4.1 routed experts in two TP8 domains."""
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import torch
@@ -18,12 +20,33 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
 
 from vllm_fl.dispatch import resolve_op
 
+LOCAL_DECODE_ROWS = (32, 40, 48, 56, 64)
+_capture = ContextVar("v41_local_decode", default=None)
 _TENSORS = (
     "w13_weight_packed",
     "w2_weight_packed",
     "w13_weight_scale",
     "w2_weight_scale",
 )
+
+
+@contextmanager
+def local_decode_capture():
+    """Track the layers reached by each native target graph capture."""
+    coverage = {}
+    token = _capture.set(coverage)
+    try:
+        yield coverage
+    finally:
+        _capture.reset(token)
+
+
+def use_local_decode(runner, rows):
+    return (
+        _capture.get() is not None
+        and rows in LOCAL_DECODE_ROWS
+        and getattr(runner.routed_experts, "node_experts", None) is not None
+    )
 
 
 def _validate_pairing(pairing):
@@ -115,6 +138,7 @@ class Mirror(nn.Module):
         self._warm = set()
         self.quantize = resolve_op("scaled_int8_quant")
         self.grouped = resolve_op("fused_experts_w4a8_grouped")
+        self.dense = resolve_op("w4a8_moe_experts")
         self.register_buffer("decode_map", None, persistent=False)
         for name in _TENSORS:
             self.register_buffer("full_" + name, None, persistent=False)
@@ -211,6 +235,30 @@ class Mirror(nn.Module):
         local = result.to(torch.bfloat16)
         return local if shard is not None else tp.all_gather(local, dim=0)[:rows]
 
+    def decode(self, layer, q, scale, ids, weights):
+        # Compute the same two BF16 partials as the ordinary EP graph.
+        partials = self.dense(
+            q,
+            self.full_w13_weight_packed,
+            self.full_w2_weight_packed,
+            weights,
+            ids,
+            self.full_w13_weight_scale,
+            self.full_w2_weight_scale,
+            clamp_limit=layer.swiglu_limit,
+            global_num_experts=384,
+            expert_map=self.decode_map,
+            input_scale=scale,
+            return_group_partials=True,
+        )
+        first, second = partials.unbind(1)
+        local, replica = (first, second) if self.first_node else (second, first)
+        if not self.identical_owners:
+            gathered = get_tp_group().all_gather(replica.contiguous(), dim=0)
+            replica = gathered.view(8, *replica.shape)[self.decode_source]
+        # The outer MoE runner still performs the shared + routed TP8 sum.
+        return local + replica
+
 
 def attach(model, path):
     """Validate the plan on all EP ranks before any peer-to-peer transfers."""
@@ -284,4 +332,26 @@ def forward(
         )
     routed = bank.prefill(layer, q, scale, ids, weights, shard)
     state[1] = True
+    return (shared, routed) if runner.shared_experts is not None else routed
+
+
+def decode(runner, hidden, logits, shared_input, input_ids, overlapping):
+    layer = runner.routed_experts
+    bank = layer.node_experts
+    if torch.cuda.is_current_stream_capturing():
+        _capture.get().setdefault(hidden.shape[0], set()).add(bank.layer_index)
+    weights, ids = runner.router.select_experts(
+        hidden_states=hidden,
+        router_logits=logits,
+        topk_indices_dtype=runner._quant_method.topk_indices_dtype,
+        input_ids=input_ids,
+    )
+    q, scale, _ = bank.quantize(hidden, None, None, True)
+    runner._maybe_apply_shared_experts(shared_input, SharedExpertsOrder.NO_OVERLAP)
+    routed = bank.decode(layer, q, scale, ids, weights)
+    if overlapping:
+        runner._shared_experts.wait()
+    shared = (
+        runner._shared_experts.output if runner._shared_experts is not None else None
+    )
     return (shared, routed) if runner.shared_experts is not None else routed

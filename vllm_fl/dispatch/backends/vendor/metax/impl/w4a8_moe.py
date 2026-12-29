@@ -16,12 +16,15 @@ def is_available():
     except (ImportError, OSError):
         return False
     function = getattr(flaggems_vllm, "fused_experts_w4a8", None)
+    from vllm_fl.models.deepseek_v41.metax_tuning import USE_C550_DP2_64K_TUNING
+
+    required = {"hidden_states", "w1", "w2", "topk_ids", "clamp_limit"}
+    if USE_C550_DP2_64K_TUNING:
+        required.update(("expert_map", "input_scale", "return_group_partials"))
     return (
         callable(function)
         and callable(getattr(FusedMoeGEMM, "get_kernel_m", None))
-        and {"hidden_states", "w1", "w2", "topk_ids", "clamp_limit"}.issubset(
-            inspect.signature(function).parameters
-        )
+        and required.issubset(inspect.signature(function).parameters)
     )
 
 

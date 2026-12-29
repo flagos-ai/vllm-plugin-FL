@@ -87,6 +87,20 @@ def test_bind_processed_preserves_packed_bytes_and_native_views(
         assert torch.equal(native, value) and torch.equal(replica, value + 1000)
 
 
+def test_decode_scope_is_reset_even_on_failure(make_bank):
+    runner = SimpleNamespace(routed_experts=SimpleNamespace(node_experts=make_bank(2)))
+    with (
+        pytest.raises(RuntimeError, match="capture failed"),
+        node.local_decode_capture() as seen,
+    ):
+        assert seen == {}
+        assert all(node.use_local_decode(runner, n) for n in (32, 40, 48, 56, 64))
+        assert not node.use_local_decode(runner, 24)
+        assert not node.use_local_decode(SimpleNamespace(routed_experts=object()), 32)
+        raise RuntimeError("capture failed")
+    assert not node.use_local_decode(runner, 64)
+
+
 def test_warm_fence_only_applies_to_the_same_full_batch_stage(monkeypatch, make_bank):
     events = []
     bank = make_bank(3)
@@ -97,6 +111,34 @@ def test_warm_fence_only_applies_to_the_same_full_batch_stage(monkeypatch, make_
         bank._ready(tp, "input", rows)
     bank._ready(tp, "output", 8192)
     assert events == ["stream", "tp"] * 4
+
+
+@pytest.mark.parametrize("rank", [0, 15])
+def test_decode_keeps_the_peer_bf16_contribution_for_outer_tp_sum(
+    monkeypatch, make_bank, rank
+):
+    bank = make_bank(rank)
+    q = torch.zeros(32, 2, dtype=torch.int8)
+    partials = torch.empty(32, 2, 2, dtype=torch.bfloat16)
+    partials[:, 0] = 4
+    partials[:, 1] = 5
+
+    def dense(*args, **kwargs):
+        assert kwargs["return_group_partials"]
+        return partials
+
+    bank.dense = dense
+
+    def gather(x, dim):
+        assert torch.all(x == (5 if rank < 8 else 4)) and dim == 0
+        return torch.cat([torch.full_like(x, t) for t in range(8)])
+
+    monkeypatch.setattr(
+        node, "get_tp_group", lambda: SimpleNamespace(all_gather=gather)
+    )
+    out = bank.decode(SimpleNamespace(swiglu_limit=10), q, None, None, None)
+    expected = 4 + PAIR.index(rank) if rank < 8 else 5 + PAIR[rank - 8]
+    assert torch.equal(out, torch.full_like(q, expected, dtype=torch.bfloat16))
 
 
 def test_partial_prefill_packet_roundtrip_preserves_types_and_rows(

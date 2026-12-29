@@ -118,6 +118,19 @@ def _wrap_forward_impl(original):
         with self._sequence_parallel_context():
             from vllm_fl.models.deepseek_v41 import node_experts
 
+            if (
+                image_route
+                and token_shard is None
+                and node_experts.use_local_decode(self, hidden_states.shape[0])
+            ):
+                return node_experts.decode(
+                    self,
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    overlapping,
+                )
             use_ht = image_route and deepep_ht is not None and deepep_ht.eligible(self)
             use_node = (
                 use_ht

@@ -6,12 +6,15 @@ from functools import wraps
 from inspect import signature
 
 import torch
+import torch.distributed as dist
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_ep_group
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager, ModelCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+from vllm_fl.models.deepseek_v41.config import uses_node_experts
 
 logger = init_logger(__name__)
 
@@ -58,17 +61,81 @@ def _wrap_replay(original):
     return replay
 
 
-class EntryGraph:
-    """Short and long target graphs share the native I/O buffers."""
+def _ep_agrees(ep, eligible):
+    # This is a host collective, outside graph capture and graph replay. A
+    # short or dummy peer must participate even when it has no local graph.
+    vote = torch.tensor([int(eligible)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(vote, op=dist.ReduceOp.SUM, group=ep.cpu_group)
+    return vote.item() == ep.world_size
 
-    def __init__(self, route, original, long_graph):
+
+class EntryGraph:
+    """Mutually exclusive target graphs sharing native input and output buffers."""
+
+    def __init__(self, route, original, long_graph, *, ep=None, local_graph=None):
         self.route = route
         self.original = original
         self.long_graph = long_graph
+        self.ep = ep
+        self.local_graph = local_graph
 
     def replay(self):
-        graph = self.long_graph if self.route.long else self.original
+        long_entry = self.route.long
+        # The Indexer is TP-local. Only bypass cross-node expert collectives
+        # when all ranks, including peers serving short prompts, can do so.
+        if self.ep is not None and _ep_agrees(
+            self.ep, long_entry and self.local_graph is not None
+        ):
+            return self.local_graph.replay()
+        graph = self.long_graph if long_entry else self.original
         return graph.replay()
+
+
+def _capture_replicas(manager, model, state, capture, args, kwargs, ep):
+    """Record additional local-expert graphs for qualified target shapes."""
+    from vllm_fl.models.deepseek_v41 import node_experts
+
+    descriptors = manager._capture_descs
+    # The native memory estimator may capture only a subset of descriptors.
+    # Use the actual long graphs in native capture order, preserving that limit.
+    wanted = [
+        desc
+        for desc in manager.graphs
+        if desc.num_tokens in node_experts.LOCAL_DECODE_ROWS
+    ]
+    if not wanted:
+        return {}
+
+    indexers = [
+        m
+        for m in model.modules()
+        if getattr(m, "indexer_entry_route", None) is state.indexer_entry_route
+        and hasattr(m, "compact_decode_tile")
+    ]
+    tiles = [m.compact_decode_tile for m in indexers]
+    try:
+        manager._capture_descs = {CUDAGraphMode.FULL: wanted}
+        manager.graphs.clear()
+        for indexer in indexers:
+            indexer.compact_decode_tile = 1
+        with node_experts.local_decode_capture() as coverage:
+            capture(manager, model, state, *args, **kwargs)
+        # A partial replica graph would still issue inter-node collectives.
+        # It must never be replayed in a local-only slot.
+        layers = set(
+            range(manager.vllm_config.model_config.hf_config.num_hidden_layers)
+        )
+        complete = all(
+            desc in manager.graphs and coverage.get(desc.num_tokens) == layers
+            for desc in wanted
+        )
+        if not _ep_agrees(ep, complete):
+            raise RuntimeError("Incomplete V4.1 local expert graph capture")
+        return dict(manager.graphs)
+    finally:
+        manager._capture_descs = descriptors
+        for indexer, tile in zip(indexers, tiles):
+            indexer.compact_decode_tile = tile
 
 
 def _wrap_target_capture(native_capture):
@@ -95,8 +162,21 @@ def _wrap_target_capture(native_capture):
             if not short or short.keys() != long_graphs.keys():
                 raise RuntimeError("Short and long Indexer capture descriptors differ")
 
+            ep = None
+            local = {}
+            if uses_node_experts(self.vllm_config):
+                ep = get_ep_group()
+                local = _capture_replicas(
+                    self, model, model_state, native_capture, args, kwargs, ep
+                )
             for desc, original in short.items():
-                self.graphs[desc] = EntryGraph(route, original, long_graphs[desc])
+                self.graphs[desc] = EntryGraph(
+                    route,
+                    original,
+                    long_graphs[desc],
+                    ep=ep,
+                    local_graph=local.get(desc),
+                )
         except BaseException:
             self.release_graphs()
             raise
