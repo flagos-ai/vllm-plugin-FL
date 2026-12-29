@@ -16,6 +16,7 @@ from vllm_fl.models.deepseek_v41.metax_tuning import (
 # Required public arguments establish the exact installed dependency contract.
 V41_PUBLIC_OPERATORS = {
     "scaled_int8_quant": {"input", "scale", "azp", "symmetric"},
+    "shared_expert_sum": {"parts", "rank"},
     "fused_experts_w4a8_grouped": {
         "w1",
         "w2",

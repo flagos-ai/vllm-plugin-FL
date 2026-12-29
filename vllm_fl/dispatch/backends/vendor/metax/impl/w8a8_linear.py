@@ -5,6 +5,7 @@
 from functools import lru_cache
 
 from vllm_fl.models.deepseek_v41.metax_tuning import (
+    USE_C550_DP2_64K_TUNING,
     int8_projection_tile,
     use_native_int8_projection,
 )
@@ -35,8 +36,16 @@ def w8a8_scaled_mm(a, b, scale_a, scale_b, *, bias=None, out_dtype):
 
     if a.dtype != torch.int8 or b.dtype != torch.int8:
         raise TypeError("MetaX W8A8 scaled GEMM requires INT8 operands")
+    # The local shared expert stores both weights in native column-major
+    # form. Leave the contiguous, ordinary TP8 projection choices untouched.
+    local_shared = (
+        USE_C550_DP2_64K_TUNING
+        and a.shape[0] == 1024
+        and (a.shape[1], b.shape[1]) in ((5120, 4608), (288, 5120))
+        and b.stride() == (1, b.shape[0])
+    )
     if (
-        use_native_int8_projection(a.shape[0], a.shape[1], b.shape[1])
+        (local_shared or use_native_int8_projection(a.shape[0], a.shape[1], b.shape[1]))
         and out_dtype == torch.bfloat16
         and bias is None
         and a.is_cuda
@@ -74,6 +83,8 @@ def w8a8_scaled_mm(a, b, scale_a, scale_b, *, bias=None, out_dtype):
                 None,
             )
             return output
+    if local_shared:
+        raise NotImplementedError("local shared expert requires the C550 scaled GEMM")
     block_m, block_n, block_k = int8_projection_tile(a.shape[0], a.shape[1], b.shape[1])
     return triton_scaled_mm(
         a,

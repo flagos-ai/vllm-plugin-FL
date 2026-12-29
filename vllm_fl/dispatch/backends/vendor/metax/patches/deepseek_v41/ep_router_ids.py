@@ -106,6 +106,12 @@ def _wrap_forward_impl(original):
         overlapping = False
         if self._shared_experts is not None and token_shard is None:
             overlapping = self._shared_experts.maybe_forward_async(shared_experts_input)
+        from vllm_fl.models.deepseek_v41.local_shared_expert import (
+            local_replica,
+            owner_logits,
+        )
+
+        replica = local_replica(self) if token_shard is not None else None
         shared_input_is_full = False
         if self.gate is not None and token_shard is None:
             router_logits, _ = self.gate(hidden_states)
@@ -116,7 +122,9 @@ def _wrap_forward_impl(original):
                 raise NotImplementedError(
                     "residual SP requires the common eager HT step"
                 )
-            if self.gate is not None and token_shard is not None:
+            if replica is not None and self.gate is not None:
+                router_logits, _ = owner_logits(self.gate, hidden_states)
+            elif self.gate is not None and token_shard is not None:
                 # Preserve the reference GEMM's full-M reduction order. Only
                 # the resulting owner rows enter HT; residuals remain local.
                 full_gate_input = token_shard.gather(hidden_states)
@@ -134,6 +142,7 @@ def _wrap_forward_impl(original):
                     shared_experts_input,
                     input_ids,
                     overlapping,
+                    **({"replica": replica} if replica is not None else {}),
                     **({"shared_input_is_full": True} if shared_input_is_full else {}),
                 )
             from vllm.distributed import get_dp_group

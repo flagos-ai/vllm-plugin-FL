@@ -75,6 +75,12 @@ def load_text_model_weights(model, weights, *, draft=False):
     modelslim = quant if isinstance(quant, ModelSlimConfig) else None
     parameters = dict(model.named_parameters())
     loaded, seen, fused_parts, expert_parts = set(), set(), {}, {}
+    core = getattr(model, "model", model)
+    local_shared = (
+        not draft
+        and modelslim is not None
+        and getattr(core, "local_shared_enabled", False)
+    )
     mapping = expert_mapping(model)
     tp = get_tensor_model_parallel_world_size()
     rank = get_tensor_model_parallel_rank()
@@ -91,6 +97,10 @@ def load_text_model_weights(model, weights, *, draft=False):
         repack = modelslim is not None and modelslim.is_packed_expert(
             original_name, draft=draft
         )
+        if local_shared:
+            from .local_shared_expert import load_local_shared_weight
+
+            load_local_shared_weight(model, original_name, tensor)
         name = original_name
         if repack:
             name = name.removesuffix(".weight") + ".weight_packed"
@@ -185,4 +195,9 @@ def load_text_model_weights(model, weights, *, draft=False):
         }
         if parts != required:
             raise ValueError(f"incomplete local expert slices: {name}")
+    if local_shared:
+        for layer in core.layers:
+            replica = layer.ffn.shared_experts.local_replica
+            if len(replica.loaded) != 6:
+                raise ValueError(f"incomplete shared-expert replica: {replica.loaded}")
     return loaded

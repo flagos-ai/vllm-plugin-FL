@@ -109,3 +109,13 @@ def indexer_workspace_tokens(config):
     lookahead = getattr(config.speculative_config, "num_speculative_tokens", 0)
     # A speculative verify step can write past the last logical token.
     return min(model_limit, ((limit + lookahead + block) // block) * block)
+
+
+LOCAL_SHARED_EXPERT = "deepseek_v41_local_shared_expert"
+
+
+def local_expert_config(config):
+    enabled = _dp2_option(config, LOCAL_SHARED_EXPERT)
+    if enabled and not residual_sequence_parallel(config):
+        raise ValueError(f"{LOCAL_SHARED_EXPERT} requires {RESIDUAL_SEQUENCE_PARALLEL}")
+    return enabled
