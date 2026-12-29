@@ -39,6 +39,7 @@ fl = "vllm_fl:register"
 
 [project.entry-points."vllm.general_plugins"]
 fl = "vllm_fl:register_model"
+fl_deepseek_v4_pro = "vllm_fl.models.deepseek_v4_pro_metax:register"
 
 [project.urls]
 Homepage = "https://github.com/flagos-ai/vllm-plugin-FL"
