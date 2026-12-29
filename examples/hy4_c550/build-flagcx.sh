@@ -4,15 +4,13 @@
 # Requires GNU make, g++, binutils, curl, Python 3 and the MACA/MCCL SDK.
 set -euo pipefail
 prefix=${1:-/opt/hy4-flagcx}
-[[ $prefix = /* && $prefix != / && $# -le 1 ]] || exit 2
+[[ $prefix = /* && $prefix != / && $# -eq 2 ]] || exit 2
 commit=44c8d78b5942579f4b8af1431df2707d34567eea
-json_commit=a0e9fb1e638cfbb5b8b556b7c51eaa81977bad48
+sources=$(cd "$2" && pwd -P)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 cd "$scratch"
-curl -fsSL --retry 3 "https://codeload.github.com/flagos-ai/FlagCX/tar.gz/$commit" -o src.tgz
-# The release archive omits the third-party/json gitlink. Pin the same header.
-curl -fsSL --retry 3 "https://raw.githubusercontent.com/nlohmann/json/$json_commit/single_include/nlohmann/json.hpp" -o json.hpp
+cp "$sources/src.tgz" "$sources/json.hpp" .
 sha256sum -c <<'DIGESTS'
 cf9757000cda1ab733bc636e3aa2a494c98a9421daeda7e71faed14d63ad935a  src.tgz
 44b4cba46af923a0f00bef52b6291d7d2ea37f32f5bafce4648a33e24c1ab874  json.hpp
