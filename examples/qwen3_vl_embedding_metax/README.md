@@ -1,5 +1,19 @@
 # Qwen3-VL-Embedding-8B service preparation
 
+Use the same public image as `container.sh` and `Dockerfile.native`:
+
+```bash
+IMAGE=harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa791993ed5a67e1fc30eae952813ce4c27ef67b6d38abac574b53e1b
+docker pull "$IMAGE"
+```
+
+The image includes PyTorch `2.10.0+metax3.9.0.8` and vLLM `0.32.0+empty`.
+Keep the image's torch installation. The default service checks the complete
+vendor build before loading weights. See `/work/runtime-archive.json` for the
+actual versions. For the optional MetaX 3.8.1.0 comparison only, set
+`E1_TORCH_VERSION=2.10.0+metax3.8.1.0` inside that container before running
+`serve.sh`. Report the two builds separately.
+
 Follow the [C550 setup](../../docs/usage/qwen3_vl_embedding_metax.md) to start
 the archive service. Wait for HTTP 200 from `/health`. In a second shell in
 the same container, choose one starting condition for each fresh run.

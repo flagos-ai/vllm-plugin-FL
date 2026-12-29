@@ -13,6 +13,19 @@ EXPECTED = {
 }
 
 
+def check_torch(actual):
+    # Compare the full vendor build. Plain 2.10.0 is insufficient.
+    expected = os.environ.get("E1_TORCH_VERSION", "2.10.0+metax3.9.0.8")
+    if expected not in ("2.10.0+metax3.9.0.8", "2.10.0+metax3.8.1.0"):
+        raise RuntimeError(f"Unsupported E1_TORCH_VERSION: {expected}")
+    if actual != expected:
+        raise RuntimeError(
+            f"Expected torch {expected}, found {actual}. "
+            "Use the C550 image pinned in container.sh. "
+            "Set E1_TORCH_VERSION=2.10.0+metax3.8.1.0 only for the comparison image."
+        )
+
+
 def checkpoint(model):
     for name, expected in EXPECTED.items():
         if hashlib.sha256((model / name).read_bytes()).hexdigest() != expected:
@@ -70,6 +83,8 @@ def main():
             "numpy",
         )
     }
+    if not native:
+        check_torch(versions["torch"])
     if versions["vllm"] != "0.32.0+empty" or versions["transformers"] != "5.19.0":
         raise RuntimeError(f"Unexpected runtime: {versions}")
     print(

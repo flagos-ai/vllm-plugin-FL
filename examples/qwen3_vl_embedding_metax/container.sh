@@ -12,6 +12,7 @@ if [[ $mode == --help ]]; then
 python3 prepare.py model /model/path
 python3 prepare.py retrieval /mteb/path  # retrieval only
 MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|retrieval|native]
+The release image pins PyTorch 2.10.0+metax3.9.0.8 for E1.
 Use a BF16 checkpoint and one idle C550. Set WHEELHOUSE for offline wheel install.
 Set OUTPUT_DIR to a writable directory for logs and results.
 native: rebuild an independent MetaX reference for the same three profile windows:

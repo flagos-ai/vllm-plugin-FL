@@ -74,6 +74,23 @@ class Tensor:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_pinned_torch_runtime(self):
+        check = load(LAUNCH.with_name("preflight.py")).check_torch
+        primary = "2.10.0+metax3.9.0.8"
+        other = "2.10.0+metax3.8.1.0"
+        with patch.dict(os.environ, clear=True):
+            check(primary)
+            for bad in (other, "2.10.0", "2.10.0+cpu"):
+                with self.assertRaisesRegex(RuntimeError, "Expected torch"):
+                    check(bad)
+            os.environ["E1_TORCH_VERSION"] = other
+            check(other)
+            with self.assertRaisesRegex(RuntimeError, "Expected torch"):
+                check(primary)
+            os.environ["E1_TORCH_VERSION"] = "2.10.0+cpu"
+            with self.assertRaisesRegex(RuntimeError, "Unsupported"):
+                check("2.10.0+cpu")
+
     def test_container_local_launcher(self):
         script = LAUNCH.with_name("serve.sh")
         for args, env in (

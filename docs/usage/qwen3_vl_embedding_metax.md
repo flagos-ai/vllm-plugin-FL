@@ -7,6 +7,10 @@ checkpoint or evaluation corpus is included.
 
 ## Install the checkout inside the release image
 
+Use the pinned image below for the E1 throughput reference. It provides
+PyTorch `2.10.0+metax3.9.0.8` and vLLM `0.32.0+empty`. The service checks
+the vendor build and records it in `/work/runtime-archive.json`.
+
 On the Linux host choose an assigned idle C550 and a free TCP port. Mount
 a complete checkpoint, including any files referenced by symlinks.
 
@@ -22,7 +26,7 @@ docker run --rm -it --init --name qwen-e1 --network host --shm-size 16g \
 Inside the container fetch the reviewed PR, then install and start it.
 
 ```bash
-export PATH=/opt/conda/bin:$PATH
+export PATH=/opt/conda/bin:/flagos/bin:$PATH
 git init -q /src/qwen
 cd /src/qwen
 git fetch --depth=1 https://github.com/flagos-ai/vllm-plugin-FL.git refs/pull/997/head
