@@ -71,6 +71,19 @@ class TestCosyVoiceBuild(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     fetch(target)
 
+    def test_operator_tree_is_checked_independently_of_version(self):
+        tool = runpy.run_path(str(ROOT / "examples/cosyvoice3_c550_prepare.py"))
+        digest = tool["python_digest"]
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            kernel = package / "kernel.py"
+            kernel.write_bytes(b"before")
+            expected = digest(package, operators=True)
+            (package / "_version.py").write_bytes(b"generated")
+            self.assertEqual(digest(package, operators=True), expected)
+            kernel.write_bytes(b"after")
+            self.assertNotEqual(digest(package, operators=True), expected)
+
     def test_lockfiles_are_disjoint(self):
         lock = {}
         for suffix in ("metax", "public"):

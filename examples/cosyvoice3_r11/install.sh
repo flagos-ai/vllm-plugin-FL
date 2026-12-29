@@ -13,6 +13,13 @@ export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INDEX=1 PIP_NO_CACHE_DIR=1
 install=(python -m pip install --no-deps --no-build-isolation --find-links "$1/downloads")
 "${install[@]}" -r requirements/cosyvoice3-public.txt
 "${install[@]}" -r requirements/cosyvoice3-metax.txt
+# codeload archives do not carry Git metadata. The commit in fetch.py pins
+# the source used to generate the archived setuptools-scm version.
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS=5.5.0.dev0+gc2b27429b \
+    "${install[@]}" --ignore-installed -e "$1/FlagGems"
+"${install[@]}" --ignore-installed -e "$1/FlagGems-vllm"
+"${install[@]}" --ignore-installed "$1"/downloads/mcoplib-*.whl
+"${install[@]}" --ignore-installed "$1"/wheels/flagtree-*.whl
 "${install[@]}" -e .
 source_dir="$CV3_ENV/CosyVoice"
 export PYTHONPATH="$repo/examples:$repo:$source_dir:$source_dir/third_party/Matcha-TTS${PYTHONPATH:+:$PYTHONPATH}"
