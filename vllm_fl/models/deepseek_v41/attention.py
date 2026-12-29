@@ -400,6 +400,7 @@ class DeepseekV41Attention(nn.Module):
         candidate_blocks,
         rotary_tables,
         indexer_workspace=None,
+        prefill_workspace=None,
     ):
         super().__init__()
         c = vllm_config.model_config.hf_config
@@ -417,6 +418,15 @@ class DeepseekV41Attention(nn.Module):
         self.layer_id = extract_layer_index(prefix)
         self.prefix, self.heads, self.eps = prefix, 64 // tp, c.rms_norm_eps
         self.use_small_head_attention = small_head_attention(vllm_config)
+        self.prefill_workspace = prefill_workspace
+        self.keep_full_cp_sink = (
+            prefill_workspace is not None and tp == 8 and self.use_small_head_attention
+        )
+        self.sink_offset = (
+            get_tensor_model_parallel_rank() * self.heads
+            if self.keep_full_cp_sink
+            else 0
+        )
         self.output_group_rank = get_tensor_model_parallel_rank() // max(
             1, tp // c.o_groups
         )
@@ -650,7 +660,7 @@ class DeepseekV41Attention(nn.Module):
             if (
                 USE_C550_DP8_1K_TUNING and self.heads == 32
             ) or self.use_small_head_attention:
-                query, sink = q, self.attn_sink[: self.heads]
+                query, sink = q, self.attn_sink.narrow(0, self.sink_offset, self.heads)
             else:
                 query = torch.zeros((n, 64, 512), device=q.device, dtype=q.dtype)
                 query[:, : self.heads].copy_(q)
@@ -673,6 +683,13 @@ class DeepseekV41Attention(nn.Module):
                         swa,
                         main,
                         self.indices[:n] if main is not None else swa.swa_indices[:, 0],
+                    )
+                    + (
+                        (self.prefill_workspace, self.attn_sink)
+                        if self.keep_full_cp_sink
+                        else (self.prefill_workspace,)
+                        if self.prefill_workspace is not None
+                        else ()
                     )
                     if swa.scan_lengths is not None
                     and (self.heads == 32 or self.use_small_head_attention)

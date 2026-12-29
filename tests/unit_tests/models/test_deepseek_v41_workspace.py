@@ -19,6 +19,40 @@ def config(limit=None):
     )
 
 
+def test_prefill_query_parallel_is_opt_in():
+    from vllm_fl.models.deepseek_v41.config import prefill_query_parallel
+
+    assert prefill_query_parallel(config()) is False
+
+
+@pytest.mark.parametrize("tp,dp", [(4, 2), (8, 8)])
+def test_prefill_query_parallel_rejects_another_parallel_domain(tp, dp):
+    from vllm_fl.models.deepseek_v41.config import prefill_query_parallel
+
+    cfg = config()
+    cfg.parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp, data_parallel_size=dp
+    )
+    cfg.additional_config = {"deepseek_v41_prefill_query_parallel": True}
+    with pytest.raises(ValueError, match="DP2/TP8"):
+        prefill_query_parallel(cfg)
+
+
+def test_prefill_query_parallel_requires_small_heads_and_bool():
+    from vllm_fl.models.deepseek_v41.config import prefill_query_parallel
+
+    cfg = config()
+    cfg.parallel_config = SimpleNamespace(tensor_parallel_size=8, data_parallel_size=2)
+    cfg.additional_config = {"deepseek_v41_prefill_query_parallel": 1}
+    with pytest.raises(ValueError, match="bool"):
+        prefill_query_parallel(cfg)
+    cfg.additional_config["deepseek_v41_prefill_query_parallel"] = True
+    with pytest.raises(ValueError, match="requires"):
+        prefill_query_parallel(cfg)
+    cfg.additional_config["deepseek_v41_small_head_attention"] = True
+    assert prefill_query_parallel(cfg) is True
+
+
 @pytest.mark.parametrize(
     "limit,expected", [(None, 1048576), (66560, 66624), (1048576, 1048576)]
 )

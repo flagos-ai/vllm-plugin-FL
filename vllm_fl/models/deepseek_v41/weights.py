@@ -151,7 +151,11 @@ def load_text_model_weights(model, weights, *, draft=False):
                 if tuple(tensor.shape) != expected:
                     raise ValueError("attention sink checkpoint shape mismatch")
                 heads = model.config.num_attention_heads // tp
-                param.data[:heads].copy_(tensor[rank * heads : (rank + 1) * heads])
+                owner = model.get_submodule(name.rsplit(".", 1)[0])
+                if getattr(owner, "keep_full_cp_sink", False):
+                    param.data.copy_(tensor)
+                else:
+                    param.data[:heads].copy_(tensor[rank * heads : (rank + 1) * heads])
             else:
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, tensor)

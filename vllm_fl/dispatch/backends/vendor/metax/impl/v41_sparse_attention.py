@@ -209,6 +209,7 @@ def sparse_attention(
 
     if prefill_pages is not None:
         swa, main, logical = prefill_pages[:3]
+        workspace = prefill_pages[3] if len(prefill_pages) >= 4 else None
         spans = getattr(swa, "prefill_spans", None)
         if (
             spans
@@ -221,6 +222,30 @@ def sparse_attention(
             and 1024 <= swa.max_seq_len_bound <= (66624 if q.shape[2] < 32 else 32768)
             and torch.cuda.get_device_name(q.device).replace(" ", "_") == "MetaX_C550"
         ):
+            if workspace is not None:
+                from .v41_prefill_query_parallel import query_parallel_attention
+
+                parallel = query_parallel_attention(
+                    q,
+                    cache,
+                    indices,
+                    attn_sink,
+                    extra_cache=extra_cache,
+                    extra_indices=extra_indices,
+                    topk_length=topk_length,
+                    extra_topk_length=extra_topk_length,
+                    swa=swa,
+                    main=main,
+                    logical=logical,
+                    spans=spans,
+                    workspace=workspace,
+                    fallback=fallback,
+                    checkpoint_sink=prefill_pages[4]
+                    if len(prefill_pages) > 4
+                    else None,
+                )
+                if parallel is not None:
+                    return parallel
             # Stage each large prefill request independently. Other requests'
             # long histories must not inflate this call's BF16 conversion.
             output = torch.empty_like(q)

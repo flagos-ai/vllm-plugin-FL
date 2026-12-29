@@ -40,10 +40,12 @@ from vllm.sequence import IntermediateTensors
 from .attention import DeepseekV41Attention
 from .config import (
     indexer_scratch_bytes,
+    prefill_query_parallel,
     share_indexer_workspace,
 )
 from .engram import Engram, EngramHasher
 from .engram_metadata import EngramLayout
+from .prefill_workspace import PrefillWorkspace
 from .projections import V41ClampedSiluAndMul, enable_v41_fp32_gate
 from .weights import WEIGHTS_MAPPER, expert_mapping, load_text_model_weights
 from vllm_fl.dispatch import resolve_op
@@ -73,6 +75,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         rotary_tables,
         layout,
         indexer_workspace=None,
+        prefill_workspace=None,
     ):
         super().__init__()
         c = vllm_config.model_config.hf_config
@@ -84,6 +87,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             candidate_blocks=candidates,
             rotary_tables=rotary_tables,
             indexer_workspace=indexer_workspace,
+            prefill_workspace=prefill_workspace,
         )
         self.ffn = DeepseekV4MoE(
             vllm_config,
@@ -195,6 +199,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.layout = EngramLayout(c)
         self.rotary_tables = nn.ModuleDict()
         rows = vllm_config.scheduler_config.max_num_batched_tokens
+        self.prefill_workspace = (
+            PrefillWorkspace(rows) if prefill_query_parallel(vllm_config) else None
+        )
         # All eight Indexers already execute serially and share the indices
         # and candidate buffers below. Own one maximum-size scratch in this
         # model, rather than eight independent persistent allocations. Draft
@@ -237,6 +244,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 rotary_tables=self.rotary_tables,
                 layout=self.layout,
                 indexer_workspace=self.indexer_workspace,
+                prefill_workspace=self.prefill_workspace,
             ),
             prefix=prefix + ".layers",
         )

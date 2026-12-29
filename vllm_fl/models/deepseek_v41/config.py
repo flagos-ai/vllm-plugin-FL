@@ -7,6 +7,14 @@ PARTITION_INDEXER_QUERIES = "deepseek_v41_partition_indexer_queries"
 BALANCE_INDEXER_QUERIES = "deepseek_v41_balance_indexer_queries"
 INDEXER_BALANCE_MIN_ROWS = 2048
 SMALL_HEAD_ATTENTION = "deepseek_v41_small_head_attention"
+PREFILL_QUERY_PARALLEL = "deepseek_v41_prefill_query_parallel"
+
+
+def prefill_query_parallel(config):
+    enabled = _dp2_option(config, PREFILL_QUERY_PARALLEL)
+    if enabled and not small_head_attention(config):
+        raise ValueError(f"{PREFILL_QUERY_PARALLEL} requires {SMALL_HEAD_ATTENTION}")
+    return enabled
 
 
 def small_head_attention(config):

@@ -28,6 +28,19 @@ from .utils_patch import find_mccl_library, replace_loaded_vllm_aliases
 
 class MCCLLibrary:
     exported_functions = [
+        # Optional vendor collective, used only by the eager prefill strategy.
+        Function(
+            "mcclAllToAll",
+            ncclResult_t,
+            [
+                buffer_type,
+                buffer_type,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ncclComm_t,
+                cudaStream_t,
+            ],
+        ),
         # const char* ncclGetErrorString(ncclResult_t result)
         Function("mcclGetErrorString", ctypes.c_char_p, [ncclResult_t]),
         # ncclResult_t  ncclGetVersion(int *version);
@@ -242,7 +255,11 @@ class MCCLLibrary:
                     f.argtypes = func.argtypes
                     _funcs[func.name] = f
                 except AttributeError:
-                    if func.name in ("mcclCommSuspend", "mcclCommResume"):
+                    if func.name in (
+                        "mcclCommSuspend",
+                        "mcclCommResume",
+                        "mcclAllToAll",
+                    ):
                         continue
                     raise
             MCCLLibrary.path_to_dict_mapping[so_file] = _funcs
@@ -253,6 +270,19 @@ class MCCLLibrary:
 
     def ncclGetErrorString(self, result: ncclResult_t) -> str:
         return self._funcs["mcclGetErrorString"](result).decode("utf-8")
+
+    def ncclAllToAll(self, sendbuff, recvbuff, count, datatype, comm, stream):
+        """Equal-count all-to-all; count is elements per peer, per mccl.h."""
+        self.NCCL_CHECK(
+            self._funcs["mcclAllToAll"](
+                sendbuff,
+                recvbuff,
+                count,
+                datatype,
+                comm,
+                stream,
+            )
+        )
 
     def NCCL_CHECK(self, result: ncclResult_t) -> None:
         if result != 0:
