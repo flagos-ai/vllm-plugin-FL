@@ -10,6 +10,7 @@ import inspect
 
 from vllm_fl.models.deepseek_v41.metax_tuning import (
     USE_C550_DP2_64K_TUNING,
+    USE_C550_DP8_1K_TUNING,
 )
 
 # Required public arguments establish the exact installed dependency contract.
@@ -142,6 +143,8 @@ V41_PUBLIC_OPERATORS = {
 }
 
 
+if USE_C550_DP8_1K_TUNING:
+    V41_PUBLIC_OPERATORS["paged_mqa_logits"].add("block_kv")
 if USE_C550_DP2_64K_TUNING:
     V41_PUBLIC_OPERATORS["mhc_pre_delayed"].add("projection_precision")
 

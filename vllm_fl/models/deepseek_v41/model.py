@@ -38,6 +38,10 @@ from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from vllm.sequence import IntermediateTensors
 
 from .attention import DeepseekV41Attention
+from .config import (
+    indexer_scratch_bytes,
+    share_indexer_workspace,
+)
 from .engram import Engram, EngramHasher
 from .engram_metadata import EngramLayout
 from .projections import V41ClampedSiluAndMul, enable_v41_fp32_gate
@@ -60,7 +64,15 @@ class V41RMSNorm(nn.Module):
 
 class DeepseekV41DecoderLayer(nn.Module):
     def __init__(
-        self, vllm_config, *, prefix, indices, candidates, rotary_tables, layout
+        self,
+        vllm_config,
+        *,
+        prefix,
+        indices,
+        candidates,
+        rotary_tables,
+        layout,
+        indexer_workspace=None,
     ):
         super().__init__()
         c = vllm_config.model_config.hf_config
@@ -71,6 +83,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             indices=indices,
             candidate_blocks=candidates,
             rotary_tables=rotary_tables,
+            indexer_workspace=indexer_workspace,
         )
         self.ffn = DeepseekV4MoE(
             vllm_config,
@@ -182,6 +195,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.layout = EngramLayout(c)
         self.rotary_tables = nn.ModuleDict()
         rows = vllm_config.scheduler_config.max_num_batched_tokens
+        # All eight Indexers already execute serially and share the indices
+        # and candidate buffers below. Own one maximum-size scratch in this
+        # model, rather than eight independent persistent allocations. Draft
+        # execution has its own buffers and never aliases this target storage.
+        self.register_buffer(
+            "indexer_workspace",
+            torch.empty(indexer_scratch_bytes(vllm_config), dtype=torch.uint8)
+            if share_indexer_workspace(vllm_config)
+            else None,
+            persistent=False,
+        )
         self.register_buffer(
             "topk_indices",
             torch.empty((rows, c.index_topk), dtype=torch.int32),
@@ -212,6 +236,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 candidates=self.candidate_blocks,
                 rotary_tables=self.rotary_tables,
                 layout=self.layout,
+                indexer_workspace=self.indexer_workspace,
             ),
             prefix=prefix + ".layers",
         )

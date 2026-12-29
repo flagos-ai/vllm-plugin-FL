@@ -13,9 +13,11 @@ import re
 import torch
 from torch import nn
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.forward_context import get_forward_context
@@ -30,8 +32,17 @@ from vllm.model_executor.models.utils import extract_layer_index
 from .attention_metadata import logical_to_physical_indices
 from .cache import DeepseekV41Cache
 from .compressor import DeepseekV41Compressor
-from .config import indexer_workspace_tokens
+from .config import (
+    INDEXER_BALANCE_MIN_ROWS,
+    balance_indexer_queries,
+    indexer_graph_token_counts,
+    indexer_scratch_bytes,
+    indexer_workspace_tokens,
+    partition_indexer_queries,
+)
+from .metax_tuning import USE_C550_DP8_1K_TUNING
 from .projections import V41FP32Projection, V41OutputProjection
+from .query_sharding import query_shard, restore_interleaved_queries
 from .rope import build_deepseek_v4_rope
 from vllm_fl.dispatch import resolve_op
 
@@ -86,6 +97,7 @@ class DeepseekV41Indexer(nn.Module):
         indices,
         candidate_blocks,
         candidate_write,
+        workspace=None,
     ):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -126,14 +138,29 @@ class DeepseekV41Indexer(nn.Module):
         self.candidate_blocks = candidate_blocks
         self.candidate_write = candidate_write
         self.block_size = config.candidate_block_size
+        self.query_tp_size = get_tensor_model_parallel_world_size()
+        self.query_tp_rank = get_tensor_model_parallel_rank()
+        self.shard_prefill_queries = USE_C550_DP8_1K_TUNING and self.query_tp_size == 2
+        self.partition_queries = partition_indexer_queries(vllm_config)
+        self.balance_queries = balance_indexer_queries(vllm_config)
+        self.query_capture_sizes = indexer_graph_token_counts(vllm_config)
         # Existing MetaX TopK uses caller-owned scratch. Capacity covers every
         # row's 4096-element chunk histograms plus state in the declared domain.
-        rows = vllm_config.scheduler_config.max_num_batched_tokens
-        scratch_bytes = max(
-            8 * 1024 * 1024, rows * (((self.max_length + 4095) // 4096) * 256 + 6) * 4
-        )
+        scratch_bytes = indexer_scratch_bytes(vllm_config, ratio)
+        if workspace is not None and (
+            workspace.dtype != torch.uint8
+            or not workspace.is_contiguous()
+            or workspace.numel() < scratch_bytes
+        ):
+            raise ValueError(
+                "shared Indexer scratch is smaller than its declared domain"
+            )
         self.register_buffer(
-            "workspace", torch.empty(scratch_bytes, dtype=torch.uint8), persistent=False
+            "workspace",
+            torch.empty(scratch_bytes, dtype=torch.uint8)
+            if workspace is None
+            else workspace[:scratch_bytes],
+            persistent=False,
         )
         self.ops = {
             name: resolve_op(name)
@@ -147,12 +174,22 @@ class DeepseekV41Indexer(nn.Module):
             )
         }
 
+    def _score_width(self, rows, bound):
+        # V2 supplies the worst-case model length when recording decode graphs.
+        # The candidate writer also masks blocks beyond each row's valid end;
+        # retaining those unused blocks is unnecessary for selected membership.
+        if not USE_C550_DP8_1K_TUNING or rows < 256 or not bound:
+            return self.max_length
+        needed = (bound + self.ratio - 1) // self.ratio
+        return min(self.max_length, max(self.topk, 1 << (needed - 1).bit_length()))
+
     def forward(self, hidden, qr, latent, positions, rope, metadata):
+        ops = self.ops
         if self.owns_k:
             if latent is None:
                 raise ValueError("index cache owner requires the compressor latent")
             k, _ = self.wk(latent)
-            self.ops["deepseek_v41_indexer_k_store"](
+            ops["deepseek_v41_indexer_k_store"](
                 k,
                 metadata.group_positions,
                 rope.cos_sin_cache,
@@ -161,11 +198,63 @@ class DeepseekV41Indexer(nn.Module):
                 self.k_cache.kv_cache,
                 metadata.slot_mapping,
             )
-        q, _ = self.wq_b(qr)
+        n = hidden.shape[0]
+        if metadata.token_block_tables is None:
+            raise ValueError("indexer requires per-token block tables")
+        eager = (
+            get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        # V2 calls warmup with mode NONE before the actual CUDA capture.
+        # Changing a configured shape here would leave its capture kernels cold.
+        safe_eager = eager and (
+            not self.balance_queries or n not in self.query_capture_sizes
+        )
+        early_shard = self.partition_queries and (
+            (safe_eager and n >= (self.query_tp_size if self.balance_queries else 256))
+            or (n >= self.query_tp_size and n % self.query_tp_size == 0)
+        )
+        shard = early_shard or (
+            self.shard_prefill_queries
+            and n >= 256
+            and (metadata.max_seq_len_bound or 0) >= 8192
+            and eager
+        )
+        selection = slice(0, n)
+        interleaved = (
+            self.balance_queries
+            and early_shard
+            and safe_eager
+            and n >= INDEXER_BALANCE_MIN_ROWS
+        )
+        sizes = None
+        if shard:
+            if self.balance_queries and (interleaved or (safe_eager and n < 256)):
+                selection, sizes = query_shard(
+                    n, self.query_tp_size, self.query_tp_rank, interleaved=interleaved
+                )
+            else:
+                chunk = (n + self.query_tp_size - 1) // self.query_tp_size
+                start = self.query_tp_rank * chunk
+                selection = slice(start, min(start + chunk, n))
+                sizes = [
+                    min(chunk, n - rank * chunk) for rank in range(self.query_tp_size)
+                ]
+        local_rows = sizes[self.query_tp_rank] if shard else n
+        # Key cache writes remain replicated. Only query work is partitioned;
+        # all layers use the same row ownership, including candidate reindex.
+        query_hidden = hidden[selection] if early_shard else hidden
+        query_qr = qr[selection] if early_shard else qr
+        query_positions = positions[selection] if early_shard else positions
+        if interleaved:
+            query_hidden = query_hidden.contiguous()
+            query_qr = query_qr.contiguous()
+            query_positions = query_positions.contiguous()
+        q, _ = self.wq_b(query_qr)
         q = q.view(q.shape[0], self.heads, 128)
-        weights = self.weights_proj(hidden)
-        query, folded_weights = self.ops["fused_indexer_q_rope_quant"](
-            positions,
+        weights = self.weights_proj(query_hidden)
+        query, folded_weights = ops["fused_indexer_q_rope_quant"](
+            query_positions,
             q,
             rope.cos_sin_cache,
             weights,
@@ -173,50 +262,87 @@ class DeepseekV41Indexer(nn.Module):
             self.heads**-0.5,
             use_fp4=False,
         )
-        n = hidden.shape[0]
-        if metadata.token_block_tables is None:
-            raise ValueError("indexer requires per-token block tables")
-        logits = self.ops["paged_mqa_logits"](
-            (query, None),
-            self.k_cache.as_attention_cache(),
-            folded_weights,
-            metadata.context_lens.view(n, 1),
-            metadata.token_block_tables,
-            None,
-            self.max_length,
-            clean_logits=True,
+        lengths = metadata.context_lens[selection]
+        block_tables = metadata.token_block_tables[selection]
+        if interleaved:
+            lengths = lengths.contiguous()
+            block_tables = block_tables.contiguous()
+        pages = self.k_cache.as_attention_cache()
+        use_small_tile = USE_C550_DP8_1K_TUNING and (
+            pages.shape[1] == 64 or local_rows <= 48 or n >= 256
         )
+        width = self._score_width(n, metadata.max_seq_len_bound)
+        score_options = {"block_kv": 128} if use_small_tile else {}
+        candidates = None
         if self.candidate_blocks is not None:
-            candidates = self.candidate_blocks[:n]
+            candidates = self.candidate_blocks[selection]
+            if interleaved:
+                candidates = candidates.contiguous()
+        output = self.indices[selection]
+        if interleaved:
+            output = torch.empty(
+                (local_rows, self.indices.shape[1]),
+                device=self.indices.device,
+                dtype=self.indices.dtype,
+            )
+        logits = ops["paged_mqa_logits"](
+            (query if early_shard else query[selection], None),
+            pages,
+            folded_weights if early_shard else folded_weights[selection],
+            lengths.view(local_rows, 1),
+            block_tables,
+            None,
+            width,
+            clean_logits=True,
+            **score_options,
+        )
+        if candidates is not None:
             if self.candidate_write:
-                self.ops["deepseek_v41_select_candidate_blocks"](
+                ops["deepseek_v41_select_candidate_blocks"](
                     logits,
                     None,
-                    metadata.context_lens,
+                    lengths,
                     candidates.shape[1],
                     self.block_size,
                     candidates,
                 )
+                if interleaved:
+                    self.candidate_blocks[selection].copy_(candidates)
             else:
-                self.ops["deepseek_v41_apply_candidate_mask"](
-                    logits, None, metadata.context_lens, candidates, self.block_size
+                ops["deepseek_v41_apply_candidate_mask"](
+                    logits, None, lengths, candidates, self.block_size
                 )
-        output = self.indices[:n]
-        self.ops["persistent_topk"](
+        ops["persistent_topk"](
             logits,
-            metadata.context_lens,
+            lengths,
             output,
             self.workspace,
             self.topk,
-            self.max_length,
+            width,
             stable=True,
         )
+        if shard:
+            gathered = get_tp_group().all_gatherv(output, dim=0, sizes=sizes)
+            if interleaved:
+                restore_interleaved_queries(
+                    gathered, self.indices[:n], self.query_tp_size
+                )
+            else:
+                self.indices[:n].copy_(gathered)
+            return self.indices[:n]
         return output
 
 
 class DeepseekV41Attention(nn.Module):
     def __init__(
-        self, vllm_config, *, prefix, indices, candidate_blocks, rotary_tables
+        self,
+        vllm_config,
+        *,
+        prefix,
+        indices,
+        candidate_blocks,
+        rotary_tables,
+        indexer_workspace=None,
     ):
         super().__init__()
         c = vllm_config.model_config.hf_config
@@ -346,6 +472,7 @@ class DeepseekV41Attention(nn.Module):
                         else None
                     ),
                     candidate_write=self.layer_id == c.candidate_source_layer_id,
+                    workspace=indexer_workspace,
                 )
         self.indices = indices
         self.ops = {

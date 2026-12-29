@@ -3,6 +3,9 @@
 
 INDEXER_LIMIT = "deepseek_v41_indexer_max_context"
 SHARE_INDEXER_WORKSPACE = "deepseek_v41_share_indexer_workspace"
+PARTITION_INDEXER_QUERIES = "deepseek_v41_partition_indexer_queries"
+BALANCE_INDEXER_QUERIES = "deepseek_v41_balance_indexer_queries"
+INDEXER_BALANCE_MIN_ROWS = 2048
 SMALL_HEAD_ATTENTION = "deepseek_v41_small_head_attention"
 
 
@@ -12,6 +15,29 @@ def small_head_attention(config):
 
 def share_indexer_workspace(config):
     return _dp2_option(config, SHARE_INDEXER_WORKSPACE)
+
+
+def partition_indexer_queries(config):
+    return _dp2_option(config, PARTITION_INDEXER_QUERIES)
+
+
+def balance_indexer_queries(config):
+    enabled = _dp2_option(config, BALANCE_INDEXER_QUERIES)
+    if enabled and not partition_indexer_queries(config):
+        raise ValueError(
+            f"{BALANCE_INDEXER_QUERIES} requires {PARTITION_INDEXER_QUERIES}"
+        )
+    return enabled
+
+
+def indexer_graph_token_counts(config):
+    """Keep V2's NONE-mode warmup and actual capture on identical row plans."""
+    sizes = config.compilation_config.cudagraph_capture_sizes or []
+    speculative = getattr(config, "speculative_config", None)
+    query_len = max(1, getattr(speculative, "num_speculative_tokens", 0) + 1)
+    return frozenset(sizes) | frozenset(
+        ((n + query_len - 1) // query_len) * query_len for n in sizes
+    )
 
 
 def _dp2_option(config, name):
@@ -24,6 +50,20 @@ def _dp2_option(config, name):
     ):
         raise ValueError(f"{name} is restricted to the DP2/TP8 deployment")
     return enabled
+
+
+def indexer_scratch_bytes(config, ratio=1):
+    """Existing MetaX persistent-TopK caller scratch, with a stable upper bound."""
+    length = (indexer_workspace_tokens(config) + ratio - 1) // ratio
+    rows = config.scheduler_config.max_num_batched_tokens
+    if partition_indexer_queries(config):
+        tp = config.parallel_config.tensor_parallel_size
+        sizes = config.compilation_config.cudagraph_capture_sizes or []
+        # Keep the default small/unsharded and graph allowance unchanged.
+        # The opt-in balanced policy also fits within this existing bound.
+        unsharded_rows = max(255, max(sizes, default=0))
+        rows = max((rows + tp - 1) // tp, min(rows, unsharded_rows))
+    return max(8 * 1024 * 1024, rows * (((length + 4095) // 4096) * 256 + 6) * 4)
 
 
 def indexer_max_context(config):

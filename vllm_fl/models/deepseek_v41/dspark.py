@@ -34,7 +34,20 @@ class DSparkModel(nn.Module):
         super().__init__()
         c = vllm_config.speculative_config.draft_model_config.hf_config
         self.config = c
+        from .config import share_indexer_workspace
+
         rows = vllm_config.scheduler_config.max_num_batched_tokens
+        if share_indexer_workspace(vllm_config):
+            # Current DSpark layers 40--42 are SWA-only and do not instantiate
+            # an Indexer. Keep the common decoder interface with empty buffers.
+            if any(
+                c.compress_ratios[c.num_hidden_layers + i]
+                for i in range(c.num_nextn_predict_layers)
+            ):
+                raise NotImplementedError(
+                    "draft Indexer buffers require an explicit owner"
+                )
+            rows = 0
         self.embed_tokens = VocabParallelEmbedding(
             c.vocab_size,
             c.hidden_size,

@@ -142,3 +142,87 @@ def test_causal_205_rows_after_full_batch(monkeypatch):
     assert (actual.token_to_req[205:] == -1).all()
     assert (actual.swa_indices[205:] == -1).all()
     assert (actual.context_lens[205:] == 0).all()
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_index_table_prefix_keeps_full_slot_domain_and_graph_updates(ratio):
+    from vllm_fl.models.deepseek_v41.attention_metadata import prepare_cache_metadata
+
+    device = "cuda"
+    positions = torch.tensor([0, 70, 640, 767, 769], device=device, dtype=torch.int64)
+    query = torch.tensor([0, 5], device=device, dtype=torch.int32)
+    lengths = torch.tensor([770], device=device, dtype=torch.int32)
+    requests = torch.zeros(5, device=device, dtype=torch.int32)
+    table = torch.arange(3, 15, device=device, dtype=torch.int32).view(1, 12)
+    original = torch.ones(5, device=device, dtype=torch.int64)
+    slots = torch.empty_like(original)
+    groups = torch.empty_like(original)
+    contexts = torch.empty(5, device=device, dtype=torch.int32)
+    backing = torch.full((5, 9), 123456, device=device, dtype=torch.int32)
+    prefix = backing[:, :3]
+
+    def launch():
+        prepare_cache_metadata(
+            positions,
+            query,
+            lengths,
+            requests,
+            table,
+            original,
+            5,
+            1,
+            32,
+            ratio,
+            64,
+            slots,
+            groups,
+            contexts,
+            token_tables_out=prefix,
+        )
+
+    def check():
+        pos = positions.cpu().tolist()
+        pages = table.cpu()[0].tolist()
+        expected_slots, expected_groups, expected_contexts, expected_tables = (
+            [],
+            [],
+            [],
+            [],
+        )
+        for p in pos:
+            valid = 0 <= p < len(pages) * 64
+            expected_slots.append(
+                pages[p // 64] * (64 // ratio) + p % 64 // ratio
+                if valid and (p + 1) % ratio == 0
+                else -1
+            )
+            expected_groups.append(p // ratio * ratio if valid else 0)
+            expected_contexts.append((p + 1) // ratio if valid else 0)
+            expected_tables.append(pages[:3] if valid else [-1] * 3)
+        for actual, expected in (
+            (slots, expected_slots),
+            (groups, expected_groups),
+            (contexts, expected_contexts),
+            (prefix, expected_tables),
+        ):
+            torch.testing.assert_close(
+                actual.cpu(), torch.tensor(expected, dtype=actual.dtype), rtol=0, atol=0
+            )
+        assert (backing[:, 3:] == 123456).all()
+
+    launch()
+    check()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    positions.copy_(torch.tensor([127, 768, 3, 766, 640], device=device))
+    table.add_(1)
+    graph.replay()
+    torch.cuda.synchronize()
+    check()
