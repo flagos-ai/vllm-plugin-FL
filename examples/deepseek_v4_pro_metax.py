@@ -23,7 +23,9 @@ def check_checkpoint(model: Path) -> None:
     if config.get("num_hidden_layers") != 61 or config.get("hidden_size") != 7168:
         raise ValueError("Expected the 61-layer DeepSeek-V4-Pro checkpoint")
 
-    quant = config.get("quantization_config") or {}
+    # The MetaX W8A8 export stores its groups in compression_config.
+    # Read the same JSON metadata as vLLM. Training YAML can have Python tags.
+    quant = config.get("quantization_config") or config.get("compression_config") or {}
     groups = quant.get("config_groups") or {}
     if quant.get("quant_method") != "compressed-tensors" or not groups:
         raise ValueError("Expected compressed-tensors quantization groups")
@@ -54,10 +56,27 @@ def check_runtime() -> None:
             )
 
 
+def selected_plugins() -> str:
+    """Keep MetaX's own model and out-of-tree kernel registrations."""
+    entries = metadata.entry_points()
+    group = "vllm.general_plugins"
+    plugins = (
+        entries.select(group=group)
+        if hasattr(entries, "select")
+        else entries.get(group, ())
+    )
+    native = sorted(
+        ep.name
+        for ep in plugins
+        if ep.value.split(":")[0].split(".")[0] == "vllm_metax"
+    )
+    return ",".join(dict.fromkeys(["metax", PLUGIN, *native]))
+
+
 def launch_plan(args: argparse.Namespace) -> tuple[dict[str, str], list[str]]:
     env = {
         "GEMS_VENDOR": "metax",
-        "VLLM_PLUGINS": f"metax,{PLUGIN}",
+        "VLLM_PLUGINS": selected_plugins(),
         "VLLM_USE_V2_MODEL_RUNNER": "0",
         "VLLM_HOST_IP": args.node_ip,
         "VLLM_ENGINE_READY_TIMEOUT_S": "7200",

@@ -47,9 +47,12 @@ Start the following command in parallel on all four nodes, in the same shells:
 python examples/deepseek_v4_pro_metax.py "${args[@]}"
 ```
 
-The launcher checks INT8 weights and input activations in the compressed-tensors
-metadata, tokenizer presence, all indexed shards and installed plugin entry
-points before starting `vllm serve`. The checks cannot detect corrupt shard
+The launcher checks the compressed-tensors groups in `config.json`. The MetaX
+export uses `compression_config` for its per-channel INT8 weights and dynamic
+per-token INT8 activations. Exports with `quantization_config` are also
+accepted. vLLM infers quantization from the checkpoint. The launcher never
+loads the training YAML. It checks tokenizer presence, all indexed shards and
+installed plugin entry points before starting `vllm serve`. The checks cannot detect corrupt shard
 contents. Optional arguments:
 
 - `--interface` selects the local socket interface for Gloo, MCCL and NCCL.
@@ -89,8 +92,9 @@ Stop all four processes before switching profiles.
 
 ## Execution boundaries
 
-The example selects `VLLM_PLUGINS=metax,fl_deepseek_v4_pro`. MetaX provides
-the platform. The FL general plugin registers a separate architecture alias
+The example selects `metax` and `fl_deepseek_v4_pro` in `VLLM_PLUGINS`,
+then adds the installed general plugins from `vllm_metax` to retain native
+model and out-of-tree kernel registration. MetaX provides the platform. The FL general plugin registers a separate architecture alias
 and the launcher explicitly selects the DeepSeek-V4 tokenizer. The original
 checkpoint stays unchanged. Omitting the allowlist leaves the adapter inactive.
 

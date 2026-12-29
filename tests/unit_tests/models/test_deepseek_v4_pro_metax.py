@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import unittest
+from importlib import metadata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -63,11 +64,40 @@ class TestMetaXDeepSeekV4Pro(unittest.TestCase):
             "vllm_fl.models.deepseek_v4_pro_metax_model:DeepseekV4ProFLForCausalLM",
         )
 
+    def test_native_plugins_are_preserved(self):
+        plugins = [
+            SimpleNamespace(
+                name="metax_out_of_tree", value="vllm_metax:register_customized"
+            ),
+            SimpleNamespace(
+                name="metax_enhanced_model", value="vllm_metax:register_model"
+            ),
+            SimpleNamespace(name="fl", value="vllm_fl:register_model"),
+            SimpleNamespace(name="other", value="vllm_metax_unrelated:register"),
+        ]
+        entries = Mock()
+        entries.select.return_value = plugins
+        with patch.object(metadata, "entry_points", return_value=entries):
+            self.assertEqual(
+                LAUNCHER["selected_plugins"]().split(","),
+                [
+                    "metax",
+                    ADAPTER["PLUGIN"],
+                    "metax_enhanced_model",
+                    "metax_out_of_tree",
+                ],
+            )
+        entries.select.assert_called_once_with(group="vllm.general_plugins")
+
     def test_four_roles(self):
         for rank in range(4):
             with self.subTest(rank=rank):
                 argv = _plan(rank, "short")
-                self.assertIn(f"VLLM_PLUGINS=metax,{ADAPTER['PLUGIN']}", argv)
+                plugins = next(arg for arg in argv if arg.startswith("VLLM_PLUGINS="))
+                self.assertEqual(
+                    plugins.split("=", 1)[1].split(",")[:2],
+                    ["metax", ADAPTER["PLUGIN"]],
+                )
                 self.assertIn(f"VLLM_HOST_IP=worker-{rank}", argv)
                 self.assertIn("checkpoint directory", argv)
                 self.assertEqual("--headless" in argv, rank != 0)
@@ -118,6 +148,12 @@ class TestMetaXDeepSeekV4Pro(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, shard):
                 check(root)
             (root / shard).write_bytes(b"test")
+            check(root)
+            config["compression_config"] = config.pop("quantization_config")
+            (root / "config.json").write_text(json.dumps(config))
+            (root / "llmc_qconfig.yaml").write_text(
+                "quant: !!python/object/new:easydict.EasyDict"
+            )
             check(root)
             group["input_activations"] = {"num_bits": 8, "type": "float"}
             (root / "config.json").write_text(json.dumps(config))
