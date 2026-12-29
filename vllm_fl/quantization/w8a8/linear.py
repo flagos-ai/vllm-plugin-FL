@@ -26,7 +26,7 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 
 from vllm_fl.dispatch import CachedOp
-from vllm_fl.models.hy4.compact915 import compact915_enabled
+from vllm_fl.models.hy4.compact915 import compact915_enabled, final_enabled
 from vllm_fl.utils import (
     is_oot_enabled,
     use_flaggems_op,
@@ -122,6 +122,37 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         setattr(layer, i_zp_name, None)
         setattr(layer, azp_adj_name, None)
 
+    def try_swiglu_down(self, layer, gate_up):
+        """Elide the intermediate BF16 tensor for the two audited down projections."""
+        weight, scale, input_scale, zero, adjustment = self._get_layer_params(layer)
+        width = weight.shape[0]
+        if (
+            gate_up.ndim != 2
+            or gate_up.shape[1] != 2 * width
+            or not 1 <= gate_up.shape[0] <= 2048
+            or not gate_up.is_cuda
+            or not gate_up.is_contiguous()
+            or gate_up.dtype != torch.bfloat16
+            or width not in (256, 2304)
+            or weight.shape != (width, 6144)
+            or weight.stride() != (1, width)
+            or weight.dtype != torch.int8
+            or scale.numel() != 6144
+            or scale.dtype != torch.float32
+            or not scale.is_contiguous()
+            or weight.device != gate_up.device
+            or scale.device != gate_up.device
+            or any(v is not None for v in (input_scale, zero, adjustment))
+            or _metax_scaled_mm() is None
+        ):
+            return None
+        from vllm_fl.models.hy4.c550.quant import fuse
+
+        codes, factors = fuse(gate_up)
+        out = gate_up.new_empty((gate_up.shape[0], 6144))
+        _metax_scaled_mm()(codes, weight, factors, scale.reshape(-1, 1), out=out)
+        return out
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
@@ -131,7 +162,17 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         weight, weight_scale, _, _, _ = self._get_layer_params(layer)
         original_shape = x.shape
         x_2d = x.reshape(-1, original_shape[-1]).contiguous()
-        x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
+        if (
+            final_enabled()
+            and x_2d.is_cuda
+            and x_2d.dtype == torch.bfloat16
+            and 0 < x_2d.shape[1] <= 16384
+        ):
+            from vllm_fl.models.hy4.c550.quant import dynamic
+
+            x_q, x_scale = dynamic(x_2d)
+        else:
+            x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
         if compact915_enabled():
             from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
                 triton_scaled_mm,

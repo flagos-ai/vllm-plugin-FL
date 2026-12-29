@@ -227,6 +227,10 @@ class FlagGemsW8A8Experts(TritonExperts):
     ``[M*top_k,1]``.
     """
 
+    def __init__(self, moe_config, quant_config, *args, **kwargs):
+        super().__init__(moe_config, quant_config, *args, **kwargs)
+        self.hy4_clamp_limit = getattr(moe_config, "swiglu_limit", None)
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -290,6 +294,41 @@ class FlagGemsW8A8Experts(TritonExperts):
             quant_config.w2_bias,
         )
 
+        from vllm_fl.models.hy4.compact915 import final_enabled
+
+        if (
+            final_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and global_num_experts == 256
+            and expert_map is not None
+            and expert_map.shape == (256,)
+            and expert_map.dtype == torch.int32
+            and expert_map.device == hidden_states.device == topk_ids.device
+            and expert_map.is_contiguous()
+            and topk_ids.is_contiguous()
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and topk_ids.shape[1] == 8
+            and 0 < hidden_states.shape[0] <= 2048
+            and w1.shape[1:] == (4096, 6144)
+            and w2.shape[1:] == (6144, 2048)
+            and output.is_contiguous()
+        ):
+            from vllm_fl.models.hy4.c550.experts import run_ep
+
+            run_ep(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                expert_map,
+                quant_config,
+                self.hy4_clamp_limit,
+                apply_router_weight_on_input,
+            )
+            return
         result = _flaggems_fused_experts_impl(
             hidden_states=hidden_states,
             w1=w1,

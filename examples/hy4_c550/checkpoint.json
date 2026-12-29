@@ -1,0 +1,8 @@
+{
+  "checkpoint": "Hy4-preview-W8A8-linear-moe",
+  "external_read_only": true,
+  "shards": 131,
+  "shard_bytes": 790749370972,
+  "config_sha256": "894bbe4e1dea2ac68993891795d3397f71bd2e4c92aae89ba443c10ebca462c2",
+  "index_sha256": "14694cc4639eb2f8c9996d4674ad24927b690b0f8441f3f30d31912988bbb9c1"
+}

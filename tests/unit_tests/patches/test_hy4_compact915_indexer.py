@@ -89,7 +89,8 @@ def test_decode_masks_padded_requests_in_a_larger_graph_bucket():
 
 def test_provider_self_check_accepts_paged_reference_and_rejects_wrong_scores():
     def scorer(query, cache, weights, lengths, table, _, maximum, *, clean_logits):
-        out = torch.full((query.shape[0], maximum), -torch.inf)
+        assert weights.dtype == torch.float32
+        out = torch.full((query.shape[0], maximum), -torch.inf, dtype=torch.float32)
         for row, length in enumerate(lengths.flatten().tolist()):
             if length:
                 keys = cache[table[row]].reshape(-1, query.shape[-1])[:length].float()
@@ -103,7 +104,12 @@ def test_provider_self_check_accepts_paged_reference_and_rejects_wrong_scores():
         return out
 
     device = torch.device("cpu")
-    check_bf16_paged_scores(scorer, device)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        check_bf16_paged_scores(scorer, device)
+    finally:
+        torch.set_default_dtype(previous)
     try:
         check_bf16_paged_scores(incorrect_scorer, device)
     except RuntimeError as error:

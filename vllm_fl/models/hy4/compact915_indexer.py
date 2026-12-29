@@ -10,6 +10,7 @@ from torch import nn
 from vllm import envs
 from vllm.forward_context import get_forward_context
 
+from .compact915 import final_enabled
 from vllm_fl.dispatch.capabilities import get_flaggems_vllm_operator
 from vllm_fl.utils import use_flaggems_op
 
@@ -48,6 +49,10 @@ def resolve_bf16_indexer_ops():
         raise ValueError(
             f"HY4 compact915 requires enabled FlagGems-vllm operators: {', '.join(missing)}"
         )
+    if final_enabled():
+        from .c550.scores import paged_scores
+
+        providers["bf16_paged_mqa_logits"] = paged_scores
     return providers
 
 
@@ -60,7 +65,9 @@ def check_bf16_paged_scores(scorer, device):
     keys = torch.randn(
         (4, PAGE_SIZE, 1, HEAD_DIM), generator=generator, device=cpu
     ).bfloat16()
-    weights = torch.randn((3, 32), generator=generator, device=cpu)
+    # vLLM switches the default dtype to BF16 during model construction.
+    # The indexer explicitly promotes the per-head multipliers to FP32.
+    weights = torch.randn((3, 32), generator=generator, device=cpu, dtype=torch.float32)
     lengths = torch.tensor([[127], [59], [0]], dtype=torch.int32, device=cpu)
     table = torch.tensor([[3, 1], [2, 0], [1, 0]], dtype=torch.int32, device=cpu)
     columns = 127
@@ -116,6 +123,10 @@ class Compact915Indexer(nn.Module):
         self.decode_topk = operations["top_k_per_row_decode"]
         self.store = operations["qsa_store_cache_rows"]
         self.paged_scores = operations["bf16_paged_mqa_logits"]
+        if final_enabled() and output.is_cuda:
+            from .c550.scores import prewarm
+
+            prewarm(output.device, max_length, max_sequences)
         self.budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
         from vllm_fl.dispatch.backends.flaggems.impl.mla_ops import get_operator
 
@@ -140,6 +151,11 @@ class Compact915Indexer(nn.Module):
 
     @staticmethod
     def _gather_window(cache, chunk, first, count):
+        if final_enabled() and cache.is_cuda:
+            from .c550.scores import gather_keys
+
+            prefix = chunk.cu_seq_lens - first if first else chunk.cu_seq_lens
+            return gather_keys(cache, chunk.block_table, prefix, count)
         positions = torch.arange(first, first + count, device=cache.device)
         prefix = chunk.cu_seq_lens
         requests = torch.searchsorted(prefix[1:], positions, right=True)
@@ -153,7 +169,11 @@ class Compact915Indexer(nn.Module):
             keys = padded
         return keys.view(-1, PAGE_SIZE, 1, HEAD_DIM)
 
-    def _score_window(self, q, weights, keys, ends, count, first):
+    def _score_window(self, q, weights, keys, starts, ends, count, first):
+        if final_enabled() and q.is_cuda:
+            from .c550.scores import prefill_logits
+
+            return prefill_logits(q, keys, weights, starts - first, ends - first)
         lengths = (ends - first).clamp(0, count).to(torch.int32).reshape(-1, 1)
         table = torch.arange(keys.shape[0], device=q.device, dtype=torch.int32)
         table = table.expand(q.shape[0], -1)
@@ -193,7 +213,9 @@ class Compact915Indexer(nn.Module):
                 high = chunk.cu_seqlen_ke[region]
                 query, weight = q[rows], weights[rows]
                 if whole is not None:
-                    logits = self._score_window(query, weight, whole, high, columns, 0)
+                    logits = self._score_window(
+                        query, weight, whole, low, high, columns, 0
+                    )
                 else:
                     logits = torch.empty(
                         (query.shape[0], columns), dtype=torch.float32, device=q.device
@@ -202,7 +224,7 @@ class Compact915Indexer(nn.Module):
                         count = min(window, columns - first)
                         keys = self._gather_window(cache, chunk, first, count)
                         scores = self._score_window(
-                            query, weight, keys, high, count, first
+                            query, weight, keys, low, high, count, first
                         )
                         logits[:, first : first + count].copy_(scores)
                         del scores, keys
@@ -257,7 +279,17 @@ class Compact915Indexer(nn.Module):
         ):
             raise ValueError("HY4 compact915 requires contiguous BF16 indexer pages")
         slots = metadata.slot_mapping
-        self.store(cache, slots, k[: slots.numel()])
+        if (
+            final_enabled()
+            and cache.is_cuda
+            and slots.dtype == torch.int64
+            and slots.is_contiguous()
+        ):
+            from .c550.scores import write_keys
+
+            write_keys(k[: slots.numel()], cache, slots)
+        else:
+            self.store(cache, slots, k[: slots.numel()])
         self.output[: hidden_states.shape[0]].fill_(-1)
         if metadata.num_decodes:
             self._decode(cache, metadata.decode, metadata.num_decode_tokens, q, weights)

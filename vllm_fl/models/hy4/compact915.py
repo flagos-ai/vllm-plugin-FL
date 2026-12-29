@@ -20,6 +20,11 @@ def compact915_enabled(vllm_config=None) -> bool:
     )
 
 
+def final_enabled() -> bool:
+    """The model-specific kernels are opt-in even for compact915."""
+    return compact915_enabled() and os.environ.get("VLLM_FL_HY4_FINAL") == "1"
+
+
 def validate_compact915_config(vllm_config, vendor: str) -> None:
     if not compact915_enabled():
         return

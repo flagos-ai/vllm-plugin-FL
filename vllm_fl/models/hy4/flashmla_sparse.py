@@ -294,4 +294,77 @@ def make_hy4_metax_sparse_backend(implementation):
             # before constructing this backend.
             return True
 
-    return MetaXSparseBackend
+    from .compact915 import final_enabled
+
+    if not final_enabled():
+        return MetaXSparseBackend
+
+    from dataclasses import replace
+
+    from .c550.decode import try_decode
+    from .c550.prefill import prepare_step, run_prefill
+
+    class FinalBuilder(MetaXSparseBackend.get_builder_cls()):
+        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            metadata = super().build(
+                common_prefix_len, common_attn_metadata, fast_build
+            )
+            metadata.hy4_step = prepare_step(metadata, common_attn_metadata)
+            return metadata
+
+    class FinalImpl(MetaXSparseImpl):
+        def _bf16_flash_mla_kernel(
+            self, q, kv_c_and_k_pe_cache, topk_indices, topk_length=None
+        ):
+            # Run before vLLM pads the eight local heads to 64/128 heads.
+            result = try_decode(
+                q,
+                kv_c_and_k_pe_cache.view(-1, 1, 576),
+                topk_indices.view(q.shape[0], 1, -1),
+                self.softmax_scale,
+                self.sinks,
+                topk_length,
+            )
+            if result is not None:
+                return result
+            return super()._bf16_flash_mla_kernel(
+                q, kv_c_and_k_pe_cache, topk_indices, topk_length
+            )
+
+        def _forward_bf16_kv(self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata):
+            baseline = super()._forward_bf16_kv
+            step = getattr(attn_metadata, "hy4_step", None)
+            if step is not None:
+
+                def decode_prefix(n):
+                    # Preserve vLLM's request-relative to physical slot conversion.
+                    meta = replace(
+                        attn_metadata,
+                        num_actual_tokens=n,
+                        req_id_per_token=attn_metadata.req_id_per_token[:n],
+                    )
+                    return baseline(q[:n], kv_c_and_k_pe_cache, topk_indices[:n], meta)
+
+                out = run_prefill(
+                    step,
+                    q,
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    self.sinks,
+                    self.softmax_scale,
+                    decode_prefix,
+                )
+                if out is not None:
+                    return out
+            return baseline(q, kv_c_and_k_pe_cache, topk_indices, attn_metadata)
+
+    class FinalBackend(MetaXSparseBackend):
+        @staticmethod
+        def get_builder_cls():
+            return FinalBuilder
+
+        @staticmethod
+        def get_impl_cls():
+            return FinalImpl
+
+    return FinalBackend

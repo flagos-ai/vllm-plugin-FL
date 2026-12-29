@@ -5,15 +5,18 @@ set -euo pipefail
 
 if [[ ${1:-} == --help ]]; then
     cat <<'EOF'
+Usage: bash examples/hy4_c550_serve.sh [--dry-run]
+--dry-run prints the command without reading weights or importing vLLM.
 Run on both MetaX C550 hosts with eight accelerators each.
 Set MODEL_DIR to the local HY4-Preview W8A8 checkpoint, NODE_RANK to 0 or 1,
 NODE_IP to this host's address, and MASTER_ADDR to rank 0's address.
 Collectives use RDMA on SOCKET_IFNAME (default inbond1). Set NET_TRANSPORT=tcp
 to fall back to TCP, or SOCKET_IFNAME=auto to leave the interface variables
 unset. Optional overrides: PORT (8000), MASTER_PORT (29574),
-HY4_PROFILE (eager or compact915), MAX_MODEL_LEN and GPU_MEMORY_UTILIZATION.
+HY4_PROFILE (eager, compact915 or compact915-final), MAX_MODEL_LEN and GPU_MEMORY_UTILIZATION.
 The eager profile defaults to 4096 and 0.90. compact915 uses TP8/PP2,
 FULL_DECODE_ONLY Graphs and defaults to 66560 and 0.915.
+compact915-final additionally enables the HY4 C550 kernels in this checkout.
 EOF
     exit 0
 fi
@@ -23,16 +26,27 @@ fi
 : "${NODE_IP:?Set NODE_IP to the local host address}"
 : "${MASTER_ADDR:?Set MASTER_ADDR to the rank 0 address}"
 
+dry=0
+if [[ $# -eq 1 && $1 == --dry-run ]]; then
+    dry=1
+elif (( $# )); then
+    echo "Expected --help, --dry-run or no arguments" >&2
+    exit 2
+fi
 case "$NODE_RANK" in
     0) set -- ;;
     1) set -- --headless ;;
     *) echo "NODE_RANK must be 0 or 1" >&2; exit 2 ;;
 esac
-if [[ ! -r "$MODEL_DIR/config.json" ]]; then
+if [[ $dry == 0 && ! -r "$MODEL_DIR/config.json" ]]; then
     echo "Missing readable config.json in MODEL_DIR" >&2
     exit 2
 fi
 
+# Load this checkout ahead of any previously installed plugin.
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+unset VLLM_FL_HY4_FINAL
 export GEMS_VENDOR=metax VLLM_PLUGINS=fl VLLM_HOST_IP="$NODE_IP"
 
 SOCKET_IFNAME="${SOCKET_IFNAME:-inbond1}"
@@ -59,7 +73,13 @@ case "${HY4_PROFILE:-eager}" in
             --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.90}" \
             --enforce-eager "$@"
         ;;
-    compact915)
+    compact915|compact915-final)
+        if [[ $HY4_PROFILE == compact915-final ]]; then
+            export VLLM_FL_HY4_FINAL=1
+            export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+            export MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"
+            export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+        fi
         export VLLM_FL_HY4_COMPACT915=1 VLLM_PP_LAYER_PARTITION=39,39
         export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_BREAKABLE_CUDAGRAPH=0
         export TORCH_COMPILE_DISABLE=1
@@ -78,10 +98,10 @@ case "${HY4_PROFILE:-eager}" in
             set -- --chat-template "$MODEL_DIR/chat_template.jinja" "$@"
         fi
         ;;
-    *) echo "HY4_PROFILE must be eager or compact915" >&2; exit 2 ;;
+    *) echo "HY4_PROFILE must be eager, compact915 or compact915-final" >&2; exit 2 ;;
 esac
 
-exec vllm serve "$MODEL_DIR" --served-model-name hy4-preview \
+set -- vllm serve "$MODEL_DIR" --served-model-name hy4-preview \
     --host 0.0.0.0 --port "${PORT:-8000}" \
     --distributed-executor-backend mp --nnodes 2 --node-rank "$NODE_RANK" \
     --master-addr "$MASTER_ADDR" --master-port "${MASTER_PORT:-29574}" \
@@ -91,3 +111,18 @@ exec vllm serve "$MODEL_DIR" --served-model-name hy4-preview \
     --max-num-batched-tokens 2048 --max-num-seqs 64 --enable-chunked-prefill \
     --no-enable-prefix-caching --disable-custom-all-reduce --seed 1 \
     "$@"
+
+if [[ -n ${HY4_TRACE_DIR:-} && ${HY4_PROFILE:-} == compact915-final ]]; then
+    trace=$(python -c 'import json,os; print(json.dumps(dict(profiler="torch",
+        torch_profiler_dir=os.environ["HY4_TRACE_DIR"],torch_profiler_record_shapes=True,
+        torch_profiler_use_gzip=False,torch_profiler_with_stack=False,torch_profiler_with_memory=False,
+        torch_profiler_dump_cuda_time_total=False,ignore_frontend=True,max_iterations=0)))')
+    set -- "$@" --profiler-config "$trace"
+fi
+if (( dry )); then
+    printf 'HY4_PROFILE=%q NODE_RANK=%q VLLM_FL_HY4_FINAL=%q\n' "${HY4_PROFILE:-eager}" "$NODE_RANK" "${VLLM_FL_HY4_FINAL:-0}"
+    printf '%q ' "$@"
+    printf '\n'
+    exit 0
+fi
+exec "$@"

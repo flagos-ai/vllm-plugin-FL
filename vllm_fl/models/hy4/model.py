@@ -59,7 +59,7 @@ from .attention import (
     is_skip_topk_indexer_weight,
     validate_hy4_parallel_config,
 )
-from .compact915 import compact915_enabled
+from .compact915 import compact915_enabled, final_enabled
 from .config import HYV4Config
 from .coverage import HY4LoadCoverage
 from .indexer import (
@@ -258,6 +258,30 @@ class HYV4DenseMLP(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
+        if final_enabled() and not self.training and not torch.is_grad_enabled():
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            from vllm_fl.quantization.w8a8.linear import FLW8A8DynamicLinearKernel
+
+            down = self.down_proj
+            kernel = getattr(getattr(down, "scheme", None), "kernel", None)
+            if (
+                type(down) is RowParallelLinear
+                and type(kernel) is FLW8A8DynamicLinearKernel
+                and down.input_is_parallel
+                and down.bias is None
+                and not any(
+                    layer._forward_hooks or layer._forward_pre_hooks
+                    for layer in (down, self.act_fn)
+                )
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                out = kernel.try_swiglu_down(down, gate_up)
+                if out is not None:
+                    if down.reduce_results and down.tp_size > 1:
+                        return tensor_model_parallel_all_reduce(out)
+                    return out
         hidden_states = self.act_fn(gate_up)
         hidden_states, _ = self.down_proj(hidden_states)
         return hidden_states
@@ -535,6 +559,37 @@ class HYV4Model(nn.Module):
         return IntermediateTensors({"streams": streams, "hy4_topk": topk[:batch_size]})
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            final_enabled()
+            and input_ids.is_cuda
+            and input_ids.is_contiguous()
+            and input_ids.numel()
+        ):
+            from vllm.distributed import tensor_model_parallel_all_reduce
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                UnquantizedEmbeddingMethod,
+            )
+
+            from .c550.rows import lookup
+
+            emb = self.embed_tokens
+            if (
+                type(emb) is VocabParallelEmbedding
+                and emb.tp_size > 1
+                and type(emb.quant_method) is UnquantizedEmbeddingMethod
+                and input_ids.dtype in (torch.int32, torch.int64)
+                and emb.weight.dtype == torch.bfloat16
+                and emb.weight.ndim == 2
+                and emb.weight.device == input_ids.device
+                and emb.weight.stride(1) == 1
+                and not emb._forward_hooks
+                and not emb._forward_pre_hooks
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                return tensor_model_parallel_all_reduce(
+                    lookup(emb.weight, input_ids, emb.shard_indices)
+                )
         return self.embed_tokens(input_ids)
 
     def forward(

@@ -311,7 +311,11 @@ class Indexer(nn.Module):
         k = kw[:, : self.head_dim]
         weights = kw[:, self.head_dim :]
 
-        k = self.k_norm(k.float()).to(torch.bfloat16) if self.bf16_indexer else self.k_norm(k)
+        k = (
+            self.k_norm(k.float()).to(torch.bfloat16)
+            if self.bf16_indexer
+            else self.k_norm(k)
+        )
         k_nope, k_pe = torch.split(
             k, [self.head_dim - self.rope_dim, self.rope_dim], dim=-1
         )
@@ -727,7 +731,13 @@ class HYV4MLAAttention(nn.Module):
             and kv_norm.variance_size_override is None
             and not any(
                 layer._forward_hooks or layer._forward_pre_hooks
-                for layer in (q_norm, kv_norm, self.q_a_proj, self.q_b_proj, self.kv_a_proj_with_mqa)
+                for layer in (
+                    q_norm,
+                    kv_norm,
+                    self.q_a_proj,
+                    self.q_b_proj,
+                    self.kv_a_proj_with_mqa,
+                )
             )
             and not torch.nn.modules.module._global_forward_hooks
             and not torch.nn.modules.module._global_forward_pre_hooks
@@ -756,7 +766,36 @@ class HYV4MLAAttention(nn.Module):
         assert self.kv_a_proj_with_mqa is not None
         kv_lora = self.kv_a_proj_with_mqa(hidden_states)[0]
         kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        kv_c_normed = self.kv_a_layernorm(kv_c)
+        from .compact915 import final_enabled
+
+        norm = self.kv_a_layernorm
+        if (
+            final_enabled()
+            and not self.training
+            and not torch.is_grad_enabled()
+            and kv_c.is_cuda
+            and kv_c.ndim == 2
+            and 64 < kv_c.shape[0] <= 2048
+            and kv_c.shape[1] == 512
+            and kv_c.stride() == (576, 1)
+            and kv_c.dtype == torch.bfloat16
+            and norm.has_weight
+            and norm.variance_epsilon == 1e-5
+            and norm.variance_size_override is None
+            and norm.weight.shape == (512,)
+            and norm.weight.is_contiguous()
+            and norm.weight.dtype == kv_c.dtype
+            and norm.weight.device == kv_c.device
+            and not norm._forward_hooks
+            and not norm._forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+        ):
+            from .c550.rows import strided_rms
+
+            kv_c_normed = strided_rms(kv_c, norm.weight)
+        else:
+            kv_c_normed = norm(kv_c)
         return q_c, q, kv_c_normed, k_pe
 
     def forward(
