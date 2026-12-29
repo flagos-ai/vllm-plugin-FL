@@ -57,6 +57,11 @@ def build_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--profile", choices=("wc81a", "conv"), default="wc81a")
     parser.add_argument("--threads", type=int, default=16)
+    parser.add_argument(
+        "--trace-dir",
+        type=Path,
+        help="Opt in to the torch profiler for a separate trace run",
+    )
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error("Expected a positive CPU thread count")
@@ -140,6 +145,24 @@ def build_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
         "--seed",
         "0",
     ]
+    if args.trace_dir is not None:
+        command.extend(
+            [
+                "--profiler-config",
+                json.dumps(
+                    dict(
+                        profiler="torch",
+                        torch_profiler_dir=str(args.trace_dir.resolve()),
+                        torch_profiler_with_stack=False,
+                        torch_profiler_record_shapes=True,
+                        torch_profiler_with_memory=False,
+                        torch_profiler_use_gzip=True,
+                        torch_profiler_dump_cuda_time_total=False,
+                        ignore_frontend=True,
+                    )
+                ),
+            ]
+        )
     if args.enforce_eager:
         command.append("--enforce-eager")
     return command, env

@@ -68,7 +68,14 @@ def wc81a_registrar(registrar):
             entries.append((name, fn, *rest))
         if names != {"stack", "native_layer_norm"}:
             raise RuntimeError("wc81a requires FlagGems stack and native_layer_norm")
-        return registrar(tuple(entries), *args, **kwargs)
+        active = registrar(tuple(entries), *args, **kwargs)
+        if hasattr(active, "get_all_keys"):
+            keys = set(active.get_all_keys())
+            if not names.issubset(keys):
+                raise RuntimeError(
+                    f"Excluded wc81a operator(s): {sorted(names - keys)}"
+                )
+        return active
 
     return register
 

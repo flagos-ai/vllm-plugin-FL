@@ -1,0 +1,15 @@
+# Install on the pinned MetaX runtime only. Keep its PyTorch and compiler.
+transformers==5.19.0
+av==16.1.0
+audioread==3.0.1
+decorator==5.2.1
+jiwer==4.0.0
+joblib==1.5.2
+lazy-loader==0.4
+librosa==0.11.0
+pooch==1.8.2
+rapidfuzz==3.14.3
+scikit-learn==1.7.2
+soundfile==0.14.0
+soxr==1.0.0
+threadpoolctl==3.6.0

@@ -61,10 +61,11 @@ def _initialize_fl_runtime(rank: int) -> None:
 
                 if ENABLED:
                     common["registrar"] = wc81a_registrar(flag_gems.registrar)
-                    logger.info(
-                        "Whisper wc81a: FP16 stack, LayerNorm and paged KV enabled"
-                    )
             flag_gems.enable(unused=blacklist, **common)
+            if "registrar" in common and rank == 0:
+                print(
+                    "Whisper wc81a: FlagGems stack and LayerNorm registered", flush=True
+                )
     else:
         logger.info("[FlagGems] Enable all ops")
         flag_gems.enable(**common)

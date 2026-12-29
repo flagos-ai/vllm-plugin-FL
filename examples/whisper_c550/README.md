@@ -85,34 +85,13 @@ mode. Different lengths, layouts, dtypes and gradient-enabled calls use
 the original PyTorch convolution. No process-wide convolution function
 is replaced.
 
-## wc81a dispatch
-
-The default `--profile wc81a` uses 16 CPU threads, V2 and a C550
-FlagGems operator set. Use `--threads` to change the CPU allocation.
-Unset `VLLM_FL_FLAGOS_WHITELIST` before launching. For a checkpoint
-and CLI check without loading the model, append `--dry-run`.
-Use `--profile conv` to keep the convolution adapter alone.
-
-The worker supplies its own registrar to FlagGems. This retains the
-original registrations outside the two targeted inference paths and
-does not overwrite files in the installed runtime.
-
-* FP16 [1500, 1280] transposed views use 32 by 32 tiled copies before
-  the normal grouped stack. All other layouts go to the original stack.
-* FP16 native LayerNorm with width 1280 uses four warps and two stages.
-  The output and statistics have ATen shapes. The reduction uses FP32.
-* For unscaled [20, 64] heads the attention backend uses a two-warp
-  program per mapped row, with separate page and head strides for K
-  and V. Negative slots, out-of-range pages and padded input rows are
-  never written. The scheduler must provide unique nonnegative slots.
-
-The reference runtime used PyTorch 2.10.0 for MetaX 3.9.0.8, FlagTree
-0.7.0+metax.git14f6eb96, FlagGems 63d484c8cbcb7f4cf18bc30a663644fa500509a2,
-FlagGems-vllm b434eafb1715849d1019ddcd480c5fc39461665c and Transformers
-5.19.0. The runner needs an audio-enabled vLLM installation including
-a working soundfile decoder and a compatible torchaudio build. Check
-these inside the runtime before launch. The checkpoint and WAV inputs
-are supplied by the operator.
+The launcher appends dispatch exclusions to the platform defaults.
+Unset `VLLM_FL_FLAGOS_WHITELIST` before launching because a whitelist
+overrides exclusions. The transposed encoder features use native
+`stack`. LayerNorm and KV updates use the installed providers and the
+branch's MetaX backend. This profile ports the wc81a convolution strategy.
+It does not ship the separate transpose-copy, fixed LayerNorm launch or
+alternate cache writer from that configuration.
 
 ## CPU checks
 
