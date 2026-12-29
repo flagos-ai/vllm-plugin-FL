@@ -1614,7 +1614,14 @@ class WorkerFL(WorkerBase):
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
 
-    def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+    def profile(
+        self,
+        is_start: bool = True,
+        profile_prefix: str | None = None,
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+    ):
         # Check if profiling is enabled
         if self.profiler_config is None or self.profiler_config.profiler is None:
             raise RuntimeError(
@@ -1665,7 +1672,15 @@ class WorkerFL(WorkerBase):
                         f"Invalid profiler value of {self.profiler_config.profiler}"
                     )
 
-            self.profiler.start()
+            # vLLM 0.32 passes these keywords even for an unbounded window.
+            # Older wrappers only implement start() without overrides.
+            if delay_iterations is None and max_iterations is None:
+                self.profiler.start()
+            else:
+                self.profiler.start(
+                    delay_iterations=delay_iterations,
+                    max_iterations=max_iterations,
+                )
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
