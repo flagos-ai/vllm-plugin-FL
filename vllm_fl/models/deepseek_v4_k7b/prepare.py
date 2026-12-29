@@ -22,7 +22,7 @@ VERSIONS = {
     "vllm-metax": "0.28.0+g666b8f.d20260929.maca3.8.2.401.torch2.10.0",
 }
 # Exact component sets. Never allow arbitrary per-package version mixing.
-PUBLIC = {
+NATIVE = {
     "flag-gems": "5.5.0.dev0+g63d484c8c.d20261106",
     "flaggems-vllm": "0.3.0.dev1",
     "flagtree": "0.7.0+metax.git317a0249",
@@ -36,6 +36,7 @@ ARCHIVE = {
     "greenlet": "3.5.6",
     "sqlalchemy": "2.0.55",
 }
+PUBLIC = {**ARCHIVE, "flagtree": "0.7.0+metax.git317a0249"}
 CONTROLS = {
     "DSV4_PP_STATIC_Q16_FILE": 1,
     "DSV4_PP_HISTORY_MODE_FILE": 1,
@@ -64,11 +65,10 @@ def check_versions():
         if observed != expected:
             raise RuntimeError(f"Expected {name} {expected}, got {observed}")
     found = {name: metadata.version(name) for name in PUBLIC}
-    if found not in (PUBLIC, ARCHIVE):
+    if found not in (PUBLIC, ARCHIVE, NATIVE):
         raise RuntimeError(f"Unexpected K7b operator component set: {found}")
-    print(
-        "Operator set:", "public" if found == PUBLIC else "archive", found, flush=True
-    )
+    flavor = "public" if found == PUBLIC else "native" if found == NATIVE else "archive"
+    print("Operator set:", flavor, found, flush=True)
     for name in ("flag_gems", "flaggems_vllm", "triton", "greenlet", "sqlalchemy"):
         package(name)
     # The vendor image also ships Triton. Check the actual compiler selected

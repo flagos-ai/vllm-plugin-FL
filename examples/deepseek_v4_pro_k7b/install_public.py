@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import file_digest
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 RELEASES = Path(__file__).with_name("public-releases.txt")
-ALLOWED = {"repos.metax-tech.com", "files.pythonhosted.org"}
+ALLOWED = {"repos.metax-tech.com", "files.pythonhosted.org", "codeload.github.com"}
 
 
 def pins():
@@ -30,6 +31,13 @@ def pins():
         url, digest = line.split("#sha256=")
         parsed = urlsplit(url)
         name = Path(parsed.path).name
+        if parsed.netloc == "codeload.github.com":
+            source = re.fullmatch(
+                r"/flagos-ai/(FlagGems(?:-vllm)?)/tar\.gz/([0-9a-f]{40})", parsed.path
+            )
+            if not source:
+                raise ValueError("Unexpected operator repository")
+            name = f"{source[1]}-{source[2]}.tar.gz"
         if (
             parsed.scheme != "https"
             or parsed.netloc not in ALLOWED
@@ -121,9 +129,22 @@ def install(packages):
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-cache-dir"]
     opts = ["install", "--no-deps", "--no-index", "--no-build-isolation"]
     wheels = [str(path) for path in packages if path.suffix == ".whl"]
-    (source,) = [path for path in packages if path.suffix == ".gz"]
+    (source,) = [path for path in packages if path.name == "vllm-0.28.0.tar.gz"]
+    projects = [path for path in packages if path.name.startswith("FlagGems")]
+    if len(projects) != 2:
+        raise ValueError("Expected both operator source archives")
     subprocess.run(
-        [*pip, "uninstall", "-y", "vllm-plugin-fl", "vllm-metax", "vllm"], check=True
+        [
+            *pip,
+            "uninstall",
+            "-y",
+            "vllm-plugin-fl",
+            "vllm-metax",
+            "vllm",
+            "flag-gems",
+            "flaggems-vllm",
+        ],
+        check=True,
     )
     subprocess.run([*pip, *opts, *wheels], check=True)
     # Build only upstream Python sources, using the separate MetaX plugin
@@ -135,6 +156,22 @@ def install(packages):
         CARGO_NET_OFFLINE="true",
     )
     subprocess.run([*pip, *opts, str(source)], check=True, env=env)
+    # codeload leaves out .git, so supply the SCM version of the pinned commit.
+    root = Path("/opt/k7b-src")
+    root.mkdir()
+    for archive in projects:
+        folder = archive.name.removesuffix(".tar.gz")
+        project, _ = folder.rsplit("-", 1)
+        with tarfile.open(archive) as src:
+            src.extractall(root, filter="data")
+        target = root / project
+        (root / folder).rename(target)
+        build = os.environ.copy()
+        if project == "FlagGems":
+            build["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_FLAG_GEMS"] = (
+                "5.5.0.dev0+gc2b27429b"
+            )
+        subprocess.run([*pip, *opts, "-e", str(target)], check=True, env=build)
 
 
 def main():

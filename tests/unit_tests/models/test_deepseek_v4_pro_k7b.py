@@ -172,7 +172,7 @@ esac
             for line in public.splitlines()
             if line.startswith("ARG ") and "_IMAGE=" in line
         ]
-        self.assertEqual(len(args), 2)
+        self.assertEqual(len(args), 1)
         for line in args:
             self.assertIn("/flagrelease-public/", line)
             self.assertIn(line, (CLIENTS / "Dockerfile").read_text())
@@ -367,7 +367,7 @@ esac
         prep, _ = load()
         from importlib import metadata
 
-        for name in ("PUBLIC", "ARCHIVE"):
+        for name in ("PUBLIC", "ARCHIVE", "NATIVE"):
             versions = {**prep["VERSIONS"], **prep[name]}
             with (
                 patch.object(metadata, "version", side_effect=versions.__getitem__),
@@ -383,7 +383,7 @@ esac
                 patch("subprocess.run"),
             ):
                 prep["check_versions"]()
-        versions["flag-gems"] = prep["PUBLIC"]["flag-gems"]
+        versions["flag-gems"] = "unexpected"
         with (
             patch.object(metadata, "version", side_effect=versions.__getitem__),
             self.assertRaisesRegex(RuntimeError, "component set"),

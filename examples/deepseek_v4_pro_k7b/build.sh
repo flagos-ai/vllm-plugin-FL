@@ -10,7 +10,7 @@ if [[ ${1:-} == --help ]]; then
     cat <<'HELP'
 Run bash examples/deepseek_v4_pro_k7b/build.sh from the PR checkout.
 This defaults to --public.
-Public mode downloads pinned PyPI and MetaX packages into the 0.24 C550
+Public mode downloads pinned FlagGems sources, PyPI and MetaX packages into the 0.24 C550
 toolchain and replaces vLLM with 0.28. No native container login required.
 For an offline build with cached vendor 0.28 and FlagOS images, use --native.
 Use an authorized MetaX account if cr.metax-tech.com requires login.
@@ -93,13 +93,13 @@ get_base() {
 options=(--network default --build-arg "K7B_PYPI=${K7B_PYPI:-pypi}")
 if [[ $flavor == native ]]; then
     native=$(get_base METAX sha256:0bc5a58ee4c691503466787ba9f45410fbdd1f3e77fb2f1ce097edbd9da3c555)
-    options=(--network none --build-arg "METAX_IMAGE=$native")
+    operators=$(get_base FLAGOS sha256:bb8098013eadb25ed4fc7eec4f29f641f3dc1a574a8f01ddbb33235a9545759e)
+    options=(--network none --build-arg "METAX_IMAGE=$native" --build-arg "FLAGOS_IMAGE=$operators")
 fi
-operators=$(get_base FLAGOS sha256:bb8098013eadb25ed4fc7eec4f29f641f3dc1a574a8f01ddbb33235a9545759e)
 compiler=$(get_base COMPILER sha256:590a7f7dd0481b8a61662dcbe6f2cb457df9c826c082eb9834d07af4827be14c)
 git archive "$commit" LICENSE README.md setup.py pyproject.toml vllm_fl \
     examples/deepseek_v4_pro_metax.py examples/deepseek_v4_pro_k7b |
-    docker build --pull=false "${options[@]}" --build-arg "FLAGOS_IMAGE=$operators" \
+    docker build --pull=false "${options[@]}" \
         --build-arg "COMPILER_IMAGE=$compiler" \
         --label "org.opencontainers.image.revision=$commit" \
         --file "$recipe" --tag "${K7B_IMAGE:-fl-deepseek-v4-pro:k7b}" -
