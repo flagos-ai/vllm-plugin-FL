@@ -1103,9 +1103,7 @@ def test_worker_send_kv_to_decode_missing_prefill_id_raises(conn_env):
         worker.shutdown()
 
 
-def test_worker_send_kv_to_decode_non_target_rank_warns(conn_env, caplog):
-    """A decode rank outside this producer's handshake targets logs a
-    warning but proceeds with the transfer."""
+def test_worker_send_kv_to_decode_rejects_non_target_rank(conn_env):
     fc = conn_env.fc
     worker = conn_env.make_worker(role="kv_producer")
     try:
@@ -1119,14 +1117,9 @@ def test_worker_send_kv_to_decode_non_target_rank_warns(conn_env, caplog):
         _registered_local_layer(worker)
         worker.reqs_need_send.reqs["t1"] = _armed_send_meta(fc, "t1", [[1]])
         meta = _agent_meta(fc, req_blocks={"d1": ("t1", [[5]])})
-        with caplog.at_level(
-            logging.WARNING, logger="vllm_fl.distributed.kv_transfer.flagcx_connector"
-        ):
+        with pytest.raises(ValueError, match="not a valid transfer pair"):
             worker._send_kv_to_decode(meta)
-        assert any(
-            "not a valid transfer pair" in message for message in caplog.messages
-        )
-        assert conn_env.flagcx_lib.flagcxP2pBatchWriteSync.called
+        conn_env.flagcx_lib.flagcxP2pBatchWriteSync.assert_not_called()
     finally:
         worker.shutdown()
 
@@ -1402,8 +1395,7 @@ def test_worker_receive_kv_context_terminated_is_quiet(conn_env, monkeypatch):
 
 
 def test_worker_receive_kv_generic_exception_records_failure(conn_env, monkeypatch):
-    """Any other recv error records a failed recv and returns without
-    finishing the request."""
+    """A recv error completes the request and reports it failed in one poll."""
     fc = conn_env.fc
     worker = conn_env.make_worker(role="kv_consumer")
     try:
@@ -1426,7 +1418,9 @@ def test_worker_receive_kv_generic_exception_records_failure(conn_env, monkeypat
         worker._encoder = SimpleNamespace(encode=lambda m: b"meta")
         asyncio.run(worker._receive_kv("tcp://x:2", {"d2": ("t2", [[1]])}))
         assert worker.xfer_stats.data["num_failed_recvs"] == [1]
-        assert not worker.finished_recving_reqs.set
+        results = worker.get_transfer_results()
+        assert results.finished_recving == results.failed_recving == {"d2"}
+        assert not worker._pull_pending
     finally:
         worker.shutdown()
 
@@ -2562,3 +2556,34 @@ def test_reduce_scatterv_npu_group_forms(load_communicator):
     assert comm.flagcx.flagcxReduce.call_count == 2
     assert comm.flagcx.flagcxGroupStart.call_args.args == ("comm-handle",)
     assert comm.flagcx.adaptor_stream_free.called
+
+
+def test_missing_decode_peer_expires_without_freeing_inflight_blocks(conn_env):
+    class Fanout(_PlainTopo):
+        def handshake_target_ranks(self, remote_tp_size):
+            return [0, 1]
+
+    fc = conn_env.fc
+    worker = conn_env.make_worker(role="kv_producer")
+    try:
+        worker.kv_topo = Fanout()
+        worker._sender_thread = lambda *args: None
+        _registered_local_layer(worker)
+        send = _armed_send_meta(fc, "t1", [[1, 2, 3]])
+        worker.reqs_need_send.reqs["t1"] = send
+        meta = _agent_meta(fc)
+        worker._send_kv_to_decode(meta)
+        assert send.expire_time < float("inf")
+        assert not worker.get_transfer_results().finished_sending
+        with pytest.raises(ValueError, match="Duplicate decode rank"):
+            worker._send_kv_to_decode(meta)
+        send.active_ranks.add(1)
+        send.expire_time = 0
+        assert not worker.get_transfer_results().finished_sending
+        send.active_ranks.clear()
+        assert worker.get_transfer_results().finished_sending == {"p1"}
+        assert not worker.reqs_need_send.reqs
+        assert not worker.get_transfer_results().finished_sending
+        conn_env.flagcx_lib.flagcxP2pBatchWriteSync.assert_called_once()
+    finally:
+        worker.shutdown()

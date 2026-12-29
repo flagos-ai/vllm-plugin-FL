@@ -16,7 +16,17 @@
 
 # FlagCX Connector Disaggregated Serving (1P1D)
 
-This guide walks through setting up disaggregated prefill-decode serving with the **FlagCXConnector** on two nodes (one Prefill, one Decode).
+This example describes a two-node **FlagCXConnector** setup for development.
+The NVIDIA 0.36 validation covers single-node KV transfer with matching
+parallelism. Two-node GPU memory registration failed with
+`ibv_reg_mr_iova2: Bad address`. Multi-node and asymmetric TP/DCP KV transfer
+remain unsupported in this revision. NCCL collective tests do not exercise
+the connector.
+
+On a receive error the connector drains all peer replies and reports the
+request in both `finished_recving` and `failed_recving`. On the producer,
+`finished_sending` releases cached blocks after completion or expiration.
+Use transfer and expiration counters to distinguish the outcomes.
 
 ## Prerequisites
 

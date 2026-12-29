@@ -699,7 +699,10 @@ def test_worker_receive_kv_error_reply_records_failure(worker_env):
 
         asyncio.run(run())
         assert worker.xfer_stats.data["num_failed_recvs"] == [1]
-        assert "d2" not in worker.finished_recving_reqs.set
+        assert "d2" not in worker._pull_pending
+        results = worker.get_transfer_results()
+        assert results.finished_recving == results.failed_recving == {"d2"}
+        assert not worker.get_transfer_results().failed_recving
     finally:
         worker.shutdown()
 
@@ -733,3 +736,20 @@ def test_agent_metadata_msgspec_roundtrip(worker_env):
     assert restored.req_blocks == {"d1": ("t1", [[1, 2], [3]])}
     assert restored.kv_caches_base_addr == [100, 200]
     assert restored.registered_group_indices == [0, 1]
+
+
+def test_failed_peer_drains_with_last_peer(worker_env):
+    import asyncio
+
+    worker = worker_env.make_worker(role="kv_consumer")
+    try:
+        worker._pull_pending["d"] = 2
+        asyncio.run(worker._finish_pull(["d"], failed=True))
+        interim = worker.get_transfer_results()
+        assert not interim.finished_recving and not interim.failed_recving
+        asyncio.run(worker._finish_pull(["d"], failed=False))
+        results = worker.get_transfer_results()
+        assert results.finished_recving == results.failed_recving == {"d"}
+        assert not worker._pull_pending and not worker._pull_failed
+    finally:
+        worker.shutdown()

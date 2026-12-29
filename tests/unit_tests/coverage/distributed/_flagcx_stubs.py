@@ -207,6 +207,7 @@ class FlagcxStubEnv:
                 setitem,
                 KVConnectorBase_V1=KVConnectorBase_V1,
                 KVConnectorMetadata=object,
+                KVConnectorTransferResults=SimpleNamespace,
                 KVConnectorRole=SimpleNamespace(SCHEDULER="scheduler", WORKER="worker"),
                 SupportsHMA=object,
             ),

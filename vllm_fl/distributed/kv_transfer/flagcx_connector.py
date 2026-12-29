@@ -7,7 +7,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -129,7 +130,8 @@ class SendBlockMeta:
     ready: threading.Event
     expire_time: float = float("inf")
     need_send: int = 0
-    sent: int = 0
+    sent_ranks: set[int] = field(default_factory=set)
+    active_ranks: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -154,9 +156,7 @@ class FlagCXConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, RecvReqMeta] = {}
         # Per-request, per KV-cache-group block ids.
-        self.reqs_to_send: dict[
-            ReqId, tuple[TransferId, list[list[int]]]
-        ] = {}
+        self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
 
     def add_new_req(
         self,
@@ -280,6 +280,12 @@ class FlagCXConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_finished()
 
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_transfer_results()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, FlagCXConnectorMetadata)
@@ -368,9 +374,7 @@ class FlagCXConnectorScheduler:
         )
 
         self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]]]] = {}
-        self._reqs_need_send: dict[
-            ReqId, tuple["Request", list[list[int]]]
-        ] = {}
+        self._reqs_need_send: dict[ReqId, tuple[Request, list[list[int]]]] = {}
 
     def get_sw_clipped_blocks(
         self,
@@ -434,11 +438,7 @@ class FlagCXConnectorScheduler:
             if count > 0:
                 return count, True
 
-        if (
-            params is not None
-            and params.get("do_remote_decode")
-            and self._has_mamba
-        ):
+        if params is not None and params.get("do_remote_decode") and self._has_mamba:
             self._truncate_mamba_request_for_prefill(request)
 
         return 0, False
@@ -455,9 +455,7 @@ class FlagCXConnectorScheduler:
 
         if params.get("do_remote_prefill"):
             assert self.kv_role != "kv_producer"
-            if all(
-                p in params for p in ("remote_host", "remote_port", "transfer_id")
-            ):
+            if all(p in params for p in ("remote_host", "remote_port", "transfer_id")):
                 unhashed_block_ids = (
                     blocks.get_unhashed_block_ids_all_groups()
                     if num_external_tokens > 0
@@ -642,6 +640,7 @@ class FlagCXConnectorWorker:
         self.finished_sending_reqs = FinishedSendReqSet(set(), threading.Lock())
         self.finished_recving_reqs = FinishedReceiveReqSet(set(), asyncio.Lock())
         self._pull_pending: dict[ReqId, int] = {}
+        self._pull_failed: set[ReqId] = set()
 
         self._abort_request_timeout = int(
             os.getenv("FLAGCX_CONNECTOR_ABORT_REQUEST_TIMEOUT", "480")
@@ -740,9 +739,7 @@ class FlagCXConnectorWorker:
         for layer_name, cache in kv_caches.items():
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
-                logger.debug(
-                    "Skipping layer %s: no KV cache spec present.", layer_name
-                )
+                logger.debug("Skipping layer %s: no KV cache spec present.", layer_name)
                 continue
             # vLLM 0.36 registers a single page view per layer. In LBHNC
             # each head owns adjacent K and V bytes. Splitting a page in
@@ -767,7 +764,9 @@ class FlagCXConnectorWorker:
             else:
                 block_len = cache.stride(0) * cache.element_size()
                 if not cache.shape[0] or not cache[0].is_contiguous():
-                    raise ValueError(f"FlagCX requires contiguous KV pages for {layer_name}")
+                    raise ValueError(
+                        f"FlagCX requires contiguous KV pages for {layer_name}"
+                    )
                 page_bytes = cache[0].nbytes
                 if not 0 < page_bytes <= block_len:
                     raise ValueError(f"Invalid KV block stride for {layer_name}")
@@ -950,17 +949,24 @@ class FlagCXConnectorWorker:
     def _send_kv_to_decode(self, meta: FlagCXAgentMetadata) -> None:
         target_d_ranks = self.kv_topo.handshake_target_ranks(meta.remote_tp_size)
         need = len(target_d_ranks)
-        if meta.remote_tp_rank not in target_d_ranks:
-            logger.warning(
-                "D rank %d is not a valid transfer pair for P rank %d "
-                "(targets=%s); proceeding anyway.",
-                meta.remote_tp_rank,
-                self.tp_rank,
-                target_d_ranks,
+        rank = meta.remote_tp_rank
+        if rank not in target_d_ranks:
+            raise ValueError(
+                f"Decode rank {rank} is not a valid transfer pair for P rank {self.tp_rank}"
             )
+        if len({tid for tid, _ in meta.req_blocks.values()}) != len(meta.req_blocks):
+            raise ValueError("Duplicate transfer ID in FlagCX request")
 
         ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
         with self.reqs_need_send.lock:
+            for transfer_id, _ in meta.req_blocks.values():
+                previous = self.reqs_need_send.reqs.get(transfer_id)
+                if previous and previous.need_send and previous.need_send != need:
+                    raise ValueError(f"Inconsistent decode fan-out for {transfer_id}")
+                if previous and (
+                    rank in previous.sent_ranks or rank in previous.active_ranks
+                ):
+                    raise ValueError(f"Duplicate decode rank {rank} for {transfer_id}")
             for d_req_id, (transfer_id, _) in meta.req_blocks.items():
                 send_meta = self.reqs_need_send.reqs.get(transfer_id)
                 if send_meta is None:
@@ -971,11 +977,26 @@ class FlagCXConnectorWorker:
                         ready=threading.Event(),
                     )
                     self.reqs_need_send.reqs[transfer_id] = send_meta
-                # Mark it as not expired. We will send it now.
-                send_meta.expire_time = float("inf")
+                # Keep a finite deadline for missing peers. Never release
+                # the source blocks while a synchronous write owns them.
+                if send_meta.expire_time == float("inf"):
+                    send_meta.expire_time = (
+                        time.perf_counter() + self._abort_request_timeout
+                    )
+                send_meta.active_ranks.add(rank)
                 send_meta.need_send = need
                 ready_reqs.append((d_req_id, send_meta))
 
+        try:
+            self._write_kv_to_decode(meta, ready_reqs)
+        finally:
+            with self.reqs_need_send.lock:
+                for _, send_meta in ready_reqs:
+                    send_meta.active_ranks.discard(rank)
+
+    def _write_kv_to_decode(
+        self, meta: FlagCXAgentMetadata, ready_reqs: list[tuple[ReqId, SendBlockMeta]]
+    ) -> None:
         # Wait until the scheduler has committed each request's blocks.
         deadline = time.perf_counter() + self._abort_request_timeout
         for d_req_id, send_meta in ready_reqs:
@@ -1045,8 +1066,8 @@ class FlagCXConnectorWorker:
         finished: list[ReqId] = []
         with self.reqs_need_send.lock:
             for _, send_meta in ready_reqs:
-                send_meta.sent += 1
-                if send_meta.sent >= max(send_meta.need_send, 1):
+                send_meta.sent_ranks.add(meta.remote_tp_rank)
+                if len(send_meta.sent_ranks) == send_meta.need_send:
                     self.reqs_need_send.reqs.pop(send_meta.transfer_id, None)
                     if not send_meta.p_req_id:
                         raise RuntimeError(
@@ -1199,8 +1220,35 @@ class FlagCXConnectorWorker:
         path: str,
         req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]],
     ):
-        req_ids = list(req_blocks.keys())
+        failed = True
+        try:
+            await self._request_kv(path, req_blocks)
+            failed = False
+        except zmq.ContextTerminated:
+            logger.debug("ZMQ context terminated, exiting FlagCX receiver thread.")
+        except Exception as e:
+            logger.error(
+                "FlagCXAgentMetadata transfer failed for %s: %s", list(req_blocks), e
+            )
+            self.xfer_stats.record_failed_recv()
+        finally:
+            await self._finish_pull(req_blocks, failed)
 
+    async def _finish_pull(self, req_ids, failed: bool) -> None:
+        # A failed peer must still drain its slot. Do not expose the request
+        # before the other peers have finished writing the destination KV.
+        async with self.finished_recving_reqs.lock:
+            for req_id in req_ids:
+                if failed:
+                    self._pull_failed.add(req_id)
+                remaining = self._pull_pending.get(req_id, 1) - 1
+                if remaining <= 0:
+                    self._pull_pending.pop(req_id, None)
+                    self.finished_recving_reqs.set.add(req_id)
+                else:
+                    self._pull_pending[req_id] = remaining
+
+    async def _request_kv(self, path, req_blocks):
         metadata = FlagCXAgentMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -1220,41 +1268,15 @@ class FlagCXConnectorWorker:
         sock: zmq.asyncio.Socket = make_zmq_socket(
             self.async_zmq_ctx, path, zmq.REQ, bind=False, linger=0
         )
-        sock.setsockopt(
-            zmq.RCVTIMEO, (self._abort_request_timeout + 60) * 1000
-        )
-
         try:
+            timeout_ms = (self._abort_request_timeout + 60) * 1000
+            sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
+            sock.setsockopt(zmq.SNDTIMEO, timeout_ms)
             await sock.send(encoded_data)
-            ret_msg = await sock.recv()
-            if ret_msg != TRANS_DONE:
-                logger.error(
-                    "Error happens during transferring kvcache for %s, "
-                    "see logs in prefiller.",
-                    req_ids,
-                )
-                self.xfer_stats.record_failed_recv()
-                return
-
-        except zmq.ContextTerminated:
-            logger.debug("ZMQ context terminated, exiting FlagCX receiver thread.")
-        except Exception as e:
-            logger.error("FlagCXAgentMetadata transfer failed for %s: %s", req_ids, e)
-            self.xfer_stats.record_failed_recv()
-            return
+            if await sock.recv() != TRANS_DONE:
+                raise RuntimeError("FlagCX producer reported a KV transfer error")
         finally:
             sock.close()
-
-        async with self.finished_recving_reqs.lock:
-            for req_id in req_ids:
-                remaining = self._pull_pending.get(req_id, 1) - 1
-                if remaining <= 0:
-                    self._pull_pending.pop(req_id, None)
-                    self.finished_recving_reqs.set.add(req_id)
-                else:
-                    self._pull_pending[req_id] = remaining
-
-        logger.debug("pulling kv_caches for %s finished (path=%s)", req_ids, path)
 
     def start_load_kv(self, metadata: FlagCXConnectorMetadata):
         if self.kv_role != "kv_producer" and metadata.reqs_to_recv:
@@ -1292,9 +1314,7 @@ class FlagCXConnectorWorker:
     def wait_for_layer_load(self) -> None:
         return
 
-    async def _group_kv_pull(
-        self, reqs_to_recv: dict[ReqId, RecvReqMeta]
-    ) -> None:
+    async def _group_kv_pull(self, reqs_to_recv: dict[ReqId, RecvReqMeta]) -> None:
         """Fan out each request to every Prefill TP rank it must pull from.
 
         With D_TP > P_TP one Decode rank gathers its slice from several Prefill
@@ -1303,31 +1323,43 @@ class FlagCXConnectorWorker:
         loop; populates ``_pull_pending`` and launches the per-peer pulls
         without an intervening await, so it is atomic w.r.t. other coroutines.
         """
-        kv_pulls: dict[
-            str, dict[ReqId, tuple[TransferId, list[list[int]]]]
-        ] = defaultdict(dict)
+        kv_pulls: dict[str, dict[ReqId, tuple[TransferId, list[list[int]]]]] = (
+            defaultdict(dict)
+        )
         for req_id, meta in reqs_to_recv.items():
-            remote_tp_size = meta.remote_tp_size or self.tp_size
-            target_p_ranks = self.kv_topo.handshake_target_ranks(remote_tp_size)
-            self._pull_pending[req_id] = len(target_p_ranks)
-            for p_rank in target_p_ranks:
-                path = make_zmq_path(
-                    "tcp", meta.remote_host, meta.remote_port + p_rank
-                )
-                kv_pulls[path][req_id] = (
-                    meta.transfer_id,
-                    meta.local_block_ids,
-                )
+            try:
+                remote_tp_size = meta.remote_tp_size or self.tp_size
+                ranks = self.kv_topo.handshake_target_ranks(remote_tp_size)
+                paths = [
+                    make_zmq_path("tcp", meta.remote_host, meta.remote_port + rank)
+                    for rank in ranks
+                ]
+                if not paths or len(set(paths)) != len(paths):
+                    raise ValueError("Invalid FlagCX peer list")
+            except Exception:
+                logger.exception("Cannot resolve FlagCX peers for %s", req_id)
+                self.xfer_stats.record_failed_recv()
+                await self._finish_pull([req_id], failed=True)
+                continue
+            self._pull_pending[req_id] = len(paths)
+            for path in paths:
+                kv_pulls[path][req_id] = (meta.transfer_id, meta.local_block_ids)
         for path, req_blocks in kv_pulls.items():
             asyncio.ensure_future(self._receive_kv(path, req_blocks))
 
-    async def _fetch_finished_recving(self) -> set[ReqId]:
+    async def _fetch_finished_recving(self) -> tuple[set[ReqId], set[ReqId]]:
         async with self.finished_recving_reqs.lock:
             result = self.finished_recving_reqs.set
             self.finished_recving_reqs.set = set()
-        return result
+            failed = self._pull_failed.intersection(result)
+            self._pull_failed.difference_update(failed)
+            return result, failed
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
+        results = self.get_transfer_results()
+        return results.finished_sending or None, results.finished_recving or None
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
         fut = None
         if self.kv_role != "kv_producer":
             fut = asyncio.run_coroutine_threadsafe(
@@ -1341,14 +1373,14 @@ class FlagCXConnectorWorker:
         else:
             finished_sending = set()
 
-        finished_recving = fut.result() if fut else set()
+        finished_recving, failed_recving = fut.result() if fut else (set(), set())
 
         now = time.perf_counter()
         with self.reqs_need_send.lock:
             expired = [
                 transfer_id
                 for transfer_id, sm in self.reqs_need_send.reqs.items()
-                if sm.expire_time < now
+                if not sm.active_ranks and sm.expire_time < now
             ]
             for transfer_id in expired:
                 send_meta = self.reqs_need_send.reqs.pop(transfer_id)
@@ -1359,9 +1391,16 @@ class FlagCXConnectorWorker:
                 )
                 self.xfer_stats.record_kv_expired_req()
                 if send_meta.p_req_id:
+                    # vLLM uses finished_sending to release the producer's
+                    # blocks, even on expiry. Only a completed write records
+                    # transfer bytes or returns TRANS_DONE to a consumer.
                     finished_sending.add(send_meta.p_req_id)
 
-        return finished_sending or None, finished_recving or None
+        return KVConnectorTransferResults(
+            finished_sending=finished_sending,
+            finished_recving=finished_recving,
+            failed_recving=failed_recving,
+        )
 
     def get_kv_connector_stats(self) -> "KVConnectorStats | None":
         """Return transfer stats collected since the last call, or None
@@ -1383,10 +1422,7 @@ class FlagCXConnectorWorker:
             self._sender_executor.shutdown(wait=False)
             if self._sender_t:
                 self._sender_t.join(timeout=2)
-        if (
-            hasattr(self, "receiver_loop")
-            and self.receiver_loop.is_running()
-        ):
+        if hasattr(self, "receiver_loop") and self.receiver_loop.is_running():
             self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
             self._receiver_t.join(timeout=2)
         # Tear down the engine (stops the RPC server, closes connections and
@@ -1630,19 +1666,31 @@ def _align_transfer_regions(
     for key, local_region in keyed_regions(local_regions):
         remote_region = remote_by_key.get(key)
         if remote_region is None:
-            return [], [], (
-                f"FlagCX producer layer has no matching consumer occurrence: "
-                f"{key[0]} occurrence {key[1]}."
+            return (
+                [],
+                [],
+                (
+                    f"FlagCX producer layer has no matching consumer occurrence: "
+                    f"{key[0]} occurrence {key[1]}."
+                ),
             )
         if local_region.layer_index != remote_region.layer_index:
-            return [], [], (
-                f"FlagCX registered layer index mismatch for "
-                f"{local_region.layer_name}."
+            return (
+                [],
+                [],
+                (
+                    f"FlagCX registered layer index mismatch for "
+                    f"{local_region.layer_name}."
+                ),
             )
         if local_region.group_index != remote_region.group_index:
-            return [], [], (
-                f"FlagCX registered group index mismatch for "
-                f"{local_region.layer_name}."
+            return (
+                [],
+                [],
+                (
+                    f"FlagCX registered group index mismatch for "
+                    f"{local_region.layer_name}."
+                ),
             )
         aligned_local.append(local_region)
         aligned_remote.append(remote_region)
