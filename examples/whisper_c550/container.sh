@@ -64,7 +64,7 @@ pci=$(awk -F'|' -v g="$gpu" '
   }
   selected && /MiB/ {
     split($4,m,"/")
-    if (idle && m[1]+0<1200 && $5 ~ /^ *Available/) print pci
+    if (idle && m[1]+0<1200 && $5 ~ /^ *Available/) print tolower(pci)
     selected=0
   }' "$work/cards.txt")
 if [[ ! $pci =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$ ]] ||

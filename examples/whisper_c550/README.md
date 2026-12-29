@@ -5,38 +5,41 @@ encoder adapter. It targets the `0.5.0-dev` branch and vLLM 0.32.0.
 
 ## Install from the checkout
 
-Use the environment in the [MetaX guide](../../docs/usage/metax.md).
-The runtime must provide a compatible MetaX PyTorch build, MACA
-FlashAttention, FlagTree, FlagGems with `conv2d` and FlagGems-vLLM.
-Keep the runtime's compiler path and PyTorch build. Provide the vLLM
-audio dependencies in that environment, including PyAV, SciPy,
-SoundFile and soxr. Use a working libsndfile installation and a
-Transformers build with Whisper support.
+Start with a fresh container from the exact base in [Dockerfile](Dockerfile):
+`harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa791993ed5a67e1fc30eae952813ce4c27ef67b6d38abac574b53e1b`.
+Map /dev/mxcd and only the assigned card and render nodes, use the host
+network and 16 GiB of shared memory. Mount a writable /work and, if available,
+the matching Hugging Face checkpoint at /model (read-only). No image build
+or access to the host Docker socket is needed inside the container.
 
-Run these commands at the root of the plugin checkout in the runtime.
+In the container, check out this PR and run the following from its root.
+The installer validates the MetaX versions, removes the incompatible
+torchcodec package in this disposable environment, installs the locked
+audio wheels and installs the plugin. To use a nearby mirror first,
+set `WHISPER_PIP_MIRROR` to its HTTPS simple index URL. The same hashes
+are enforced on fallback to PyPI. Offline installs still accept
+`PIP_NO_INDEX=1` and `PIP_FIND_LINKS` pointing to a local wheelhouse.
 
 ```bash
-python -m pip install --no-build-isolation --no-deps -e .
-python -c 'import av, scipy, soundfile, soxr, torch, vllm'
-python examples/whisper_c550/serve.py --help
+export PATH="/opt/conda/bin:$PATH"
+bash examples/whisper_c550/install.sh
+export MODEL_PATH=/model
+# If no checkpoint was mounted, use these two commands instead:
+# export MODEL_PATH=/work/model
+# python examples/whisper_c550/prepare.py model "$MODEL_PATH"
 ```
-
-Provide a complete local `openai/whisper-large-v3` checkpoint with
-`model.safetensors`, its tokenizer, processor and generation files.
-Point `MODEL_DIR` at the directory visible to the runtime. The launcher
-checks for required files and model dimensions before starting vLLM.
-Model loading and weight validation remain with vLLM.
 
 ## Start the server
 
-Select one available C550 visible in the runtime. The example uses
-device 0. The process stays in the foreground and binds to localhost
-by default.
-
 ```bash
-export MODEL_DIR=/path/to/whisper-large-v3
-python examples/whisper_c550/serve.py --model-dir "$MODEL_DIR" --gpu 0 --port 8000
+bash examples/whisper_c550/runtime.sh serve
 ```
+
+Use `check` instead of `serve` to stop after HTTP 200 from /health without
+running any inference requests. Use `profile` only for a separate capture.
+The launcher checks all 11 model files and binds to 127.0.0.1 on `PORT`
+(default 18783). Each launch prints its own directory under
+`OUTPUT_DIR` (default /work/runs). Keep the server running during requests.
 
 The default profile selects TP1, FP16, the V2 runner and spawned workers.
 The decoder has a 448-position limit. The scheduler admits up to 512
@@ -53,9 +56,9 @@ place of `en` for Mandarin.
 
 ```bash
 export AUDIO=/path/to/utterance.wav
-curl -fsS http://localhost:8000/health
-curl -fsS http://localhost:8000/v1/models
-curl -fsS -N http://localhost:8000/v1/audio/transcriptions \
+curl -fsS http://127.0.0.1:18783/health
+curl -fsS http://127.0.0.1:18783/v1/models
+curl -fsS -N http://127.0.0.1:18783/v1/audio/transcriptions \
   -F "file=@$AUDIO" -F model=whisper-large-v3 -F language=en \
   -F stream=True -F temperature=0 -F max_completion_tokens=440
 ```
@@ -87,11 +90,9 @@ is replaced.
 
 The launcher appends dispatch exclusions to the platform defaults.
 Unset `VLLM_FL_FLAGOS_WHITELIST` before launching because a whitelist
-overrides exclusions. The transposed encoder features use native
-`stack`. LayerNorm and KV updates use the installed providers and the
-branch's MetaX backend. This profile ports the wc81a convolution strategy.
-It does not ship the separate transpose-copy, fixed LayerNorm launch or
-alternate cache writer from that configuration.
+overrides exclusions. The default wc81a profile also
+registers transpose-copy and fixed-width LayerNorm adapters and a paged
+KV writer. Nonmatching layouts retain the previous implementations.
 
 ## CPU checks
 
@@ -99,7 +100,7 @@ With PyTorch and pytest installed, run the following from the repository
 root.
 
 ```bash
-python -m pytest -q --noconftest tests/unit_tests/models/test_whisper_c550.py
+python -m pytest -q --noconftest tests/unit_tests/models/test_whisper_c550*.py
 ```
 
 The tests compare the convolution mapping against PyTorch, check both

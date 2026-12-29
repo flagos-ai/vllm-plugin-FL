@@ -12,7 +12,7 @@ COPY examples/whisper_c550 ./examples/whisper_c550
 RUN --mount=type=bind,source=.,target=/wheel-source \
     if [ -d /wheel-source/wheels ]; then \
         export PIP_NO_INDEX=1 PIP_FIND_LINKS=/wheel-source/wheels; \
-    fi && python -m pip uninstall -y torchcodec && bash examples/whisper_c550/install.sh
+    fi && bash examples/whisper_c550/install.sh
 ENV VLLM_NO_USAGE_STATS=1 HF_HUB_OFFLINE=1 PYTHONPATH=/opt/whisper-fl
 ENTRYPOINT ["/opt/conda/bin/python", "/opt/whisper-fl/examples/whisper_c550/serve.py"]
 CMD ["--help"]

@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset VLLM_VENDOR
-export GEMS_VENDOR=metax VLLM_PLUGINS=fl
+export GEMS_VENDOR=metax VLLM_PLUGINS=fl PYTHONNOUSERSITE=1
+export PATH="/opt/conda/bin:$PATH" PIP_DISABLE_PIP_VERSION_CHECK=1
 python - <<'PY'
 from importlib.metadata import version
 import sys
@@ -17,9 +18,19 @@ for name, expected in {"vllm":"0.32.0+empty", "torch":"2.10.0+metax3.9.0.8",
                        "scipy":"1.16.0"}.items():
     actual=version(name)
     if actual != expected:
-        raise SystemExit(f"{name} {actual} != {expected}. Use the pinned Dockerfile.")
+        raise SystemExit(f"{name} {actual} != {expected}. Use the pinned MetaX base image.")
 PY
-python -m pip install --no-deps --only-binary=:all: --no-cache-dir --require-hashes -r examples/whisper_c550/requirements.txt
+# This image ships torchcodec built for a different decoder stack.
+python -m pip uninstall -y torchcodec
+audio=(python -m pip install --no-deps --only-binary=:all: --require-hashes
+       --timeout 45 --retries 2 -r examples/whisper_c550/requirements.txt)
+if [[ -n ${PIP_NO_INDEX:-} || -z ${WHISPER_PIP_MIRROR:-} ]]; then
+    "${audio[@]}"
+else
+    # Use the same hash lock at both indexes. Never mix candidate sets.
+    "${audio[@]}" --index-url "$WHISPER_PIP_MIRROR" ||
+        "${audio[@]}" --index-url https://pypi.org/simple
+fi
 python -m pip install --no-deps --no-build-isolation --force-reinstall .
 python - <<'PY'
 from importlib.metadata import entry_points
