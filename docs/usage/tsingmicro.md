@@ -29,9 +29,10 @@ containing the TXDA 0.32 adaptation described here.
 - Memory-movement ops (copy/cat/index_select/...) are kept on TXDA-native
   kernels via `flagos_blacklist` in `tsingmicro.yaml`; compute ops
   (mm/rms_norm/attention/rotary/moe) go through FlagGems.
-- Validation covers Qwen3.6-27B and Qwen3.6-35B-A3B at TP8. The command
-  examples below use bounded smoke-test settings, not recommended production
-  capacity limits.
+- Validation covers Qwen3.6-27B and Qwen3.6-35B-A3B at TP4 in both eager and
+  `FULL_DECODE_ONLY` decode-graph modes (five scenarios and 26 requests per
+  model and mode). The command examples below use bounded smoke-test settings,
+  not recommended production capacity limits.
 
 ## Reference environment
 
@@ -61,22 +62,26 @@ pinned installer below.
 
 ## Validated 0.32 stack
 
-The reference image above ships the 0.24 stack. The TXDA 0.32 adaptation was
-validated against the versions below, which are the versions recorded in the
-validation environment -- not a prebuilt image. Starting from the 0.24 reference
-image reaches this stack only if you also upgrade `FlagGems`; the 0.24 image
-ships `5.4.0.dev708`, and the 0.32 code paths that matter here (the compact
-MoE gate and the capture-safe rewrites) expect `5.5.0` or newer. The
-installation steps under "Install the target software" below call out the extra
-`flag-gems` upgrade that the pinned provider installer does not perform.
+The reference image above is the prebuilt base image used for the validation
+runs; its bundled vendor runtime is the starting point, and the validated 0.32
+software stack below was installed on top of it. Starting from that base image
+reaches this stack only if you also upgrade `FlagGems`; the base image's
+bundled reference environment predates the 0.32 code paths that matter here
+(the compact MoE gate and the capture-safe rewrites), which expect `5.5.0` or
+newer. The installation steps under "Install the target software" below call
+out the extra `flag-gems` upgrade that the pinned provider installer does not
+perform.
 
 | Component | Validated version |
 | --- | --- |
 | vLLM | `0.32.0+empty` (source tag `v0.32.0`) |
 | Triton | `3.7.1+git7ea4b5be` |
-| FlagGems | `5.5.0.dev1+g1c93bb08c` |
+| FlagGems | `5.5.0.dev1+g5296a32ed` |
 | FlagGems-vLLM | `0.3.0.dev1` |
 | torch | Vendor TXDA build, `2.13.0+cpu` |
+| torch_txda | `0.1.0+20261109.4367a021` |
+| FlagCX | `0.1.0`, TXDA vendor build |
+| Host driver / firmware | `V0.33777.1` (runtime/ML library/SMI `V0.33777.1.01`) |
 | Model runner | FL/V1 (`VLLM_USE_V2_MODEL_RUNNER=0`) by default; the upstream V2 runner is supported with `VLLM_USE_V2_MODEL_RUNNER=1` |
 
 Two stack properties the code depends on:
@@ -360,8 +365,8 @@ requests. Preserve the original budgets, image fixtures and quality assertions.
 For each model, use the following eager server configuration in a host tmux
 job. The gate README permits a custom serve command. Set `MODEL_PATH` to
 `/models/Qwen/Qwen3.6-27B` or `/models/Qwen/Qwen3.6-35B-A3B`, and set `PORT`
-to an unused port. The scheduler and KV-cache settings below accommodate
-eight concurrent requests. Keep the selected device list in `env.sh`.
+to an unused port. This is the validated TP4 eager configuration; keep the
+selected device list in `env.sh`.
 
 ```bash
 source /work/task/env.sh
@@ -372,10 +377,9 @@ cd /work/vllm-plugin-FL/tools/adaptation-gate-cases
 vllm serve "$MODEL_PATH" \
   --served-model-name "$MODEL_PATH" --host 127.0.0.1 --port "$PORT" \
   --shutdown-timeout 60 \
-  --tensor-parallel-size 8 --enforce-eager --trust-remote-code \
-  --disable-custom-all-reduce --max-model-len 4096 \
-  --max-num-batched-tokens 512 --max-num-seqs 8 \
-  --kv-cache-memory-bytes 1073741824 \
+  --tensor-parallel-size 4 --enforce-eager --trust-remote-code \
+  --max-model-len 32768 --gpu-memory-utilization 0.90 \
+  --mm-encoder-tp-mode data --mm-processor-cache-gb 0 \
   --allowed-local-media-path "$PWD/images"
 ```
 
@@ -390,19 +394,55 @@ MODEL_PATH=/models/Qwen/Qwen3.6-27B PORT=18280 \
 ```
 
 For the graph run, start the server on a different port without
-`--enforce-eager` and pass the `FULL_DECODE_ONLY` capture settings:
+`--enforce-eager`, at TP4, and pass the `FULL_DECODE_ONLY` capture settings:
 
 ```bash
+source /work/task/env.sh
+export TXDA_LAUNCH_KERNEL_SYNC=0
+export MODEL_PATH=/models/Qwen/Qwen3.6-27B
+export PORT=18281
+cd /work/vllm-plugin-FL/tools/adaptation-gate-cases
 vllm serve "$MODEL_PATH" \
   --served-model-name "$MODEL_PATH" --host 127.0.0.1 --port "$PORT" \
   --shutdown-timeout 60 \
-  --tensor-parallel-size 8 --trust-remote-code \
-  --disable-custom-all-reduce --max-model-len 4096 \
-  --max-num-batched-tokens 512 --max-num-seqs 8 \
-  --kv-cache-memory-bytes 1073741824 \
+  --tensor-parallel-size 4 --trust-remote-code \
+  --max-model-len 32768 --gpu-memory-utilization 0.90 \
   --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32],"cudagraph_mm_encoder":false}' \
+  --mm-encoder-tp-mode data --mm-processor-cache-gb 0 \
   --allowed-local-media-path "$PWD/images"
 ```
+
+Then run the gate tests against that service on the graph port:
+
+```bash
+cd /work/vllm-plugin-FL/tools/adaptation-gate-cases
+MODEL_PATH=/models/Qwen/Qwen3.6-27B PORT=18281 \
+  REQUEST_TIMEOUT=7200 SERVICE_TIMEOUT=1800 \
+  RESULTS_DIR=/work/task/outputs/adaptation-gate-graph bash ./run_test.sh
+```
+
+The graph command matches the validated TP4 configuration. `FULL_DECODE_ONLY`
+captures decode graphs for batch sizes `[1,2,4,8,16,32]` while leaving prefill
+and the multimodal encoder eager; `cudagraph_mm_encoder=false` keeps the vision
+encoder out of capture so each request's image shapes are not re-captured.
+`mode=NONE` disables `torch.compile` because the TXDA backend runs eager for
+compile. `--mm-encoder-tp-mode data` runs the vision tower data-parallel across
+the four TP ranks (each rank hosts the full vision weights and processes its
+share of the batch) instead of splitting vision weights; this is the mode used
+by all recorded Qwen3.6-27B/35B-A3B gate runs. `--mm-processor-cache-gb 0`
+disables the multimodal processor host cache so every request exercises the
+uncached preprocessing path within the bounded gate memory budget.
+
+The validation runs used a TXDA 81 host (`TX8110-256-00`, 32 chips) with
+driver/firmware `V0.33777.1`, runtime/ML library/SMI `V0.33777.1.01`
+(Ubuntu 22.04.5). Installed software: vLLM `0.32.0+empty` (tag `v0.32.0`),
+`torch_txda 0.1.0+20261109.4367a021`, vendor `torch 2.13.0+cpu`, Triton
+`3.7.1+git7ea4b5be`, FlagGems `5.5.0.dev1+g5296a32ed`, FlagGems-vLLM
+`0.3.0.dev1`, FlagCX `0.1.0`. The prebuilt base image used was
+`harbor.baai.ac.cn/plugin/tsingmicro001-gems5.5.0-treenone-triton3.7.0-cx0.1.0-plugin0.5.0-vllm0.32.0-cp312-pt211-x64-v260610164501.01:202609171640@sha256:1b056fb773d8bca74e54a12d5d5a19f27e75de085cf9473c024e3c8324d78305`;
+the validated 0.32 stack above was installed on top of that base image with the
+steps in "Install the target software" (the base image alone still carries the
+reference vendor packages, not the upgraded vLLM/FlagGems/plugin tree).
 
 `TXDA_LAUNCH_KERNEL_SYNC=0` disables the reference image's per-kernel debug
 synchronization. The longer request timeout changes waiting time only. Keep
@@ -425,10 +465,28 @@ eight sequences, a 512-token scheduling batch and 1 GiB of KV cache per worker.
 | Qwen3.6-35B-A3B | R9 eager | 5/5 PASS | 26/26 PASS |
 
 These historical runs total **10 scenarios and 52 requests**. On the
-`0.5.0-dev` TXDA follow-ups, the adaptation gate also passed in graph mode
-(`FULL_DECODE_ONLY`, `cudagraph_capture_sizes` `[1,2,4,8,16,32]`,
-`cudagraph_mm_encoder=false`) for BOTH models at TP4: 26/26 requests each,
-with no NPU fault events. The merged R12 candidate passed
+`0.5.0-dev` TXDA follow-ups, the adaptation gate passed in both eager and graph
+mode (`FULL_DECODE_ONLY`, `cudagraph_capture_sizes` `[1,2,4,8,16,32]`,
+`cudagraph_mm_encoder=false`) for both models at TP4: 5/5 scenarios and 26/26
+requests per model and mode, with no NPU fault events. A fixed single-request
+eager-vs-graph comparison on the gate `text_single` and `image_single` inputs
+(TP4, concurrency 1, `temperature=0`, `ignore_eos=true`, prefix caching
+disabled; text values are steady-state after one warmup request, image values
+are the first cold request on a fresh server because back-to-back image
+requests showed a device-state decode slowdown) measured:
+
+| Model | Case (prompt / output tokens) | Mode | TTFT (s) | TPOT (ms) | E2E (s) | Output tok/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen3.6-27B | text_single (65 / 32) | graph | 6.59 | 2266.35 | 76.85 | 0.416 |
+| Qwen3.6-27B | text_single (65 / 32) | eager | 7.49 | 4758.13 | 154.99 | 0.206 |
+| Qwen3.6-27B | image_single (1062 / 16) | graph | 180.30 | 2400.42 | 216.31 | 0.074 |
+| Qwen3.6-27B | image_single (1062 / 16) | eager | 183.54 | 5958.95 | 272.92 | 0.059 |
+| Qwen3.6-35B-A3B | text_single (65 / 32) | graph | 3.85 | 1888.94 | 62.41 | 0.513 |
+| Qwen3.6-35B-A3B | text_single (65 / 32) | eager | 5.66 | 2601.93 | 86.32 | 0.371 |
+| Qwen3.6-35B-A3B | image_single (1062 / 16) | graph | 162.67 | 2045.71 | 193.35 | 0.083 |
+| Qwen3.6-35B-A3B | image_single (1062 / 16) | eager | 193.87 | 3250.03 | 242.62 | 0.066 |
+
+The merged R12 candidate passed
 458 CPU regression tests in the reference environment; 17 tests were skipped
 under their original conditions (475 collected, pytest exit code 0). This CPU
 result does not constitute a rerun of the historical hardware requests.

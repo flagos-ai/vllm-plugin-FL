@@ -144,10 +144,23 @@ def _masked_fill_impl(mask, inp, value):
     keeps the input dtype and the exact original values, and is validated
     against ``torch.masked_fill`` for int64/int32/float32/bfloat16/bool across
     scalar, float and ``-inf`` fills.
+
+    FlagGems' ``where`` materialises non-contiguous operands with
+    ``.contiguous()``, which lowers to ``txdnnStrideCopy`` and invalidates a
+    capture stream when vLLM passes a broadcast padding mask (MoE ``fused_topk``
+    does this on every forward). The same holds for ``copy_``, which is on the
+    TXDA op blacklist and takes the native strided-copy path. Materialise the
+    broadcast mask/fill on device with an elementwise ``add(False)`` first so
+    ``where`` receives contiguous operands and the capture stays valid without
+    requiring ``TSM_FORCE_CUDAGRAPH``.
     """
     mask = mask.expand(inp.shape)
+    if not mask.is_contiguous():
+        mask = torch.add(mask, False)
     if isinstance(value, torch.Tensor):
         fill = value.to(dtype=inp.dtype, device=inp.device).expand(inp.shape)
+        if not fill.is_contiguous():
+            fill = torch.add(fill, False)
     else:
         fill = torch.full_like(inp, value)
     return torch.where(mask, fill, inp)

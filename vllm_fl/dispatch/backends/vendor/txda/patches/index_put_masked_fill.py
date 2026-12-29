@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""Device-only masked fill for leading-dim ``aten::index_put_`` on TXDA.
+"""Device-only masked fill for GDN's leading-dim ``aten::index_put_`` on TXDA.
 
 ``qwen_gdn_linear_attn.py`` resets the GDN recurrent state per prefill chunk:
 
@@ -27,13 +27,23 @@ the original setitem is 2-4 ms/call here; the rewrite is ~0.6 ms with zero CPU
 ops.
 
 The rewrite recognises exactly that contract -- a single boolean mask covering
-the outer dimension, no accumulation, a scalar value -- and writes the fill with
-a flat elementwise Triton kernel.  The kernel reads the scalar through its data
-pointer (no ``.item()``) and indexes the per-element mask by ``idx // T`` where
-``T`` is the trailing size, so it copies just the leading mask into a unit block
-and streams over ``inp``.  Anything else (full-shape masks, integer indices,
-broadcast/None indices, accumulate) redispatches to FlagGems' implementation
-unchanged, so it keeps the existing fast path and general path.
+the outer dimension, no accumulation, a supported dtype, a same-device 0-d
+value and no storage overlap -- and writes the fill with a flat elementwise
+Triton kernel.  The kernel reads the scalar through its data pointer (no
+``.item()``) and indexes the per-element mask by ``idx // T`` where ``T`` is the
+trailing size, so it copies just the leading mask into a unit block and streams
+over ``inp``.
+
+The hook is scoped to GDN: it wraps
+``QwenGatedDeltaNetAttention._forward_core`` and enables a ``TorchDispatchMode``
+only while a prefill batch runs through that method.  It does **not** register a
+``PrivateUse1`` kernel for ``aten::index_put_``, so:
+
+* every call outside the GDN forward keeps its original routing untouched;
+* calls inside GDN that do not match the contract above still go through
+  ``torch.ops.aten.index_put_`` unchanged, preserving FlagGems' full-shape
+  masked-fill fast path when ``index_put_`` is enabled and the ATen composite
+  path under the default TXDA blacklist.
 
 Removal condition: drop this module once FlagGems' masked-fill fast path also
 accepts a broadcast/leading-dim mask (or once the GDN reset stops issuing the
@@ -42,25 +52,34 @@ setitem on TXDA).
 
 from __future__ import annotations
 
+from functools import wraps
+
 import torch
 import triton
 import triton.language as tl
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Resume below the FlagGems PrivateUse1 kernel when a call is not ours: the
-# same key set the uint8-cat rewrite uses, so unhandled calls keep the vendor
-# fast path (not this module's).
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(
-    torch._C.DispatchKey.CompositeExplicitAutograd
-)
+_ATEN_INDEX_PUT = torch.ops.aten.index_put_.default
 
 _BLOCK = 4096
-# Empty until install; the dict holds the live ``torch.library.Library``
-# (registration only lasts while it lives) and the original aten op.
-_state: dict[str, object] = {}
+# Real dtypes the Triton kernel can load/store on TXDA without float64/int64
+# emulation (see the vendor descriptor's fp64_enabled/int64_enabled flags).
+_SUPPORTED_DTYPES = frozenset(
+    {
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.uint8,
+    }
+)
+_installed = False
 
 
 @triton.jit
@@ -103,56 +122,139 @@ def _prefix_fill_(
     return inp
 
 
-def _matches_leading_mask(inp, indices, values, accumulate) -> bool:
-    """True for the GDN contract: one bool mask over the outer dim, scalar value."""
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """True when two on-device tensors share any byte of backing memory."""
+    if a.device != b.device:
+        return False
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    try:
+        a0 = a.data_ptr()
+        a1 = a0 + a.numel() * a.element_size()
+        b0 = b.data_ptr()
+        b1 = b0 + b.numel() * b.element_size()
+    except RuntimeError:  # pragma: no cover - meta tensors have no address
+        return True
+    return a0 < b1 and b0 < a1
+
+
+def _matches_leading_mask(inp, indices, values, accumulate=False) -> bool:
+    """True for the GDN contract: one bool mask over the outer dim, scalar value.
+
+    The Triton kernel takes raw data pointers, so only accept inputs whose
+    device, dtype, layout and memory ranges are known to be safe: a same-device
+    0-d value, a contiguous strided input and mask, a supported dtype pair, and
+    no overlap between the written input and the mask/value it reads.
+    """
     if accumulate:
+        return False
+    if not isinstance(inp, torch.Tensor) or not isinstance(values, torch.Tensor):
         return False
     if not isinstance(indices, (list, tuple)) or len(indices) != 1:
         return False
     mask = indices[0]
     if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
         return False
-    if mask.device != inp.device or not mask.is_contiguous():
+    if (
+        inp.layout != torch.strided
+        or mask.layout != torch.strided
+        or values.layout != torch.strided
+    ):
+        return False
+    if inp.dtype not in _SUPPORTED_DTYPES or values.dtype != inp.dtype:
+        return False
+    if mask.device != inp.device or values.device != inp.device:
+        return False
+    if values.dim() != 0 or not values.is_contiguous():
+        return False
+    if not inp.is_contiguous() or not mask.is_contiguous():
+        return False
+    if inp.numel() == 0 or mask.numel() == 0:
         return False
     # Leading dims: the mask covers ``inp``'s outer axes and nothing else.  A
     # full-shape mask is FlagGems' own fast path; leave it there.
     if mask.dim() >= inp.dim() or tuple(inp.shape[: mask.dim()]) != tuple(mask.shape):
         return False
-    if not inp.is_contiguous():
-        return False
-    return isinstance(values, torch.Tensor) and values.numel() == 1
+    return not (_overlaps(inp, mask) or _overlaps(inp, values))
 
 
-def _index_put_(inp, indices, values, accumulate=False):
-    if _matches_leading_mask(inp, indices, values, accumulate):
-        return _prefix_fill_(inp, indices[0], values)
-    return _state["original"].redispatch(
-        _FALLBACK_KEYSET, inp, indices, values, accumulate
-    )
+class _LeadingMaskFillMode(TorchDispatchMode):
+    """Intercept only the GDN leading-mask reset inside ``_forward_core``.
+
+    Non-matching calls are dispatched through the original op unchanged, so
+    this does not replace or bypass any registered FlagGems/ATen kernel.
+    """
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is _ATEN_INDEX_PUT:
+            inp = args[0] if len(args) > 0 else kwargs.get("self")
+            indices = args[1] if len(args) > 1 else kwargs.get("indices")
+            values = args[2] if len(args) > 2 else kwargs.get("values")
+            accumulate = args[3] if len(args) > 3 else kwargs.get("accumulate", False)
+            try:
+                matched = _matches_leading_mask(inp, indices, values, accumulate)
+            except Exception:  # pragma: no cover - defensive contract check
+                matched = False
+            if matched:
+                return _prefix_fill_(inp, indices[0], values)
+        return func(*args, **kwargs)
+
+
+def _gdn_prefill_active(attn) -> bool:
+    """Whether this ``_forward_core`` call will reach the GDN state reset."""
+    try:
+        from vllm.forward_context import get_forward_context
+
+        raw = getattr(get_forward_context(), "attn_metadata", None)
+        if isinstance(raw, dict):
+            metadata = raw.get(getattr(attn, "prefix", None))
+        else:
+            metadata = raw
+        if metadata is None:
+            # ``_forward_core`` returns after ``_warmup_prefill_kernels``.
+            return False
+        return int(getattr(metadata, "num_prefills", 0) or 0) > 0
+    except Exception:  # pragma: no cover - depends on vLLM context internals
+        # Be conservative: entering the scoped mode is always safe, it only
+        # intercepts the exact leading-mask contract and delegates the rest.
+        return True
 
 
 def install_index_put_masked_fill() -> None:
-    """Route the leading-mask ``index_put_`` setitem to the device-only fill."""
-    if _state:
+    """Scope the device-only fill to ``QwenGatedDeltaNetAttention`` prefills."""
+    global _installed
+    if _installed:
         return
-    # Installing this override replaces FlagGems' ``PrivateUse1`` kernel for
-    # every tensor on the process, and the fallback below redispatches *below*
-    # PrivateUse1. Other non-CUDA backends (GCU among them) also dispatch
-    # through ``PrivateUse1``, so refuse to install anywhere but TXDA rather
-    # than silently removing their fast path.
     from vllm.platforms import current_platform
 
     if current_platform.device_type != "txda":
         return
-    _state["lib"] = torch.library.Library("aten", "IMPL")
-    _state["original"] = torch.ops.aten.index_put_.default
     try:
-        _state["lib"].impl("aten::index_put_", _index_put_, "PrivateUse1")
-    except Exception:  # pragma: no cover - optional operator
-        logger.warning(
-            "Could not override aten index_put_ on PrivateUse1 for TXDA; "
-            "the GDN leading-mask reset will keep synchronizing via nonzero"
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            QwenGatedDeltaNetAttention,
         )
-        _state.clear()
+    except Exception:  # pragma: no cover - model module absent in some builds
+        logger.debug("GDN index_put_ patch skipped: module unavailable")
         return
-    logger.info("Installed TXDA device-only leading-mask index_put_ fill")
+    if _patch_gdn_class(QwenGatedDeltaNetAttention):
+        _installed = True
+        logger.info("Installed TXDA GDN-scoped leading-mask index_put_ fill")
+
+
+def _patch_gdn_class(cls) -> bool:
+    """Wrap ``cls._forward_core`` so the fill mode is active only in prefills."""
+    if getattr(cls, "_fl_txda_gdn_mask_fill", False):
+        return False
+    original = cls._forward_core
+
+    @wraps(original)
+    def _forward_core(self, *args, **kwargs):
+        if not _gdn_prefill_active(self):
+            return original(self, *args, **kwargs)
+        with _LeadingMaskFillMode():
+            return original(self, *args, **kwargs)
+
+    cls._forward_core = _forward_core
+    cls._fl_txda_gdn_mask_fill = True
+    return True

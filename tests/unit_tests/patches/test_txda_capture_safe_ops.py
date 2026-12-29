@@ -78,6 +78,44 @@ def test_masked_fill_uses_only_pointwise_ops(monkeypatch):
     assert calls == []
 
 
+def test_masked_fill_materializes_broadcast_operands(monkeypatch):
+    """Expanded mask/fill reach ``torch.where`` contiguous.
+
+    FlagGems' ``where`` calls ``.contiguous()`` on non-contiguous inputs, which
+    lowers to a strided copy and invalidates a TXDA capture stream.
+    """
+    seen = []
+    original = torch.where
+
+    def spy(condition, input=None, other=None):
+        if isinstance(condition, torch.Tensor) and condition.dtype == torch.bool:
+            seen.append(
+                (
+                    condition.is_contiguous(),
+                    input is not None and input.is_contiguous(),
+                )
+            )
+        if other is None:
+            return original(condition)
+        return original(condition, input, other)
+
+    monkeypatch.setattr(torch, "where", spy)
+    values = torch.zeros(2, 3)
+    mask = torch.tensor([[True], [False]])
+    fill = torch.tensor([[1.0], [2.0]])
+    got = capture_safe_ops._masked_fill_impl(mask, values, fill)
+    expected = values.clone()
+    expected[0] = fill[0, 0]
+    torch.testing.assert_close(got, expected)
+
+    mask_full = torch.zeros(2, 1, dtype=torch.bool)
+    mask_full[1] = True
+    got = capture_safe_ops._masked_fill_impl(mask_full, values, 5.0)
+    torch.testing.assert_close(got, torch.masked_fill(values, mask_full, 5.0))
+    assert len(seen) == 2
+    assert seen == [(True, True), (True, True)]
+
+
 def _install_and_capture_comparisons(monkeypatch):
     """Register the lt/le overrides on a stub Library and return them.
 
