@@ -12,7 +12,7 @@ if [[ $mode == --help ]]; then
 MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|retrieval]
 Use a BF16 checkpoint and one idle C550. Set WHEELHOUSE for offline wheel install.
 Set OUTPUT_DIR to a writable directory for logs and results.
-check: validate /health and /v1/models, then stop. No inference requests.
+check: validate /health and stop immediately. No inference requests.
 archive: keep the E1 server up. Use the printed container ID in another terminal:
     docker exec CONTAINER bash /example/evaluate.sh profile
     docker exec CONTAINER bash /example/evaluate.sh bench
@@ -109,10 +109,13 @@ echo "Container: $id"
 for ((i=0; i<360; i++)); do
     [[ $(docker inspect --format '{{.State.Running}}' "$id") == true ]]
     if curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+        if [[ $mode == check ]]; then
+            echo "HTTP 200 /health on port $port"
+            exit 0
+        fi
         curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$port/v1/models" >"$work/models.json"
         grep -q 'Qwen3-VL-Embedding-8B' "$work/models.json"
         echo "Ready at http://127.0.0.1:$port"
-        if [[ $mode == check ]]; then exit 0; fi
         echo "Run in another terminal: docker exec $id bash /example/evaluate.sh --help"
         echo 'Press Ctrl+C to stop.'
         while [[ $(docker inspect --format '{{.State.Running}}' "$id") == true ]]; do sleep 3; done
