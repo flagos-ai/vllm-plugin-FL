@@ -122,6 +122,39 @@ esac
             self.assertNotEqual(invoke("--native", native="bad").returncode, 0)
             self.assertNotEqual(invoke("--other").returncode, 0)
 
+    def test_checkpoint_only_downloads_explicit_missing_files(self):
+        import hashlib
+
+        module = runpy.run_path(str(CLIENTS / "checkpoint.py"))
+        contents = b"mock weights"
+        rows = [("sample.bin", len(contents), hashlib.sha256(contents).hexdigest())]
+        with TemporaryDirectory() as tmp, patch("subprocess.run") as client:
+            root = Path(tmp)
+            path = root / "sample.bin"
+            part = root / ".sample.bin.part"
+            part.write_bytes(contents)
+            module["run"](root, rows, True)
+            module["run"](root, rows, False)
+            self.assertEqual(path.read_bytes(), contents)
+            self.assertFalse(part.exists())
+            path.write_bytes(b"x" * len(contents))
+            with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                module["run"](root, rows, True)
+            client.assert_not_called()
+
+    def test_checkpoint_rejects_changed_release_metadata(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+
+        module = runpy.run_path(str(CLIENTS / "checkpoint.py"))
+        manifest = module["manifest"]
+        fake = BytesIO(b'{"Data":{"Files":[]}}')
+        with (
+            patch.dict(manifest.__globals__, urlopen=Mock(return_value=fake)),
+            self.assertRaisesRegex(ValueError, "release listing"),
+        ):
+            manifest()
+
     def test_public_runtime_uses_exact_public_inputs(self):
         sources = runpy.run_path(str(CLIENTS / "install_public.py"))
         pins = sources["pins"]()

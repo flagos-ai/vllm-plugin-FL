@@ -16,6 +16,8 @@ For an offline build with cached vendor 0.28 and FlagOS images, use --native.
 Use an authorized MetaX account if cr.metax-tech.com requires login.
 Official image selection: https://developer.metax-tech.com/llm-inference/vllmdocs/latest/getting_started/quick_start.html
 Vendor release: cr.metax-tech.com/public-ai-release/maca/vllm-metax:0.28.0-maca.ai3.8.2.401-torch2.10-py312-ubuntu22.04-amd64
+Checkpoint metadata: python3 examples/deepseek_v4_pro_k7b/checkpoint.py
+Use --download with an absolute path only if authorized to obtain 1.66 TB.
 Optional environment:
   METAX_IMAGE / FLAGOS_IMAGE / COMPILER_IMAGE   trusted local or mirror references
   METAX_ARCHIVE / FLAGOS_ARCHIVE / COMPILER_ARCHIVE   matching authorized Docker-save archives
