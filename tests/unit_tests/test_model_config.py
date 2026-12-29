@@ -241,7 +241,11 @@ def test_enflame_ci_preserves_coverage_with_tp2_defaults():
     assert cfg.serve.startup_retries == 360
     for phase in ("pr", "nightly"):
         tasks = config.device_tests["s60"]["tests"]["e2e"][phase]
+        assert {"serving", "concurrent"} <= set(tasks)
         for families in tasks.values():
             assert {"27b_tp2_eager", "35b_a3b_tp2_eager"} <= set(families["qwen3_6"])
-        assert "27b_tp2_graph" in tasks["inference"]["qwen3_6"]
-        assert "35b_a3b_tp2_graph" in tasks["adaptation_gate"]["qwen3_6"]
+    # Graph-mode coverage moved out of the dedicated adaptation_gate job into
+    # the standard nightly serving task when Qwen3.6 verification was routed
+    # through standard jobs.
+    nightly = config.device_tests["s60"]["tests"]["e2e"]["nightly"]
+    assert {"27b_tp2_graph", "35b_a3b_tp2_graph"} <= set(nightly["serving"]["qwen3_6"])

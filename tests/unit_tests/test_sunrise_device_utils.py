@@ -19,6 +19,7 @@ def sunrise_runtime(monkeypatch):
     monkeypatch.setattr(device_utils, "_is_metax_backend", lambda: False)
     monkeypatch.setattr(device_utils, "_txda_runtime", lambda: None)
     monkeypatch.setattr(device_utils, "_gcu_runtime", lambda: None)
+    monkeypatch.setattr(device_utils, "_evas_runtime", lambda: None)
     monkeypatch.setattr(device_utils.torch.cuda, "is_available", lambda: False)
     monkeypatch.setitem(sys.modules, "torch_npu", None)
     monkeypatch.setitem(sys.modules, "torch_musa", None)

@@ -260,7 +260,7 @@ def weak_ref_tensors(value: Any) -> Any:
 
 
 def _graph_capture_stream() -> Any:
-    if current_platform.device_type in ("musa", "npu", "gcu", "ptpu", "txda"):
+    if current_platform.device_type in ("musa", "npu", "gcu", "ptpu", "txda", "lpu"):
         # Native accelerator contexts do not update vLLM's CUDA stream cache.
         # Read the active accelerator side stream directly during capture.
         return current_platform.torch_device_fn.current_stream()
@@ -281,6 +281,8 @@ class Graph:
         graph = torch.ptpu.PTPUGraph
     elif current_platform.device_type == "txda":
         graph = torch.txda.TXDAGraph
+    elif current_platform.device_type == "lpu":
+        graph = torch.lpu.LPUGraph
     else:
         raise NotImplementedError("not support graph")
 

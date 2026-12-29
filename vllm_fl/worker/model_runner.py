@@ -345,7 +345,7 @@ def _device_graph_capture(
 
 if (
     current_platform.dist_backend == "flagcx"
-    or current_platform.device_type in ("musa", "npu")
+    or current_platform.device_type in ("musa", "npu", "lpu")
     or getattr(current_platform, "vendor_name", None) == "kunlunxin"
 ):
     graph_capture = _device_graph_capture

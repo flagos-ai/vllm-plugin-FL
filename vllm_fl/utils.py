@@ -63,6 +63,8 @@ VENDOR_DEVICE_MAP: dict[str, dict[str, str]] = {
     "enflame": {"device_type": "gcu", "device_name": "gcu"},
     # Registered backend: vendor/kunlunxin
     "kunlunxin": {"device_type": "cuda", "device_name": "kunlunxin"},
+    # Registered backend: vendor/evas (EVAS LPU)
+    "evas": {"device_type": "lpu", "device_name": "lpu"},
 }
 
 # Keep the vLLM base-class no-op for platforms not validated by this change.
@@ -75,6 +77,7 @@ _VALIDATED_DEVICE_CONTROL_ENV_VARS = {
     "sunrise": "TANG_VISIBLE_DEVICES",
     "enflame": "TOPS_VISIBLE_DEVICES",
     "gcu": "TOPS_VISIBLE_DEVICES",
+    "evas": "EV_SET_DEVICES",
 }
 
 
@@ -300,6 +303,7 @@ class DeviceInfo:
             "enflame",
             "kunlunxin",
             "amd",
+            "evas",
         ]
         self._backend.set_torch_backend_device_fn(self.device.vendor_name)
 
