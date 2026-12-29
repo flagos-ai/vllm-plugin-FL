@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Prepare an offline CosyVoice3 X21-onset checkpoint in a MetaX environment.
 
-Start with the compatible C550 Python 3.12 base. Install the audio overlay
-with pip install --no-deps -r requirements/cosyvoice3-metax.txt inside a
-new venv created with --system-site-packages. Point COSYVOICE_ROOT at the
-pinned CosyVoice Git checkout with its Matcha-TTS submodule initialized.
+For a clean Docker build use examples/cosyvoice3_r11/run.sh build.
+The helper validates the Python stack and the code for both the archived
+environment and the public C550 image. The installed packages differ.
 
 Use --export to create a missing vllm/ from the trusted 2512 checkpoint.
 Without --export this only verifies the inputs. All conversions use CPU.
@@ -15,7 +14,6 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
@@ -32,6 +30,16 @@ BASE = {
     "flagtree": "0.7.0+metax",
     "mcoplib": "0.4.13+gcdc10b7.maca3.8.2.6.torch2.10",
     "safetensors": "0.8.0",
+}
+PUBLIC_BASE = {
+    **BASE,
+    "flag-gems": "5.5.0.dev0+g8200f71f5.d20261020",
+    "flagtree": "0.7.0+metax.git317a0249",
+    "mcoplib": "0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10",
+}
+SOURCE_DIGESTS = {
+    ".": "6a245b8be0e19ed9bbec957062ab2d8c6e03e628d4ad1245fcc9c880e4584456",
+    "third_party/Matcha-TTS": "d3d18fdbd30a6beef535dd8a97a80ae115fe0930459c5deac71c63e40da6d47c",
 }
 SOURCES = {
     ".": "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc",
@@ -62,8 +70,12 @@ def verify_files(root, entries):
 
 def check_environment(source):
     lock = Path(__file__).resolve().parents[1] / "requirements/cosyvoice3-metax.txt"
-    versions = dict(BASE)
-    for row in lock.read_text().splitlines():
+    public = metadata.version("flagtree") == PUBLIC_BASE["flagtree"]
+    versions = dict(PUBLIC_BASE if public else BASE)
+    requirements = lock.read_text().splitlines()
+    if public:
+        requirements += lock.with_name("cosyvoice3-public.txt").read_text().splitlines()
+    for row in requirements:
         if row and not row.startswith("#"):
             name, version = row.split("==")
             versions[name] = version
@@ -81,14 +93,23 @@ def check_environment(source):
         raise RuntimeError("Expected R11 runtime: " + ", ".join(bad))
     for subdir, rev in SOURCES.items():
         repo = source / subdir
-        actual = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-        ).strip()
-        if actual != rev:
-            raise RuntimeError(f"Expected {subdir} at {rev}, got {actual}")
-        subprocess.run(
-            ["git", "-C", str(repo), "diff", "--quiet", "HEAD", "--"], check=True
-        )
+        digest = hashlib.sha256()
+        for path in sorted(repo.rglob("*.py")):
+            relative = path.relative_to(repo).as_posix()
+            if relative.startswith("third_party/Matcha-TTS/"):
+                continue
+            digest.update(
+                relative.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest()
+            )
+        if digest.hexdigest() != SOURCE_DIGESTS[subdir]:
+            raise RuntimeError(
+                f"Expected unchanged Python sources from {subdir} at {rev}"
+            )
+    print(
+        "Verified public C550 environment"
+        if public
+        else "Verified archived C550 environment"
+    )
 
 
 def speech_config(base):

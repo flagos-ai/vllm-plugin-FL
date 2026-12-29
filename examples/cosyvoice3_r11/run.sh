@@ -8,9 +8,10 @@ judge=harbor.baai.ac.cn/flageval/audio-offline-eval@sha256:17326930ca1df5a2c9a0c
 image=${CV3_IMAGE:-cv3-c550:r11}
 usage() {
     cat <<'EOF'
-Run on a Docker host with C550 drivers, Python >=3.10, Git and registry access.
+Run on a Docker host with C550 drivers, Python >=3.10 and access to public registries.
 All input and destination paths are absolute. Keep OUTPUT on a writable disk.
   bash examples/cosyvoice3_r11/run.sh build
+  bash examples/cosyvoice3_r11/run.sh check-evaluator  # optional CPU check, no data needed
   MODEL_DIR=/checkpoint bash examples/cosyvoice3_r11/run.sh export  # if vllm/ missing
   MODEL_DIR=/checkpoint bash examples/cosyvoice3_r11/run.sh verify
   MODEL_DIR=/checkpoint GPU=0 bash examples/cosyvoice3_r11/run.sh load
@@ -31,13 +32,38 @@ mode=${1:-help}
 case "$mode" in
     help|-h|--help) usage; exit 0 ;;
     build)
-        # Send only committed implementation files to the Docker daemon.
-        git -C "$repo" archive HEAD pyproject.toml setup.py LICENSE README.md vllm_fl \
-            requirements/cosyvoice3-metax.txt examples/cosyvoice3_c550.py \
-            examples/cosyvoice3_c550_prepare.py examples/cosyvoice3_c550.sh \
-            examples/cosyvoice3_r11 .dockerignore \
-            | docker build -t "$image" -f examples/cosyvoice3_r11/Dockerfile -
+        # Fetch public sources and distributions, then build without networking.
+        base=$(awk '$1=="FROM" {print $2}' "$here/Dockerfile" | tail -1)
+        engine=$(awk '$1=="FROM" {print $2}' "$here/Dockerfile" | head -1)
+        docker pull "$engine"
+        docker pull "$base"
+        stage=$(mktemp -d "${TMPDIR:-/tmp}/cv3-build.XXXXXXXX")
+        echo "Build directory: $stage"
+        files=(
+            pyproject.toml setup.py LICENSE README.md .dockerignore vllm_fl
+            requirements/cosyvoice3-metax.txt requirements/cosyvoice3-public.txt
+            examples/cosyvoice3_c550.py examples/cosyvoice3_c550_prepare.py
+            examples/cosyvoice3_c550.sh examples/cosyvoice3_r11
+        )
+        if [[ -e "$repo/.git" ]]; then
+            git -C "$repo" archive HEAD "${files[@]}" | tar -x -C "$stage"
+        else
+            # Also accept an extracted GitHub source archive on hosts without Git.
+            tar -C "$repo" --exclude=__pycache__ --exclude='*.pyc' \
+                -cf - "${files[@]}" | tar -x -C "$stage"
+        fi
+        cat "$stage"/requirements/cosyvoice3-*.txt > "$stage/overlay.txt"
+        docker run --rm --pull never --entrypoint /opt/conda/bin/python \
+            -v "$stage:/stage" "$base" -B /stage/examples/cosyvoice3_r11/fetch.py \
+            /stage/public --lock /stage/overlay.txt
+        docker build --network none -t "$image" -f "$stage/examples/cosyvoice3_r11/Dockerfile" "$stage"
         exit 0 ;;
+    check-evaluator)
+        [[ $# == 1 ]] || { usage; exit 2; }
+        docker pull "$judge"
+        exec docker run --rm --pull never --network none --cpus=1 --read-only \
+            -v "$here/score.py:/cv3-score.py:ro" --entrypoint python "$judge" \
+            -B /cv3-score.py check ;;
     export|verify|load) [[ $# == 1 ]] || { usage; exit 2; } ;;
     quality|score|audit|retest|capture|review)
         [[ $# == 2 && "$2" == /* && "$2" != *:* ]] || { usage; exit 2; }
