@@ -1006,9 +1006,12 @@ class FlagCXConnectorWorker:
                     "Timed out waiting for prefill blocks of transfer "
                     f"{send_meta.transfer_id} (decode request {d_req_id})."
                 )
+            if not send_meta.p_req_id:
+                raise RuntimeError(
+                    f"Missing Prefill request ID for {send_meta.transfer_id}."
+                )
 
         remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-        conn = self._get_conn(remote_session)
         start_time = time.perf_counter()
 
         # Reconstruct both sides' regions (tagged per layer/group), align them
@@ -1049,6 +1052,7 @@ class FlagCXConnectorWorker:
         )
 
         if sizes:
+            conn = self._get_conn(remote_session)
             write_start = time.perf_counter()
             try:
                 self.flagcx.flagcxP2pBatchWriteSync(conn, src_vas, dst_vas, sizes)
@@ -1069,10 +1073,6 @@ class FlagCXConnectorWorker:
                 send_meta.sent_ranks.add(meta.remote_tp_rank)
                 if len(send_meta.sent_ranks) == send_meta.need_send:
                     self.reqs_need_send.reqs.pop(send_meta.transfer_id, None)
-                    if not send_meta.p_req_id:
-                        raise RuntimeError(
-                            f"Missing Prefill request ID for {send_meta.transfer_id}."
-                        )
                     finished.append(send_meta.p_req_id)
         if finished:
             with self.finished_sending_reqs.lock:
@@ -1105,19 +1105,20 @@ class FlagCXConnectorWorker:
                 len(g) == 0 for g in remote_block_ids_per_group
             ):
                 continue
-            if len(send_meta.local_block_ids) != len(remote_block_ids_per_group):
-                logger.error(
-                    "req %s: KV group count mismatch: local=%d, remote=%d",
-                    d_req_id,
-                    len(send_meta.local_block_ids),
-                    len(remote_block_ids_per_group),
+            # One status covers the whole batch. Reject any invalid request
+            # before issuing the write or acknowledging any of its peers.
+            n_local_groups = len(send_meta.local_block_ids)
+            n_remote_groups = len(remote_block_ids_per_group)
+            if not n_local_groups == n_remote_groups == len(group_specs):
+                raise ValueError(
+                    f"Request {d_req_id}: KV group count mismatch: "
+                    f"local={n_local_groups}, remote={n_remote_groups}, "
+                    f"expected={len(group_specs)}"
                 )
-                continue
 
             # Per-group: strip mamba null placeholders, trim partial-hit tail.
             local_by_group: list[list[int]] = []
             remote_by_group: list[list[int]] = []
-            has_error = False
             for group_index, (local_group, remote_group) in enumerate(
                 zip(send_meta.local_block_ids, remote_block_ids_per_group)
             ):
@@ -1127,19 +1128,15 @@ class FlagCXConnectorWorker:
                 n_local = len(local_group)
                 n_remote = len(remote_group)
                 if n_local < n_remote:
-                    logger.error(
-                        "req %s: local blocks(%d) < remote blocks(%d)",
-                        d_req_id,
-                        n_local,
-                        n_remote,
+                    raise ValueError(
+                        f"Request {d_req_id}, KV group {group_index}: "
+                        f"insufficient local blocks: local={n_local}, remote={n_remote}"
                     )
-                    has_error = True
-                    break
                 if n_local > n_remote:
                     local_group = local_group[-n_remote:] if n_remote > 0 else []
                 local_by_group.append(local_group)
                 remote_by_group.append(remote_group)
-            if has_error or not any(local_by_group):
+            if not any(local_by_group):
                 continue
 
             local_by_group = self._logical_to_kernel_block_ids(local_by_group)
