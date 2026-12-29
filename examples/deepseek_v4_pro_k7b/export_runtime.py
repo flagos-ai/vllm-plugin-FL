@@ -19,10 +19,14 @@ PACKAGES = {
 }
 
 
-def export(destination: Path) -> None:
+def export(destination: Path, group: str = "all") -> None:
     """Copy package trees and distribution metadata without host installation records."""
     destination.mkdir(parents=True, exist_ok=False)
     for name, modules in PACKAGES.items():
+        if group == "compiler" and name != "flagtree":
+            continue
+        if group == "operators" and name == "flagtree":
+            continue
         dist = metadata.distribution(name)
         print(name, dist.version)
         for module in modules:
@@ -80,4 +84,8 @@ def export(destination: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="A new directory")
-    export(parser.parse_args().destination)
+    parser.add_argument(
+        "--group", choices=("all", "operators", "compiler"), default="all"
+    )
+    args = parser.parse_args()
+    export(args.destination, args.group)

@@ -39,8 +39,37 @@ def check(directories):
     print("Verified", records[0]["profile"], "32 workers")
 
 
+TOKENIZER_SHA = "8421075aceec0741baf15179b6c337f443f9029e53ea88d8c1e909dd0d69b70b"
+# Synthetic repeated text used by the native coverage client. Avoid shipping
+# either a tokenizer or an opaque, machine-specific list of token IDs.
+PROMPT = (
+    "A distributed inference service receives varied technical questions. "
+    "Explain the design, verify assumptions, compare alternatives, and provide "
+    "a precise implementation with deterministic validation steps. "
+)
+
+
+def tokenizer(path):
+    from tokenizers import Tokenizer
+
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != TOKENIZER_SHA:
+        raise ValueError("Expected the matching W8A8 tokenizer.json")
+    return Tokenizer.from_buffer(raw)
+
+
+def build_prompt(path):
+    tokens = tokenizer(path).encode(PROMPT * 256, add_special_tokens=True).ids[:4096]
+    raw = (json.dumps(tokens, separators=(",", ":")) + "\n").encode()
+    if len(tokens) != 4096 or sha256(raw).hexdigest() != NATIVE_PROMPT:
+        raise ValueError("The regenerated native prompt does not match the reference")
+    return raw
+
+
 def trace(args):
-    tokens = json.loads(args.prompt.read_bytes())
+    tokens = json.loads(
+        args.prompt.read_bytes() if args.prompt else build_prompt(args.tokenizer)
+    )
     normalized = (json.dumps(tokens, separators=(",", ":")) + "\n").encode()
     if len(tokens) != 4096 or sha256(normalized).hexdigest() != NATIVE_PROMPT:
         raise ValueError(
@@ -103,14 +132,26 @@ def main():
     commands = parser.add_subparsers(required=True, dest="mode")
     workers = commands.add_parser("workers")
     workers.add_argument("directories", nargs=4, type=Path)
+    prompt = commands.add_parser(
+        "prompt", help="Reconstruct and check the 4096-token native prompt offline"
+    )
+    prompt.add_argument("--tokenizer", type=Path, required=True)
+    prompt.add_argument("--output", type=Path, required=True)
     capture = commands.add_parser(
         "capture", help="Send 64 warmup requests and 64 traced requests"
     )
-    capture.add_argument("--prompt", type=Path, required=True)
+    source = capture.add_mutually_exclusive_group(required=True)
+    source.add_argument("--prompt", type=Path)
+    source.add_argument("--tokenizer", type=Path)
     capture.add_argument("--output", type=Path, required=True)
     capture.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    if args.mode == "workers":
+    if args.mode == "prompt":
+        data = build_prompt(args.tokenizer)
+        with args.output.open("xb") as dest:
+            dest.write(data)
+        print("Verified native prompt", NATIVE_PROMPT)
+    elif args.mode == "workers":
         check(args.directories)
     else:
         trace(args)

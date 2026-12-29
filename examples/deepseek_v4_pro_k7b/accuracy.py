@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Generate, audit or score the 698 authorized FlagEval requests independently.
 
-Run "verify" first with --inputs pointing to the full-repaired/client folder
+Run prepare_inputs.sh, then "verify" with --inputs pointing to the prepared folder
 containing protocol/ and sample-order.json. "generate" needs a long-profile
 service on this host. Run "score" separately for each task in the matching
 offline FlagEval image (lm_eval with OpenAI usage and doc_id tracking).
@@ -26,12 +26,12 @@ TASKS = {
     "math_500": (
         500,
         "none",
-        "458e302351b30ef5a16d815c41735bb7825da75c1b07e9fd22bdde469308c918",
+        "94ca1c2c14672f6bc34a3b350c4bb7c78fce833872ae80e7520421b0e8742b36",
     ),
     "gpqa_diamond_generative_cot": (
         198,
         "strict-match",
-        "7af33962026a27e0d8c80aa02ed8c0ead7e0e4f4fcf333a12893f8cb3fc92271",
+        "b67301ce369dba3cc865154f87b0cf1ee0a2bf9d655c3052e0681ed7efdfd3b1",
     ),
 }
 ORDER = "1aca160f84e815e3a337d5e84b5d4852a5f461f2ec8765050974c3cf23cd729d"
@@ -67,7 +67,17 @@ def load(inputs, task):
     if sorted(ids) != list(range(size)) or len(order["paired"]) != 8:
         raise ValueError("Unexpected question order")
     folder = inputs / "protocol"
-    rows = read(folder / (task + ".json"), digest)["docs"]
+    # This digest covers the complete ordered map of packet hashes, exact
+    # prompt lengths and prompt identities, independent of wrapper metadata.
+    index = json.loads((folder / (task + ".json")).read_bytes())
+    rows = index["docs"]
+    if (
+        signature(rows) != digest
+        or index["count"] != size
+        or index["task"] != task
+        or index["samples_sha256"] != ORDER
+    ):
+        raise ValueError(f"Changed FlagEval protocol for {task}")
     packets = {}
     for doc in ids:
         row = rows[str(doc)]

@@ -56,10 +56,39 @@ class TestK7b(unittest.TestCase):
     def test_component_and_native_images_are_pinned(self):
         recipes = (CLIENTS / "Dockerfile").read_text().splitlines()
         names = [line.split("=", 1)[0] for line in recipes if line.startswith("ARG ")]
-        self.assertEqual(names, ["ARG FLAGOS_IMAGE", "ARG METAX_IMAGE"])
+        self.assertEqual(
+            names, ["ARG FLAGOS_IMAGE", "ARG COMPILER_IMAGE", "ARG METAX_IMAGE"]
+        )
         for line in recipes:
             if line.startswith("ARG "):
                 self.assertRegex(line, r"@sha256:[a-f0-9]{64}$")
+
+    def test_component_export_separates_native_compiler(self):
+        from importlib import metadata
+
+        exporter = runpy.run_path(str(CLIENTS / "export_runtime.py"))
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            for modules in exporter["PACKAGES"].values():
+                for module in modules:
+                    (source / module).mkdir(parents=True)
+                    (source / module / "__init__.py").touch()
+            dist = SimpleNamespace(
+                version="0",
+                files=[],
+                locate_file=lambda name: source / name,
+                read_text=lambda name: "test" if name == "METADATA" else None,
+            )
+            paths = {}
+            with patch.object(metadata, "distribution", return_value=dist):
+                for group in ("compiler", "operators", "all"):
+                    folder = root / group
+                    exporter["export"](folder, group)
+                    paths[group] = {p.name for p in folder.iterdir()}
+            self.assertTrue({"flagtree", "triton"} <= paths["compiler"])
+            self.assertEqual(paths["operators"] & paths["compiler"], set())
+            self.assertEqual(paths["operators"] | paths["compiler"], paths["all"])
 
     def test_plan(self):
         for profile, ctx in (("short", 8192), ("mid", 17408), ("long", 66560)):
@@ -128,6 +157,90 @@ class TestK7b(unittest.TestCase):
         modified = module._decorate_load_model(source)
         self.assertIn("    @_k7b_after_load\n    @dec", modified)
         compile(modified, "worker.py", "exec")
+
+    def test_reconstruct_order_and_prompt_guard(self):
+        with patch.object(sys, "path", [str(CLIENTS), *sys.path]):
+            setup = runpy.run_path(str(CLIENTS / "prepare_inputs.py"))
+        groups = json.loads(setup["order_bytes"]())
+        for name, (count, _, _) in setup["TASKS"].items():
+            g = groups[name]
+            self.assertEqual((len(g["paired"]), len(g["sample"])), (8, 48))
+            self.assertEqual(
+                sorted(g["paired"] + g["sample"] + g["remaining"]), list(range(count))
+            )
+        verify = runpy.run_path(str(CLIENTS / "verify.py"))
+        with (
+            patch.dict(
+                verify["build_prompt"].__globals__,
+                {
+                    "tokenizer": lambda _: SimpleNamespace(
+                        encode=lambda *a, **kw: SimpleNamespace(ids=[0] * 4096)
+                    )
+                },
+            ),
+            self.assertRaisesRegex(ValueError, "regenerated"),
+        ):
+            verify["build_prompt"](Path("unused"))
+
+    def test_component_sets_are_atomic(self):
+        prep, _ = load()
+        from importlib import metadata
+
+        for name in ("PUBLIC", "ARCHIVE"):
+            versions = {**prep["VERSIONS"], **prep[name]}
+            with (
+                patch.object(metadata, "version", side_effect=versions.__getitem__),
+                patch.dict(
+                    prep["check_versions"].__globals__,
+                    {"package": lambda n: Path(n).resolve()},
+                ),
+                patch.object(
+                    metadata,
+                    "distribution",
+                    return_value=SimpleNamespace(locate_file=Path),
+                ),
+                patch("subprocess.run"),
+            ):
+                prep["check_versions"]()
+        versions["flag-gems"] = prep["PUBLIC"]["flag-gems"]
+        with (
+            patch.object(metadata, "version", side_effect=versions.__getitem__),
+            self.assertRaisesRegex(RuntimeError, "component set"),
+        ):
+            prep["check_versions"]()
+
+    def test_coverage_requires_complete_evidenced_ids(self):
+        import csv
+
+        review = runpy.run_path(str(CLIENTS / "coverage_review.py"))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "review.csv"
+            stamp = "0" * 64
+            review["new"](path, stamp)
+            with self.assertRaisesRegex(ValueError, "Missing evidence"):
+                review["check"](path, stamp)
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                table = list(csv.reader(stream))
+            self.assertEqual(len(table), 84)
+
+            def store_table():
+                with path.open("w", encoding="utf-8-sig", newline="") as out:
+                    csv.writer(out).writerows(table)
+
+            for idx, row in enumerate(table[1:]):
+                row[2] = "hit" if idx < 66 else "mixed"
+                row[3] = f"fixture event {idx}"
+            store_table()
+            self.assertFalse(review["check"](path, stamp)["meets_threshold"])
+            table[67][2] = "hit"
+            store_table()
+            self.assertTrue(review["check"](path, stamp)["meets_threshold"])
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                review["check"](path, "1" * 64)
+            table[-1][0] = table[-2][0]
+            store_table()
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                review["check"](path, stamp)
 
     def test_group_contract(self):
         worker = runpy.run_path(str(RUNTIME / "worker.py"))

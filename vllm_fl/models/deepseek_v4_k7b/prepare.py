@@ -20,6 +20,16 @@ VERSIONS = {
     "torch": "2.10.0+metax3.8.2.2",
     "vllm": "0.28.0",
     "vllm-metax": "0.28.0+g666b8f.d20260929.maca3.8.2.401.torch2.10.0",
+}
+# Exact component sets. Never allow arbitrary per-package version mixing.
+PUBLIC = {
+    "flag-gems": "5.5.0.dev0+g63d484c8c.d20261106",
+    "flaggems-vllm": "0.3.0.dev1",
+    "flagtree": "0.7.0+metax.git317a0249",
+    "greenlet": "3.5.6",
+    "sqlalchemy": "2.0.57",
+}
+ARCHIVE = {
     "flag-gems": "5.5.0.dev0+gc2b27429b",
     "flaggems-vllm": "0.3.0.dev1",
     "flagtree": "0.7.0+metax",
@@ -51,6 +61,12 @@ def check_versions():
         observed = metadata.version(name)
         if observed != expected:
             raise RuntimeError(f"Expected {name} {expected}, got {observed}")
+    found = {name: metadata.version(name) for name in PUBLIC}
+    if found not in (PUBLIC, ARCHIVE):
+        raise RuntimeError(f"Unexpected K7b operator component set: {found}")
+    print(
+        "Operator set:", "public" if found == PUBLIC else "archive", found, flush=True
+    )
     for name in ("flag_gems", "flaggems_vllm", "triton", "greenlet", "sqlalchemy"):
         package(name)
     # The vendor image also ships Triton. Check the actual compiler selected
@@ -58,6 +74,19 @@ def check_versions():
     tree = metadata.distribution("flagtree")
     if Path(tree.locate_file("triton")).resolve() != package("triton"):
         raise RuntimeError("Put the FlagTree Triton package first on PYTHONPATH")
+    # Loading the compiler and the MetaX backend here does not launch a device.
+    # Probe the concrete interfaces used by the worker, not just version strings.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import triton, sqlalchemy, greenlet; "
+            "from triton.backends.metax.compiler import MACAOptions; "
+            "from triton.compiler.compiler import CompiledKernel; "
+            "from triton.runtime.jit import JITFunction",
+        ],
+        check=True,
+    )
 
 
 def build_dispatch(root):
