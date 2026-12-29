@@ -2,18 +2,24 @@
 
 Start a fresh Docker container from the compiler base pinned in the
 [Dockerfile](Dockerfile). Map one free GPU as device 0 (both DRM nodes and
-/dev/mxcd) with 16 GiB shared memory. Mount the full CosyVoice3-0.5B-2512
-checkpoint at /model read-only if already exported. For the initial export
-only, use a writable copy of the trusted original. From the PR root run
+/dev/mxcd) with 16 GiB shared memory. Mount a writable directory at `/work`
+and a read-only Fun-CosyVoice3-0.5B-2512 checkpoint at `/model`. Leave
+`/model` empty for a first download. From the PR root run
 
 ```bash
 bash examples/cosyvoice3_r11/container.sh install
-if [[ ! -d /model/vllm ]]; then
-    bash examples/cosyvoice3_r11/container.sh export
-fi
-bash examples/cosyvoice3_r11/container.sh verify
+bash examples/cosyvoice3_r11/container.sh prepare
+MODEL_DIR=$(cat /work/results/verified-model-dir)
+export MODEL_DIR
 bash examples/cosyvoice3_r11/container.sh load
 ```
+
+`prepare` checks all 12 required files, including the tokenizer, and both
+speech export digests. It reuses a verified checkpoint or rebuilds missing
+or older exports on the CPU in a new `/work/model-*` directory. It leaves
+the original files unchanged. An incomplete source requires a complete
+2512 checkpoint or fresh, empty mounts for the pinned ModelScope download.
+Keep `MODEL_DIR` exported for synthesis and benchmarks in this shell.
 
 Install fetches the public upstream Python engine, audio dependencies,
 CosyVoice, Matcha-TTS, both operator repositories and FlagTree. It checks

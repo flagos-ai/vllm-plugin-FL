@@ -13,7 +13,7 @@ engine=/opt/cv3-engine
 envpath="$inputs/FlagGems/src:$inputs/FlagGems-vllm/src:$repo:$engine"
 case ${1:-help} in
     install) ;;
-    verify|load|export|quality|retest|capture|single)
+    prepare|verify|load|export|quality|retest|capture|single)
         test -f "$CV3_ENV/installed" || { echo 'Run container.sh install first' >&2; exit 1; }
         export PYTHONPATH="$envpath"
         if [[ $1 == single ]]; then
@@ -24,7 +24,7 @@ case ${1:-help} in
             exec "$CV3_ENV/venv/bin/python" examples/cosyvoice3_c550.py --model-dir "$MODEL_DIR" --profile r11 "$@"
         fi
         exec bash examples/cosyvoice3_c550.sh "$@" ;;
-    *) echo "Usage: $0 install|export|verify|load|single|retest|capture|quality"
+    *) echo "Usage: $0 install|prepare|export|verify|load|single|retest|capture|quality"
        [[ ${1:-help} == help || $1 == --help ]]; exit ;;
 esac
 [[ -f /.dockerenv && -x /opt/conda/bin/python && ! -e $CV3_ENV && ! -e $inputs && ! -e $engine ]] ||

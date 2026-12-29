@@ -6,6 +6,7 @@ For a clean Docker build use examples/cosyvoice3_r11/run.sh build.
 The helper validates the Python stack and the code for both the archived
 environment and the public C550 image. The installed packages differ.
 
+Use --prepare inside the public container to select or create a verified copy.
 Use --fetch-model to stage the official 2512 checkpoint in a new directory.
 Use --export to create a missing vllm/ from the trusted 2512 checkpoint.
 With neither option, only verify inputs. All conversions use CPU.
@@ -15,10 +16,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 from importlib import metadata, util
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 BASE = {
     "vllm": "0.28.0+empty",
@@ -54,6 +57,11 @@ CHECKSUMS = {
     "CosyVoice-BlankEN/config.json": "168aa1bd401abc3bc262ba15ba4e499627a8b4e006e9d050b47c22de20660185",
     "campplus.onnx": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73",
     "speech_tokenizer_v3.onnx": "23236a74175dbdda47afc66dbadd5bcb41303c467a57c261cb8539ad9db9208d",
+    "CosyVoice-BlankEN/generation_config.json": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6",
+    "CosyVoice-BlankEN/merges.txt": "ac8ff86a72bee70828fbc1119bc4398c6f3a9a6e490d7b0dbe917be025478bd0",
+    "CosyVoice-BlankEN/model.safetensors": "130282af0dfa9fe5840737cc49a0d339d06075f83c5a315c3372c9a0740d0b96",
+    "CosyVoice-BlankEN/tokenizer_config.json": "482bd979881423375ca5414e4e0d94cd7c5349dbb17fffd46b4d36d71e62a1bc",
+    "CosyVoice-BlankEN/vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
 }
 EXPORTED = {
     "config.json": "aa4bea08c646872576ca36c0ae52b0ac635e011d4a98549e13a609cf1c4712bb",
@@ -61,11 +69,6 @@ EXPORTED = {
 }
 PUBLIC_FILES = {
     **CHECKSUMS,
-    "CosyVoice-BlankEN/generation_config.json": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6",
-    "CosyVoice-BlankEN/merges.txt": "ac8ff86a72bee70828fbc1119bc4398c6f3a9a6e490d7b0dbe917be025478bd0",
-    "CosyVoice-BlankEN/model.safetensors": "130282af0dfa9fe5840737cc49a0d339d06075f83c5a315c3372c9a0740d0b96",
-    "CosyVoice-BlankEN/tokenizer_config.json": "482bd979881423375ca5414e4e0d94cd7c5349dbb17fffd46b4d36d71e62a1bc",
-    "CosyVoice-BlankEN/vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
     "configuration.json": "c502b6328c67638b401df8dd05de89e9e8d1cff9cd0ada10dfbdbe13556c20de",
 }
 MODEL_URL = (
@@ -108,12 +111,7 @@ def fetch_model(root):
                 ],
                 check=True,
             )
-            digest = hashlib.sha256()
-            with target.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1 << 22), b""):
-                    digest.update(chunk)
-            if digest.hexdigest() != PUBLIC_FILES[name]:
-                raise ValueError(f"Unexpected model file: {name}")
+            verify_files(stage, {name: PUBLIC_FILES[name]})
             print(f"Verified {name}", flush=True)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -125,10 +123,15 @@ def fetch_model(root):
 
 def verify_files(root, entries):
     for name, expected in entries.items():
-        with (root / name).open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != expected:
-            raise ValueError(f"Checksum mismatch for {name}: {digest}")
+        path = root / name
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing or broken file: {path}")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 22), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError(f"Checksum mismatch for {path}: {digest.hexdigest()}")
 
 
 def python_digest(root, *, operators=False):
@@ -272,6 +275,90 @@ def export_model(root):
         stage.rename(target)
 
 
+def _select_checkpoint(model, work, mounted):
+    # Never use an old marker as an instruction to read an arbitrary directory.
+    copies = sorted(
+        p for p in work.glob("model-*") if re.fullmatch(r"model-[a-z0-9_]{8}", p.name)
+    )
+    originals = None
+    copy_export = False
+    invalid = None
+    for path in dict.fromkeys([model, *copies, work / "model"]):
+        try:
+            if path.is_symlink():
+                raise ValueError(f"Use a real directory in place of {path}")
+            if not path.exists() and (path == mounted or path != model):
+                continue
+            if not any(path.iterdir()):
+                continue
+            verify_files(path, CHECKSUMS)
+        except (OSError, ValueError) as exc:
+            invalid = ValueError(
+                f"{exc}. Mount a complete 2512 checkpoint or use an empty "
+                "/model and fresh /work for the official download."
+            )
+            if path == model:
+                raise invalid from exc
+            print(f"Skipping incomplete copy: {exc}", file=sys.stderr)
+            continue
+        try:
+            verify_files(path / "vllm", EXPORTED)
+        except (OSError, ValueError) as exc:
+            if (path / "vllm").exists() or (path / "vllm").is_symlink():
+                print(f"Cannot reuse speech export: {exc}", file=sys.stderr)
+            if originals is None:
+                originals = path
+        else:
+            if path == mounted or path in copies:
+                return path
+            # A valid custom MODEL_DIR or legacy /work/model needs a canonical
+            # path shared by the inference and scoring containers.
+            originals, copy_export = path, True
+    if originals is None and invalid is not None:
+        raise invalid
+    return _new_checkpoint(work, originals, copy_export=copy_export)
+
+
+def _new_checkpoint(work, originals, *, copy_export=False):
+    with TemporaryDirectory(dir=work) as tmp:
+        stage = Path(tmp) / "checkpoint"
+        if originals is None:
+            print("Downloading the pinned Fun-CosyVoice3-0.5B-2512 checkpoint")
+            fetch_model(stage)
+        else:
+            files = list(CHECKSUMS)
+            if copy_export:
+                files.extend(f"vllm/{name}" for name in EXPORTED)
+            for name in files:
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(originals / name, stage / name)
+            verify_files(stage, CHECKSUMS)
+        if not copy_export:
+            print("Exporting the 2512 speech model on CPU", flush=True)
+            export_model(stage)
+        verify_files(stage / "vllm", EXPORTED)
+        stage.chmod(0o700)
+        target = Path(mkdtemp(prefix="model-", dir=work))
+        stage.replace(target)
+        return target
+
+
+def prepare_model(model, source, work=Path("/work"), mounted=Path("/model")):
+    results = work / "results"
+    if results.is_symlink():
+        raise ValueError("Mount a writable /work with a real results directory")
+    results.mkdir(parents=True, exist_ok=True)
+    marker = results / "verified-model-dir"
+    marker.unlink(missing_ok=True)
+    check_environment(source)
+    root = _select_checkpoint(model, work, mounted)
+    with TemporaryDirectory(dir=results) as tmp:
+        record = Path(tmp) / marker.name
+        record.write_text(f"{root}\n")
+        record.replace(marker)
+    print(f"Verified MODEL_DIR={root}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -279,6 +366,7 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--source", type=Path, default=os.environ.get("COSYVOICE_ROOT"))
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true")
     mode.add_argument("--export", action="store_true")
     mode.add_argument("--fetch-model", action="store_true")
     args = parser.parse_args()
@@ -287,12 +375,15 @@ def main():
         return
     if not args.source:
         parser.error("Set COSYVOICE_ROOT or supply --source")
-    check_environment(args.source)
-    root = args.model_dir.resolve(strict=True)
-    verify_files(root, CHECKSUMS)
-    if args.export:
-        export_model(root)
-    verify_files(root / "vllm", EXPORTED)
+    if args.prepare:
+        prepare_model(args.model_dir, args.source)
+    else:
+        check_environment(args.source)
+        root = args.model_dir.resolve(strict=True)
+        verify_files(root, CHECKSUMS)
+        if args.export:
+            export_model(root)
+        verify_files(root / "vllm", EXPORTED)
     print("CosyVoice3 R11 runtime, source revisions and checkpoint verified")
 
 

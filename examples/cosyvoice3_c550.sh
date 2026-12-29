@@ -9,6 +9,7 @@ Set CV3_ENV to a new work directory and MODEL_DIR to the trusted 2512 checkpoint
 Use the Python 3.12.11 MetaX stack pinned in cosyvoice3_c550_prepare.py.
 Expose only the allocated C550 to the container. GPU is its container index.
   bash examples/cosyvoice3_c550.sh setup        # install pinned sources and dependencies
+  bash examples/cosyvoice3_c550.sh prepare      # select a verified checkpoint in the public container
   bash examples/cosyvoice3_c550.sh export       # only when MODEL_DIR/vllm is missing
   bash examples/cosyvoice3_c550.sh verify       # CPU checks of versions and model files
   GPU=0 bash examples/cosyvoice3_c550.sh load   # initialize, then exit
@@ -22,7 +23,7 @@ EOF
 mode=${1:-help}
 case "$mode" in
     help|-h|--help) usage; exit 0 ;;
-    setup|export|verify|load) [[ $# -eq 1 ]] || { usage; exit 2; } ;;
+    setup|prepare|export|verify|load) [[ $# -eq 1 ]] || { usage; exit 2; } ;;
     retest|capture|quality) [[ $# -eq 3 ]] || { usage; exit 2; } ;;
     *) usage; exit 2 ;;
 esac
@@ -46,9 +47,9 @@ export COSYVOICE_ROOT="$source_dir"
 export PYTHONPATH="$repo:$source_dir:$source_dir/third_party/Matcha-TTS${PYTHONPATH:+:$PYTHONPATH}"
 export HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 check=(--model-dir "$MODEL_DIR")
-if [[ $mode == export ]]; then check+=(--export); fi
+if [[ $mode == export || $mode == prepare ]]; then check+=("--$mode"); fi
 "$py" "$repo/examples/cosyvoice3_c550_prepare.py" "${check[@]}"
-if [[ $mode == export || $mode == verify ]]; then exit 0; fi
+if [[ $mode == prepare || $mode == export || $mode == verify ]]; then exit 0; fi
 [[ ${GPU:-} =~ ^[0-9]+$ ]] || { usage; exit 2; }
 export MACA_VISIBLE_DEVICES="$GPU" CUDA_VISIBLE_DEVICES="$GPU"
 run=(--model-dir "$MODEL_DIR" --profile r11)
