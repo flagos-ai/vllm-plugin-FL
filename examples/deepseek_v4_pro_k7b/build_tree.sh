@@ -4,13 +4,13 @@
 # Optional: after build.sh, build an independent image with the archived
 # FlagTree revision. This does not change the default public image.
 set -euo pipefail
-cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 public=${K7B_IMAGE:-fl-deepseek-v4-pro:k7b}
 output=${K7B_TREE_IMAGE:-fl-deepseek-v4-pro:k7b-tree}
 if [[ "$public" == "$output" ]]; then
     echo "Select a separate output tag with K7B_TREE_IMAGE" >&2
     exit 1
 fi
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 base=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$public")
 commit=$(git rev-parse --verify HEAD)
 dir=examples/deepseek_v4_pro_k7b

@@ -244,6 +244,62 @@ esac
                 with self.assertRaisesRegex(ValueError, "Invalid release"):
                     stage(root, offline=True)
 
+    def test_opt_in_tree_uses_the_same_public_base(self):
+        recipe = (CLIENTS / "Dockerfile.tree").read_text()
+        public = (CLIENTS / "Dockerfile.public").read_text()
+        (compiler,) = [
+            line
+            for line in public.splitlines()
+            if line.startswith("ARG COMPILER_IMAGE=")
+        ]
+        self.assertIn(compiler, recipe)
+        self.assertNotIn("compile_tree", public)
+        self.assertIn("TRITON_OFFLINE_BUILD=1", recipe)
+        self.assertIn("FROM ${PUBLIC_IMAGE}", recipe)
+        self.assertIn("/opt/k7b-tree:$PYTHONPATH", recipe)
+        self.assertIn("--prepare-only", recipe)
+
+    def test_tree_inputs_and_job_limits(self):
+        import os
+        from hashlib import sha256
+
+        with patch.object(sys, "path", [str(CLIENTS), *sys.path]):
+            tree = runpy.run_path(str(CLIENTS / "compile_tree.py"))
+        for key in ("TREE_SHA", "PLUGIN_SHA", "PYBIND_SHA"):
+            self.assertRegex(tree[key], r"^[a-f0-9]{64}$")
+        self.assertEqual(tree["TREE"], "3e4e3e1ff3851681bec214df9094cea8d08cf006")
+        for jobs in ("0", "33"):
+            with (
+                patch.dict(os.environ, MAX_JOBS=jobs),
+                self.assertRaisesRegex(ValueError, "parallelism"),
+            ):
+                tree["main"]()
+        with TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "example.so"
+            plugin.write_bytes(b"placeholder")
+            tree["verify"](plugin, sha256(b"placeholder").hexdigest())
+            with self.assertRaisesRegex(ValueError, "compiler input"):
+                tree["verify"](plugin, "0" * 64)
+
+    def test_tree_build_refuses_overwrite(self):
+        import os
+        import subprocess
+
+        result = subprocess.run(
+            ["bash", str(CLIENTS / "build_tree.sh")],
+            cwd=ROOT,
+            env={
+                **os.environ,
+                "K7B_IMAGE": "mock:public",
+                "K7B_TREE_IMAGE": "mock:public",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("separate output tag", result.stderr)
+
     def test_component_export_separates_native_compiler(self):
         from importlib import metadata
 
