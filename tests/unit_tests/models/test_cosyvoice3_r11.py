@@ -215,3 +215,47 @@ def test_export_maps_speech_tensors():
         del state["llm.model.model.layers.0.value"]
         with pytest.raises(ValueError, match="Qwen2"):
             prepare["speech_weights"](state)
+
+
+def test_trace_review_requires_evidence_for_each_id(tmp_path):
+    import csv
+
+    tool = runpy.run_path(str(ROOT.parents[2] / "examples/cosyvoice3_r11/capture.py"))
+    path = tmp_path / "review.csv"
+    tool["review"](path, new=True)
+    with pytest.raises(ValueError, match="ID 1"):
+        tool["review"](path)
+    with path.open(encoding="utf-8-sig") as f:
+        rows = list(csv.reader(f))
+    assert len(rows) == 77 and rows[39][1] == "aten::_index_put_impl_"
+    for row in rows[1:]:
+        row[2:] = ["unknown", "No trace in this test"]
+    with path.open("w", newline="") as f:
+        csv.writer(f).writerows(rows)
+    with pytest.raises(SystemExit) as stop:
+        tool["review"](path)
+    assert stop.value.code == 1
+
+
+def test_metric_checks_reject_incomplete_scores(tmp_path):
+    tool = runpy.run_path(str(ROOT.parents[2] / "examples/cosyvoice3_r11/quality.py"))
+    path = tmp_path / "scores.tsv"
+    path.write_text("a\t1\na\t1\n")
+    with pytest.raises(ValueError, match="Score rows differ"):
+        tool["keyed"](path, ["a", "b"])
+    with pytest.raises(ValueError, match="per-sample"):
+        tool["reconcile"](1, [0.5, 0.7], 0.000501)
+    assert len(tool["GROUPS"]) == 4
+    assert (
+        sum(t is not None for _, _, refs in tool["GROUPS"].values() for t in refs) == 10
+    )
+
+
+def test_capture_and_load_only_are_disjoint(monkeypatch):
+    script = str(ROOT.parents[2] / "examples/cosyvoice3_c550.py")
+    monkeypatch.setattr(
+        sys, "argv", [script, "--model-dir", "/unused", "--load-only", "--capture"]
+    )
+    with pytest.raises(SystemExit) as stop:
+        runpy.run_path(script, run_name="__main__")
+    assert stop.value.code == 2

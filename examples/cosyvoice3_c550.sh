@@ -13,6 +13,9 @@ Expose only the allocated C550 to the container. GPU is its container index.
   bash examples/cosyvoice3_c550.sh verify       # CPU checks of versions and model files
   GPU=0 bash examples/cosyvoice3_c550.sh load   # initialize, then exit
   GPU=0 bash examples/cosyvoice3_c550.sh retest /path/to/en/meta.lst /new/output
+  GPU=0 bash examples/cosyvoice3_c550.sh capture /path/to/en/meta.lst /new/trace
+  GPU=0 bash examples/cosyvoice3_c550.sh quality /path/to/tts-input /new/results
+Use examples/cosyvoice3_r11/run.sh on the Docker host to score all four groups.
 Retest runs two complete passes. Only use load for a startup check.
 EOF
 }
@@ -20,7 +23,7 @@ mode=${1:-help}
 case "$mode" in
     help|-h|--help) usage; exit 0 ;;
     setup|export|verify|load) [[ $# -eq 1 ]] || { usage; exit 2; } ;;
-    retest) [[ $# -eq 3 ]] || { usage; exit 2; } ;;
+    retest|capture|quality) [[ $# -eq 3 ]] || { usage; exit 2; } ;;
     *) usage; exit 2 ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -51,7 +54,13 @@ export MACA_VISIBLE_DEVICES="$GPU" CUDA_VISIBLE_DEVICES="$GPU"
 run=(--model-dir "$MODEL_DIR" --profile r11)
 if [[ $mode == load ]]; then
     run+=(--load-only)
+elif [[ $mode == quality ]]; then
+    for task in seed-tts cv3-tts; do
+        "$py" "$repo/examples/cosyvoice3_c550.py" "${run[@]}" --quality-task "$task" --quality-input "$2" --output-dir "$3"
+    done
+    exit 0
 else
     run+=(--manifest "$2" --output-dir "$3" --concurrency 16 --seedtts-en)
+    if [[ $mode == capture ]]; then run+=(--capture); fi
 fi
 exec "$py" "$repo/examples/cosyvoice3_c550.py" "${run[@]}"

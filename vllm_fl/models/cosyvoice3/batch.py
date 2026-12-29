@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -128,7 +129,16 @@ def pending_requests(model):
     }
 
 
-def benchmark(model, rows, concurrency, output_dir, *, profile="r11", reference=False):
+def benchmark(
+    model,
+    rows,
+    concurrency,
+    output_dir,
+    *,
+    profile="r11",
+    reference=False,
+    capture=None,
+):
     import numpy as np
     import soundfile as sf
     from cosyvoice.utils.common import set_all_random_seed
@@ -140,7 +150,7 @@ def benchmark(model, rows, concurrency, output_dir, *, profile="r11", reference=
             "Concurrency must be positive and no greater than the number of rows"
         )
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=False)
+    output_dir.mkdir(parents=True, exist_ok=capture is not None)
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         # Create the request threads before the warmup timer.
         ready = threading.Barrier(concurrency + 1)
@@ -151,9 +161,14 @@ def benchmark(model, rows, concurrency, output_dir, *, profile="r11", reference=
         for phase in ("warmup", "measured"):
             set_all_random_seed(20261110)
             intervals = [None] * len(rows)
-            wall, records = run_round(
-                pool, rows, concurrency, lambda *args: collect(model, *args), intervals
-            )
+            with capture.window(phase, model) if capture else nullcontext():
+                wall, records = run_round(
+                    pool,
+                    rows,
+                    concurrency,
+                    lambda *args: collect(model, *args),
+                    intervals,
+                )
             peak = maximum_overlap(intervals)
             residual = pending_requests(model)
             if any(residual.values()) or (reference and peak != concurrency):
@@ -172,6 +187,7 @@ def benchmark(model, rows, concurrency, output_dir, *, profile="r11", reference=
                 status="completed",
                 phase=phase,
                 profile=profile,
+                capture_only=capture is not None,
                 seedtts_en_verified=reference,
                 concurrency=concurrency,
                 max_api_overlap=peak,

@@ -20,12 +20,23 @@ def main():
         action="store_true",
         help="Verify the matching Seed-TTS English manifest, prompt audio and R11 C16 profile before measuring",
     )
+    parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="Verify Seed-TTS, warm up 16 requests, then trace the same 16",
+    )
+    parser.add_argument("--quality-task", choices=("seed-tts", "cv3-tts"))
+    parser.add_argument("--quality-input", type=Path)
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--prompt-wav", type=Path)
     parser.add_argument("--prompt-text")
     parser.add_argument("--text")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.capture:
+        args.seedtts_en = True
+    if bool(args.quality_task) != bool(args.quality_input):
+        parser.error("--quality-task and --quality-input are required together")
     if args.seedtts_en and (
         not args.manifest or args.concurrency != 16 or args.profile != "r11"
     ):
@@ -33,7 +44,24 @@ def main():
             "--seedtts-en requires --manifest, --profile r11 and --concurrency 16"
         )
     single = (args.prompt_wav, args.prompt_text, args.text, args.output)
-    if args.load_only:
+    if args.quality_task:
+        if (
+            args.load_only
+            or any(single)
+            or args.manifest
+            or args.profile != "r11"
+            or not args.output_dir
+        ):
+            parser.error("Use --quality-task with R11 and --output-dir only")
+        from cosyvoice3_r11 import quality
+
+        plan = quality.inputs(args.quality_input)
+        if any(
+            (args.output_dir / (args.quality_task + "-" + suffix)).exists()
+            for suffix in ("cn", "en")
+        ):
+            parser.error("Refusing to overwrite quality results")
+    elif args.load_only:
         if any(single) or args.manifest or args.output_dir:
             parser.error("--load-only cannot synthesize audio")
     elif args.manifest:
@@ -103,6 +131,12 @@ def main():
         torch.backends.cudnn.deterministic = True
         set_all_random_seed(20261110)
 
+    capture = None
+    if args.capture:
+        from cosyvoice3_r11.capture import Capture
+
+        rows = rows[:16]
+        capture = Capture(args.output_dir / "profile")
     model = load(args.model_dir)
     if args.profile == "r11":
         from vllm_fl.models.cosyvoice3.r11 import install
@@ -110,6 +144,11 @@ def main():
         install(model)
     print("CosyVoice3 ready (FL TP1, 24000 Hz)", flush=True)
     if args.load_only:
+        return
+    if args.quality_task:
+        quality.generate(
+            model, args.quality_input, plan, args.quality_task, args.output_dir
+        )
         return
     if args.manifest:
         benchmark(
@@ -119,6 +158,7 @@ def main():
             args.output_dir,
             profile=args.profile,
             reference=args.seedtts_en,
+            capture=capture,
         )
         return
     import soundfile as sf
