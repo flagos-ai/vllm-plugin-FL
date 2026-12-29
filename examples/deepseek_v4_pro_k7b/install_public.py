@@ -11,11 +11,12 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import file_digest
+from http.client import IncompleteRead
 from importlib import metadata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 RELEASES = Path(__file__).with_name("public-releases.txt")
 ALLOWED = {"repos.metax-tech.com", "files.pythonhosted.org"}
@@ -43,6 +44,40 @@ def pins():
     return result
 
 
+def download(url, path):
+    # Preserve verified server byte offsets on a slow PyPI connection. A server
+    # that ignores Range must return a complete response before any install.
+    with path.open("xb") as dst:
+        for attempt in range(6):
+            pos = dst.tell()
+            request = Request(url)
+            if pos:
+                request.add_header("Range", f"bytes={pos}-")
+            try:
+                with urlopen(request, timeout=45) as src:
+                    if src.status == 206:
+                        if not src.headers.get("Content-Range", "").startswith(
+                            f"bytes {pos}-"
+                        ):
+                            raise ValueError("Unexpected partial response")
+                    elif src.status == 200:
+                        if pos:
+                            dst.seek(0)
+                            dst.truncate()
+                            pos = 0
+                    else:
+                        raise ValueError("Unexpected release response")
+                    size = src.headers.get("Content-Length")
+                    shutil.copyfileobj(src, dst, 64 * 1024)
+                    if size is not None and dst.tell() - pos != int(size):
+                        raise OSError("Incomplete release download")
+                    return
+            except (OSError, IncompleteRead):
+                if attempt == 5:
+                    raise
+                time.sleep(2)
+
+
 def stage(directory, offline=False):
     releases = pins()
 
@@ -50,18 +85,7 @@ def stage(directory, offline=False):
         url, expected = releases[name]
         path = directory / name
         if not offline and not path.exists():
-            for attempt in range(3):
-                try:
-                    with urlopen(url, timeout=120) as src, path.open("xb") as dst:
-                        shutil.copyfileobj(src, dst, 1024 * 1024)
-                    break
-                except FileExistsError:
-                    raise
-                except OSError:
-                    path.unlink(missing_ok=True)
-                    if attempt == 2:
-                        raise
-                    time.sleep(3)
+            download(url, path)
         with path.open("rb") as src:
             if file_digest(src, "sha256").hexdigest() != expected:
                 raise ValueError(f"Digest mismatch: {name}")

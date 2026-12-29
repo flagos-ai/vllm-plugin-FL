@@ -63,6 +63,65 @@ class TestK7b(unittest.TestCase):
             if line.startswith("ARG "):
                 self.assertRegex(line, r"@sha256:[a-f0-9]{64}$")
 
+    def test_build_script_defaults_to_public(self):
+        import subprocess
+
+        with TemporaryDirectory() as tmp:
+            tools = Path(tmp)
+            scripts = {
+                "git": """#!/bin/bash
+case "$*" in
+    *--show-toplevel) echo "$TEST_ROOT" ;;
+    *--verify*) echo deadbeef ;;
+    show*) cat "$TEST_ROOT/${2#*:}" ;;
+    archive*) echo "test-context" ;;
+    *) exit 22 ;;
+esac
+""",
+                "docker": """#!/bin/bash
+case "$1" in
+    image)
+        ref="${!#}"
+        case "$ref" in
+            *@sha256:*|fl-k7b-base:*) echo "sha256:${ref##*:}" ;;
+            bad) echo "sha256:unexpected" ;;
+            *) exit 23 ;;
+        esac ;;
+    build) cat >/dev/null; echo "$*" ;;
+    *) exit 24 ;;
+esac
+""",
+            }
+            for name, content in scripts.items():
+                f = tools / name
+                f.write_text(content)
+                f.chmod(0o700)
+
+            def invoke(*args, native=""):
+                return subprocess.run(
+                    ["bash", str(CLIENTS / "build.sh"), *args],
+                    env={
+                        "PATH": f"{tools}:/bin:/usr/bin",
+                        "TEST_ROOT": str(ROOT),
+                        "METAX_IMAGE": native,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            for options in ((), ("--public",)):
+                result = invoke(*options, native="bad")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Dockerfile.public", result.stdout)
+                self.assertNotIn("METAX_IMAGE", result.stdout)
+            result = invoke("--native")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--network none", result.stdout)
+            self.assertIn("METAX_IMAGE", result.stdout)
+            self.assertNotEqual(invoke("--native", native="bad").returncode, 0)
+            self.assertNotEqual(invoke("--other").returncode, 0)
+
     def test_public_runtime_uses_exact_public_inputs(self):
         sources = runpy.run_path(str(CLIENTS / "install_public.py"))
         pins = sources["pins"]()
@@ -80,6 +139,31 @@ class TestK7b(unittest.TestCase):
         for line in args:
             self.assertIn("/flagrelease-public/", line)
             self.assertIn(line, (CLIENTS / "Dockerfile").read_text())
+
+    def test_public_download_continues_at_verified_offset(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+
+        sources = runpy.run_path(str(CLIENTS / "install_public.py"))
+        download = sources["download"]
+        for resumed in (True, False):
+            first = BytesIO(b"abc")
+            first.status = 200
+            first.headers = {"Content-Length": "6"}
+            second = BytesIO(b"def" if resumed else b"abcdef")
+            second.status = 206 if resumed else 200
+            second.headers = {"Content-Range": "bytes 3-5/6"} if resumed else {}
+            source = Mock(side_effect=(first, second))
+            with (
+                TemporaryDirectory() as tmp,
+                patch.dict(download.__globals__, urlopen=source, time=Mock()),
+            ):
+                file = Path(tmp) / "test.whl"
+                download("https://files.pythonhosted.org/test.whl", file)
+                self.assertEqual(file.read_bytes(), b"abcdef")
+                self.assertEqual(
+                    source.call_args.args[0].get_header("Range"), "bytes=3-"
+                )
 
     def test_offline_release_check_is_fail_closed(self):
         from hashlib import sha256

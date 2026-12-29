@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
-# From the PR checkout root on each C550 host use bash examples/deepseek_v4_pro_k7b/build.sh
+# Vendor build (optional): bash examples/deepseek_v4_pro_k7b/build.sh --native
 # or, with network access to the registries:
 # docker build -f examples/deepseek_v4_pro_k7b/Dockerfile -t fl-deepseek-v4-pro:k7b .
 # For authorized mirrors, set --build-arg FLAGOS_IMAGE=<repo>@<same digest>

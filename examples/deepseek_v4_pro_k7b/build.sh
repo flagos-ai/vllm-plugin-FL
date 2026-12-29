@@ -2,16 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 # Build only from the checked-out PR commit. No model path or test input is used.
-# The vendor release must be available through Docker or an authorized mirror.
+# The optional --native mode uses an authorized vendor release.
 # The optional archive paths should point to Docker-save exports of these
 # exact images. They never become part of the git/docker source context.
 set -euo pipefail
 if [[ ${1:-} == --help ]]; then
     cat <<'HELP'
-Use bash examples/deepseek_v4_pro_k7b/build.sh --public in the PR checkout.
+Run bash examples/deepseek_v4_pro_k7b/build.sh from the PR checkout.
+This defaults to --public.
 Public mode downloads pinned PyPI and MetaX packages into the 0.24 C550
 toolchain and replaces vLLM with 0.28. No native container login required.
-For a fully offline build using the vendor 0.28 release, omit --public.
+For an offline build with cached vendor 0.28 and FlagOS images, use --native.
 Use an authorized MetaX account if cr.metax-tech.com requires login.
 Official image selection: https://developer.metax-tech.com/llm-inference/vllmdocs/latest/getting_started/quick_start.html
 Vendor release: cr.metax-tech.com/public-ai-release/maca/vllm-metax:0.28.0-maca.ai3.8.2.401-torch2.10-py312-ubuntu22.04-amd64
@@ -23,13 +24,15 @@ The manifest/config IDs are checked before building from the local images.
 HELP
     exit 0
 fi
-flavor=native
-if [[ $# == 1 && $1 == --public ]]; then
-    flavor=public
-elif [[ $# != 0 ]]; then
-    echo "Use build.sh [--public] or build.sh --help" >&2
+if [[ $# -gt 1 ]]; then
+    echo "Use build.sh [--public|--native] or build.sh --help" >&2
     exit 2
 fi
+case "${1:---public}" in
+    --public) flavor=public ;;
+    --native) flavor=native ;;
+    *) echo "Unknown build mode. Run build.sh --help." >&2; exit 2 ;;
+esac
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 recipe=examples/deepseek_v4_pro_k7b/Dockerfile
 commit=$(git rev-parse --verify HEAD)
