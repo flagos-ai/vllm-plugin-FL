@@ -3,6 +3,8 @@
 
 import inspect
 
+from vllm_fl.models.deepseek_v41.metax_tuning import bf16_projection_tile
+
 _REQUIRED = {
     "bf16_linear_fp32": (
         "triton_scaled_mm",
@@ -50,8 +52,8 @@ def is_projection_available(op):
 def bf16_linear_fp32(inputs, weight, unit_scale):
     """BF16 [M,K] x BF16 [N,K] -> FP32 [M,N], with no BF16 output roundtrip.
 
-    Caller owns the persistent FP32 scalar one. Explicit small tiles match
-    the verified MetaX resource contract and remain within the public API.
+    The caller owns the persistent FP32 unit scale. Tile choices use the public
+    scaled-matrix-multiplication interface.
     """
     import torch
     from flaggems_vllm import triton_scaled_mm
@@ -73,15 +75,18 @@ def bf16_linear_fp32(inputs, weight, unit_scale):
         return torch.empty(
             (0, weight.shape[0]), dtype=torch.float32, device=inputs.device
         )
+    block_m, block_n, block_k = bf16_projection_tile(
+        inputs.shape[0], inputs.shape[1], weight.shape[0]
+    )
     return triton_scaled_mm(
         inputs,
         weight.t(),
         unit_scale,
         unit_scale,
         out_dtype=torch.float32,
-        block_size_m=16,
-        block_size_n=32,
-        block_size_k=128,
+        block_size_m=block_m,
+        block_size_n=block_n,
+        block_size_k=block_k,
         use_heuristic=False,
     )
 

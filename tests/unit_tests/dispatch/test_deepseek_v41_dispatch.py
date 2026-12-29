@@ -148,3 +148,20 @@ def test_registered_compressor_preserves_all_ten_arguments_and_result(monkeypatc
 
     monkeypatch.setattr(flaggems_vllm, impl.op_name, public_compressor)
     assert impl.fn(*args) is expected
+
+
+def test_c550_scaled_mm_tile_scope(monkeypatch):
+    from vllm_fl.models.deepseek_v41 import metax_tuning as tuning
+
+    monkeypatch.setattr(tuning, "USE_C550_DP8_1K_TUNING", False)
+    assert tuning.int8_projection_tile(40, 1280, 16384) == tuning.DEFAULT_SCALED_MM
+    monkeypatch.setattr(tuning, "USE_C550_DP8_1K_TUNING", True)
+    assert tuning.int8_projection_tile(6, 1280, 16384) == (16, 64, 64)
+    assert tuning.int8_projection_tile(24, 1280, 16384) == (32, 64, 64)
+    assert tuning.int8_projection_tile(48, 1280, 16384) == (64, 64, 64)
+    assert tuning.int8_projection_tile(1024, 5120, 2304) == (64, 64, 64)
+    assert tuning.int8_projection_tile(12, 5120, 2304) == tuning.DEFAULT_SCALED_MM
+    assert tuning.int8_projection_tile(64, 1280, 16384) == tuning.DEFAULT_SCALED_MM
+    assert tuning.int8_projection_tile(1024, 5120, 32) == tuning.DEFAULT_SCALED_MM
+    assert tuning.bf16_projection_tile(1024, 5120, 384) == (64, 128, 64)
+    assert tuning.bf16_projection_tile(24, 5120, 384) == tuning.DEFAULT_SCALED_MM
