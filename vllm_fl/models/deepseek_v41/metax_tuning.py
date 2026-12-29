@@ -13,6 +13,20 @@ USE_C550_DP8_1K_TUNING = os.environ.get("VLLM_FL_METAX_V41_TUNING_PROFILE") in (
 DEFAULT_SCALED_MM = (16, 32, 128)
 
 
+def use_native_mhc_pre(rows):
+    # N<=128 is slower and N=256 is within timing noise. Preserve the tuned
+    # FlagGems decode path; native pre has a clear gain from N=512 onward.
+    return USE_C550_DP2_64K_TUNING and 512 <= rows <= 8192
+
+
+def use_native_mhc_post(rows):
+    return USE_C550_DP2_64K_TUNING and 1 <= rows <= 8192
+
+
+def use_tf32_mhc_projection(rows):
+    return USE_C550_DP2_64K_TUNING and 1 <= rows <= 256
+
+
 def use_native_grouped_projection(rows, input_width, weight_shape, groups):
     return (
         USE_C550_DP8_1K_TUNING

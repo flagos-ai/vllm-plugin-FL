@@ -8,6 +8,10 @@ Request mapping, cache allocation and buffer lifetimes stay in the model.
 import functools
 import inspect
 
+from vllm_fl.models.deepseek_v41.metax_tuning import (
+    USE_C550_DP2_64K_TUNING,
+)
+
 # Required public arguments establish the exact installed dependency contract.
 V41_PUBLIC_OPERATORS = {
     "deepseek_v41_compress_norm": {
@@ -136,6 +140,10 @@ V41_PUBLIC_OPERATORS = {
         "extra_indices_in_kvcache",
     },
 }
+
+
+if USE_C550_DP2_64K_TUNING:
+    V41_PUBLIC_OPERATORS["mhc_pre_delayed"].add("projection_precision")
 
 
 def is_v41_public_available(op_name):

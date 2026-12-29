@@ -26,6 +26,14 @@ strict: false
 #   - vendor        : Any available vendor backend (auto-detected)
 #   - vendor:metax   : METAX-specific vendor backend
 op_backends:
+  # Measured C550 DP2 profile: carried pre N512..8192 and post N1..8192.
+  # Vendor guards keep first-layer/small-pre/other profiles on public FGV.
+  mhc_pre_delayed:
+    - vendor:metax
+    - flagos
+  mhc_post:
+    - vendor:metax
+    - flagos
   grouped_bf16_linear:
     - vendor:metax
     - flagos

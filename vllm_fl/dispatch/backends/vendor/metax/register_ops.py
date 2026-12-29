@@ -60,6 +60,11 @@ def register_builtins(registry) -> None:
 
     backend = MacaBackend()
     is_avail = backend.is_available
+    from .impl.v41_mhc import (
+        is_available as mhc_available,
+        mhc_post,
+        mhc_pre_delayed,
+    )
     from .impl.v41_projections import (
         bf16_linear_fp32,
         grouped_bf16_linear,
@@ -69,6 +74,24 @@ def register_builtins(registry) -> None:
     from .impl.w8a8_linear import is_available as w8a8_available, w8a8_scaled_mm
 
     impls = [
+        OpImpl(
+            op_name="mhc_pre_delayed",
+            impl_id="vendor.metax",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(
+                mhc_pre_delayed, functools.partial(mhc_available, is_avail)
+            ),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        ),
+        OpImpl(
+            op_name="mhc_post",
+            impl_id="vendor.metax",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(mhc_post, functools.partial(mhc_available, is_avail)),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        ),
         OpImpl(
             op_name="grouped_bf16_linear",
             impl_id="vendor.metax",
