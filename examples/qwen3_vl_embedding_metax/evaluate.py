@@ -324,16 +324,38 @@ def verify_capture(run, mode):
     return requests
 
 
+def add_lengths(parser, help_text):
+    parser.add_argument(
+        "--lengths",
+        action="extend",
+        nargs="+",
+        type=int,
+        choices=list(RATES),
+        help=help_text,
+    )
+
+
+def selected_lengths(parser, lengths):
+    if lengths is None:
+        return list(RATES)
+    if len(set(lengths)) != len(lengths):
+        parser.error("Select each length once")
+    return lengths
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "archive service: run profile first, then bench. Review each operator across all "
+            "For coverage, run profile first, then bench. Review each operator across all "
             "applicable traces in /work/results/profile/review.csv. Record hit, miss, mixed "
             "or unknown plus evidence. Only hits count. retrieval service: run retrieval."
         ),
     )
     parser.add_argument("action", choices=("bench", "profile", "retrieval", "review"))
+    add_lengths(
+        parser, "Bench only: time 1024 requests per selected length (default: all)."
+    )
     parser.add_argument("--run", type=Path, help="FL run directory for offline review")
     parser.add_argument(
         "--native",
@@ -343,6 +365,9 @@ def main():
     args = parser.parse_args()
     action = args.action
     out = RESULTS / action
+    if action != "bench" and args.lengths is not None:
+        parser.error("--lengths applies to bench only")
+    lengths = selected_lengths(parser, args.lengths)
     if action != "review" and (args.run or args.native):
         parser.error("--run and --native apply to review only")
     if action == "review":
@@ -369,7 +394,7 @@ def main():
             summary = evaluate(name, request, out, REFERENCE["datasets"])
         else:
             summary = []
-            for length in RATES:
+            for length in lengths:
                 folder = out / str(length)
                 folder.mkdir()
                 row = (capture if action == "profile" else bench)(length, folder)

@@ -40,7 +40,22 @@ No plugin bind mount is used. Check `http://127.0.0.1:18971/health` on the
 host. The archive preset keeps the measured processor budgets, while all
 evaluation inputs are text.
 
-Use a second shell in the same container and checkout to run
+For a throughput check without the profiler, use a second shell in the
+same container at the repository root. Keep service preparation separate
+from the timed samples. See the [benchmark guide](../../examples/qwen3_vl_embedding_metax/README.md)
+for cold starts and the full three-length test.
+
+```bash
+export PATH=/opt/conda/bin:/flagos/bin:$PATH
+cd /src/qwen
+APP=examples/qwen3_vl_embedding_metax
+bash "$APP/evaluate.sh" prepare --lengths 1024 4096
+cat /work/results/startup-preparation/summary.json
+bash "$APP/evaluate.sh" bench --lengths 1024 4096
+cat /work/results/bench/summary.json
+```
+
+For coverage and throughput together, start a fresh service and run
 `bash examples/qwen3_vl_embedding_metax/evaluate.sh profile` and then
 `bash examples/qwen3_vl_embedding_metax/evaluate.sh bench`. To test
 retrieval instead, stop the service with Ctrl+C, run

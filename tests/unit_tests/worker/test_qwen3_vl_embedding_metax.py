@@ -2,6 +2,7 @@
 """Standalone CPU contracts and an optional C550 write check."""
 
 import csv
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -34,6 +35,8 @@ def load(path):
 profile = load(MODEL)
 evaluate = load(LAUNCH.with_name("evaluate.py"))
 retrieval = load(LAUNCH.with_name("retrieval.py"))
+with patch.dict(sys.modules, {"evaluate": evaluate}):
+    service = load(LAUNCH.with_name("prepare_service.py"))
 
 
 class Tensor:
@@ -299,6 +302,142 @@ class ProfileTests(unittest.TestCase):
                 command[command.index("--max-num-batched-tokens") + 1], "2048"
             )
 
+    def test_prepare_service_receipts(self):
+        for options, lengths in (
+            ([], list(evaluate.RATES)),
+            (["--lengths", "1024", "4096"], [1024, 4096]),
+        ):
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(evaluate, "RESULTS", Path(tmp)),
+                patch.object(evaluate, "request") as request,
+                patch.object(evaluate, "payloads") as payloads,
+                patch.object(evaluate, "replay") as replay,
+                patch.dict(os.environ, E1_PRESET="archive"),
+                patch.object(sys, "argv", ["prepare", *options]),
+                patch("builtins.print"),
+            ):
+                request.side_effect = [
+                    b"",
+                    json.dumps({"data": [{"id": evaluate.MODEL}]}),
+                ]
+                payloads.side_effect = lambda length, phase: [b"request"] * (
+                    8 if phase == "warmup" else 16
+                )
+                replay.side_effect = lambda length, bodies: [
+                    {"index": i} for i in range(len(bodies))
+                ]
+                service.main()
+                self.assertEqual(
+                    [c.args for c in request.call_args_list],
+                    [("health",), ("v1/models",)],
+                )
+                folder = Path(tmp) / "startup-preparation"
+                data = json.loads((folder / "summary.json").read_bytes())
+                self.assertEqual(data["completed"], len(lengths) * 24)
+                self.assertFalse(data["profiler_enabled"])
+                self.assertGreater(data["elapsed_s"], 0)
+                self.assertFalse((Path(tmp) / "bench").exists())
+                self.assertEqual(
+                    [(x["length"], x["requests"]) for x in data["preparation"]],
+                    [(length, count) for length in lengths for count in (8, 16)],
+                )
+                for item in data["preparation"]:
+                    n, phase = item["length"], item["input_set"]
+                    receipt = folder / f"{n}-{phase}.json"
+                    self.assertEqual(item["receipt_sha256"], evaluate.digest(receipt))
+                    self.assertEqual(
+                        item["input_sha256"],
+                        evaluate.REFERENCE["workloads"][str(n)][phase],
+                    )
+                    self.assertEqual(
+                        len(json.loads(receipt.read_bytes())), item["requests"]
+                    )
+
+    def test_prepare_service_failure(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(evaluate, "RESULTS", Path(tmp)),
+            patch.object(evaluate, "request") as request,
+            patch.object(evaluate, "payloads", return_value=[b"test"] * 8),
+            patch.object(evaluate, "replay", return_value=[]),
+        ):
+            with (Path(tmp) / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    service.prepare([1024])
+            request.assert_not_called()
+            request.side_effect = [
+                b"",
+                b'{"data":[]}',
+                b"",
+                json.dumps({"data": [{"id": evaluate.MODEL}]}),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "archive"):
+                service.prepare([1024])
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                service.prepare([1024])
+            self.assertFalse((Path(tmp) / "startup-preparation/summary.json").exists())
+            (Path(tmp) / "bench").mkdir()
+            with self.assertRaises(FileExistsError):
+                service.prepare([1024])
+
+    def test_bench_length_selection(self):
+        for action, options, expected in (
+            ("bench", [], [1024, 4096, 16384]),
+            ("bench", ["--lengths", "1024", "4096"], [1024, 4096]),
+            ("bench", ["--lengths", "4096", "1024"], [4096, 1024]),
+            ("profile", [], [1024, 4096, 16384]),
+        ):
+            with (
+                self.subTest(action=action, options=options),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(evaluate, "RESULTS", Path(tmp)),
+                patch.object(evaluate, "request") as request,
+                patch.object(evaluate, "bench") as bench,
+                patch.object(evaluate, "capture") as capture,
+                patch.dict(os.environ, E1_PRESET="archive"),
+                patch.object(sys, "argv", ["evaluate", action, *options]),
+                patch("builtins.print"),
+            ):
+                request.return_value = json.dumps({"data": [{"id": evaluate.MODEL}]})
+                bench.side_effect = lambda n, out: dict(length=n, passed=True)
+                capture.side_effect = lambda n, out: dict(length=n)
+                self.assertEqual(evaluate.main(), 0)
+                (capture if action == "bench" else bench).assert_not_called()
+                request.assert_called_once_with("v1/models")
+                out = Path(tmp) / action
+                rows = json.loads((out / "summary.json").read_bytes())
+                self.assertEqual([r["length"] for r in rows], expected)
+                self.assertEqual(
+                    {int(d.name) for d in out.iterdir() if d.is_dir()}, set(expected)
+                )
+
+    def test_length_errors_before_requests(self):
+        for args in (
+            ["bench", "--lengths"],
+            ["bench", "--lengths", "512"],
+            ["bench", "--lengths", "1024", "1024"],
+            ["bench", "--lengths", "4096", "--lengths", "4096"],
+            ["prepare", "--lengths", "4096", "4096"],
+            ["profile", "--lengths", "1024"],
+            ["retrieval", "--lengths", "4096"],
+            ["review", "--lengths", "16384"],
+        ):
+            prepare = args[0] == "prepare"
+            argv = args if prepare else ["evaluate", *args]
+            with (
+                self.subTest(args=args),
+                patch.dict(os.environ, E1_PRESET="archive"),
+                patch.object(sys, "argv", argv),
+                patch.object(sys, "stderr"),
+                patch.object(evaluate, "request") as request,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    (service if prepare else evaluate).main()
+                self.assertEqual(error.exception.code, 2)
+                request.assert_not_called()
+
     def test_workload_checks(self):
         for length in (1024, 4096, 16384):
             with patch.dict(os.environ, PORT="12345"):
@@ -307,6 +446,7 @@ class ProfileTests(unittest.TestCase):
                 ("--max-concurrency", "8"),
                 ("--random-input-len", str(length)),
                 ("--num-prompts", "1024"),
+                ("--num-warmups", "0"),
             ):
                 self.assertEqual(cmd[cmd.index(flag) + 1], expected)
         sizes = [1043] * 1024

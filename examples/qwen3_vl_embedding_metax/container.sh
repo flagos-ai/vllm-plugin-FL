@@ -26,6 +26,13 @@ archive: keep the E1 server up. Use the printed container ID in another terminal
     docker exec CONTAINER bash /example/evaluate.sh bench
     docker exec CONTAINER bash /example/evaluate.sh review
 Review the three trace windows and fill results/profile/review.csv before review.
+For throughput alone, omit profile and review. Optionally prepare once before bench:
+    docker exec CONTAINER bash /example/evaluate.sh prepare
+This sends 8 + 16 requests per length without profiling. For 1K and 4K only, use:
+    docker exec CONTAINER bash /example/evaluate.sh prepare --lengths 1024 4096
+    docker exec CONTAINER bash /example/evaluate.sh bench --lengths 1024 4096
+Both actions default to all three lengths. Select lengths separately for each action.
+Report results/startup-preparation/summary.json alongside the measured throughput.
 retrieval: set MTEB_DIR with scifact/ and arguana/ on the host before starting:
     docker exec CONTAINER bash /example/evaluate.sh retrieval
 Only run one action at a time. Use Ctrl+C in the server terminal to stop.
@@ -111,6 +118,8 @@ id=$(docker run --pull=never --detach --init --network host --shm-size 16g \
     --entrypoint /bin/bash "$base" /example/entrypoint.sh)
 [[ $id =~ ^[0-9a-f]{64}$ ]]
 printf '%s\n' "$id" >"$work/cid"
+# Invoked by the EXIT trap below.
+# shellcheck disable=SC2317
 cleanup() {
     if (( $? )); then docker logs --tail 60 "$id" >&2 || true; fi
     docker stop -t 30 "$id" >/dev/null && docker rm "$id" >/dev/null
