@@ -133,14 +133,9 @@ class SunriseWorker(upstream.Worker):
         self._init_workspace_and_model_runner()
 
     def _make_model_runner(self):
-        if self.use_v2_model_runner:
-            from vllm_fl.worker.sunrise_v2_model_runner import SunriseV2ModelRunner
+        from vllm_fl.worker.sunrise_v2_model_runner import SunriseV2ModelRunner
 
-            upstream.logger.info("Using Sunrise Model Runner V2")
-            return SunriseV2ModelRunner(self.vllm_config, self.device)
-        from vllm_fl.worker.sunrise_model_runner import SunriseModelRunner
-
-        return SunriseModelRunner(self.vllm_config, self.device)
+        return SunriseV2ModelRunner(self.vllm_config, self.device)
 
     def synchronize_device(self) -> None:
         current_platform.torch_device_fn.synchronize()

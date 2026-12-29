@@ -50,6 +50,7 @@ from vllm_fl.utils import (
 
 logger = init_logger(__name__)
 
+
 def _vllm_c_available() -> bool:
     """True when this build ships upstream's CUDA IR kernels (``vllm._C``)."""
     try:
@@ -587,9 +588,9 @@ class PlatformFL(Platform):
                 # Never silently treat an unavailable probe as L600. Fail
                 # loudly and ask the launcher to pin the SoC explicitly.
                 raise RuntimeError(
-                    "GCU architecture probe failed/unknown (%r). Set "
+                    f"GCU architecture probe failed/unknown ({arch!r}). Set "
                     "VLLM_FL_GCU_FORCE_ARCH=gcu300 or gcu400 to select the "
-                    "worker explicitly." % (arch,)
+                    "worker explicitly."
                 )
         elif cls.vendor_name == "iluvatar":
             parallel_config.worker_cls = "vllm_fl.dispatch.backends.vendor.iluvatar.worker.worker.IluvatarWorkerFL"
@@ -676,12 +677,14 @@ class PlatformFL(Platform):
             compilation_config.inductor_compile_config["combo_kernels"] = False
             compilation_config.inductor_compile_config["benchmark_combo_kernel"] = False
 
-        if cls.device_type == "txda":
-            if compilation_config.mode != CompilationMode.NONE:
-                raise ValueError(
-                    "Tsingmicro TXDA supports eager execution only; compilation "
-                    "must be disabled. Use --enforce-eager."
-                )
+        if (
+            cls.device_type == "txda"
+            and compilation_config.mode != CompilationMode.NONE
+        ):
+            raise ValueError(
+                "Tsingmicro TXDA supports eager execution only; compilation "
+                "must be disabled. Use --enforce-eager."
+            )
 
         if getattr(cls, "vendor_name", None) == "iluvatar":
             from vllm_fl.dispatch.backends.vendor.iluvatar.compilation import (
@@ -1069,12 +1072,8 @@ class PlatformFL(Platform):
         if getattr(cls, "vendor_name", None) == "metax":
             return "vllm_fl.compilation.graph.make_metax_graph_wrapper"
         if getattr(cls, "vendor_name", None) == "amd":
-            from vllm.config import get_current_vllm_config_or_none
-
-            config = get_current_vllm_config_or_none()
-            if config is not None and config.use_v2_model_runner:
-                # V2's graph profiler manages the upstream wrapper registry.
-                return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+            # The 0.36 graph profiler manages the upstream wrapper registry.
+            return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
         return "vllm_fl.compilation.graph.GraphWrapper"
 
     @classmethod

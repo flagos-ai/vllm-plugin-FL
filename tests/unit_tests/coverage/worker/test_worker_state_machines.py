@@ -249,6 +249,7 @@ def _sleep_worker(*, level_mode_backend=None, rocm=False):
 
     model = torch.nn.Module()
     model.register_buffer("buf", torch.ones(3))
+    model.register_parameter("weight", torch.nn.Parameter(torch.ones(1)))
     draft = torch.nn.Module()
     draft.register_buffer("dbuf", torch.full((2,), 2.0))
 
@@ -269,17 +270,16 @@ def _sleep_worker(*, level_mode_backend=None, rocm=False):
         model_runner=SimpleNamespace(
             model=model,
             get_draft_model=lambda: draft,
-            post_kv_cache_wake_up=lambda: None,
         ),
         get_draft_model=lambda: draft,
         _sleep_mode_backend=backend,
-        post_kv_cache_wake_up=lambda: None,
+        model_config=SimpleNamespace(sleep_preserve_parameter_names=[]),
     )
     # sleep/wake call helpers through ``self.``; bind the class methods the
     # way a real WorkerFL instance provides them.
     from types import MethodType
 
-    for name in ("_get_sleep_mode_backend",):
+    for name in ("_get_sleep_mode_backend", "_get_sleep_parameters"):
         setattr(worker, name, MethodType(getattr(WorkerFL, name), worker))
     worker._sleep_saved_buffers = {}
     worker._sleep_saved_draft_buffers = {}
@@ -304,7 +304,7 @@ class TestSleepWake:
             worker_mod, "current_platform", SimpleNamespace(is_rocm=lambda: rocm_stub())
         )
         worker_mod.WorkerFL.sleep(worker, 1)
-        assert backend.suspended == [1]
+        assert backend.suspended == [set()]
         assert worker._sleep_saved_buffers == {}
 
     def test_level2_sleep_saves_buffers(self, monkeypatch):
@@ -324,7 +324,7 @@ class TestSleepWake:
             worker_mod, "current_platform", SimpleNamespace(is_rocm=lambda: False)
         )
         worker_mod.WorkerFL.sleep(worker, 2)
-        assert backend.suspended == [2]
+        assert backend.suspended == [{model.weight.untyped_storage().data_ptr()}]
         assert "buf" in worker._sleep_saved_buffers
         assert "dbuf" in worker._sleep_saved_draft_buffers
         # Saved copies are detached CPU clones with the same values.
@@ -377,7 +377,9 @@ class TestSleepWake:
         worker_mod.WorkerFL.sleep(worker, 2)
         draft.dbuf.data = torch.zeros(2)
         woke_kv = []
-        worker.model_runner.post_kv_cache_wake_up = lambda: woke_kv.append(1)
+        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: True)
+        connector = SimpleNamespace(restore_kv_caches=lambda: woke_kv.append(1))
+        monkeypatch.setattr(worker_mod, "get_kv_transfer_group", lambda: connector)
         worker_mod.WorkerFL.wake_up(worker, tags=["weights"])
         assert backend.resumed == [["weights"]]
         assert torch.equal(model.buf, torch.ones(3))  # weights restored
@@ -401,7 +403,9 @@ class TestSleepWake:
             worker_mod, "current_platform", SimpleNamespace(is_rocm=lambda: False)
         )
         woke = []
-        worker.model_runner.post_kv_cache_wake_up = lambda: woke.append(1)
+        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: True)
+        connector = SimpleNamespace(restore_kv_caches=lambda: woke.append(1))
+        monkeypatch.setattr(worker_mod, "get_kv_transfer_group", lambda: connector)
         worker_mod.WorkerFL.wake_up(worker, tags=["kv_cache"])
         assert woke == [1]
 
@@ -674,7 +678,7 @@ def _engine_worker(engine, **overrides):
         vllm_config=NS(model_config=None, speculative_config=None),
         model_runner=NS(
             get_draft_model=lambda: None,
-            reset_lora_state=lambda: reset_calls.append(1),
+            on_target_weights_replaced=lambda: reset_calls.append(1),
         ),
         speculative_config=SimpleNamespace(draft_model_config=None),
         get_draft_model=lambda: None,

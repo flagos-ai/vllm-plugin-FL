@@ -21,11 +21,13 @@ def install_gcu_v2_runtime():
     if not getattr(cudagraph_utils.graph_capture, "_fl_gcu_graph", False):
 
         @contextmanager
-        def graph_capture(device):
+        def graph_capture(device, stream=None):
             device_fn = current_platform.torch_device_fn
             previous_stream = device_fn.current_stream()
-            stream = device_fn.Stream(device=device)
-            stream.wait_stream(previous_stream)
+            if stream is None:
+                stream = device_fn.Stream(device=device)
+            if stream != previous_stream:
+                stream.wait_stream(previous_stream)
             # TorchGCU can replace CUDA aliases after vLLM's interceptor is
             # installed. Keep its thread-local cache scoped to native capture.
             from vllm.utils.torch_utils import _current_stream_tls

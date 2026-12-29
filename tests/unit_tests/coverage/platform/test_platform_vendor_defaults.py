@@ -673,25 +673,8 @@ class TestStaticGraphWrapperCls:
             == "vllm_fl.compilation.graph.make_metax_graph_wrapper"
         )
 
-    def test_amd_v1_runner_uses_fl_wrapper(self, monkeypatch):
-        """AMD without a V2-runner config keeps the FL wrapper."""
+    def test_amd_uses_upstream_wrapper_without_runner_switch(self, monkeypatch):
         _pin_platform(monkeypatch, vendor="amd")
-        fake_config_mod = ModuleType("vllm.config")
-        fake_config_mod.get_current_vllm_config_or_none = lambda: None
-        monkeypatch.setitem(sys.modules, "vllm.config", fake_config_mod)
-        assert (
-            pl.PlatformFL.get_static_graph_wrapper_cls()
-            == "vllm_fl.compilation.graph.GraphWrapper"
-        )
-
-    def test_amd_v2_runner_uses_upstream_wrapper(self, monkeypatch):
-        """AMD with a V2-runner config hands graphs to the upstream wrapper."""
-        _pin_platform(monkeypatch, vendor="amd")
-        fake_config_mod = ModuleType("vllm.config")
-        fake_config_mod.get_current_vllm_config_or_none = lambda: SimpleNamespace(
-            use_v2_model_runner=True
-        )
-        monkeypatch.setitem(sys.modules, "vllm.config", fake_config_mod)
         assert (
             pl.PlatformFL.get_static_graph_wrapper_cls()
             == "vllm.compilation.cuda_graph.CUDAGraphWrapper"

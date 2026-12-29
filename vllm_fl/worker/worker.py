@@ -67,14 +67,10 @@ except ImportError:  # vLLM >= 0.28 dropped the symbol
 
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.model_loader import TensorizerLoader
+from vllm.model_executor.model_loader.base_loader import get_bound_model_loader
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
-from vllm.profiler.wrapper import (
-    CudaProfilerWrapper,
-    ProtonProfilerWrapper,
-    TorchProfilerWrapper,
-)
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
@@ -109,7 +105,9 @@ logger = init_logger(__name__)
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
     spec_config = vllm_config.speculative_config
-    return 2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
+    return (
+        2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
+    )
 
 
 _CUDA_TO_MUSA_FOR_V2 = {
@@ -414,7 +412,16 @@ class WorkerFL(WorkerBase):
             )
         return self._sleep_mode_backend
 
+    def _get_sleep_parameters(self, model):
+        from vllm.v1.worker.gpu_worker import Worker
+
+        return Worker._get_sleep_parameters(self, model)
+
     def sleep(self, level: int = 1) -> None:
+        from vllm.v1.worker.gpu_worker import Worker
+
+        if loader := get_bound_model_loader(self.model_runner.model):
+            loader.on_sleep(level)
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
 
@@ -430,7 +437,15 @@ class WorkerFL(WorkerBase):
                     name: buffer.cpu().clone() for name, buffer in draft.named_buffers()
                 }
 
-        self._get_sleep_mode_backend().suspend(level)
+        # 0.36 takes storage addresses, not a sleep level.
+        discardable = (
+            Worker._discardable_parameters(self, self.model_runner.model)
+            if level == 2
+            else set()
+        )
+        if has_kv_transfer_group():
+            get_kv_transfer_group().unregister_kv_caches()
+        self._get_sleep_mode_backend().suspend(discardable)
 
         torch.accelerator.synchronize()
         deadline = time.monotonic() + (5.0 if current_platform.is_rocm() else 0)
@@ -469,8 +484,11 @@ class WorkerFL(WorkerBase):
                         buffer.data.copy_(self._sleep_saved_draft_buffers[name].data)
             self._sleep_saved_draft_buffers = {}
 
-        if tags is None or "kv_cache" in tags:
-            self.model_runner.post_kv_cache_wake_up()
+        if (tags is None or "kv_cache" in tags) and has_kv_transfer_group():
+            get_kv_transfer_group().restore_kv_caches()
+        torch.accelerator.synchronize()
+        if loader := get_bound_model_loader(self.model_runner.model):
+            loader.on_wake_up(tags)
 
     def checkpoint_prepare(self) -> None:
         checkpoint_prepare_distributed_state()
@@ -622,7 +640,6 @@ class WorkerFL(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
-
 
             if current_platform.device_type == "npu":
                 from vllm_fl.dispatch.backends.vendor.ascend.impl.triton_utils import (
@@ -822,9 +839,7 @@ class WorkerFL(WorkerBase):
         # The first compile uses the active config to select the graph wrapper
         # whose registry the upstream V2 graph profiler manages.
         profile_config = (
-            set_current_vllm_config(self.vllm_config)
-            if is_amd
-            else nullcontext()
+            set_current_vllm_config(self.vllm_config) if is_amd else nullcontext()
         )
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
@@ -1114,6 +1129,10 @@ class WorkerFL(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # WorkerBase declines extensible KV during engine negotiation. Only
+        # the native NVIDIA worker owns the VMM commit and sizing protocol.
+        if self.cache_config.enable_extensible_kv_cache:
+            raise NotImplementedError("WorkerFL requires a fixed-size KV cache")
         warmup_sizes: list[int] = []
 
         if self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE:
@@ -1170,10 +1189,7 @@ class WorkerFL(WorkerBase):
                 # is a no-op for any model other than MiniMaxM3, so skip it.
                 logger.warning("kernel_warmup skipped: %s", e)
 
-        if (
-            self.vllm_config.kernel_config.enable_jit_warmup
-            or self.cache_config.enable_extensible_kv_cache
-        ):
+        if self.vllm_config.kernel_config.enable_jit_warmup:
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         cuda_graph_memory_bytes = 0
@@ -1522,10 +1538,7 @@ class WorkerFL(WorkerBase):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
-            if (
-                self.model_runner.is_pooling_model
-                and output is None
-            ):
+            if self.model_runner.is_pooling_model and output is None:
                 output = self.model_runner.pool()  # type: ignore
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
@@ -1554,69 +1567,25 @@ class WorkerFL(WorkerBase):
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
 
-    def profile(self, is_start: bool = True, profile_prefix: str | None = None):
-        # Check if profiling is enabled
-        if self.profiler_config is None or self.profiler_config.profiler is None:
-            raise RuntimeError(
-                "Profiling is not enabled. Please set --profiler-config to enable "
-                "profiling. Example: "
-                "'--profiler-config.profiler=torch --profiler-config.torch_profiler_dir"
-                "=YOUR_DIR_PATH_TO_DUMP_TRACE'"
-            )
+    def profile(
+        self,
+        is_start: bool = True,
+        profile_prefix: str | None = None,
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+        profiler_kwargs: dict | None = None,
+    ):
+        from vllm.v1.worker.gpu_worker import Worker
 
-        if is_start:
-            profiler_type = self.profiler_config.profiler
-            # Generate the trace name by combining prefix with comprehensive rank suffix
-            from vllm.distributed.utils import get_worker_rank_suffix
-
-            rank_suffix = get_worker_rank_suffix(global_rank=self.rank)
-
-            # Build the full trace name
-            if profile_prefix:
-                trace_name = f"{profile_prefix}_{rank_suffix}"
-            else:
-                trace_name = rank_suffix
-
-            # Create the profiler wrapper only on the first start call
-            if self.profiler is None:
-                if profiler_type == "torch":
-                    self.profiler = TorchProfilerWrapper(
-                        self.profiler_config,
-                        worker_name=trace_name,
-                        local_rank=self.local_rank,
-                        activities=["CPU", "CUDA"],
-                    )
-                    logger.debug(
-                        "Starting torch profiler with trace name: %s", trace_name
-                    )
-                elif profiler_type == "cuda":
-                    self.profiler = CudaProfilerWrapper(self.profiler_config)
-                    logger.debug("Starting CUDA profiler")
-                elif profiler_type == "proton":
-                    self.profiler = ProtonProfilerWrapper(
-                        self.profiler_config, worker_name=trace_name
-                    )
-                    logger.debug(
-                        "Starting Proton profiler with trace name: %s", trace_name
-                    )
-                else:
-                    # Config validation should prevent this code being reached
-                    raise ValueError(
-                        f"Invalid profiler value of {self.profiler_config.profiler}"
-                    )
-
-            self.profiler.start()
-        else:
-            if self.profiler is None:
-                logger.warning("Profiler was not started, nothing to stop.")
-                return
-            try:
-                self.profiler.stop()
-            finally:
-                if self.profiler_config.profiler == "proton":
-                    # Proton output names are fixed when the wrapper is constructed.
-                    # Recreate it so the next profile_prefix is honored.
-                    self.profiler = None
+        return Worker.profile(
+            self,
+            is_start,
+            profile_prefix,
+            delay_iterations=delay_iterations,
+            max_iterations=max_iterations,
+            profiler_kwargs=profiler_kwargs,
+        )
 
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
@@ -1771,7 +1740,7 @@ class WorkerFL(WorkerBase):
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
-            self.model_runner.reset_lora_state()
+            self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
         gc.unfreeze()

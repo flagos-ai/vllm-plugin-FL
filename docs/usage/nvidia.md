@@ -235,6 +235,8 @@ and check the worker logs for actual provider selection.
 
 ### NVIDIA operator exclusions
 
+The opt-in Hopper policy retains the default NVIDIA exclusions, including
+the strided BF16 top-k and mixed-device scalar safeguards.
 Both NVIDIA policies leave `im2col` and out-of-place `mul` to ATen.
 [FlagGems #13090](https://github.com/flagos-ai/FlagGems/issues/13090)
 reports a CUDA Graph replay failure on Hopper with native matrix operations
@@ -292,7 +294,9 @@ each dependency update.
 | --- | --- |
 | Native worker IO | Ordinary calls use the decorated upstream methods. Only active IO tracing replaces the outer inference context. Check the method signatures and decorator order in both the worker and runner. Disable tracing if the interface changes. |
 | FlagCX | When selected, verify Torch backend registration before distributed initialization. Test collective capture, replay and shutdown. Do not retry a partially executed collective on another backend. |
-| [FlagGems #13067](https://github.com/flagos-ai/FlagGems/issues/13067) | Both NVIDIA policies leave im2col to ATen. Before removing the entry, compare every autotune candidate against Torch with prefilled output buffers and rerun the affected model gates. Explicit whitelist or blacklist overrides replace the defaults. Use VLLM_FL_FLAGOS_BLACKLIST_APPEND for additive exclusions. |
+| [FlagGems #13067](https://github.com/flagos-ai/FlagGems/issues/13067) | The opt-in Hopper policy retains the default NVIDIA exclusions, including
+the strided BF16 top-k and mixed-device scalar safeguards.
+Both NVIDIA policies leave im2col to ATen. Before removing the entry, compare every autotune candidate against Torch with prefilled output buffers and rerun the affected model gates. Explicit whitelist or blacklist overrides replace the defaults. Use VLLM_FL_FLAGOS_BLACKLIST_APPEND for additive exclusions. |
 | [FlagGems #13090](https://github.com/flagos-ai/FlagGems/issues/13090) | Before restoring `mul`, verify actual FlagGems dispatch on both ranks and full graph replay with the affected Qwen4 BF16 TP2 workload on a corrected build. |
 | [FlagTree #2116](https://github.com/flagos-ai/FlagTree/issues/2116) | If affected by the top-k compiler failure, set FLAGTREE_AABS=0 for that workload and use a fresh Triton cache. Verify cold and warm runs as described above. |
 
@@ -304,7 +308,16 @@ CUDA backend registry during plugin discovery. The shared MoE transform
 load their vLLM dependencies lazily.
 
 For [disaggregated serving](../../examples/disaggregated_serving_xpyd/run_flagcx_connector.md),
-validate KV page transfers separately from TP collectives. For IO tracing,
+validate KV page transfers separately from TP collectives. Only single-node
+FlagCX KV transfer has been validated. Cross-node jobs in this revision use
+NCCL for collectives. Multi-node FlagCX KV registration and asymmetric
+TP/DCP transfer are outside the validated deployment scope.
+
+NVIDIA uses vLLM's native extensible KV cache negotiation, sizing and graph
+capture. The shared OOT worker declines extensible KV during negotiation
+and uses a fixed-size cache.
+
+For IO tracing,
 each accepted call consumes its slot on input and keeps its matching
 output even at a positive call limit. A zero limit means unlimited calls.
 

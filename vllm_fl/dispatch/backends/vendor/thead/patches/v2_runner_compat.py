@@ -73,10 +73,10 @@ def install_v2_runner_compat() -> None:
         buffer_utils.is_uva_available = _uva_unavailable
 
     # ``cudagraph_utils`` binds the process-group context manager at import
-    # time; reuse the device-agnostic context that the V1 ``ModelRunnerFL``
+    # time; reuse the device-agnostic capture context that FL
     # resolves for this platform instead.
     from vllm.v1.worker.gpu import cudagraph_utils
 
-    from vllm_fl.worker.model_runner import graph_capture as fl_graph_capture
+    from vllm_fl.worker.graph_capture import device_graph_capture as fl_graph_capture
 
     cudagraph_utils.graph_capture = fl_graph_capture

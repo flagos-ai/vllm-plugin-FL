@@ -188,7 +188,7 @@ class _RecordingEngine:
 def _weight_worker(engine, draft_model=None, spec_cfg=None):
     runner = _ns(
         get_draft_model=lambda: draft_model,
-        reset_lora_state=lambda: None,
+        on_target_weights_replaced=lambda: None,
     )
     w = _ns(
         weight_transfer_engine=engine,
@@ -287,7 +287,7 @@ class TestWeightTransferSession:
             draft_model=_ns(),
             spec_cfg=_ns(draft_model_config=_ns()),
         )
-        w.model_runner.reset_lora_state = lambda: lora_resets.append(1)
+        w.model_runner.on_target_weights_replaced = lambda: lora_resets.append(1)
         worker_mod.WorkerFL._start_weight_update(w, is_draft=True)
         assert w._weight_update_is_draft is True
         worker_mod.WorkerFL.finish_weight_update(w)
@@ -298,7 +298,7 @@ class TestWeightTransferSession:
         engine = _RecordingEngine()
         lora_resets = []
         w = _weight_worker(engine)
-        w.model_runner.reset_lora_state = lambda: lora_resets.append(1)
+        w.model_runner.on_target_weights_replaced = lambda: lora_resets.append(1)
         worker_mod.WorkerFL._start_weight_update(w)
         worker_mod.WorkerFL.finish_weight_update(w)
         assert lora_resets == [1]

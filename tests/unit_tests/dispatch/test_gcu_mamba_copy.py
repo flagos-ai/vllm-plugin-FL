@@ -14,7 +14,6 @@ _test_platform = os.environ.get("FL_TEST_PLATFORM")
 if _test_platform and _test_platform != "enflame":
     pytest.skip("GCU-specific unit tests only run on Enflame", allow_module_level=True)
 
-from vllm.v1.worker import mamba_utils
 
 from vllm_fl.dispatch.backends.vendor.gcu.impl import mamba_copy
 
@@ -162,7 +161,7 @@ def test_sdk_failure_null_and_device_span_overflow_do_not_publish_registry(
         mamba_copy.MambaAddressRegistry.from_tensors([_Tensor(_Storage(0x1000))])
 
 
-def test_all_active_rows_are_converted_before_real_original_uploads(sdk, monkeypatch):
+def test_all_active_rows_are_converted_before_upload(sdk, monkeypatch):
     registry = mamba_copy.MambaAddressRegistry.from_tensors(
         [_Tensor(_Storage(0x1000)), _Tensor(_Storage(0x4000))]
     )
@@ -173,26 +172,24 @@ def test_all_active_rows_are_converted_before_real_original_uploads(sdk, monkeyp
         [1023, 1024, 1025, -1],
         count=3,
     )
-    original = mamba_utils.do_mamba_copy_block
-    original = getattr(original, "__wrapped__", original)
-    module = SimpleNamespace(do_mamba_copy_block=original)
-    runner_type = _runner_type({})
-    mamba_copy._install_mamba_hooks(runner_type, module)
-    original_kernel = mamba_utils.batch_memcpy_kernel
-    copied = []
-    monkeypatch.setattr(mamba_utils, "batch_memcpy", lambda *args: copied.append(args))
+
+    def upload(buf):
+        for table in (buf.src_ptrs, buf.dst_ptrs, buf.sizes):
+            table.copy_to_gpu(buf.offset)
+
+    module = SimpleNamespace(do_mamba_copy_block=upload)
+    mamba_copy._install_mamba_hooks(_runner_type({}), module)
     monkeypatch.setattr(
         mamba_copy.kv_zeroer,
         "_get_tops_pointer_query",
         lambda: pytest.fail("SDK query in copy/upload path"),
     )
     module.do_mamba_copy_block(buffers)
-    assert len(uploads) == 3 and len(copied) == 1
+    assert len(uploads) == 3
     np.testing.assert_array_equal(uploads[0], [0x101002, 0x1013FF, 0x101BFF])
     np.testing.assert_array_equal(uploads[1], [0x104002, 0x1043FF, 0x104BFF])
     np.testing.assert_array_equal(uploads[2], [1023, 1024, 1025])
     assert buffers.src_ptrs.np[3] == 0  # Unused capacity is untouched.
-    assert mamba_utils.batch_memcpy_kernel is original_kernel
     module.do_mamba_copy_block(buffers)  # Already translated metadata remains valid.
     assert len(uploads) == 6
 
@@ -288,16 +285,12 @@ def test_real_spec_types_select_only_mamba_backing_pages():
     # Only the type and per-layer map are consumed by this selector. Keep real
     # upstream types without inventing a complete model/cache configuration.
     spec = object.__new__(mamba_copy.MambaSpec)
-    uniform = object.__new__(mamba_copy.UniformTypeKVCacheSpecs)
-    object.__setattr__(
-        uniform, "kv_cache_specs", {"mixed_mamba": spec, "attention": object()}
-    )
     first, second, unused = object(), object(), object()
     config = SimpleNamespace(
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=spec, layer_names=["mamba"]),
+            SimpleNamespace(kv_cache_specs={"mamba": spec}),
             SimpleNamespace(
-                kv_cache_spec=uniform, layer_names=["mixed_mamba", "attention"]
+                kv_cache_specs={"mixed_mamba": spec, "attention": object()}
             ),
         ]
     )

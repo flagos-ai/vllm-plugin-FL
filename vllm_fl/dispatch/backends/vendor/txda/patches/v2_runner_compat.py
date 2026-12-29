@@ -182,9 +182,8 @@ def install_v2_runner_compat() -> None:
 
     from vllm.v1.worker.gpu import buffer_utils, cudagraph_utils
 
-    from vllm_fl.worker.model_runner import graph_capture as fl_graph_capture
-
     from . import block_table_native, mamba_align
+    from vllm_fl.worker.graph_capture import device_graph_capture as fl_graph_capture
 
     # Snapshot every global a step may replace, so a later failure can restore
     # them all. The sub-installers return their own undo, so their class-level
@@ -217,7 +216,7 @@ def install_v2_runner_compat() -> None:
             buffer_utils.is_uva_available = _uva_unavailable
 
         # ``cudagraph_utils`` binds the process-group context manager at import
-        # time; reuse the device-agnostic context that the V1 ``ModelRunnerFL``
+        # time; reuse the device-agnostic capture context that FL
         # resolves for this platform (FlagCX uses the accelerator stream APIs).
         if getattr(cudagraph_utils.graph_capture, "__name__", "") != getattr(
             fl_graph_capture, "__name__", None

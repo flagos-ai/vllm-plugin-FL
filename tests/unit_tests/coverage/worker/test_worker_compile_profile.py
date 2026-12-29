@@ -398,11 +398,27 @@ class TestProfileContract:
                 created.update(kw)
                 self._kw = kw
 
-            def start(self):
-                created["started"] = True
+            def set_output_name(self, name):
+                created["output"] = name
 
-        monkeypatch.setattr(worker_mod, "TorchProfilerWrapper", _FakeWrapper)
-        monkeypatch.setattr(worker_mod, "CudaProfilerWrapper", _FakeWrapper)
-        monkeypatch.setattr(worker_mod, "ProtonProfilerWrapper", _FakeWrapper)
-        worker_mod.WorkerFL.profile(w, is_start=True, profile_prefix="runA")
+            def set_profiler_kwargs(self, kwargs):
+                created["kwargs"] = kwargs
+
+            def start(self, **kwargs):
+                created["start"] = kwargs
+
+        from vllm.v1.worker import gpu_worker
+
+        monkeypatch.setattr(gpu_worker, "create_worker_profiler", _FakeWrapper)
+        worker_mod.WorkerFL.profile(
+            w,
+            is_start=True,
+            profile_prefix="runA",
+            delay_iterations=2,
+            max_iterations=4,
+            profiler_kwargs={"record_shapes": True},
+        )
+        assert created["output"] == "runA_rank0"
+        assert created["kwargs"] == {"record_shapes": True}
+        assert created["start"] == {"delay_iterations": 2, "max_iterations": 4}
         assert "runA" in created.get("worker_name", "")  # wrapper engaged
