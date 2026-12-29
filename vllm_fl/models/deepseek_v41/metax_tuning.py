@@ -13,6 +13,14 @@ USE_C550_DP8_1K_TUNING = os.environ.get("VLLM_FL_METAX_V41_TUNING_PROFILE") in (
 DEFAULT_SCALED_MM = (16, 32, 128)
 
 
+def native_mla_packing_rows(rows, heads, compressed):
+    # Only qualified TP8 packed-decode shapes select the larger gather tile.
+    lower = 32 if compressed else 64
+    if USE_C550_DP2_64K_TUNING and heads == 8 and lower <= rows <= 128:
+        return 16
+    return 8
+
+
 def use_native_mhc_pre(rows):
     # N<=128 is slower and N=256 is within timing noise. Preserve the tuned
     # FlagGems decode path; native pre has a clear gain from N=512 onward.

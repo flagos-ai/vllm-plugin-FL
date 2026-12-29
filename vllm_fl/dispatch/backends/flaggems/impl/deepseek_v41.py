@@ -15,6 +15,7 @@ from vllm_fl.models.deepseek_v41.metax_tuning import (
 
 # Required public arguments establish the exact installed dependency contract.
 V41_PUBLIC_OPERATORS = {
+    "expand_v41_pages": {"cache", "table", "lengths", "output", "pages", "offset"},
     "deepseek_v41_compress_norm": {
         "kv_score",
         "positions",
@@ -155,6 +156,7 @@ if USE_C550_DP2_64K_TUNING:
     V41_PUBLIC_OPERATORS["paged_mqa_logits"].update(
         ("selected_blocks", "compact_output", "compact_tile", "query_pair_plan")
     )
+    V41_PUBLIC_OPERATORS["v41_sparse_attention"].add("packing_block_rows")
     V41_PUBLIC_OPERATORS["mhc_pre_delayed"].add("projection_precision")
 
 
@@ -191,9 +193,19 @@ def _forward_public(op_name, *args, **kwargs):
 
 
 def _sparse_attention(
-    q, cache, indices, attn_sink, *, extra_cache=None, extra_indices=None
+    q,
+    cache,
+    indices,
+    attn_sink,
+    *,
+    extra_cache=None,
+    extra_indices=None,
+    topk_length=None,
+    extra_topk_length=None,
+    prefill_pages=None,
+    packing_block_rows=8,
 ):
-    """BF16 [tokens,1,64,512], packed FP8 pages and physical INT32 indices.
+    """BF16 [tokens,1,heads,512], packed FP8 pages and physical INT32 indices.
 
     Inputs encode causality; negative indices are skipped. Main SWA and
     optional compressed cache retain their independent physical block sizes.
@@ -204,6 +216,9 @@ def _sparse_attention(
     from flaggems_vllm.ops.flash_mla_with_kvcache import get_mla_metadata
 
     metadata, _ = get_mla_metadata()
+    packing = (
+        {"packing_block_rows": packing_block_rows} if packing_block_rows != 8 else {}
+    )
     output, _ = flash_mla_with_kvcache(
         q,
         cache,
@@ -215,9 +230,12 @@ def _sparse_attention(
         causal=False,
         is_fp8_kvcache=True,
         indices=indices,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
         attn_sink=attn_sink,
         extra_k_cache=extra_cache,
         extra_indices_in_kvcache=extra_indices,
+        **packing,
     )
     return output
 

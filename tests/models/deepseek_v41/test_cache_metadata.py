@@ -144,6 +144,65 @@ def test_causal_205_rows_after_full_batch(monkeypatch):
     assert (actual.context_lens[205:] == 0).all()
 
 
+def test_mixed_long_prefill_spans_use_batch_request_indices(monkeypatch):
+    from vllm_fl.models.deepseek_v41 import cache
+
+    monkeypatch.setattr(cache, "USE_C550_DP8_1K_TUNING", True)
+    device = torch.device("cuda")
+    spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=128,
+    )
+    owner = SimpleNamespace(
+        kind="swa",
+        kv_cache=torch.empty((600, 64, 584), dtype=torch.uint8, device=device),
+    )
+    cfg = SimpleNamespace(
+        attention_config=SimpleNamespace(use_non_causal=False),
+        compilation_config=SimpleNamespace(static_forward_context={"target": owner}),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        model_config=SimpleNamespace(max_model_len=32768),
+    )
+    builder = DeepseekV41CacheMetadataBuilder(spec, ["target"], cfg, device)
+    # AV redistributes the small verification requests on GPU. CPU keeps an
+    # even split; the following non-draft prefill starts after the same total.
+    query = torch.tensor([0, 3, 6, 1030], dtype=torch.int32)
+    gpu_query = torch.tensor([0, 1, 6, 1030], dtype=torch.int32, device=device)
+    lengths = torch.tensor([16385, 16389, 4096], dtype=torch.int32, device=device)
+    common = CommonAttentionMetadata(
+        query_start_loc=gpu_query,
+        query_start_loc_cpu=query,
+        seq_lens=lengths,
+        num_reqs=3,
+        num_actual_tokens=1030,
+        max_query_len=1024,
+        max_seq_len=16387,
+        block_table_tensor=torch.arange(512, dtype=torch.int32, device=device).repeat(
+            3, 1
+        ),
+        slot_mapping=torch.ones(1030, dtype=torch.int64, device=device),
+        causal=True,
+        positions=torch.cat(
+            (
+                torch.arange(16384, 16385, device=device),
+                torch.arange(16384, 16389, device=device),
+                torch.arange(3072, 4096, device=device),
+            )
+        ),
+    )
+    result = builder.build(0, common)
+    assert result.prefill_spans == ((2, 6, 1030),)
+    assert result.request_lens is lengths
+    assert (result.token_to_req[:1] == 0).all()
+    assert (result.token_to_req[1:6] == 1).all()
+    assert (result.token_to_req[6:] == 2).all()
+    # A padded eager batch must not expose hints for a different tensor extent.
+    assert result.for_num_tokens(2048).prefill_spans is None
+
+
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_index_table_prefix_keeps_full_slot_domain_and_graph_updates(ratio):
     from vllm_fl.models.deepseek_v41.attention_metadata import prepare_cache_metadata

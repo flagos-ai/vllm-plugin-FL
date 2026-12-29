@@ -39,6 +39,7 @@ from .config import (
     indexer_scratch_bytes,
     indexer_workspace_tokens,
     partition_indexer_queries,
+    small_head_attention,
 )
 from .indexer_entry import SHORT_CONTEXT_LIMIT
 from .metax_tuning import USE_C550_DP2_64K_TUNING, USE_C550_DP8_1K_TUNING
@@ -415,6 +416,7 @@ class DeepseekV41Attention(nn.Module):
             )
         self.layer_id = extract_layer_index(prefix)
         self.prefix, self.heads, self.eps = prefix, 64 // tp, c.rms_norm_eps
+        self.use_small_head_attention = small_head_attention(vllm_config)
         self.output_group_rank = get_tensor_model_parallel_rank() // max(
             1, tp // c.o_groups
         )
@@ -645,19 +647,38 @@ class DeepseekV41Attention(nn.Module):
                     physical,
                 )
                 extra_indices = physical[:, None, :]
-            q_padded = torch.zeros((n, 64, 512), device=q.device, dtype=q.dtype)
-            q_padded[:, : self.heads].copy_(q)
+            if (
+                USE_C550_DP8_1K_TUNING and self.heads == 32
+            ) or self.use_small_head_attention:
+                query, sink = q, self.attn_sink[: self.heads]
+            else:
+                query = torch.zeros((n, 64, 512), device=q.device, dtype=q.dtype)
+                query[:, : self.heads].copy_(q)
+                sink = self.attn_sink
             o = self.ops["v41_sparse_attention"](
-                q_padded[:, None],
+                query[:, None],
                 self.swa_cache_layer.as_attention_cache(),
                 swa.swa_indices,
-                self.attn_sink,
+                sink,
                 extra_cache=(
                     self.main_cache.as_attention_cache()
                     if self.main_cache is not None
                     else None
                 ),
                 extra_indices=extra_indices,
+                topk_length=swa.scan_lengths,
+                extra_topk_length=main.scan_lengths if main is not None else None,
+                prefill_pages=(
+                    (
+                        swa,
+                        main,
+                        self.indices[:n] if main is not None else swa.swa_indices[:, 0],
+                    )
+                    if swa.scan_lengths is not None
+                    and (self.heads == 32 or self.use_small_head_attention)
+                    and n >= 512
+                    else None
+                ),
             )[:, 0, : self.heads]
             # The public rotary operator requires a K head. Use a separate
             # meaningful copy; aliasing Q here would rotate that head twice.

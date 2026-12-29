@@ -70,6 +70,10 @@ def register_builtins(registry) -> None:
         grouped_bf16_linear,
         is_available as projections_available,
     )
+    from .impl.v41_sparse_attention import (
+        is_available as sparse_mla_available,
+        sparse_attention,
+    )
     from .impl.w4a8_moe import is_available as w4a8_available, w4a8_moe_experts
     from .impl.w8a8_linear import is_available as w8a8_available, w8a8_scaled_mm
 
@@ -105,6 +109,16 @@ def register_builtins(registry) -> None:
             impl_id="vendor.metax",
             kind=BackendImplKind.VENDOR,
             fn=_bind_is_available(bf16_linear_fp32, projections_available),
+            vendor="metax",
+            priority=BackendPriority.VENDOR,
+        ),
+        OpImpl(
+            op_name="v41_sparse_attention",
+            impl_id="vendor.metax",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(
+                sparse_attention, functools.partial(sparse_mla_available, is_avail)
+            ),
             vendor="metax",
             priority=BackendPriority.VENDOR,
         ),

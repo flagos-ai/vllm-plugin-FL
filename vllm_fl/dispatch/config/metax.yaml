@@ -40,6 +40,11 @@ op_backends:
   bf16_linear_fp32:
     - vendor:metax
     - flagos
+  # C550 native flat BF16 sparse prefill for dense, short-context MODEL1
+  # batches. The vendor path uses FGV for decode and other cache layouts.
+  v41_sparse_attention:
+    - vendor:metax
+    - flagos
   w8a8_scaled_mm:
     - vendor:metax
   w4a8_moe_experts:
