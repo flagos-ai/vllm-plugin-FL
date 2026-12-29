@@ -32,6 +32,10 @@ else:
     VllmConfig = None
     CacheDType = None
 
+from vllm_fl.models.hy4.compact915 import (
+    compact915_enabled,
+    validate_compact915_config,
+)
 from vllm_fl.utils import (
     SPLITTING_OPS,
     DeviceInfo,
@@ -215,7 +219,9 @@ class PlatformFL(Platform):
     torch_device_fn = device_info.torch_device_fn
     ray_device_key: str = "GPU"
     dist_backend: str = (
-        "flagcx" if _flagcx_backend_enabled() else dist_backend_dict.get(device_name, "nccl")
+        "flagcx"
+        if not (vendor_name == "metax" and compact915_enabled()) and _flagcx_backend_enabled()
+        else dist_backend_dict.get(device_name, "nccl")
     )
     # Dispatched per vendor via VENDOR_DEVICE_MAP so a logical device ID can be
     # translated into the ordinal visible to this process. Leaving the
@@ -489,6 +495,7 @@ class PlatformFL(Platform):
         from vllm_fl.models.glm5.runtime import validate_glm5_config
 
         validate_glm5_config(vllm_config)
+        validate_compact915_config(vllm_config, cls.vendor_name)
 
     @classmethod
     def get_attn_backend_cls(
@@ -590,6 +597,8 @@ class PlatformFL(Platform):
         if cls.dist_backend == "flagcx":
             logger.info("Using CommunicatorFL for communication.")
             return "vllm_fl.distributed.communicator.CommunicatorFL"  # noqa
+        elif cls.vendor_name == "metax" and compact915_enabled():
+            return "vllm_fl.distributed.hy4_collectives.MetaXCudaCommunicator"
         elif cls.vendor_name == "thead":
             return "vllm_fl.distributed.nccl_communicator.NcclCommunicatorFL"
         elif cls.vendor_name == "ascend":
@@ -755,6 +764,8 @@ class PlatformFL(Platform):
 
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
+        if cls.vendor_name == "metax" and compact915_enabled():
+            return True
         # PTPU: route collectives through torch.ops.vllm.* custom ops so that
         # Dynamo treats FlagCX/PCCL all-reduce as an opaque op (traced via its
         # fake impl only) instead of stepping into the real communicator, whose

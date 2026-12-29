@@ -59,6 +59,7 @@ from .attention import (
     is_skip_topk_indexer_weight,
     validate_hy4_parallel_config,
 )
+from .compact915 import compact915_enabled
 from .config import HYV4Config
 from .coverage import HY4LoadCoverage
 from .indexer import (
@@ -474,8 +475,11 @@ class HYV4Model(nn.Module):
         super().__init__()
         config = typing.cast(HYV4Config, vllm_config.model_config.hf_config)
         self.config = config
+        self.pp_topk_handoff = compact915_enabled(vllm_config)
         validate_hy4_parallel_config(
-            config, vllm_config.parallel_config.pipeline_parallel_size
+            config,
+            vllm_config.parallel_config.pipeline_parallel_size,
+            topk_handoff=self.pp_topk_handoff,
         )
         self.runtime_plan = prepare_hy4_runtime(vllm_config)
         self.topk_indices_buffer = torch.empty(
@@ -510,10 +514,25 @@ class HYV4Model(nn.Module):
         else:
             self.hc_head = PPMissingLayer()
             self.norm = PPMissingLayer()
-        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["streams"],
-            config.hc_mult * config.hidden_size,
+        if not self.pp_topk_handoff:
+            self.make_empty_intermediate_tensors = (
+                make_empty_intermediate_tensors_factory(
+                    ["streams"], config.hc_mult * config.hidden_size
+                )
+            )
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        topk = self.topk_indices_buffer
+        if batch_size > topk.shape[0] or topk.device != device:
+            raise ValueError("HY4 PP graph inputs must fit the local top-k buffer")
+        streams = torch.zeros(
+            (batch_size, self.config.hc_mult * self.config.hidden_size),
+            dtype=dtype,
+            device=device,
         )
+        return IntermediateTensors({"streams": streams, "hy4_topk": topk[:batch_size]})
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -543,12 +562,20 @@ class HYV4Model(nn.Module):
                 self.config.hc_mult,
                 self.config.hidden_size,
             )
+            if self.pp_topk_handoff:
+                self.topk_indices_buffer[: streams.shape[0]].copy_(
+                    intermediate_tensors["hy4_topk"]
+                )
 
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             streams = layer(positions, streams)
 
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"streams": streams.flatten(1)})
+            tensors = {"streams": streams.flatten(1)}
+            if self.pp_topk_handoff:
+                # The blocking PP send keeps this view alive until it is sent.
+                tensors["hy4_topk"] = self.topk_indices_buffer[: streams.shape[0]]
+            return IntermediateTensors(tensors)
         hidden_states = self.hc_head(streams)
         return self.norm(hidden_states)
 
