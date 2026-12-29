@@ -1,14 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
+import weakref
+
 import torch
+
 from vllm.v1.sample.logits_processor import LogitsProcessor
 from vllm.v1.sample.logits_processor.builtin import process_dict_updates
 
 from .policy import FSQ, VOCAB, blocked, selected_at
 
+_processors = weakref.WeakSet()
+
+
+def snapshot():
+    if len(_processors) != 1:
+        raise RuntimeError("Expected exactly one active local speech sampler")
+    (processor,) = _processors
+    return {
+        key: getattr(processor, key)
+        for key in ("calls", "masked", "started", "requests", "steps")
+    }
+
 
 class SpeechOnset(LogitsProcessor):
     def __init__(self, vllm_config, device, is_pin_memory):
+        _processors.add(self)
         self.entries = {}
         self.calls = 0
         self.masked = 0

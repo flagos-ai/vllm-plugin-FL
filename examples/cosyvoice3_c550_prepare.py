@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
+"""Prepare an offline CosyVoice3 X21-onset checkpoint in a MetaX environment.
+
+Start with the compatible C550 Python 3.12 base. Install the audio overlay
+with pip install --no-deps -r requirements/cosyvoice3-metax.txt inside a
+new venv created with --system-site-packages. Point COSYVOICE_ROOT at the
+pinned CosyVoice Git checkout with its Matcha-TTS submodule initialized.
+
+Use --export to create a missing vllm/ from the trusted 2512 checkpoint.
+Without --export this only verifies the inputs. All conversions use CPU.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from importlib import metadata
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+BASE = {
+    "vllm": "0.28.0+empty",
+    "torch": "2.10.0+metax3.8.2.2",
+    "torchaudio": "2.4.1+metax3.8.2.2",
+    "transformers": "5.17.0",
+    "numpy": "2.2.6",
+    "flag-gems": "5.5.0.dev0+gc2b27429b",
+    "flaggems-vllm": "0.3.0.dev1",
+    "flagtree": "0.7.0+metax",
+    "mcoplib": "0.4.13+gcdc10b7.maca3.8.2.6.torch2.10",
+    "safetensors": "0.8.0",
+}
+SOURCES = {
+    ".": "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc",
+    "third_party/Matcha-TTS": "dd9105b34bf2be2230f4aa1e4769fb586a3c824e",
+}
+CHECKSUMS = {
+    "cosyvoice3.yaml": "f5a6b2c6f05139d0f18861a1fe506f751e787026b77c05f7e8fef9f8a4405965",
+    "flow.pt": "a6fab32a7825e5b0bc855ddd948f8db9370b0a786fbc249caa4595e95b608e4b",
+    "hift.pt": "b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65",
+    "llm.pt": "69f43bd545131c30e98947fb360ea8b4dc9916d8e83dded7757c7ea4f5a24970",
+    "CosyVoice-BlankEN/config.json": "168aa1bd401abc3bc262ba15ba4e499627a8b4e006e9d050b47c22de20660185",
+    "campplus.onnx": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73",
+    "speech_tokenizer_v3.onnx": "23236a74175dbdda47afc66dbadd5bcb41303c467a57c261cb8539ad9db9208d",
+}
+EXPORTED = {
+    "config.json": "aa4bea08c646872576ca36c0ae52b0ac635e011d4a98549e13a609cf1c4712bb",
+    "model.safetensors": "87ec2da9eb953660a191e745563efc536fbdbdd08324c0f2bc6d02e004d6140e",
+}
+
+
+def verify_files(root, entries):
+    for name, expected in entries.items():
+        with (root / name).open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != expected:
+            raise ValueError(f"Checksum mismatch for {name}: {digest}")
+
+
+def check_environment(source):
+    lock = Path(__file__).resolve().parents[1] / "requirements/cosyvoice3-metax.txt"
+    versions = dict(BASE)
+    for row in lock.read_text().splitlines():
+        if row and not row.startswith("#"):
+            name, version = row.split("==")
+            versions[name] = version
+    bad = []
+    if sys.version_info[:3] != (3, 12, 11):
+        bad.append("Python 3.12.11")
+    for name, expected in versions.items():
+        try:
+            actual = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            actual = "missing"
+        if actual != expected:
+            bad.append(f"{name}=={expected} (found {actual})")
+    if bad:
+        raise RuntimeError("Expected R11 runtime: " + ", ".join(bad))
+    for subdir, rev in SOURCES.items():
+        repo = source / subdir
+        actual = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        if actual != rev:
+            raise RuntimeError(f"Expected {subdir} at {rev}, got {actual}")
+        subprocess.run(
+            ["git", "-C", str(repo), "diff", "--quiet", "HEAD", "--"], check=True
+        )
+
+
+def speech_config(base):
+    # Replace the text tokens and generation defaults with the speech vocabulary.
+    cfg = dict(base)
+    for key in ("bos_token_id", "eos_token_id", "torch_dtype"):
+        cfg.pop(key, None)
+    cfg.update(
+        vocab_size=6761,
+        tie_word_embeddings=False,
+        dtype="bfloat16",
+        use_bias=False,
+        sliding_window=None,
+        layer_types=["full_attention"] * cfg["num_hidden_layers"],
+        pad_token_id=None,
+        transformers_version=BASE["transformers"],
+        rope_parameters={"rope_type": "default", "rope_theta": cfg.pop("rope_theta")},
+    )
+    return cfg
+
+
+def speech_weights(source):
+    import torch
+
+    weights = {
+        key.removeprefix("llm.model."): value
+        for key, value in source.items()
+        if key.startswith("llm.model.model.layers.")
+    }
+    weights["model.norm.weight"] = source["llm.model.model.norm.weight"]
+    weights["model.embed_tokens.weight"] = source["speech_embedding.weight"]
+    weights["lm_head.weight"] = source["llm_decoder.weight"]
+    for key in ("model.embed_tokens.weight", "lm_head.weight"):
+        if tuple(weights[key].shape) != (6761, 896):
+            raise ValueError(f"Unexpected speech tensor {key}")
+    if len(weights) != 291:
+        raise ValueError(
+            "Expected all 24 Qwen2 layers plus final norm and speech heads"
+        )
+    return {
+        key: value.to(torch.bfloat16).contiguous() for key, value in weights.items()
+    }
+
+
+def export_model(root):
+    target = root / "vllm"
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("Refusing to replace an existing vllm/ export")
+    import torch
+    from safetensors.torch import save_file
+
+    base = json.loads((root / "CosyVoice-BlankEN/config.json").read_text())
+    source = torch.load(
+        root / "llm.pt", weights_only=True, map_location="cpu", mmap=True
+    )
+    # Publish only after both files match the known speech export byte-for-byte.
+    with TemporaryDirectory(dir=root) as work:
+        stage = Path(work) / "speech"
+        stage.mkdir()
+        (stage / "config.json").write_text(
+            json.dumps(speech_config(base), indent=2, sort_keys=True) + "\n"
+        )
+        save_file(
+            speech_weights(source),
+            str(stage / "model.safetensors"),
+            metadata={"format": "pt"},
+        )
+        verify_files(stage, EXPORTED)
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
+        stage.rename(target)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument("--source", type=Path, default=os.environ.get("COSYVOICE_ROOT"))
+    parser.add_argument("--export", action="store_true")
+    args = parser.parse_args()
+    if not args.source:
+        parser.error("Set COSYVOICE_ROOT or supply --source")
+    check_environment(args.source)
+    root = args.model_dir.resolve(strict=True)
+    verify_files(root, CHECKSUMS)
+    if args.export:
+        export_model(root)
+    verify_files(root / "vllm", EXPORTED)
+    print("CosyVoice3 R11 runtime, source revisions and checkpoint verified")
+
+
+if __name__ == "__main__":
+    main()

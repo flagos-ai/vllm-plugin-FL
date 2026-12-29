@@ -12,15 +12,61 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--load-only", action="store_true")
+    parser.add_argument("--profile", choices=("r11", "baseline"), default="r11")
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--seedtts-en",
+        action="store_true",
+        help="Verify the matching Seed-TTS English manifest, prompt audio and R11 C16 profile before measuring",
+    )
+    parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--prompt-wav", type=Path)
     parser.add_argument("--prompt-text")
     parser.add_argument("--text")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if not args.load_only and not all(
-        (args.prompt_wav, args.prompt_text, args.text, args.output)
+    if args.seedtts_en and (
+        not args.manifest or args.concurrency != 16 or args.profile != "r11"
     ):
+        parser.error(
+            "--seedtts-en requires --manifest, --profile r11 and --concurrency 16"
+        )
+    single = (args.prompt_wav, args.prompt_text, args.text, args.output)
+    if args.load_only:
+        if any(single) or args.manifest or args.output_dir:
+            parser.error("--load-only cannot synthesize audio")
+    elif args.manifest:
+        if (
+            any(single)
+            or not args.output_dir
+            or args.output_dir.exists()
+            or args.concurrency < 1
+        ):
+            parser.error(
+                "use --manifest with a new --output-dir and positive --concurrency"
+            )
+    elif not all(single) or args.output_dir:
         parser.error("supply --load-only or all four synthesis arguments")
+    elif (
+        not args.prompt_wav.is_file()
+        or args.output.exists()
+        or args.output.suffix.lower() != ".wav"
+    ):
+        parser.error("provide a local prompt and a new WAV output")
+    if not (args.model_dir / "vllm" / "config.json").is_file():
+        parser.error("provide a local checkpoint with a pre-exported speech LM")
+    if args.profile == "r11":
+        os.environ.update(
+            OMP_NUM_THREADS="1",
+            MKL_NUM_THREADS="1",
+            OPENBLAS_NUM_THREADS="1",
+            VLLM_FL_FLAGOS_WHITELIST="rms_norm,silu_and_mul,gelu_and_mul",
+            HF_HUB_OFFLINE="1",
+            VLLM_NO_USAGE_STATS="1",
+        )
+        os.environ.pop("VLLM_FL_FLAGOS_BLACKLIST", None)
+        os.environ.pop("VLLM_FL_FLAGOS_BLACKLIST_APPEND", None)
     os.environ.update(
         GEMS_VENDOR="metax",
         VLLM_PLUGINS="fl",
@@ -34,25 +80,51 @@ def main():
 
     if torch.cuda.device_count() != 1 or "C550" not in torch.cuda.get_device_name(0):
         parser.error("expose one MetaX C550")
+    from vllm_fl.models.cosyvoice3.batch import (
+        benchmark,
+        check_seedtts_en,
+        read_manifest,
+        synthesize,
+    )
     from vllm_fl.models.cosyvoice3.engine import load
 
+    if args.manifest:
+        rows = read_manifest(args.manifest)
+        if args.seedtts_en:
+            check_seedtts_en(args.manifest, rows)
+        if args.concurrency > len(rows):
+            parser.error("concurrency exceeds the number of input rows")
+    if args.profile == "r11":
+        from cosyvoice.utils.common import set_all_random_seed
+
+        torch.set_num_threads(1)
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        set_all_random_seed(20261110)
+
     model = load(args.model_dir)
+    if args.profile == "r11":
+        from vllm_fl.models.cosyvoice3.r11 import install
+
+        install(model)
     print("CosyVoice3 ready (FL TP1, 24000 Hz)", flush=True)
     if args.load_only:
         return
+    if args.manifest:
+        benchmark(
+            model,
+            rows,
+            args.concurrency,
+            args.output_dir,
+            profile=args.profile,
+            reference=args.seedtts_en,
+        )
+        return
     import soundfile as sf
 
-    prompt = "You are a helpful assistant.<|endofprompt|>" + args.prompt_text
-    chunks = [
-        part["tts_speech"].detach().cpu().float()
-        for part in model.inference_zero_shot(
-            args.text, prompt, str(args.prompt_wav), stream=False
-        )
-    ]
-    audio = torch.cat(chunks, dim=1)
-    if audio.shape[0] != 1 or not audio.numel() or not torch.isfinite(audio).all():
-        raise RuntimeError("expected a finite, non-empty mono waveform")
-    sf.write(str(args.output), audio[0].numpy(), model.sample_rate, subtype="FLOAT")
+    audio = synthesize(model, args.prompt_text, args.prompt_wav, args.text)
+    sf.write(str(args.output), audio, model.sample_rate, subtype="FLOAT")
 
 
 if __name__ == "__main__":
