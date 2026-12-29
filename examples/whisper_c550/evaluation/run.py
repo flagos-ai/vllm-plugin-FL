@@ -14,6 +14,7 @@ def main():
     args = p.parse_args()
     dest = Path("/results")
     summary = {}
+    targets = {"librispeech-test-clean": 95.49, "aishell1-test": 90.72}
     for name, language, count in (
         ("librispeech-test-clean", "en", 2620),
         ("aishell1-test", "zh", 7176),
@@ -54,6 +55,12 @@ def main():
             check=True,
         )
         score = json.loads((dest / name / "result.json").read_text())["score"]
+        if (
+            score["total_samples"] != count
+            or score["errors"]
+            or not 0 <= score["wer_percent"] < float("inf")
+        ):
+            raise ValueError(f"Incomplete or invalid ASR score: {name}")
         summary[name] = {
             "count": count,
             "errors": score["errors"],
@@ -61,6 +68,9 @@ def main():
         }
         (dest / "scores.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary))
+    for name, ref in targets.items():
+        if summary[name]["correctness_percent"] <= ref * 0.95:
+            raise SystemExit(f"{name} missed the reference target")
 
 
 if __name__ == "__main__":

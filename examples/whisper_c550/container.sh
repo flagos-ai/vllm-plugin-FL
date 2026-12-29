@@ -7,6 +7,8 @@ mode=${1:-serve}
 case "$mode" in
     --help)
         cat <<'HELP'
+python3 examples/whisper_c550/prepare.py model /path/to/whisper-large-v3
+python3 examples/whisper_c550/prepare.py test-clean /path/to/audio  # benchmark and traces only
 docker build --pull -f examples/whisper_c550/Dockerfile -t whisper-wc81a .
 MODEL_PATH=/path/to/whisper-large-v3 GPU=0 PORT=18783 bash examples/whisper_c550/container.sh [check|serve|profile]
 check stops after HTTP 200 from /health. The other modes serve until Ctrl+C.

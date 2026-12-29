@@ -12,7 +12,45 @@ bench = runpy.run_path(str(EXAMPLE / "benchmark.py"))
 trace = runpy.run_path(str(EXAMPLE / "capture.py"))
 
 
+review = runpy.run_path(str(EXAMPLE / "review.py"))
+prepare = runpy.run_path(str(EXAMPLE / "prepare.py"))
+
+
 class TestReplay(unittest.TestCase):
+    def test_review_requires_evidence_for_both_windows(self):
+        rows = [
+            dict(
+                id=i,
+                function=op,
+                single="hit",
+                single_evidence="a",
+                eight="hit",
+                eight_evidence="b",
+            )
+            for i, op in review["OPS"].items()
+        ]
+        self.assertEqual(review["check"](rows)["total"], 37)
+        self.assertEqual(review["check"](rows)["excluding_fill"], 36 / 37)
+        for row in rows[:8]:
+            row["eight"] = "mixed"
+        self.assertFalse(review["check"](rows)["passed"])
+        rows[0]["eight_evidence"] = ""
+        with self.assertRaises(ValueError):
+            review["check"](rows)
+        with self.assertRaises(ValueError):
+            review["check"](rows[1:])
+
+    def test_verify_only_never_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                prepare["corpus"](folder, True)
+            self.assertEqual(list(folder.iterdir()), [])
+            (folder / "test-clean.tar.gz").write_bytes(b"incorrect")
+            with self.assertRaises(ValueError):
+                prepare["corpus"](folder, False)
+            self.assertEqual((folder / "test-clean.tar.gz").read_bytes(), b"incorrect")
+
     def test_frozen_load(self):
         argv = bench["build"](
             Path("weights"), "http://localhost:8000", Path("artifacts"), 2

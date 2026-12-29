@@ -35,7 +35,12 @@ def parse(path):
     return {"text": text, "usage": usage[-1]}
 
 
-def capture(base, dataset, out):
+def sha256(file):
+    with file.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def capture(base, dataset, out, trace_dir=None):
     import soundfile as sf
 
     out.mkdir(parents=True, exist_ok=False)
@@ -44,6 +49,18 @@ def capture(base, dataset, out):
     for group, subset in (("single", (14,)), ("eight", range(8))):
         folder = out / group
         folder.mkdir()
+
+        def traces():
+            if trace_dir is None:
+                return set()
+            return {
+                x
+                for x in trace_dir.rglob("*.pt.trace.json*")
+                if x.is_file()
+                and x.name.endswith((".json", ".json.gz"))
+                and not x.name.startswith("graph_capture_")
+            }
+
         inputs = []
         for idx in subset:
             name = f"1089-134686-{idx:04}"
@@ -90,6 +107,7 @@ def capture(base, dataset, out):
         subprocess.run(
             [*curl, base + "/metrics", "-o", str(folder / "before.metrics")], check=True
         )
+        before = traces()
         subprocess.run([*curl, "-X", "POST", base + "/start_profile"], check=True)
         try:
             measured = batch("measured")
@@ -98,7 +116,19 @@ def capture(base, dataset, out):
         subprocess.run(
             [*curl, base + "/metrics", "-o", str(folder / "after.metrics")], check=True
         )
-        (folder / "responses.json").write_text(json.dumps(measured, indent=2))
+        responses = folder / "responses.json"
+        responses.write_text(json.dumps(measured, indent=2))
+        if trace_dir is not None:
+            (trace,) = traces() - before
+            if not trace.stat().st_size:
+                raise ValueError("Empty rank trace")
+            proof = dict(
+                file=str(trace.relative_to(trace_dir)),
+                sha256=sha256(trace),
+                responses=sha256(responses),
+                count=len(measured),
+            )
+            (folder / "proof.json").write_text(json.dumps(proof, indent=2))
 
 
 if __name__ == "__main__":
@@ -107,8 +137,13 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--url", default="http://127.0.0.1:18783")
     parser.add_argument("--reference", type=Path)
+    parser.add_argument(
+        "--trace-dir",
+        type=Path,
+        help="Server profiler output mounted read-only to this client",
+    )
     args = parser.parse_args()
-    capture(args.url.rstrip("/"), args.test_clean, args.output)
+    capture(args.url.rstrip("/"), args.test_clean, args.output, args.trace_dir)
     if args.reference:
         for group in ("single", "eight"):
             file = Path(group) / "responses.json"

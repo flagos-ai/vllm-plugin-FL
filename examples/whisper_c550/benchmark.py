@@ -2,6 +2,7 @@
 """Reproduce both LibriSpeech rounds against an existing wc81a server."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -109,6 +110,14 @@ def main():
         math.fsum(sf.info(p).duration for p in files), DURATION, rel_tol=0, abs_tol=1e-7
     ):
         parser.error("Unexpected test-clean duration")
+    # Compare identities and order independently of the host mount point.
+    root = args.test_clean.resolve()
+    manifest = "\n".join(p.relative_to(root).as_posix() for p in files)
+    if (
+        hashlib.sha256(manifest.encode()).hexdigest()
+        != "7b33d542aee407ca87dd0cfa27f18d957d7907890e13a91df7c719fb327a97f5"
+    ):
+        parser.error("Unexpected test-clean file IDs or ordering")
     folder.mkdir(parents=True, exist_ok=False)
     (folder / "real.jsonl").write_text(
         "".join(json.dumps({"prompt": "", "audio": str(p)}) + "\n" for p in files)
@@ -126,6 +135,8 @@ def main():
         rows.append(validate(json.loads((folder / f"c128_round{i}.json").read_text())))
         print(json.dumps(rows[-1]), flush=True)
     (folder / "summary.json").write_text(json.dumps(rows, indent=2))
+    if rows[-1]["RTFx"] < 0.8 * 733.56769258 / 3.499:
+        raise SystemExit("Second round missed the wc81a runtime target")
 
 
 if __name__ == "__main__":
