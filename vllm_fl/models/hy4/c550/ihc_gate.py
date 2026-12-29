@@ -60,7 +60,7 @@ class _Handle:
 
 
 def decode_gate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Apply exactly the Final FP32 small iHC SGEMM, with a per-thread handle."""
+    """Project the Final FP32 iHC gate on the current per-thread handle."""
     if not (
         x.is_cuda
         and x.ndim == 2
@@ -75,7 +75,16 @@ def decode_gate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.linear(x, weight)
     rows, width = x.shape
     n = weight.shape[0]
-    out = x.new_empty((rows, n))
+    # mcBLAS on C550 takes a slow path for odd M > 1 at K=24576, N=8.
+    # Duplicate one valid row only for this independent row projection.
+    # Keep the real batch size for the graph, normalization and PP handoff.
+    gemm_rows = rows + int(rows > 1 and rows % 2 == 1)
+    if gemm_rows != rows:
+        padded = x.new_empty((gemm_rows, width))
+        padded[:rows].copy_(x)
+        padded[rows:].copy_(x[:1])
+        x = padded
+    out = x.new_empty((gemm_rows, n))
     with torch.cuda.device(x.device):
         if not hasattr(_state, "handles"):
             _state.handles = {}
@@ -94,14 +103,14 @@ def decode_gate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if handle.stream != stream:
             _check(lib.mcblasSetStream(handle.value, stream), "mcblasSetStream")
             handle.stream = stream
-        # The [n, rows] column-major result aliases [rows, n] row-major.
+        # The [n, gemm_rows] column-major output aliases a row-major matrix.
         _check(
             lib.mcblasSgemm(
                 handle.value,
                 1,
                 0,
                 n,
-                rows,
+                gemm_rows,
                 width,
                 ct.byref(_alpha),
                 weight.data_ptr(),
@@ -114,4 +123,4 @@ def decode_gate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             ),
             "mcblasSgemm",
         )
-    return out
+    return out if gemm_rows == rows else out[:rows]

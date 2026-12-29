@@ -112,6 +112,45 @@ class TestDecodeGate(unittest.TestCase):
         )
         self.fallback.assert_not_called()
 
+    def test_only_odd_multirow_gates_copy_one_row(self):
+        for rows in range(1, 65):
+            with self.subTest(rows=rows):
+                x = MagicMock(
+                    is_cuda=True,
+                    device=0,
+                    dtype=self.w.dtype,
+                    ndim=2,
+                    shape=(rows, 24576),
+                )
+                x.is_contiguous.return_value = True
+                padding = rows > 1 and rows % 2 == 1
+                workspace, dest = MagicMock(), MagicMock()
+                x.new_empty.return_value = workspace if padding else dest
+                workspace.new_empty.return_value = dest
+                result = self.decode(x, self.w)
+                argv = self.handle.lib.mcblasSgemm.call_args.args
+                self.assertEqual(argv[1:6], (1, 0, 8, rows + int(padding), 24576))
+                self.assertEqual(argv[12], dest.data_ptr())
+                if padding:
+                    x.new_empty.assert_called_once_with((rows + 1, 24576))
+                    workspace.new_empty.assert_called_once_with((rows + 1, 8))
+                    self.assertEqual(argv[9], workspace.data_ptr())
+                    self.assertEqual(
+                        workspace.__getitem__.call_args_list,
+                        [call(slice(None, rows)), call(slice(rows, None))],
+                    )
+                    self.assertEqual(
+                        workspace.__getitem__.return_value.copy_.call_count, 2
+                    )
+                    x.__getitem__.assert_called_once_with(slice(None, 1))
+                    dest.__getitem__.assert_called_once_with(slice(None, rows))
+                    self.assertIs(result, dest.__getitem__.return_value)
+                else:
+                    self.assertEqual(argv[9], x.data_ptr())
+                    x.new_empty.assert_called_once_with((rows, 8))
+                    self.assertIs(result, dest)
+        self.fallback.assert_not_called()
+
     def test_outside_decode_contract_uses_linear(self):
         self.x.shape = (64, 24576)
         for obj, key, value in (
@@ -276,11 +315,14 @@ class TestPrefillHC(unittest.TestCase):
                     conn.read(x)
                     head(x)
                     call_gate.assert_called_once()
-                gate = ihc_gate.decode_gate(flat, conn.hc_fn)
                 ref = flat.cpu().double() @ conn.hc_fn.cpu().double().T
-                torch.testing.assert_close(
-                    gate.cpu(), ref.float(), rtol=2e-5, atol=1e-4
-                )
+                for n in (1, 3, 15, 16, 17, 18, 19, 31, 32, 33, 63, 64):
+                    with self.subTest(rows=n):
+                        gate = ihc_gate.decode_gate(flat[:n], conn.hc_fn)
+                        self.assertEqual(gate.shape, (n, 8))
+                        torch.testing.assert_close(
+                            gate.cpu(), ref[:n].float(), rtol=2e-5, atol=1e-4
+                        )
             for rows, width in ((65, 1), (2048 if device != "cpu" else 256, 4)):
                 with self.subTest(rows=rows, width=width):
                     x = (

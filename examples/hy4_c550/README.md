@@ -51,7 +51,9 @@ residual and converting to BF16. Neither input is overwritten.
 The 4K spatial prefill path borrows the same pool after any decode prefix.
 It clears the page bitmap at every call and resets hit counts per wave.
 A 17-row capture complements the 16-row graph for PP2 batches with 33
-active decodes. The sequence limit, batch budget and watermark are unchanged.
+active decodes. The iHC gate projects an extra row for odd batches above one
+row, then discards it. Only this FP32 GEMM changes shape. Actual token
+counts, graph sizes, sequence limit, batch budget and watermark are unchanged.
 
 For 1–64 rows the inference path can use mcBLAS SGEMM for the eight read
 and write gates. It requires contiguous FP32 inputs and weights on the

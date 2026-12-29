@@ -147,8 +147,13 @@ are needed. Keep provider upgrades separate from numerical validation.
 - **Hyper-connections.** These changes are separate from the 23 IDs.
   For 1–64 rows the [gate projection](../vllm_fl/models/hy4/c550/ihc_gate.py)
   uses mcBLAS SGEMM on the current stream for contiguous same-device FP32
-  operands with weight shape `[8, 24576]`. The final head uses the ordinary
-  projection. For BF16 streams shaped `[T, 4, 6144]` with `T > 64` and
+  operands with weight shape `[8, 24576]`. On C550 odd multirow
+  projections take a much slower mcBLAS path. Only for this GEMM the
+  implementation appends a copy of row zero, then returns just the real
+  rows. A 17-row graph still processes 17 tokens. Single rows and even
+  counts keep the direct launch. Different GEMM kernels may round FP32
+  accumulation differently. Check the projection against an FP64 reference.
+  The final head uses the ordinary projection. For BF16 streams shaped `[T, 4, 6144]` with `T > 64` and
   gradients disabled, the projection temporarily borrows the V1 workspace.
   The read, write and final head operate on balanced blocks of at most
   256 rows. An FP32 product is stored before the residual addition to
