@@ -211,12 +211,13 @@ def pad_ascend_v2_decode_metadata(
     common_attn_metadata,
     query_start_loc_cpu: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
+    width: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Give native fixed-size decode graphs one safe query per padded row.
+    """Give each padded row a full query group for fixed-size decode graphs.
 
     V2's shared buffers represent inactive rows with zero queries and KV
     length zero. Native attention's captured TND shape includes those padded
-    query tokens. Use private metadata with one-token null-block rows while
+    query tokens. Use private metadata with full-width null-block rows while
     preserving upstream buffers, GDN indices and negative cache-write slots.
     """
     num_reqs = common_attn_metadata.num_reqs
@@ -229,16 +230,21 @@ def pad_ascend_v2_decode_metadata(
     query_lens = query_start_loc_cpu.diff()
     active_reqs = int((query_lens != 0).sum())
     if (
-        missing_queries != num_reqs - active_reqs
-        or not torch.all(query_lens[:active_reqs] == 1)
+        missing_queries != (num_reqs - active_reqs) * width
+        or not torch.all(query_lens[:active_reqs] == width)
         or not torch.all(query_lens[active_reqs:] == 0)
     ):
         raise ValueError("Ascend V2 decode padding requires trailing empty requests")
-    padded_query_start_loc = torch.arange(
-        num_reqs + 1, dtype=query_start_loc_cpu.dtype, device=query_start_loc_cpu.device
+    padded_query_start_loc = (
+        torch.arange(
+            num_reqs + 1,
+            dtype=query_start_loc_cpu.dtype,
+            device=query_start_loc_cpu.device,
+        )
+        * width
     )
     padded_seq_lens = seq_lens_cpu.clone()
-    padded_seq_lens[active_reqs:] = 1
+    padded_seq_lens[active_reqs:] = width
     return padded_query_start_loc, padded_seq_lens
 
 
@@ -324,6 +330,7 @@ class AscendMetadata:
 
     causal: bool = True
     model_runner_type: str = ""
+    draft_capture: bool = False
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -440,12 +447,24 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 getattr(self.speculative_config, "method", None),
             )
         assert attn_state is not None, "Ascend metadata requires an attention state"
+        width = 1
         if (
             getattr(self.vllm_config, "use_v2_model_runner", False)
-            and attn_state == AscendAttentionState.DecodeOnly
+            and getattr(self.speculative_config, "method", None) == "mtp"
+            and attn_state == AscendAttentionState.ChunkedPrefill
+        ):
+            lengths = query_start_loc_cpu[: num_reqs + 1].diff()
+            width = self.speculative_config.num_speculative_tokens + 1
+            if torch.all((lengths == width) | (lengths == 0)) and torch.all(
+                seq_lens[lengths != 0] > width
+            ):
+                attn_state = AscendAttentionState.SpecDecoding
+        if getattr(self.vllm_config, "use_v2_model_runner", False) and attn_state in (
+            AscendAttentionState.DecodeOnly,
+            AscendAttentionState.SpecDecoding,
         ):
             query_start_loc_cpu, seq_lens = pad_ascend_v2_decode_metadata(
-                common_attn_metadata, query_start_loc_cpu, seq_lens
+                common_attn_metadata, query_start_loc_cpu, seq_lens, width
             )
 
         # Create attention mask based on state
@@ -759,7 +778,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
                         f"{param.layer_name!r}"
                     )
                 live = metadata[param.layer_name]
-                if live.attn_state != AscendAttentionState.DecodeOnly:
+                if live.attn_state != AscendAttentionState.DecodeOnly and not (
+                    live.attn_state == AscendAttentionState.SpecDecoding
+                    and not isinstance(param, PagedAttentionGraphParam)
+                    and getattr(vllm_config.speculative_config, "method", None) == "mtp"
+                ):
                     raise NotImplementedError(
                         "Ascend FULL graph task update currently supports only "
                         "regular DecodeOnly attention"
@@ -919,7 +942,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
     ) -> torch.Tensor:
         """Forward pass using fused_infer_attention_score."""
         forward_context = get_forward_context()
-        if getattr(forward_context, "capturing", False):
+        if getattr(forward_context, "capturing", False) or getattr(
+            attn_metadata, "draft_capture", False
+        ):
             return self._capture_fused_infer_attention(
                 query, key, value, attn_metadata, output, layer
             )
@@ -967,7 +992,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         layer: AttentionLayer | None,
     ) -> str:
-        if self.vllm_config.speculative_config is not None:
+        if self.vllm_config.speculative_config is not None and not (
+            getattr(self.vllm_config, "use_v2_model_runner", False)
+            and getattr(self.vllm_config.speculative_config, "method", None) == "mtp"
+        ):
             raise NotImplementedError(
                 "Ascend FULL graph task capture does not yet support "
                 "speculative attention in FL"

@@ -202,6 +202,7 @@ class AscendV2GraphTests(unittest.TestCase):
             "AttentionGroup": object,
             "IntermediateTensors": object,
             "ModelCudaGraphManager": _UpstreamManager,
+            "uses_dense_hybrid_cache": lambda config: config.is_hybrid,
             "GraphRuntimeController": lambda **kwargs: _Runtime(self.events),
             "set_current_vllm_config": lambda config: nullcontext(),
             "set_forward_context": set_forward_context,
@@ -460,13 +461,40 @@ class AscendV2GraphTests(unittest.TestCase):
         exec(compile(module, str(source), "exec"), namespace)
         config = SimpleNamespace(
             use_v2_model_runner=True,
+            speculative_config=None,
             compilation_config=SimpleNamespace(cudagraph_mode=_Mode.FULL_DECODE_ONLY),
             model_config=object(),
             kv_transfer_config=None,
         )
         actual = namespace["RunnerUnderTest"](config, SimpleNamespace(type="npu"))
         self.assertTrue(actual.base_initialized)
+        self.assertFalse(actual._use_mtp_sampling)
         self.assertFalse(hasattr(actual, "model_state"))
+
+    def test_mtp_bridge_only_stages_fixed_width_verification(self):
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=3,
+                uses_dynamic_speculative_decoding=lambda: False,
+            ),
+            model_config=SimpleNamespace(is_hybrid=True),
+            parallel_config=SimpleNamespace(use_ubatching=False),
+            descriptors=[],
+        )
+        manager = self.manager_type(
+            config, SimpleNamespace(type="npu"), _Mode.FULL_DECODE_ONLY
+        )
+        state = SimpleNamespace(prepare_attn=lambda *_: {"layer": "metadata"})
+        self.bridge(state, lambda: manager)
+        batch = SimpleNamespace(
+            num_reqs=2, num_scheduled_tokens=[4, 3], decode_graph_eligible=True
+        )
+        with self.assertRaises(ValueError):
+            state.prepare_attn(batch, _Mode.FULL)
+        self.assertIsNone(manager._pending_metadata)
+        batch.num_scheduled_tokens = [4, 4]
+        self.assertIs(state.prepare_attn(batch, _Mode.FULL), manager._pending_metadata)
 
     def test_unsupported_modes_are_rejected_without_affecting_none(self):
         with self.assertRaisesRegex(NotImplementedError, "NONE/FULL_DECODE_ONLY"):

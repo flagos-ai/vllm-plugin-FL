@@ -9,6 +9,7 @@ This module registers all VENDOR (Ascend) implementations.
 from __future__ import annotations
 
 import functools
+from types import SimpleNamespace
 
 import torch
 
@@ -56,6 +57,18 @@ def _w8a8_moe_experts(*, w1_bias, w2_bias, **kwargs):
     return implementation(w1_bias=w1_bias, w2_bias=w2_bias, **kwargs)
 
 
+def _mtp_rejection_sample(target_logits, draft_logits, **kwargs):
+    from flaggems_vllm import rejection_sample
+
+    # vLLM 0.32 stores a replicated tensor indexed directly by request slot.
+    cache = (
+        None
+        if draft_logits is None
+        else SimpleNamespace(values=draft_logits, row_mapping=None)
+    )
+    return rejection_sample(target_logits, cache, **kwargs)
+
+
 def register_builtins(registry: OpRegistry) -> None:
     """
     Register all Ascend (VENDOR) operator implementations.
@@ -69,6 +82,14 @@ def register_builtins(registry: OpRegistry) -> None:
     is_avail = backend.is_available
 
     impls = [
+        OpImpl(
+            op_name="mtp_rejection_sample",
+            impl_id="vendor.ascend",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(_mtp_rejection_sample, is_avail),
+            vendor="ascend",
+            priority=BackendPriority.VENDOR,
+        ),
         OpImpl(
             op_name="topk_softmax",
             impl_id="vendor.ascend",

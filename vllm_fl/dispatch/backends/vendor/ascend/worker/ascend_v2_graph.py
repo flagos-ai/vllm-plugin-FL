@@ -46,6 +46,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_fl.compilation.graph_runtime import GraphRuntimeController
+from vllm_fl.kv_cache.ascend.hybrid import uses_dense_hybrid_cache
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
 logger = init_logger("vllm.ascend.v2_graph")
 
 
-def _validate_uniform_decode_batch(input_batch):
+def _validate_uniform_decode_batch(input_batch, width=1):
     # The upstream dispatcher permits one-token prompt extensions only when
     # they have existing context. Do not turn a new prompt or longer prefill
     # into a graph decode merely because a FULL descriptor was selected.
@@ -62,8 +63,10 @@ def _validate_uniform_decode_batch(input_batch):
     scheduled = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
     if len(scheduled) == 0:
         raise ValueError("Ascend V2 decode graph requires active requests")
-    if any(int(length) != 1 for length in scheduled):
-        raise ValueError("Ascend V2 decode graph requires one query per active request")
+    if any(int(length) != width for length in scheduled):
+        raise ValueError(
+            "Ascend V2 decode graph requires one query group of the configured width per active request"
+        )
 
 
 def install_graph_metadata_bridge(model_state, manager_getter):
@@ -76,13 +79,13 @@ def install_graph_metadata_bridge(model_state, manager_getter):
     def prepare_attn(*args, **kwargs):
         mode = kwargs.get("cudagraph_mode", args[1] if len(args) > 1 else None)
         if mode == CUDAGraphMode.FULL:
-            input_batch = kwargs.get("input_batch", args[0] if args else None)
-            _validate_uniform_decode_batch(input_batch)
-        metadata = original(*args, **kwargs)
-        if mode == CUDAGraphMode.FULL:
             manager = manager_getter()
             if not isinstance(manager, AscendModelGraphManager):
                 raise RuntimeError("Ascend FULL metadata has no graph manager")
+            input_batch = kwargs.get("input_batch", args[0] if args else None)
+            _validate_uniform_decode_batch(input_batch, manager.verification_width)
+        metadata = original(*args, **kwargs)
+        if mode == CUDAGraphMode.FULL:
             manager.stage_replay_metadata(metadata)
         return metadata
 
@@ -90,25 +93,10 @@ def install_graph_metadata_bridge(model_state, manager_getter):
     model_state.prepare_attn = prepare_attn
 
 
-class AscendModelGraphManager(ModelCudaGraphManager):
-    """Keep V2 dispatch and persistent outputs; specialize NPU capture/replay."""
+class AscendGraphMixin:
+    """NPU graph capture, attention updates and lifecycle shared by V2 runners."""
 
-    def __init__(
-        self, vllm_config: VllmConfig, device, cudagraph_mode, *args, **kwargs
-    ):
-        if cudagraph_mode not in (
-            CUDAGraphMode.NONE,
-            CUDAGraphMode.FULL_DECODE_ONLY,
-        ):
-            raise NotImplementedError("Ascend V2 supports NONE/FULL_DECODE_ONLY graphs")
-        if device.type != "npu":
-            raise ValueError("Ascend graph manager requires an NPU")
-        if cudagraph_mode != CUDAGraphMode.NONE:
-            if vllm_config.speculative_config is not None:
-                raise NotImplementedError("Ascend V2 graphs do not support speculation")
-            if vllm_config.parallel_config.use_ubatching:
-                raise NotImplementedError("Ascend V2 graphs do not support ubatching")
-        super().__init__(vllm_config, device, cudagraph_mode, *args, **kwargs)
+    def _init_npu_graphs(self, vllm_config):
         self.runtime = GraphRuntimeController(vllm_config=vllm_config)
         self._capturing = False
         self._capture_has_lora = False
@@ -120,8 +108,12 @@ class AscendModelGraphManager(ModelCudaGraphManager):
         self.replay_count = 0
         self.replay_counts = {}
 
-    def stage_replay_metadata(self, metadata):
-        self._pending_metadata = metadata
+    def _descriptor(self, desc):
+        return BatchDescriptor(
+            num_tokens=desc.num_tokens,
+            has_lora=self._capture_has_lora,
+            num_active_loras=desc.num_active_loras,
+        )
 
     def _capture_graphs(self, create_forward_fn: CreateForwardFn, progress_bar_desc):
         if any(mode != CUDAGraphMode.FULL for mode in self._capture_descs):
@@ -162,13 +154,7 @@ class AscendModelGraphManager(ModelCudaGraphManager):
                     if self._capture_mem_samples is not None:
                         torch.npu.synchronize(self.device)
                         free_before = torch.npu.mem_get_info(self.device)[0]
-                    context = SimpleNamespace(
-                        batch_descriptor=BatchDescriptor(
-                            num_tokens=desc.num_tokens,
-                            has_lora=self._capture_has_lora,
-                            num_active_loras=desc.num_active_loras,
-                        )
-                    )
+                    context = SimpleNamespace(batch_descriptor=self._descriptor(desc))
                     with (
                         self.runtime.capture_scope(context),
                         capture_pool(self.pool, self.vllm_config) as pool,
@@ -192,6 +178,83 @@ class AscendModelGraphManager(ModelCudaGraphManager):
         finally:
             original_stream.wait_stream(capture_stream)
         self._graphs_captured = True
+
+    def _replay(self, desc, metadata):
+        context = SimpleNamespace(
+            batch_descriptor=self._descriptor(desc),
+            attn_metadata=metadata,
+        )
+        with self.runtime.replay_scope(context):
+            output = super().run_fullgraph(desc)
+        # Keep cross-stream task-update inputs alive until the next replay's
+        # synchronization, even if their metadata object was freshly allocated.
+        self._last_replay_metadata = metadata
+        self.replay_count += 1
+        self.replay_counts[desc] = self.replay_counts.get(desc, 0) + 1
+        logger.debug("Ascend V2 graph replayed: %s (count=%d)", desc, self.replay_count)
+        return output
+
+    def graph_statistics(self):
+        """Return direct capture/replay evidence for worker collective RPCs."""
+        return {
+            "manager_type": type(self).__name__,
+            "capture_count": self.capture_count,
+            "replay_count": self.replay_count,
+            "graphs": [
+                {
+                    "num_tokens": desc.num_tokens,
+                    "num_reqs": desc.num_reqs,
+                    "graph_type": f"{type(graph).__module__}.{type(graph).__name__}",
+                    "replay_count": self.replay_counts.get(desc, 0),
+                }
+                for desc, graph in self.graphs.items()
+            ],
+        }
+
+    def release_graphs(self):
+        torch.npu.synchronize(self.device)
+        super().release_graphs()
+        self._capture_metadata.clear()
+        self.replay_counts.clear()
+        self._pending_metadata = None
+        self._last_replay_metadata = None
+        self.runtime.clear_decoder_graphs()
+
+
+class AscendModelGraphManager(AscendGraphMixin, ModelCudaGraphManager):
+    """Keep V2 dispatch and persistent outputs; specialize NPU capture/replay."""
+
+    def __init__(
+        self, vllm_config: VllmConfig, device, cudagraph_mode, *args, **kwargs
+    ):
+        if cudagraph_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
+            raise NotImplementedError("Ascend V2 supports NONE/FULL_DECODE_ONLY graphs")
+        if device.type != "npu":
+            raise ValueError("Ascend graph manager requires an NPU")
+        self.verification_width = 1
+        if cudagraph_mode != CUDAGraphMode.NONE:
+            spec = vllm_config.speculative_config
+            if spec is not None:
+                if (
+                    getattr(spec, "method", None) != "mtp"
+                    or not uses_dense_hybrid_cache(vllm_config.model_config)
+                    or spec.uses_dynamic_speculative_decoding()
+                    or kwargs.get("varlen_decode")
+                ):
+                    raise NotImplementedError(
+                        "Ascend V2 graph speculation requires fixed-width Qwen MTP"
+                    )
+                self.verification_width = spec.num_speculative_tokens + 1
+            if vllm_config.parallel_config.use_ubatching:
+                raise NotImplementedError("Ascend V2 graphs do not support ubatching")
+        super().__init__(vllm_config, device, cudagraph_mode, *args, **kwargs)
+        self._init_npu_graphs(vllm_config)
+
+    def stage_replay_metadata(self, metadata):
+        self._pending_metadata = metadata
 
     def capture(
         self,
@@ -367,53 +430,12 @@ class AscendModelGraphManager(ModelCudaGraphManager):
         metadata = self._pending_metadata
         # Fail before enqueueing an external-event graph if a future metadata
         # change ever routes real prefill to this uniform-decode path.
+        expected_state = "SpecDecoding" if self.verification_width > 1 else "DecodeOnly"
         for layer_name, layer_metadata in metadata.items():
             state = getattr(layer_metadata, "attn_state", None)
-            if state is not None and state.name != "DecodeOnly":
+            if state is not None and state.name != expected_state:
                 raise ValueError(
                     f"Ascend V2 decode graph cannot replay {layer_name}: {state.name}"
                 )
         self._pending_metadata = None
-        context = SimpleNamespace(
-            batch_descriptor=BatchDescriptor(
-                num_tokens=desc.num_tokens,
-                has_lora=self._capture_has_lora,
-                num_active_loras=desc.num_active_loras,
-            ),
-            attn_metadata=metadata,
-        )
-        with self.runtime.replay_scope(context):
-            output = super().run_fullgraph(desc)
-        # Keep cross-stream task-update inputs alive until the next replay's
-        # synchronization, even if their metadata object was freshly allocated.
-        self._last_replay_metadata = metadata
-        self.replay_count += 1
-        self.replay_counts[desc] = self.replay_counts.get(desc, 0) + 1
-        logger.debug("Ascend V2 graph replayed: %s (count=%d)", desc, self.replay_count)
-        return output
-
-    def graph_statistics(self):
-        """Return direct capture/replay evidence for worker collective RPCs."""
-        return {
-            "manager_type": type(self).__name__,
-            "capture_count": self.capture_count,
-            "replay_count": self.replay_count,
-            "graphs": [
-                {
-                    "num_tokens": desc.num_tokens,
-                    "num_reqs": desc.num_reqs,
-                    "graph_type": f"{type(graph).__module__}.{type(graph).__name__}",
-                    "replay_count": self.replay_counts.get(desc, 0),
-                }
-                for desc, graph in self.graphs.items()
-            ],
-        }
-
-    def release_graphs(self):
-        torch.npu.synchronize(self.device)
-        super().release_graphs()
-        self._capture_metadata.clear()
-        self.replay_counts.clear()
-        self._pending_metadata = None
-        self._last_replay_metadata = None
-        self.runtime.clear_decoder_graphs()
+        return self._replay(desc, metadata)

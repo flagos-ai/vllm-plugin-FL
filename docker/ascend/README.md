@@ -291,8 +291,9 @@ The graph manager captures request capacities 1, 2 and 4. It updates native
 attention task parameters with each step's current sequence lengths and KV
 metadata before replay; padded tail requests do not write KV cache entries.
 Prefill remains eager. Graph modes `PIECEWISE`, `FULL`, and
-`FULL_AND_PIECEWISE`, speculative decoding, ubatching and breakable graphs
-are rejected by this graph path. The legacy FL runner remains selectable
+`FULL_AND_PIECEWISE`, ubatching and breakable graphs are rejected by this
+graph path. Speculative graphs support fixed-width Qwen MTP.
+The legacy FL runner remains selectable
 with `VLLM_USE_V2_MODEL_RUNNER=0` and retains its separate Ascend graph path.
 Dense hybrid cache transfer requires a connector that understands the
 Ascend cache planes and is not enabled by this recipe.
@@ -368,6 +369,31 @@ does not guarantee identical outputs across arbitrary batches. Keep prompt
 order, parameters, hardware and vLLM version fixed. This setting is an
 offline test precondition, not an online-serving reproducibility guarantee.
 The upstream batch-invariance support list does not include Ascend.
+
+### Qwen3.6 MTP with Model Runner V2
+
+Use a FlagGems-vllm build with the Ascend `rejection_sample` operator for
+standard chain verification. The sampling backport in the published image
+above lacks this API. In a dedicated environment with the current plugin
+installed, use the following revision and the V2 environment variables
+from the smoke test.
+
+```bash
+python -m pip install --no-deps --no-build-isolation --force-reinstall \
+  "flaggems-vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@62d65b5ed989d2006cb51bea9c5a47fc2591e0fa"
+export VLLM_FL_PER_OP='moe_sum=reference;rotary_embedding=reference'
+vllm serve /models/Qwen3.6-35B-A3B \
+  --language-model-only --tensor-parallel-size 2 --dtype bfloat16 \
+  --max-model-len 1024 --max-num-seqs 4 --max-num-batched-tokens 256 \
+  --gpu-memory-utilization 0.85 --no-enable-prefix-caching \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --compilation-config '{"mode":"NONE","backend":"eager","cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16],"max_cudagraph_capture_size":16}'
+```
+
+For each request, verification consumes one target token plus the configured
+number of draft tokens. With one draft token, use capture sizes `[2,4,8]`
+and a maximum capture size of `8`. For eager execution, replace
+`--compilation-config` and its value with `--enforce-eager`.
 
 ## Complete CI gate
 

@@ -64,6 +64,7 @@ def sampling(monkeypatch):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return SimpleNamespace(
         install=adapter.install_ascend_v2_sampling_shims,
+        adapter=adapter,
         modules=modules,
         upstream=upstream,
     )
@@ -184,3 +185,50 @@ def test_install_rolls_back_already_replaced_bindings(sampling):
     with pytest.raises(RuntimeError, match="write rejected"):
         sampling.install()
     assert all(binding is sampling.upstream for binding in _bindings(m))
+
+
+@pytest.fixture
+def mtp(sampling, monkeypatch):
+    sampler = ModuleType("vllm.v1.worker.gpu.spec_decode.rejection_sampler")
+    sampler.rejection_sample = lambda target_logits, draft_logits, seed: "upstream"
+    dispatch = ModuleType("vllm_fl.dispatch")
+    dispatch.CachedOp = Mock(return_value=Mock(return_value="verified"))
+    sampling.modules.provider.rejection_sample = (
+        lambda target_logits, draft_logits_cache, seed: None
+    )
+    for module in (sampler, dispatch):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    return sampling.adapter, sampler, dispatch.CachedOp
+
+
+def test_mtp_rejection_scope_and_failure(mtp):
+    adapter, sampler, cached_op = mtp
+    adapter.install_mtp_rejection_sampler()
+    verify = sampler.rejection_sample
+    adapter.install_mtp_rejection_sampler()
+    assert verify is sampler.rejection_sample
+    cached_op.assert_called_once_with("mtp_rejection_sample")
+    assert verify(1, 2, 3) == "upstream"
+    with adapter.mtp_sampling_scope():
+        assert verify(1, 2, seed=3) == "verified"
+    op = cached_op.return_value
+    op.assert_called_once_with(target_logits=1, draft_logits=2, seed=3)
+    op.side_effect = RuntimeError("verification failed")
+    with (
+        pytest.raises(RuntimeError, match="verification failed"),
+        adapter.mtp_sampling_scope(),
+    ):
+        verify(1, None, 3)
+    assert verify(1, 2, 3) == "upstream"
+    assert op.call_count == 2
+
+
+@pytest.mark.parametrize("provider", [None, lambda target_logits, draft_logits: None])
+def test_mtp_rejection_checks_provider_before_install(mtp, sampling, provider):
+    adapter, sampler, cached_op = mtp
+    original = sampler.rejection_sample
+    sampling.modules.provider.rejection_sample = provider
+    with pytest.raises(RuntimeError, match="requires"):
+        adapter.install_mtp_rejection_sampler()
+    assert sampler.rejection_sample is original
+    cached_op.assert_not_called()

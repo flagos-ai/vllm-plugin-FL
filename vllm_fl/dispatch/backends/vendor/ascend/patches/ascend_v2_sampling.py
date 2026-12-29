@@ -3,6 +3,10 @@
 """Bind the FlagGems-vLLM Ascend ops to the upstream V2 sampler."""
 
 import importlib
+import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 
 _PENALTIES_MODULE = "vllm.v1.worker.gpu.sample.penalties"
 _GUMBEL_MODULE = "vllm.v1.worker.gpu.sample.gumbel"
@@ -71,3 +75,49 @@ def install_ascend_v2_sampling_shims() -> bool:
                 setattr(module, name, original)
         raise
     return True
+
+
+_MTP_ACTIVE = ContextVar("ascend_v2_mtp", default=False)
+
+
+@contextmanager
+def mtp_sampling_scope():
+    token = _MTP_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _MTP_ACTIVE.reset(token)
+
+
+def install_mtp_rejection_sampler():
+    """Route only Ascend Qwen MTP calls through the NPU chain verifier."""
+    from vllm_fl.dispatch import CachedOp
+
+    sampler = importlib.import_module(
+        "vllm.v1.worker.gpu.spec_decode.rejection_sampler"
+    )
+    original = sampler.rejection_sample
+    if getattr(original, "_fl_ascend_mtp", False) is True:
+        return
+    provider = _provider_callable(
+        importlib.import_module("flaggems_vllm"), "rejection_sample"
+    )
+    upstream = inspect.signature(original)
+    parameters = list(upstream.parameters)
+    if parameters[:2] != ["target_logits", "draft_logits"]:
+        raise RuntimeError("Unexpected V2 rejection sampler signature")
+    signature = inspect.signature(provider)
+    if list(signature.parameters)[:2] != ["target_logits", "draft_logits_cache"]:
+        raise RuntimeError("Ascend MTP requires the FlagGems-vLLM draft cache API")
+    signature.bind(None, None, **dict.fromkeys(parameters[2:]))
+    verify = CachedOp("mtp_rejection_sample")
+
+    @wraps(original)
+    def rejection_sample(*args, **kwargs):
+        if not _MTP_ACTIVE.get():
+            return original(*args, **kwargs)
+        bound = upstream.bind(*args, **kwargs)
+        return verify(**bound.arguments)
+
+    rejection_sample._fl_ascend_mtp = True
+    sampler.rejection_sample = rejection_sample
