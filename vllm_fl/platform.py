@@ -50,6 +50,7 @@ from vllm_fl.utils import (
 
 logger = init_logger(__name__)
 
+
 def _metax_uses_v2_runner() -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
@@ -476,6 +477,14 @@ class PlatformFL(Platform):
             raise NotImplementedError(
                 "Sunrise does not support encoder-only execution on PTPU."
             )
+        if "deepseek_v41_indexer_max_context" in (
+            getattr(vllm_config, "additional_config", None) or {}
+        ):
+            from vllm_fl.models.deepseek_v41.config import indexer_workspace_tokens
+
+            if cls.vendor_name != "metax" or not vllm_config.use_v2_model_runner:
+                raise ValueError("The bounded V4.1 indexer profile requires MetaX V2")
+            indexer_workspace_tokens(vllm_config)
         if cls.device_type == "gcu":
             model_config = getattr(vllm_config, "model_config", None)
             speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -1170,6 +1179,10 @@ class PlatformFL(Platform):
 
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
+        if cls.vendor_name == "metax":
+            from vllm_fl.quantization.modelslim import register_modelslim_format
+
+            register_modelslim_format()
         if cls.device_name == "npu":
             # Upstream breakable graph wrappers are CUDA-specific. Ascend uses
             # vLLM's piecewise GraphWrapper path until those wrappers are made
