@@ -293,10 +293,10 @@ class Engram(nn.Module):
             persistent=False,
         )
 
-    def forward(self, hidden_states, hash_ids, token_mask=None):
+    def forward(self, hidden_states, hash_ids, token_mask=None, *, token_shard=None):
         if hidden_states.ndim != 3 or hidden_states.shape[1:] != (4, self.dim):
             raise ValueError("Engram hidden shape must be [tokens,4,hidden]")
-        n = hidden_states.shape[0]
+        n = token_shard.rows if token_shard is not None else hidden_states.shape[0]
         if (
             hash_ids.ndim != 2
             or hash_ids.shape[1] != self.embed_tokens.n_hash_cols
@@ -356,6 +356,10 @@ class Engram(nn.Module):
                     )
                     offset += count
                 rows = restored
+        if token_shard is not None:
+            # Retain the established lookup/head-AG protocol in this first SP
+            # candidate; only replicated dense projection/gating becomes local.
+            rows = token_shard.partition(rows)
         kv = self.wkv(rows.flatten(-2))
         return gate(
             hidden_states,

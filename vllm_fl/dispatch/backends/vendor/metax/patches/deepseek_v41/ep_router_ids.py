@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep image routing IDs aligned with native naive DP/EP token dispatch."""
 
+import os
 from functools import wraps
 from inspect import signature
 
@@ -19,6 +20,11 @@ from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from . import packed_router_inputs
 from vllm_fl.dispatch import CachedOp
 from vllm_fl.models.deepseek_v41.metax_tuning import USE_C550_DP8_1K_TUNING
+
+if os.environ.get("VLLM_FL_METAX_V41_DEEPEP_HT", "0") == "1":
+    from . import deepep_ht
+else:
+    deepep_ht = None
 
 logger = init_logger(__name__)
 _sender_quant = CachedOp("scaled_int8_quant")
@@ -92,13 +98,44 @@ def _wrap_forward_impl(original):
                 "V4.1 W4A8 EP dispatch transports raw routing IDs with hidden states and logits"
             )
         self.routed_experts._ensure_moe_quant_config_init()
+        from vllm_fl.models.deepseek_v41.residual_sp import active_token_shard
+
+        token_shard = active_token_shard()
+        if token_shard is not None and (not image_route or deepep_ht is None):
+            raise NotImplementedError("residual SP requires the eager HT target path")
         overlapping = False
-        if self._shared_experts is not None:
+        if self._shared_experts is not None and token_shard is None:
             overlapping = self._shared_experts.maybe_forward_async(shared_experts_input)
-        if self.gate is not None:
+        shared_input_is_full = False
+        if self.gate is not None and token_shard is None:
             router_logits, _ = self.gate(hidden_states)
         with self._sequence_parallel_context():
+            use_ht = image_route and deepep_ht is not None and deepep_ht.eligible(self)
             _eager_ep_fence()
+            if token_shard is not None and not use_ht:
+                raise NotImplementedError(
+                    "residual SP requires the common eager HT step"
+                )
+            if self.gate is not None and token_shard is not None:
+                # Preserve the reference GEMM's full-M reduction order. Only
+                # the resulting owner rows enter HT; residuals remain local.
+                full_gate_input = token_shard.gather(hidden_states)
+                router_logits, _ = self.gate(full_gate_input)
+                router_logits = token_shard.partition(router_logits)
+                if shared_experts_input is hidden_states:
+                    # Shared experts already require this same full input.
+                    shared_experts_input = full_gate_input
+                    shared_input_is_full = True
+            if use_ht:
+                return deepep_ht.forward(
+                    self,
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    overlapping,
+                    **({"shared_input_is_full": True} if shared_input_is_full else {}),
+                )
             from vllm.distributed import get_dp_group
 
             use_packet = image_route and packed_router_inputs.eligible(
@@ -220,4 +257,11 @@ def prepare():
         raise RuntimeError("unsupported native MoE apply contract")
     replacement = _wrap_forward_impl(original)
     replacement._fl_v41_ep_ids = True
-    return [(MoERunner, "_forward_impl", replacement)]
+    return [
+        (MoERunner, "_forward_impl", replacement),
+        *(
+            deepep_ht.prepare(MoERunner, GroupCoordinator)
+            if deepep_ht is not None
+            else []
+        ),
+    ]

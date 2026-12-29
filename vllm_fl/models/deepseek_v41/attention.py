@@ -561,6 +561,7 @@ class DeepseekV41Attention(nn.Module):
         compressor_state_slots=None,
         compressor_token_to_req=None,
         compressor_query_start_loc=None,
+        token_shard=None,
     ):
         n = hidden.shape[0]
         if not n:
@@ -717,4 +718,9 @@ class DeepseekV41Attention(nn.Module):
             # WO_A; WO_B consumes the corresponding output/scale column slice.
             gathered = tensor_model_parallel_all_gather(grouped_output, dim=-1)
             grouped_output = gathered.narrow(-1, self.output_group_rank * 4096, 4096)
-        return self.wo_b(self.wo_a(grouped_output))
+        projected = self.wo_a(grouped_output)
+        if token_shard is not None:
+            from .residual_sp import row_parallel_partial
+
+            return token_shard.sum_scatter(row_parallel_partial(self.wo_b, projected))
+        return self.wo_b(projected)

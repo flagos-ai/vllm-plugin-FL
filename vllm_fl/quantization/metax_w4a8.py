@@ -139,6 +139,8 @@ class MetaXCompressedTensorsW4A8Method(FusedMoEMethodBase):
         shared_experts_input,
         *,
         input_scale=None,
+        local_expert_ids=False,
+        tokens_per_expert=None,
     ):
         # The native runner executes non-overlapping shared experts separately.
         if layer.apply_router_weight_on_input:
@@ -147,6 +149,22 @@ class MetaXCompressedTensorsW4A8Method(FusedMoEMethodBase):
             )
         if not layer._metax_w4a8_processed:
             raise RuntimeError("packed W4A8 weights require post-load preparation")
+        if tokens_per_expert is not None:
+            if not local_expert_ids:
+                raise ValueError("grouped local experts require local IDs")
+            grouped = resolve_op("fused_experts_w4a8_grouped")
+            return grouped(
+                x,
+                layer.w13_weight_packed,
+                layer.w2_weight_packed,
+                topk_weights,
+                topk_ids,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                tokens_per_expert,
+                clamp_limit=layer.swiglu_limit,
+                input_scale=input_scale,
+            )
         return self._compute(
             x,
             layer.w13_weight_packed,
@@ -156,7 +174,11 @@ class MetaXCompressedTensorsW4A8Method(FusedMoEMethodBase):
             layer.w13_weight_scale,
             layer.w2_weight_scale,
             clamp_limit=layer.swiglu_limit,
-            global_num_experts=layer.global_num_experts,
-            expert_map=layer.expert_map,
+            global_num_experts=(
+                layer.w13_weight_packed.shape[0]
+                if local_expert_ids
+                else layer.global_num_experts
+            ),
+            expert_map=None if local_expert_ids else layer.expert_map,
             input_scale=input_scale,
         )

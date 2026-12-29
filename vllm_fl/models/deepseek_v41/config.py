@@ -8,6 +8,21 @@ BALANCE_INDEXER_QUERIES = "deepseek_v41_balance_indexer_queries"
 INDEXER_BALANCE_MIN_ROWS = 2048
 SMALL_HEAD_ATTENTION = "deepseek_v41_small_head_attention"
 PREFILL_QUERY_PARALLEL = "deepseek_v41_prefill_query_parallel"
+RESIDUAL_SEQUENCE_PARALLEL = "deepseek_v41_residual_sequence_parallel"
+
+
+def residual_sequence_parallel(config):
+    enabled = _dp2_option(config, RESIDUAL_SEQUENCE_PARALLEL)
+    if enabled and not prefill_query_parallel(config):
+        raise ValueError(
+            f"{RESIDUAL_SEQUENCE_PARALLEL} requires {PREFILL_QUERY_PARALLEL}"
+        )
+    if enabled and (
+        config.parallel_config.pipeline_parallel_size != 1
+        or getattr(config, "lora_config", None) is not None
+    ):
+        raise ValueError(f"{RESIDUAL_SEQUENCE_PARALLEL} requires PP1 without LoRA")
+    return enabled
 
 
 def prefill_query_parallel(config):

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native EP extra-token transport must match hidden/logit row order."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +11,113 @@ import torch
 from vllm_fl.dispatch.backends.vendor.metax.patches.deepseek_v41 import (
     ep_router_ids as patch,
 )
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+def test_sp_ht_eligibility_is_read_inside_the_moe_sizes_scope(monkeypatch, eligible):
+    from vllm_fl.models.deepseek_v41 import residual_sp
+
+    state = dict(in_scope=False, calls=[])
+
+    @contextmanager
+    def sizes_scope():
+        state["in_scope"] = True
+        try:
+            yield
+        finally:
+            state["in_scope"] = False
+
+    def ht_eligible(runner):
+        assert state["in_scope"], "DP local_sizes is unset before MoERunner scope"
+        state["calls"].append("eligible")
+        return eligible
+
+    expected = torch.arange(8).view(2, 4).float()
+    shard = SimpleNamespace(gather=lambda x: x, partition=lambda x: x)
+    monkeypatch.setattr(residual_sp, "active_token_shard", lambda: shard)
+    monkeypatch.setattr(
+        patch,
+        "deepep_ht",
+        SimpleNamespace(eligible=ht_eligible, forward=lambda *args: expected),
+    )
+    monkeypatch.setattr(
+        patch, "_eager_ep_fence", lambda: state["calls"].append("fence")
+    )
+    runner = SimpleNamespace(
+        _quant_method=type("MetaXCompressedTensorsW4A8Method", (), {})(),
+        do_naive_dispatch_combine=True,
+        router=SimpleNamespace(
+            bias_vl=torch.ones(4), image_sentinel_lo=patch.IMAGE_SENTINEL_BASE_ID
+        ),
+        moe_config=SimpleNamespace(pcp_size=1, is_sequence_parallel=False),
+        _fse_fuse_gate=False,
+        routed_experts=SimpleNamespace(_ensure_moe_quant_config_init=lambda: None),
+        _shared_experts=None,
+        gate=lambda x: (x, None),
+        _sequence_parallel_context=sizes_scope,
+    )
+    call = patch._wrap_forward_impl(lambda *args: pytest.fail("wrong fallback"))
+    if eligible:
+        assert (
+            call(runner, expected, expected, None, torch.zeros(2, dtype=torch.int64))
+            is expected
+        )
+    else:
+        with pytest.raises(NotImplementedError, match="common eager HT"):
+            call(runner, expected, expected, None, torch.zeros(2, dtype=torch.int64))
+    assert state["calls"] == ["eligible", "fence"]
+    assert not state["in_scope"]
+
+
+def test_sp_gate_preserves_full_m_and_reuses_shared_input(monkeypatch):
+    from vllm_fl.models.deepseek_v41 import residual_sp
+
+    full = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    local = full[2:]
+    weight = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.0, 1.0]])
+    gathers = []
+
+    def gather(value):
+        assert value is local
+        gathers.append(value)
+        return full
+
+    shard = SimpleNamespace(gather=gather, partition=lambda x: x[2:])
+    monkeypatch.setattr(residual_sp, "active_token_shard", lambda: shard)
+
+    def gate(value):
+        assert value is full
+        return value @ weight.t(), None
+
+    def ht(runner, hidden, logits, shared, ids, overlap, **kwargs):
+        assert hidden is local and shared is full
+        assert kwargs == {"shared_input_is_full": True} and not overlap
+        torch.testing.assert_close(logits, (full @ weight.t())[2:])
+        return hidden
+
+    monkeypatch.setattr(
+        patch, "deepep_ht", SimpleNamespace(eligible=lambda r: True, forward=ht)
+    )
+    monkeypatch.setattr(patch, "_eager_ep_fence", lambda: None)
+    runner = SimpleNamespace(
+        _quant_method=type("MetaXCompressedTensorsW4A8Method", (), {})(),
+        do_naive_dispatch_combine=True,
+        router=SimpleNamespace(
+            bias_vl=torch.ones(2), image_sentinel_lo=patch.IMAGE_SENTINEL_BASE_ID
+        ),
+        moe_config=SimpleNamespace(pcp_size=1, is_sequence_parallel=False),
+        _fse_fuse_gate=False,
+        routed_experts=SimpleNamespace(_ensure_moe_quant_config_init=lambda: None),
+        _shared_experts=SimpleNamespace(
+            _layer=SimpleNamespace(),
+            maybe_forward_async=lambda x: pytest.fail("SP shared must use full input"),
+        ),
+        gate=gate,
+        _sequence_parallel_context=nullcontext,
+    )
+    call = patch._wrap_forward_impl(lambda *args: pytest.fail("wrong fallback"))
+    assert call(runner, local, local, local, torch.zeros(2, dtype=torch.int32)) is local
+    assert len(gathers) == 1
 
 
 @pytest.mark.parametrize("mode", [patch.CUDAGraphMode.NONE, patch.CUDAGraphMode.FULL])

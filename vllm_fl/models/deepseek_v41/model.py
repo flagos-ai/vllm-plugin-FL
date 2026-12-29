@@ -41,12 +41,14 @@ from .attention import DeepseekV41Attention
 from .config import (
     indexer_scratch_bytes,
     prefill_query_parallel,
+    residual_sequence_parallel,
     share_indexer_workspace,
 )
 from .engram import Engram, EngramHasher
 from .engram_metadata import EngramLayout
 from .prefill_workspace import PrefillWorkspace
 from .projections import V41ClampedSiluAndMul, enable_v41_fp32_gate
+from .residual_sp import maybe_token_shard
 from .weights import WEIGHTS_MAPPER, expert_mapping, load_text_model_weights
 from vllm_fl.dispatch import resolve_op
 
@@ -160,7 +162,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
 
     def forward(
-        self, residual, previous_pre, positions, input_ids, hashes, state_inputs
+        self,
+        residual,
+        previous_pre,
+        positions,
+        input_ids,
+        hashes,
+        state_inputs,
+        token_shard=None,
     ):
         # Injection must precede the attention mix computation even for this
         # stage's first local layer; a PP boundary must not bypass Engram.
@@ -169,17 +178,33 @@ class DeepseekV41DecoderLayer(nn.Module):
                 image_sentinel_mask,
             )
 
+            mask = ~image_sentinel_mask(input_ids)
+            if token_shard is not None:
+                mask = token_shard.partition(mask)
             residual = self.engram(
                 residual,
                 hashes[:, self.engram.layer_hash_index],
-                ~image_sentinel_mask(input_ids),
+                mask,
+                token_shard=token_shard,
             )
         post, comb, value, attn_pre = self._pre(residual, "attn", previous_pre)
-        output = self.attn(positions, value, **state_inputs)
+        if token_shard is None:
+            output = self.attn(positions, value, **state_inputs)
+        else:
+            output = self.attn(
+                positions,
+                token_shard.gather(value),
+                token_shard=token_shard,
+                **state_inputs,
+            )
         residual = self.post(output.contiguous(), residual, post, comb)
         post, comb, value, next_pre = self._pre(residual, "ffn", attn_pre)
         # Empty DP ranks still participate in EP dispatch/combine collectives.
-        output = self.ffn(value, input_ids)
+        if token_shard is None:
+            output = self.ffn(value, input_ids)
+        else:
+            with token_shard.activate():
+                output = self.ffn(value, token_shard.partition(input_ids))
         return self.post(output.contiguous(), residual, post, comb), next_pre
 
 
@@ -190,6 +215,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if getattr(c, "num_hash_layers", 0) != 0:
             raise NotImplementedError("V4.1 text uses score routing on every layer")
         self.config = c
+        self.residual_sp_enabled = residual_sequence_parallel(vllm_config)
         if not vllm_config.use_v2_model_runner:
             raise NotImplementedError("V4.1 text requires the V2 GPU model runner")
         if c.hc_mult != 4 or c.num_hidden_layers != 40 or c.hidden_size != 5120:
@@ -303,12 +329,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         compressor_token_to_req=None,
         compressor_query_start_loc=None,
     ):
+        token_shard = maybe_token_shard(self.residual_sp_enabled, positions.shape[0])
         if get_pp_group().is_first_rank:
             embedded = (
                 inputs_embeds
                 if inputs_embeds is not None
                 else self.embed_input_ids(input_ids)
             )
+            if token_shard is not None:
+                embedded = token_shard.partition(embedded)
             residual = embedded[:, None].expand(-1, 4, -1).contiguous()
             pre_mix = None
         else:
@@ -336,13 +365,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         for index in range(self.start_layer, self.end_layer):
             layer = self.layers[index]
             if index in self.aux_hidden_state_layers:
-                aux.append(self.mean_hc(residual))
+                hidden = self.mean_hc(residual)
+                aux.append(token_shard.gather(hidden) if token_shard else hidden)
             residual, pre_mix = layer(
-                residual, pre_mix, positions, input_ids, hashes, state_inputs
+                residual,
+                pre_mix,
+                positions,
+                input_ids,
+                hashes,
+                state_inputs,
+                token_shard=token_shard,
             )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual, "pre_mix": pre_mix})
         output = self.norm(self.collapse(residual, pre_mix))
+        if token_shard is not None:
+            output = token_shard.gather(output)
         return (output, aux) if aux else output
 
     def load_weights(self, weights):
