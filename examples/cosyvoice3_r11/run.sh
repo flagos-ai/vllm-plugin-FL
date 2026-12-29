@@ -12,6 +12,7 @@ Run on a Docker host with C550 drivers, Python >=3.10 and access to public regis
 All input and destination paths are absolute. Keep OUTPUT on a writable disk.
   bash examples/cosyvoice3_r11/run.sh build
   bash examples/cosyvoice3_r11/run.sh check-evaluator  # optional CPU check, no data needed
+  MODEL_DIR=/checkpoint bash examples/cosyvoice3_r11/run.sh fetch-model  # optional, new directory, curl, 5.43 GB
   MODEL_DIR=/checkpoint bash examples/cosyvoice3_r11/run.sh export  # if vllm/ missing
   MODEL_DIR=/checkpoint bash examples/cosyvoice3_r11/run.sh verify
   MODEL_DIR=/checkpoint GPU=0 bash examples/cosyvoice3_r11/run.sh load
@@ -58,6 +59,11 @@ case "$mode" in
             /stage/public --lock /stage/overlay.txt
         docker build --network none -t "$image" -f "$stage/examples/cosyvoice3_r11/Dockerfile" "$stage"
         exit 0 ;;
+    fetch-model)
+        [[ $# == 1 ]] || { usage; exit 2; }
+        : "${MODEL_DIR:?Provide a new absolute path for the 2512 checkpoint}"
+        [[ $MODEL_DIR == /* && $MODEL_DIR != *:* ]]
+        exec python3 -B "$repo/examples/cosyvoice3_c550_prepare.py" --fetch-model --model-dir "$MODEL_DIR" ;;
     check-evaluator)
         [[ $# == 1 ]] || { usage; exit 2; }
         docker pull "$judge"

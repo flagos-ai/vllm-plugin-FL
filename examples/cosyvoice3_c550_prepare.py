@@ -6,8 +6,9 @@ For a clean Docker build use examples/cosyvoice3_r11/run.sh build.
 The helper validates the Python stack and the code for both the archived
 environment and the public C550 image. The installed packages differ.
 
+Use --fetch-model to stage the official 2512 checkpoint in a new directory.
 Use --export to create a missing vllm/ from the trusted 2512 checkpoint.
-Without --export this only verifies the inputs. All conversions use CPU.
+With neither option, only verify inputs. All conversions use CPU.
 """
 
 import argparse
@@ -58,6 +59,68 @@ EXPORTED = {
     "config.json": "aa4bea08c646872576ca36c0ae52b0ac635e011d4a98549e13a609cf1c4712bb",
     "model.safetensors": "87ec2da9eb953660a191e745563efc536fbdbdd08324c0f2bc6d02e004d6140e",
 }
+PUBLIC_FILES = {
+    **CHECKSUMS,
+    "CosyVoice-BlankEN/generation_config.json": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6",
+    "CosyVoice-BlankEN/merges.txt": "ac8ff86a72bee70828fbc1119bc4398c6f3a9a6e490d7b0dbe917be025478bd0",
+    "CosyVoice-BlankEN/model.safetensors": "130282af0dfa9fe5840737cc49a0d339d06075f83c5a315c3372c9a0740d0b96",
+    "CosyVoice-BlankEN/tokenizer_config.json": "482bd979881423375ca5414e4e0d94cd7c5349dbb17fffd46b4d36d71e62a1bc",
+    "CosyVoice-BlankEN/vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+    "configuration.json": "c502b6328c67638b401df8dd05de89e9e8d1cff9cd0ada10dfbdbe13556c20de",
+}
+MODEL_URL = (
+    "https://www.modelscope.cn/models/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/"
+    "9f9c56f2514700ef79d64fd0afb693e0d672373b/"
+)
+
+
+def fetch_model(root):
+    """Fetch only the files needed by R11. No training, RL or TensorRT weights."""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    if root.exists() or root.is_symlink():
+        raise FileExistsError("Refusing to replace an existing model directory")
+    with TemporaryDirectory(dir=root.parent) as work:
+        stage = Path(work) / "checkpoint"
+        (stage / "CosyVoice-BlankEN").mkdir(parents=True)
+
+        def fetch(name):
+            target = stage / name
+            subprocess.run(
+                [
+                    "curl",
+                    "-q",
+                    "--proto",
+                    "=https",
+                    "--retry",
+                    "2",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "8192",
+                    "--speed-time",
+                    "60",
+                    "-fsSL",
+                    "--output",
+                    str(target),
+                    MODEL_URL + name,
+                ],
+                check=True,
+            )
+            digest = hashlib.sha256()
+            with target.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 22), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != PUBLIC_FILES[name]:
+                raise ValueError(f"Unexpected model file: {name}")
+            print(f"Verified {name}", flush=True)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(fetch, PUBLIC_FILES))
+        if root.exists() or root.is_symlink():
+            raise FileExistsError(root)
+        stage.rename(root)
 
 
 def verify_files(root, entries):
@@ -189,8 +252,13 @@ def main():
     )
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--source", type=Path, default=os.environ.get("COSYVOICE_ROOT"))
-    parser.add_argument("--export", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export", action="store_true")
+    mode.add_argument("--fetch-model", action="store_true")
     args = parser.parse_args()
+    if args.fetch_model:
+        fetch_model(args.model_dir)
+        return
     if not args.source:
         parser.error("Set COSYVOICE_ROOT or supply --source")
     check_environment(args.source)

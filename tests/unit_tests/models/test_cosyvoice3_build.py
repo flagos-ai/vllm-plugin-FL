@@ -48,6 +48,29 @@ class TestCosyVoiceBuild(unittest.TestCase):
             self.assertEqual((dest / "Repo/model.py").read_text(), "pass")
             self.assertFalse((dest / "Repo/data").is_symlink())
 
+    def test_checkpoint_hashes_and_publish(self):
+        tool = runpy.run_path(str(ROOT / "examples/cosyvoice3_c550_prepare.py"))
+        fetch = tool["fetch_model"]
+        self.assertEqual(len(tool["PUBLIC_FILES"]), 13)
+
+        def download(args, check):
+            self.assertTrue(check)
+            self.assertTrue(args[-1].startswith(tool["MODEL_URL"]))
+            Path(args[-2]).write_bytes(b"fixture")
+
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run", download):
+            target = Path(tmp) / "checkpoint"
+            manifest = {"llm.pt": "0" * 64}
+            with patch.dict(fetch.__globals__, PUBLIC_FILES=manifest):
+                with self.assertRaises(ValueError):
+                    fetch(target)
+                self.assertFalse(target.exists())
+                manifest["llm.pt"] = hashlib.sha256(b"fixture").hexdigest()
+                fetch(target)
+                self.assertEqual((target / "llm.pt").read_bytes(), b"fixture")
+                with self.assertRaises(FileExistsError):
+                    fetch(target)
+
     def test_lockfiles_are_disjoint(self):
         lock = {}
         for suffix in ("metax", "public"):
