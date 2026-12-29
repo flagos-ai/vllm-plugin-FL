@@ -40,7 +40,7 @@ def test_image_ids_follow_dispatched_rows(monkeypatch, mode):
     monkeypatch.setattr(
         patch,
         "get_forward_context",
-        lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
+        lambda: SimpleNamespace(cudagraph_runtime_mode=mode, dp_metadata=None),
     )
     method = type("MetaXCompressedTensorsW4A8Method", (), {})()
 
@@ -111,7 +111,7 @@ def test_draft_preparation_fences_preserve_native_id_free_dispatch(monkeypatch, 
     monkeypatch.setattr(
         patch,
         "get_forward_context",
-        lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
+        lambda: SimpleNamespace(cudagraph_runtime_mode=mode, dp_metadata=None),
     )
     monkeypatch.setattr(
         patch,
@@ -156,3 +156,25 @@ def test_draft_preparation_fences_preserve_native_id_free_dispatch(monkeypatch, 
         if mode == patch.CUDAGraphMode.NONE
         else ["dispatch", "quant"]
     )
+
+
+@pytest.mark.parametrize(
+    "sizes,expected",
+    [
+        ([48] * 8, False),
+        ([3071, 24, 24, 24, 24, 24, 24, 24], False),
+        ([3072, 24, 24, 24, 24, 24, 24, 24], True),
+        ([4053] * 8, True),
+    ],
+)
+def test_sender_quantization_uses_shared_sizes(monkeypatch, sizes, expected):
+    monkeypatch.setattr(patch, "USE_C550_DP8_1K_TUNING", True)
+    monkeypatch.setattr(
+        patch,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(get_chunk_sizes_across_dp_rank=lambda: sizes)
+        ),
+    )
+    assert patch._use_sender_quantization(True) == expected
+    assert patch._use_sender_quantization(False) is False

@@ -15,9 +15,19 @@ from vllm_fl.models.deepseek_v41.metax_tuning import (
 
 # Required public arguments establish the exact installed dependency contract.
 V41_PUBLIC_OPERATORS = {
+    "scaled_int8_quant": {"input", "scale", "azp", "symmetric"},
     "expand_v41_pages": {"cache", "table", "lengths", "output", "pages", "offset"},
     "rank_row_transpose": {"x", "out", "reverse"},
     "zero_rank_row_tail": {"packet", "valid_rows"},
+    "pack_decode_router_fields": {"hidden", "logits", "ids", "scale"},
+    "unpack_decode_router_fields": {
+        "gathered",
+        "hidden",
+        "logits",
+        "ids",
+        "ranks",
+        "scale",
+    },
     "deepseek_v41_compress_norm": {
         "kv_score",
         "positions",

@@ -11,9 +11,17 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
+from . import packed_router_inputs
+from vllm_fl.dispatch import CachedOp
+from vllm_fl.models.deepseek_v41.metax_tuning import USE_C550_DP8_1K_TUNING
+
 logger = init_logger(__name__)
+_sender_quant = CachedOp("scaled_int8_quant")
 
 
 def _eager_ep_fence():
@@ -26,6 +34,16 @@ def _eager_ep_fence():
             "V4.1 eager EP preparation fences enabled; FULL graph capture skips host fences"
         )
         get_ep_group().barrier()
+
+
+def _use_sender_quantization(image_route):
+    if not image_route or not USE_C550_DP8_1K_TUNING:
+        return False
+    metadata = get_forward_context().dp_metadata
+    sizes = None if metadata is None else metadata.get_chunk_sizes_across_dp_rank()
+    # Every DP rank uses the same shared sizes. A local row-count branch
+    # would send mismatched dtypes in a mixed prefill/decode step.
+    return sizes is not None and max(sizes) >= 3072
 
 
 def _wrap_forward_impl(original):
@@ -81,12 +99,82 @@ def _wrap_forward_impl(original):
             router_logits, _ = self.gate(hidden_states)
         with self._sequence_parallel_context():
             _eager_ep_fence()
+            from vllm.distributed import get_dp_group
+
+            use_packet = image_route and packed_router_inputs.eligible(
+                hidden_states, router_logits, input_ids
+            )
+            quantized_packet = (
+                use_packet
+                and get_dp_group().world_size == 2
+                and hidden_states.shape[0] == 64
+            )
+            if quantized_packet or _use_sender_quantization(image_route):
+                quantized, scale, _ = _sender_quant(hidden_states, None, None, True)
+                if quantized_packet:
+                    hidden_states, router_logits, extra = packed_router_inputs.dispatch(
+                        quantized,
+                        router_logits,
+                        input_ids,
+                        get_dp_group(),
+                        scale=scale,
+                    )
+                else:
+                    hidden_states, router_logits, extra = (
+                        get_ep_group().dispatch_router_logits(
+                            quantized,
+                            router_logits,
+                            False,
+                            extra_tensors=[scale, input_ids],
+                        )
+                    )
+                scale, input_ids = extra
+                # The modular routed-experts wrapper delegates directly to apply.
+                # Carry the new transport scale explicitly through this scoped API.
+                self._maybe_apply_shared_experts(
+                    shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+                )
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+                output = self._quant_method.apply(
+                    layer=self.routed_experts,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                    input_scale=scale,
+                )
+                if overlapping:
+                    self._shared_experts.wait()
+                shared_output = (
+                    self._shared_experts.output
+                    if self._shared_experts is not None
+                    else None
+                )
+                _eager_ep_fence()
+                return self._maybe_combine(shared_output, output)
             if image_route:
-                hidden_states, router_logits, extra = (
-                    get_ep_group().dispatch_router_logits(
+                if use_packet:
+                    logger.info_once(
+                        "V4.1 C550 decode packs hidden/logits/raw IDs into one "
+                        "byte-preserving AllGather"
+                    )
+                    hidden_states, router_logits, extra = packed_router_inputs.dispatch(
+                        hidden_states, router_logits, input_ids, get_dp_group()
+                    )
+                else:
+                    (
+                        hidden_states,
+                        router_logits,
+                        extra,
+                    ) = get_ep_group().dispatch_router_logits(
                         hidden_states, router_logits, False, extra_tensors=[input_ids]
                     )
-                )
                 input_ids = extra[0]
             else:
                 hidden_states, router_logits = self._maybe_dispatch(

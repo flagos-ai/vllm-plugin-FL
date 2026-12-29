@@ -130,7 +130,15 @@ class MetaXCompressedTensorsW4A8Method(FusedMoEMethodBase):
         )
 
     def apply(
-        self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+        self,
+        layer,
+        x,
+        topk_weights,
+        topk_ids,
+        shared_experts,
+        shared_experts_input,
+        *,
+        input_scale=None,
     ):
         # The native runner executes non-overlapping shared experts separately.
         if layer.apply_router_weight_on_input:
@@ -150,4 +158,5 @@ class MetaXCompressedTensorsW4A8Method(FusedMoEMethodBase):
             clamp_limit=layer.swiglu_limit,
             global_num_experts=layer.global_num_experts,
             expert_map=layer.expert_map,
+            input_scale=input_scale,
         )
