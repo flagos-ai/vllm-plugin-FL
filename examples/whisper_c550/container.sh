@@ -10,18 +10,23 @@ case "$mode" in
 python3 examples/whisper_c550/prepare.py model /path/to/whisper-large-v3
 python3 examples/whisper_c550/prepare.py test-clean /path/to/audio  # benchmark and traces only
 docker build --pull -f examples/whisper_c550/Dockerfile -t whisper-wc81a .
-MODEL_PATH=/path/to/whisper-large-v3 GPU=0 PORT=18783 bash examples/whisper_c550/container.sh [check|serve|profile]
+MODEL_PATH=/path/to/whisper-large-v3 GPU=0 PORT=18783 bash examples/whisper_c550/container.sh [check|serve|profile|native]
+Build the optional independent reference before native mode:
+docker build --pull -t whisper-native -f examples/whisper_c550/Dockerfile.native examples/whisper_c550
+For paired captures use native and profile sequentially with the same TEST_CLEAN.
+Stop each after running its printed capture command, then use review.py --help.
 check stops after HTTP 200 from /health. The other modes serve until Ctrl+C.
 For evaluation set TEST_CLEAN to LibriSpeech/test-clean and OUTPUT_DIR to a writable
 host directory. Use the printed container ID to run the requested client only.
 HELP
         exit 0 ;;
-    check|serve|profile) ;;
-    *) echo 'Expected check, serve or profile' >&2; exit 2 ;;
+    check|serve|profile|native) ;;
+    *) echo 'Expected check, serve, profile or native' >&2; exit 2 ;;
 esac
 gpu=${GPU:?Select a C550}
 port=${PORT:-18783}
 image=${WHISPER_IMAGE:-whisper-wc81a}
+if [[ $mode == native ]]; then image=${WHISPER_NATIVE_IMAGE:-whisper-native}; fi
 [[ $gpu =~ ^[0-7]$ && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]]
 model=$(realpath "${MODEL_PATH:?Set MODEL_PATH to the Whisper checkpoint}")
 (cd "$model" && sha256sum --quiet -c "$here/checkpoint.sha256")
@@ -37,7 +42,18 @@ if [[ -n ${TEST_CLEAN:-} ]]; then
     args+=(--mount "type=bind,src=$(realpath "$TEST_CLEAN"),dst=/test-clean,readonly")
 fi
 profile=()
-if [[ $mode == profile ]]; then profile+=(--trace-dir /work/traces); fi
+location=/opt/whisper-fl/examples/whisper_c550
+if [[ $mode == profile || $mode == native ]]; then
+    profile+=(--trace-dir /work/traces)
+    args+=(-e WHISPER_TRACE_MODE="$mode")
+fi
+if [[ $mode == native ]]; then
+    location=/opt/native
+    args+=(--entrypoint /opt/conda/bin/python
+           --mount "type=bind,src=$here/serve.py,dst=$location/serve.py,readonly"
+           --mount "type=bind,src=$here/capture.py,dst=$location/capture.py,readonly")
+    profile=("$location/serve.py" --profile native "${profile[@]}")
+fi
 # Reject active cards. Expose just this PCI device to the container as GPU 0.
 mx-smi > "$work/cards.txt"
 pci=$(awk -F'|' -v g="$gpu" '
@@ -75,7 +91,7 @@ id=$(docker run --pull=never --detach --init --network host --shm-size 16g \
     -e VLLM_CACHE_ROOT=/work/vllm-cache -e GEMS_CACHE_PATH=/work/gems \
     -e FLAGGEMS_CACHE_DIR=/work/gems-code -e FLAGGEMS_DB_URL=sqlite:////work/gems.db \
     -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 \
-    "$image" --model-dir /model --gpu 0 --host 127.0.0.1 --port "$port" "${profile[@]}")
+    "$image" "${profile[@]}" --model-dir /model --gpu 0 --host 127.0.0.1 --port "$port")
 [[ $id =~ ^[0-9a-f]{64}$ ]]
 printf '%s\n' "$id" >"$work/cid"
 cleanup() {
@@ -95,8 +111,7 @@ for ((i=0; i<360; i++)); do
         fi
         echo "Ready at http://127.0.0.1:$port"
         if [[ -n ${TEST_CLEAN:-} ]]; then
-            location=/opt/whisper-fl/examples/whisper_c550
-            if [[ $mode == profile ]]; then
+            if [[ $mode == profile || $mode == native ]]; then
                 echo "docker exec $id python $location/capture.py --url http://127.0.0.1:$port --test-clean /test-clean --trace-dir /work/traces --output /work/results/capture"
             else
                 echo "docker exec $id python $location/benchmark.py --url http://127.0.0.1:$port --model /model --test-clean /test-clean --output /work/results/bench"

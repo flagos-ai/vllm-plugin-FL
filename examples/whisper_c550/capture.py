@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -123,6 +124,7 @@ def capture(base, dataset, out, trace_dir=None):
             if not trace.stat().st_size:
                 raise ValueError("Empty rank trace")
             proof = dict(
+                mode=os.environ.get("WHISPER_TRACE_MODE", "external"),
                 file=str(trace.relative_to(trace_dir)),
                 sha256=sha256(trace),
                 responses=sha256(responses),

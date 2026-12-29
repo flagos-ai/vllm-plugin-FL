@@ -17,19 +17,27 @@ def digest(file):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def verify(root, traces):
+def verify(root, traces, mode):
     results = {}
+    seen = set()
     for label, count in WINDOWS.items():
         folder = root / label
         proof = json.loads((folder / "proof.json").read_bytes())
+        if proof.get("mode", "external") not in (mode, "external"):
+            raise ValueError(f"Expected {mode} profile output")
         file = (traces / proof["file"]).resolve(strict=True)
         if not file.is_relative_to(traces.resolve()) or digest(file) != proof["sha256"]:
             raise ValueError(f"Trace not found or changed: {label}")
+        if proof["sha256"] in seen:
+            raise ValueError("One trace cannot support two capture windows")
+        seen.add(proof["sha256"])
         receipts = folder / "responses.json"
         if digest(receipts) != proof["responses"] or proof["count"] != count:
             raise ValueError(f"Invalid capture manifest: {label}")
         xs = json.loads(receipts.read_bytes())
-        if len(xs) != count:
+        indices = [14] if label == "single" else range(8)
+        expected = {f"1089-134686-{i:04}.wav" for i in indices}
+        if set(xs) != expected:
             raise ValueError(f"Invalid batch count: {label}")
         for name, row in xs.items():
             if (
@@ -40,7 +48,7 @@ def verify(root, traces):
             ):
                 raise ValueError(f"Incorrect audio digest or transcript: {name}")
         results[label] = xs
-    return results
+    return results, seen
 
 
 def check(rows):
@@ -92,9 +100,11 @@ def main():
         or args.reference_traces.resolve() == args.candidate_traces.resolve()
     ):
         p.error("Use separate native and FL capture directories")
-    if verify(args.reference, args.reference_traces) != verify(
-        args.candidate, args.candidate_traces
-    ):
+    reference, original = verify(args.reference, args.reference_traces, "native")
+    candidate, rerun = verify(args.candidate, args.candidate_traces, "profile")
+    if original & rerun:
+        p.error("Native and FL profiles must be separate captures")
+    if reference != candidate:
         p.error("Transcripts, token usage or audio digests differ")
     if args.phase == "new":
         with args.csv.open("x", newline="") as f:

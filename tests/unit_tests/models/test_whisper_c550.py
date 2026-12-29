@@ -97,6 +97,23 @@ def args(tmp_path, monkeypatch):
     return ["--model-dir", str(tmp_path), "--gpu", "2"]
 
 
+def test_native_uses_vendor_profile_without_fl(args, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        serve,
+        "version",
+        lambda name: "0.32.0+g0962c87.maca3.9.0.31.torch2.10.0"
+        if name == "vllm-metax"
+        else "0.32.0+empty",
+    )
+    command, env = serve.build_command(
+        args + ["--profile", "native", "--trace-dir", str(tmp_path)]
+    )
+    assert "metax" in env["VLLM_PLUGINS"].split(",")
+    assert "fl" not in env["VLLM_PLUGINS"].split(",")
+    assert "--disable-custom-all-reduce" not in command
+    assert "--profiler-config" in command
+
+
 def test_launch_selects_only_one_gpu_and_preserves_caller(args, monkeypatch):
     monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST_APPEND", "custom_op")
     original = os.environ.copy()

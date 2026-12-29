@@ -55,7 +55,9 @@ def build_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--enforce-eager", action="store_true")
-    parser.add_argument("--profile", choices=("wc81a", "conv"), default="wc81a")
+    parser.add_argument(
+        "--profile", choices=("wc81a", "conv", "native"), default="wc81a"
+    )
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument(
         "--trace-dir",
@@ -82,40 +84,49 @@ def build_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
         parser.error("Unset VLLM_FL_FLAGOS_WHITELIST to honor the audio exclusions")
 
     env = os.environ.copy()
-    if args.profile == "wc81a":
-        env.pop("VLLM_FL_FLAGOS_BLACKLIST", None)
-        env.pop("VLLM_FL_FLAGOS_BLACKLIST_APPEND", None)
     env.update(
-        VLLM_PLUGINS="fl",
-        GEMS_VENDOR="metax",
-        FL_WHISPER_C550="1",
-        FL_WHISPER_WC81A="1" if args.profile == "wc81a" else "0",
-        VLLM_FL_USE_FLAGGEMS_VLLM="1",
         OMP_NUM_THREADS=str(args.threads),
         MKL_NUM_THREADS=str(args.threads),
         VLLM_OMP_NUM_THREADS_SET_BY_VLLM="1",
         MACA_VISIBLE_DEVICES=str(args.gpu),
         CUDA_VISIBLE_DEVICES=str(args.gpu),
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
-        VLLM_USE_V2_MODEL_RUNNER="1",
-        VLLM_FL_PREFER_ENABLED="1",
-        VLLM_FL_PREFER="flagos",
-        VLLM_FL_OOT_ENABLED="1",
-        VLLM_FL_FLAGOS_BLACKLIST_APPEND=",".join(
-            filter(
-                None,
-                (
-                    env.get("VLLM_FL_FLAGOS_BLACKLIST_APPEND"),
-                    _EXCLUDE.removesuffix(",stack")
-                    if args.profile == "wc81a"
-                    else _EXCLUDE,
-                ),
-            )
-        ),
-        USE_FLAGGEMS="1",
-        USE_FLAGTUNE="0",
         HF_HUB_OFFLINE="1",
     )
+    if args.profile == "native":
+        if not version("vllm-metax").startswith("0.32.0+g0962c87."):
+            parser.error("Build Dockerfile.native for the reference profiler")
+        env["VLLM_PLUGINS"] = (
+            "metax,metax_attn_backends,metax_enhanced_model,metax_out_of_tree"
+        )
+    else:
+        if args.profile == "wc81a":
+            env.pop("VLLM_FL_FLAGOS_BLACKLIST", None)
+            env.pop("VLLM_FL_FLAGOS_BLACKLIST_APPEND", None)
+        env.update(
+            VLLM_PLUGINS="fl",
+            GEMS_VENDOR="metax",
+            FL_WHISPER_C550="1",
+            FL_WHISPER_WC81A="1" if args.profile == "wc81a" else "0",
+            VLLM_FL_USE_FLAGGEMS_VLLM="1",
+            VLLM_USE_V2_MODEL_RUNNER="1",
+            VLLM_FL_PREFER_ENABLED="1",
+            VLLM_FL_PREFER="flagos",
+            VLLM_FL_OOT_ENABLED="1",
+            VLLM_FL_FLAGOS_BLACKLIST_APPEND=",".join(
+                filter(
+                    None,
+                    (
+                        env.get("VLLM_FL_FLAGOS_BLACKLIST_APPEND"),
+                        _EXCLUDE.removesuffix(",stack")
+                        if args.profile == "wc81a"
+                        else _EXCLUDE,
+                    ),
+                )
+            ),
+            USE_FLAGGEMS="1",
+            USE_FLAGTUNE="0",
+        )
     env.setdefault("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "1800")
     command = [
         sys.executable,
@@ -145,6 +156,8 @@ def build_command(argv: list[str]) -> tuple[list[str], dict[str, str]]:
         "--seed",
         "0",
     ]
+    if args.profile == "native":
+        command.remove("--disable-custom-all-reduce")
     if args.trace_dir is not None:
         command.extend(
             [

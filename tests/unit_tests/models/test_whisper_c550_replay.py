@@ -40,6 +40,41 @@ class TestReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             review["check"](rows[1:])
 
+    def test_trace_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            traces = root / "traces"
+            traces.mkdir()
+            for label, indices in (("single", [14]), ("eight", range(8))):
+                folder = root / label
+                folder.mkdir()
+                trace_file = traces / (label + ".json")
+                trace_file.write_text(label)
+                rows = {}
+                for i in indices:
+                    audio = folder / f"1089-134686-{i:04}.wav"
+                    audio.write_text(str(i))
+                    rows[audio.name] = dict(
+                        text="test", usage={"tokens": 1}, sha256=review["digest"](audio)
+                    )
+                receipts = folder / "responses.json"
+                receipts.write_text(json.dumps(rows))
+                proof = dict(
+                    mode="native",
+                    file=trace_file.name,
+                    sha256=review["digest"](trace_file),
+                    responses=review["digest"](receipts),
+                    count=len(rows),
+                )
+                (folder / "proof.json").write_text(json.dumps(proof))
+            _, seen = review["verify"](root, traces, "native")
+            self.assertEqual(len(seen), 2)
+            with self.assertRaises(ValueError):
+                review["verify"](root, traces, "profile")
+            trace_file.write_text("changed")
+            with self.assertRaises(ValueError):
+                review["verify"](root, traces, "native")
+
     def test_verify_only_never_downloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
