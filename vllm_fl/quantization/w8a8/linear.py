@@ -38,6 +38,8 @@ from vllm_fl.utils import (
 
 FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 
+# Small aligned M, K, N for provider selection, independent of model dimensions.
+_INT8_PROBE_SHAPE = (16, 256, 64)
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
 logger = init_logger(__name__)
 
@@ -46,11 +48,15 @@ logger = init_logger(__name__)
 def _supports_int8(op: Callable, device: torch.device, dtype: torch.dtype) -> bool:
     """Check signed products and both scales once per provider, device and dtype."""
     # An exported scaled_mm may be FP8-only. Probe at selection, never in a graph.
-    rows, width, cols = 16, 256, 64
+    rows, width, cols = _INT8_PROBE_SHAPE
     x = torch.full((rows, width), -1, device=device, dtype=torch.int8)
     weight = torch.ones((width, cols), device=device, dtype=torch.int8)
     tokens = torch.full((rows, 1), 0.5, device=device, dtype=torch.float32)
     channels = torch.full((cols,), 0.25, device=device, dtype=torch.float32)
+    # Unequal, exactly representable scales catch incorrect broadcasting.
+    tokens[1::2] = 1.0
+    channels[1::2] = 0.5
+    expected = (-width * tokens * channels).to(dtype)
     try:
         out = op(x, weight, tokens, channels, out_dtype=dtype, bias=None)
     except torch.OutOfMemoryError:
@@ -63,7 +69,7 @@ def _supports_int8(op: Callable, device: torch.device, dtype: torch.dtype) -> bo
         and out.device == device
         and out.shape == (rows, cols)
         and out.dtype == dtype
-        and bool((out == -width * 0.5 * 0.25).all())
+        and torch.equal(out, expected)
     )
 
 

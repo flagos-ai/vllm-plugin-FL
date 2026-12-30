@@ -23,15 +23,15 @@ def _gptq_w8a16_gemm_kernel(
     stride_k,
     group_size: tl.constexpr,
     ordered: tl.constexpr,
-    bm: tl.constexpr,
-    bn: tl.constexpr,
-    bk: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
-    rows = tl.program_id(0) * bm + tl.arange(0, bm)
-    cols = tl.program_id(1) * bn + tl.arange(0, bn)
-    acc = tl.full((bm, bn), 0, tl.float32)
-    for tile in range(k // bk):
-        channels = tile * bk + tl.arange(0, bk)
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
+    for tile in range(k // BLOCK_K):
+        channels = tile * BLOCK_K + tl.arange(0, BLOCK_K)
         a = tl.load(
             x + rows[:, None] * stride_m + channels[None, :] * stride_k,
             rows[:, None] < m,
@@ -52,7 +52,7 @@ def _gptq_w8a16_gemm_kernel(
             )
         else:
             scale = tl.load(
-                scales + (tile * bk // group_size) * n + cols,
+                scales + (tile * BLOCK_K // group_size) * n + cols,
                 cols < n,
                 other=0,
             )[None, :]
@@ -78,7 +78,9 @@ def gptq_w8a16_gemm(
     """Launch the packed GPTQ W8A16 GEMM."""
     m, k = x.shape
     n = out.shape[1]
-    _gptq_w8a16_gemm_kernel[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+    block_m, block_n, block_k = 16, 64, 32
+    grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
+    _gptq_w8a16_gemm_kernel[grid](
         x,
         words,
         scales,
@@ -90,9 +92,9 @@ def gptq_w8a16_gemm(
         *x.stride(),
         group_size,
         ordered,
-        16,
-        64,
-        32,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
     )
 
 

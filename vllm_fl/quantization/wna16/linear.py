@@ -17,13 +17,15 @@ from .kernel.w4a16_gemm import fl_triton_w4a16_gemm
 from .kernel.w8a16_gemm import gptq_w8a16_gemm
 from .packed import (
     GPTQ_ZERO_WORD,
-    SUPPORTED_GROUP_SIZES,
+    PACKED_WNA16_SUPPORTED_GROUP_SIZES,
     is_gptq_linear,
     supports_wna16_platform,
 )
+from .reference import awq_w8a16_linear_reference
 from .repack import repack_uint4_kpacked_to_npacked
 from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
+_AWQ_INT4_UNPACK_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
 _PACKED_INT4_ZERO = -2004318072  # 0x88888888 as signed int32
 _ACT_ORDER_TILE = 32
 TRITON_W4A16_SUPPORTED_GROUP_SIZES = (-1, 32, 64, 128, 256)
@@ -198,10 +200,13 @@ class FLGPTQW4A16ActOrderLinearKernel(_SortedGroupKernel):
         if (
             not config.has_g_idx
             or config.weight_type != scalar_types.uint4b8
-            or config.group_size not in SUPPORTED_GROUP_SIZES
+            or config.group_size not in PACKED_WNA16_SUPPORTED_GROUP_SIZES
             or not is_gptq_linear(4)
         ):
-            return False, "requires symmetric GPTQ with act-order and groups of 128"
+            return False, (
+                "requires symmetric GPTQ with act-order and a group size in "
+                f"{PACKED_WNA16_SUPPORTED_GROUP_SIZES}"
+            )
         return FLWNA16LinearKernel.can_implement(replace(config, has_g_idx=False))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -214,10 +219,10 @@ class FLGPTQW4A16ActOrderLinearKernel(_SortedGroupKernel):
             raise ValueError(
                 "Expected replicated GPTQ scales and symmetric zero points"
             )
-        ids = groups.cpu().long()
-        if ids.min() < 0 or ids.max() >= num_groups:
+        group_ids = groups.cpu().long()
+        if group_ids.min() < 0 or group_ids.max() >= num_groups:
             raise ValueError("Invalid GPTQ group index in input shard")
-        counts = ids.bincount(minlength=num_groups)
+        counts = group_ids.bincount(minlength=num_groups)
         if counts.max() > self.config.group_size:
             raise ValueError("Too many local channels in a GPTQ group")
 
@@ -227,8 +232,8 @@ class FLGPTQW4A16ActOrderLinearKernel(_SortedGroupKernel):
         ends = (tiles * _ACT_ORDER_TILE).cumsum(0)
         starts = ends - tiles * _ACT_ORDER_TILE
         offsets = counts.cumsum(0) - counts
-        sorted_ids, order = ids.sort(stable=True)
-        slots = starts[sorted_ids] + torch.arange(len(ids)) - offsets[sorted_ids]
+        sorted_ids, order = group_ids.sort(stable=True)
+        slots = starts[sorted_ids] + torch.arange(len(group_ids)) - offsets[sorted_ids]
         gather = torch.zeros(int(ends[-1]), dtype=torch.long)
         gather[slots] = order
         self.w_zp_name = None
@@ -249,12 +254,12 @@ class FLGPTQW4A16ActOrderLinearKernel(_SortedGroupKernel):
         if self.config.partition_weight_shape[0] == self.config.full_weight_shape[0]:
             return super().apply_weights(layer, x, bias)
         packed, scales, _, _ = self._get_weight_params(layer)
-        a = x.index_select(-1, layer.gptq_input_order)
-        y = fl_triton_w4a16_gemm(
-            a.reshape(-1, a.shape[-1]), packed, scales, None, _ACT_ORDER_TILE
+        inputs = x.index_select(-1, layer.gptq_input_order)
+        output = fl_triton_w4a16_gemm(
+            inputs.reshape(-1, inputs.shape[-1]), packed, scales, None, _ACT_ORDER_TILE
         )
-        y = y.reshape(*x.shape[:-1], y.shape[-1])
-        return y if bias is None else y + bias
+        output = output.reshape(*x.shape[:-1], output.shape[-1])
+        return output if bias is None else output + bias
 
 
 class FLGPTQW8A16LinearKernel(MPLinearKernel):
@@ -269,7 +274,7 @@ class FLGPTQW8A16LinearKernel(MPLinearKernel):
         if (
             config.weight_type != scalar_types.uint8b128
             or config.zero_points
-            or config.group_size not in SUPPORTED_GROUP_SIZES
+            or config.group_size not in PACKED_WNA16_SUPPORTED_GROUP_SIZES
             or config.partition_weight_shape[0] % config.group_size
             or config.partition_weight_shape[1] % 4
             or config.act_type not in (torch.bfloat16, torch.float16)
@@ -277,35 +282,39 @@ class FLGPTQW8A16LinearKernel(MPLinearKernel):
             or not is_oot_enabled()
             or not use_flaggems_op("wna16_linear")
         ):
-            return False, "requires symmetric group-128 GPTQ INT8 on a supported device"
+            return False, (
+                "requires symmetric GPTQ INT8 on a supported device with a group "
+                f"size in {PACKED_WNA16_SUPPORTED_GROUP_SIZES}"
+            )
         if not is_gptq_linear(8):
             return False, "requires AutoGPTQ v1 packed weights"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        words, scales, zeros, groups = self._get_weight_params(layer)
+        qweight, scales, zeros, groups = self._get_weight_params(layer)
         k, n = self.config.partition_weight_shape
         full_k = self.config.full_weight_shape[0]
-        count = (full_k if self.config.has_g_idx else k) // self.config.group_size
+        num_groups = (full_k if self.config.has_g_idx else k) // self.config.group_size
         if (
-            words.shape != (k // 4, n)
-            or words.dtype != torch.int32
-            or scales.shape != (count, n)
+            qweight.shape != (k // 4, n)
+            or qweight.dtype != torch.int32
+            or scales.shape != (num_groups, n)
             or scales.dtype != self.config.act_type
-            or not words.is_contiguous()
+            or not qweight.is_contiguous()
             or not scales.is_contiguous()
-            or zeros.shape != (count, n // 4)
+            or zeros.shape != (num_groups, n // 4)
             or not torch.all(zeros == GPTQ_ZERO_WORD[8])
             or groups.shape != (k,)
             or groups.dtype != torch.int32
         ):
             raise ValueError("Expected symmetric K-packed INT8 GPTQ v1 weights")
         if self.config.has_g_idx:
-            counts = groups.cpu().long()
+            group_ids = groups.cpu().long()
             if (
-                counts.min() < 0
-                or counts.max() >= count
-                or counts.bincount(minlength=count).max() > self.config.group_size
+                group_ids.min() < 0
+                or group_ids.max() >= num_groups
+                or group_ids.bincount(minlength=num_groups).max()
+                > self.config.group_size
             ):
                 raise ValueError("Invalid GPTQ group indices for replicated scales")
         else:
@@ -316,21 +325,21 @@ class FLGPTQW8A16LinearKernel(MPLinearKernel):
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
-        words, scales, _, groups = self._get_weight_params(layer)
+        qweight, scales, _, groups = self._get_weight_params(layer)
         k, n = self.config.partition_weight_shape
-        a = x.reshape(-1, k)
-        out = x.new_empty((a.shape[0], n))
-        if a.shape[0]:
+        inputs = x.reshape(-1, k)
+        output = x.new_empty((inputs.shape[0], n))
+        if inputs.shape[0]:
             gptq_w8a16_gemm(
-                a,
-                words,
+                inputs,
+                qweight,
                 scales,
                 groups,
-                out,
+                output,
                 group_size=self.config.group_size,
                 ordered=self.config.has_g_idx,
             )
-        result = out.view(*x.shape[:-1], n)
+        result = output.view(*x.shape[:-1], n)
         return result if bias is None else result + bias
 
 
@@ -342,7 +351,7 @@ class FLAWQW4A16LinearMethod(AutoAWQLinearMethod):
         for name in ("qweight", "qzeros"):
             words = getattr(layer, name)
             packed = torch.zeros_like(words)
-            for target, source in enumerate((0, 4, 1, 5, 2, 6, 3, 7)):
+            for target, source in enumerate(_AWQ_INT4_UNPACK_ORDER):
                 packed.bitwise_or_(((words >> (4 * source)) & 15) << (4 * target))
             setattr(
                 layer,
@@ -371,19 +380,14 @@ class FLAWQW8A16LinearMethod(AutoAWQLinearMethod):
     def apply(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
-        qweight = layer.qweight.view(torch.uint8)
-        qzeros = layer.qzeros.view(torch.uint8)
-        codes = qweight.reshape(layer.qweight.shape[0], -1).to(x.dtype)
-        zeros = qzeros.reshape(layer.qzeros.shape[0], -1)
-        groups = (
-            torch.arange(codes.shape[0], device=x.device)
-            // self.quant_config.group_size
+        return awq_w8a16_linear_reference(
+            x,
+            layer.qweight,
+            layer.scales,
+            layer.qzeros,
+            self.quant_config.group_size,
+            bias,
         )
-        weight = codes - zeros.index_select(0, groups).to(x.dtype)
-        weight = weight * layer.scales.index_select(0, groups).to(x.dtype)
-        output = x.reshape(-1, x.shape[-1]) @ weight
-        output = output.reshape(*x.shape[:-1], output.shape[-1])
-        return output if bias is None else output + bias
 
 
 def register_fl_wna16_linear_kernel(registry: dict) -> bool:

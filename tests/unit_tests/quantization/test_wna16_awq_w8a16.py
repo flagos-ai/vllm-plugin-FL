@@ -56,6 +56,9 @@ def test_awq_w8a16_linear_layout_round_trip():
     output = method.apply(layer, torch.ones((1, 2), dtype=torch.float16))
     expected = torch.tensor([[4, 4, 0, 0, 8, 8, 0, 0]], dtype=torch.float16)
     torch.testing.assert_close(output, expected)
+    bias = torch.arange(8, dtype=output.dtype)
+    batched = method.apply(layer, torch.ones((2, 1, 2), dtype=output.dtype), bias)
+    torch.testing.assert_close(batched, (expected + bias).expand(2, 1, 8))
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -129,7 +132,8 @@ def test_w8_selection_with_disabled_compute(monkeypatch, kind):
         )
     monkeypatch.setattr(AutoAWQConfig, "TYPE_MAP", {4: scalar_types.uint4})
     monkeypatch.setattr(AutoAWQConfig, "get_quant_method", lambda *_: native)
-    monkeypatch.setattr(packed, "use_flaggems_op", lambda _: False)
+    monkeypatch.delenv("VLLM_FL_FLAGOS_WHITELIST", raising=False)
+    monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST", "wna16_linear,wna16_moe")
     install_packed_wna16_scheme()
     config = AutoAWQConfig(8, 128, True, False, full_config={"version": "gemm"})
     layer = SimpleNamespace(moe_config=SimpleNamespace(ep_size=1))

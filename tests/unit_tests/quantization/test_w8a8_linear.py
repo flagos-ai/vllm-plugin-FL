@@ -352,3 +352,15 @@ def test_int8_provider_probes_model_dtype_and_scales(monkeypatch, enabled):
     model.dtype = torch.float16
     assert linear._resolve_scaled_mm() is None
     assert calls == [torch.bfloat16, torch.float16]
+
+
+@pytest.mark.parametrize("broadcast", ["token", "channel"])
+def test_int8_provider_rejects_broadcast_of_first_scale(broadcast):
+    def scaled_mm(x, weight, tokens, channels, *, out_dtype, bias):
+        if broadcast == "token":
+            tokens = tokens[:1]
+        else:
+            channels = channels[:1]
+        return ((x.int() @ weight.int()) * tokens * channels).to(out_dtype)
+
+    assert not linear._supports_int8(scaled_mm, torch.device("cpu"), torch.float16)

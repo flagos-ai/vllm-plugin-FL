@@ -1,8 +1,37 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""Routed expert products for symmetric INT4 MoE using PyTorch."""
+"""PyTorch reference operations for packed groupwise INT4 and INT8 weights."""
 
 import torch
+
+from vllm_fl.dispatch.backends.reference.impl.fused_moe import _route_experts
+
+# Bound the dense expert matrices materialized for each reference bmm.
+_REFERENCE_BATCH_ROWS = 8
+
+
+def awq_w8a16_linear_reference(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Decode output-packed AWQ bytes and apply one zero point per group."""
+    codes = qweight.view(torch.uint8).reshape(qweight.shape[0], -1).to(x.dtype)
+    zeros = qzeros.view(torch.uint8).reshape(qzeros.shape[0], -1)
+    groups = torch.arange(codes.shape[0], device=x.device) // group_size
+    weight = codes - zeros.index_select(0, groups).to(x.dtype)
+    weight = weight * scales.index_select(0, groups).to(x.dtype)
+    output = x.reshape(-1, x.shape[-1]) @ weight
+    output = output.reshape(*x.shape[:-1], output.shape[-1])
+    return output if bias is None else output + bias
+
+
+def _unpack_int4(packed: torch.Tensor, dim: int) -> torch.Tensor:
+    # MoE weights pack pairs along K, while AWQ zero points pack along N.
+    return torch.stack((packed & 15, packed >> 4), dim=dim + 1).flatten(dim, dim + 1)
 
 
 def fused_moe_wna16_torch_impl(
@@ -23,37 +52,63 @@ def fused_moe_wna16_torch_impl(
     use_int4_w4a16,
     block_shape,
 ):
-    """Evaluate packed routed GEMMs with bounded PyTorch temporaries."""
-    if B_zp is not None or not use_int4_w4a16 or use_int8_w8a16:
-        raise NotImplementedError("Reference WNA16 currently supports symmetric INT4")
-    block_m = config["BLOCK_SIZE_M"]
-    rows = C.numel() // C.shape[-1]
-    output = C.view(rows, C.shape[-1])
-    # Sorting is only metadata; reconstruct a route for each output row.
-    lane = torch.arange(sorted_token_ids.numel(), device=A.device)
-    valid = (
-        (lane < num_tokens_post_padded[0])
-        & (sorted_token_ids < rows)
-        & (sorted_token_ids >= 0)
+    """Evaluate routed GEMMs with symmetric GPTQ or explicit AWQ zero points."""
+    if use_int4_w4a16 == use_int8_w8a16:
+        raise ValueError("Expected exactly one WNA16 weight format")
+    experts, width, packed_k = B.shape
+    pack_factor = 2 if use_int4_w4a16 else 1
+    group_size = block_shape[1]
+    k = A.shape[1]
+    rows = A.shape[0] * top_k
+    if (
+        top_k < 1
+        or group_size <= 0
+        or k % group_size
+        or packed_k * pack_factor != k
+        or B_scale.shape != (experts, width, k // group_size)
+        or C.shape[-1] != width
+        or C.numel() != rows * width
+    ):
+        raise ValueError("Incompatible WNA16 expert weight, scale or output shape")
+    if B_zp is not None and (
+        width % pack_factor
+        or B_zp.shape != (experts, width // pack_factor, k // group_size)
+    ):
+        raise ValueError("Expected output-packed WNA16 zero points")
+    if not rows or not experts:
+        C.zero_()
+        return
+
+    routes = _route_experts(
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded.reshape(()),
+        rows,
+        config["BLOCK_SIZE_M"],
     )
-    routed = expert_ids[(lane // block_m).long()]
-    destinations = sorted_token_ids.clamp(0, rows).long()
-    routes = torch.full((rows + 1,), -1, dtype=torch.int32, device=A.device)
-    routes.scatter_(
-        0, torch.where(valid, destinations, rows), torch.where(valid, routed, -1)
-    )
-    group = block_shape[1]
-    for start in range(0, rows, 8):
-        stop = min(start + 8, rows)
-        ids = routes[start:stop].long()
-        packed = B[ids.clamp_min(0)]
-        unpacked = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
-        scales = B_scale[ids.clamp_min(0)].repeat_interleave(group, dim=-1)
-        weight = ((unpacked.to(A.dtype) - 8) * scales).to(A.dtype)
-        inputs = A[(torch.arange(start, stop, device=A.device) // top_k).long()]
+    output = C.view(rows, width)
+    # Preserve W4A16's small batches and activation-dtype rounding before bmm.
+    for start in range(0, rows, _REFERENCE_BATCH_ROWS):
+        stop = min(start + _REFERENCE_BATCH_ROWS, rows)
+        route = routes[start:stop]
+        local = (route >= 0) & (route < experts)
+        ids = torch.where(local, route, 0)
+        codes = B[ids]
+        if use_int4_w4a16:
+            codes = _unpack_int4(codes, dim=2)
+        if B_zp is None:
+            zero = 8 if use_int4_w4a16 else 128
+        else:
+            zero = B_zp[ids]
+            if use_int4_w4a16:
+                zero = _unpack_int4(zero, dim=1)
+            zero = zero.repeat_interleave(group_size, dim=-1)
+        scales = B_scale[ids].repeat_interleave(group_size, dim=-1)
+        weight = ((codes.to(A.dtype) - zero) * scales).to(A.dtype)
+        inputs = A[torch.arange(start, stop, device=A.device) // top_k]
         result = torch.bmm(weight, inputs.unsqueeze(-1)).squeeze(-1)
         if mul_routed_weight:
             result = (result.float() * topk_weights.reshape(-1)[start:stop, None]).to(
                 A.dtype
             )
-        output[start:stop].copy_(torch.where((ids >= 0)[:, None], result, 0))
+        output[start:stop].copy_(torch.where(local[:, None], result, 0))

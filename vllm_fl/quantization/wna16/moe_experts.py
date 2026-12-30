@@ -4,9 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from functools import partial
-
 import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -30,22 +27,16 @@ from .packed import (
     prepare_expert,
     supports_grouped_shard,
 )
-from vllm_fl.dispatch import (
-    BackendImplKind,
-    CachedOp,
-    get_default_manager,
-    get_policy,
-    resolve_op,
-)
+from vllm_fl.dispatch import CachedOp, get_policy, resolve_op
 from vllm_fl.dispatch.capabilities import get_flaggems_operator
 from vllm_fl.ops.fused_moe.activation import apply_moe_activation
 
-# Limit temporary routed activations and per-expert gather indices.
-_MAX_ROUTES_PER_CHUNK = 16384
-_MAX_ACT_ORDER_TOKENS = 1024
+# Budget for routed activations and optional per-expert gather indices.
+_ROUTED_WORKSPACE_BYTES = 128 * 1024 * 1024
 
 _moe_align_block_size = CachedOp("moe_align_block_size")
 _fused_moe_wna16 = CachedOp("fused_moe_wna16")
+_silu_and_mul = CachedOp("silu_and_mul")
 _moe_sum = CachedOp("moe_sum")
 _COMPUTE_TYPES = {
     torch.float16: tl.float16,
@@ -191,6 +182,23 @@ def flaggems_fused_moe_wna16(
     )
 
 
+def _chunk_size(
+    x: torch.Tensor,
+    top_k: int,
+    intermediate_size: int,
+    order: torch.Tensor | None,
+) -> int:
+    """Estimate the routed workspace for gate/up, SiLU and down per token."""
+    hidden_size = x.shape[-1]
+    route_bytes = (3 * intermediate_size + hidden_size) * x.element_size()
+    if order is not None:
+        # Gathered inputs, stored permutation and the index used by gather.
+        route_bytes += hidden_size * (
+            x.element_size() + order.element_size() + torch.int64.itemsize
+        )
+    return max(1, _ROUTED_WORKSPACE_BYTES // (top_k * route_bytes))
+
+
 def _apply_grouped(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -204,50 +212,65 @@ def _apply_grouped(
     *,
     bits: int,
     group_size: int,
-    project: Callable,
-    align: Callable,
-    silu_and_mul: Callable,
-    moe_sum: Callable,
+    order: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    topk = topk_ids.shape[1]
+    top_k = topk_ids.shape[1]
     block_shape = [0, group_size]
     config_dtype = "int4_w4a16" if bits == 4 else "int8_w8a16"
     output = torch.empty_like(x)
-    # Bound the intermediate activations by the number of routed tokens.
-    chunk = _MAX_ROUTES_PER_CHUNK // topk
+    chunk = _chunk_size(x, top_k, w13.shape[1] // 2, order)
     for start in range(0, len(x), chunk):
         rows = slice(start, start + chunk)
         tokens = x[rows].contiguous()
         ids = topk_ids[rows].contiguous()
+        weights = topk_weights[rows].contiguous()
+        if order is not None:
+            # Reorder each route independently. Alignment skips invalid experts.
+            safe_ids = ids.flatten().clamp(0, order.shape[0] - 1).long()
+            indices = order.index_select(0, safe_ids).view(len(tokens), top_k, -1)
+            tokens = tokens[:, None, :].expand_as(indices).gather(2, indices.long())
+            tokens = tokens.flatten(0, 1)
+            ids = ids.view(-1, 1)
+            weights = weights.view(-1, 1)
+
+        routes_per_input = ids.shape[1]
         config = try_get_optimal_moe_config(
-            w13.shape, w2.shape, topk, config_dtype, len(tokens), block_shape
+            w13.shape,
+            w2.shape,
+            routes_per_input,
+            config_dtype,
+            len(tokens),
+            block_shape,
         )
-        sorted_ids, experts, count = align(ids, config["BLOCK_SIZE_M"], w13.size(0))
+        sorted_ids, experts, count = _moe_align_block_size(
+            ids, config["BLOCK_SIZE_M"], w13.size(0)
+        )
         options = dict(
-            topk_weights=topk_weights[rows].contiguous(),
+            topk_weights=weights,
             sorted_token_ids=sorted_ids,
             expert_ids=experts,
             num_tokens_post_padded=count,
             config=config,
-            compute_type=tl.bfloat16 if x.dtype == torch.bfloat16 else tl.float16,
+            compute_type=_COMPUTE_TYPES[x.dtype],
             use_int8_w8a16=bits == 8,
             use_int4_w4a16=bits == 4,
             block_shape=block_shape,
         )
-        gate_up = x.new_empty((len(tokens), topk, w13.shape[1]))
-        project(
+        gate_up = x.new_empty((len(tokens), routes_per_input, w13.shape[1]))
+        _fused_moe_wna16(
             tokens,
             w13,
             gate_up,
             B_scale=scales13,
             B_zp=zeros13,
             mul_routed_weight=False,
-            top_k=topk,
+            top_k=routes_per_input,
             **options,
         )
-        activated = silu_and_mul(None, gate_up.flatten(0, 1))
-        down = x.new_empty((len(tokens), topk, x.shape[-1]))
-        project(
+        activated = _silu_and_mul(None, gate_up.flatten(0, 1))
+        # A projection can leave skipped expert routes unwritten.
+        down = x.new_zeros((len(tokens), routes_per_input, x.shape[-1]))
+        _fused_moe_wna16(
             activated,
             w2,
             down,
@@ -257,7 +280,7 @@ def _apply_grouped(
             top_k=1,
             **options,
         )
-        moe_sum(down, output[rows])
+        _moe_sum(down.view(-1, top_k, x.shape[-1]), output[rows])
     return output
 
 
@@ -270,13 +293,11 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
         *,
         bits: int,
         group_size: int,
-        execute: Callable,
         awq_method: FusedMoEMethodBase | None = None,
     ) -> None:
         super().__init__(moe)
         self.bits = bits
         self.group_size = group_size
-        self.execute = execute
         self.awq_method = awq_method
 
     @classmethod
@@ -291,28 +312,15 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
         if bits not in (4, 8) or not cls.supports_layer(layer, group_size):
             return None
         try:
-            candidates = get_default_manager().resolve_candidates("fused_moe_wna16")
-            # The reference implementation only handles symmetric INT4.
-            gemm = next(
-                (
-                    candidate.fn
-                    for candidate in candidates
-                    if candidate.kind != BackendImplKind.REFERENCE
-                    or (bits == 4 and awq_method is None)
-                ),
-                None,
-            )
-            if gemm is None:
-                raise RuntimeError(f"No compatible packed W{bits}A16 MoE projection")
-            execute = partial(
-                _apply_grouped,
-                bits=bits,
-                group_size=group_size,
-                project=gemm,
-                align=resolve_op("moe_align_block_size"),
-                silu_and_mul=resolve_op("silu_and_mul"),
-                moe_sum=resolve_op("moe_sum"),
-            )
+            # Check availability before loading. CachedOp handles runtime policy
+            # changes and fallback without pinning a provider to the layer.
+            for op in (
+                "fused_moe_wna16",
+                "moe_align_block_size",
+                "silu_and_mul",
+                "moe_sum",
+            ):
+                resolve_op(op)
         except RuntimeError:
             if get_policy().strict:
                 raise
@@ -321,7 +329,6 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
             layer.moe_config,
             bits=bits,
             group_size=group_size,
-            execute=execute,
             awq_method=awq_method,
         )
 
@@ -380,7 +387,6 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
         self._validate_weights(
             layer, num_experts, hidden_size, local_width, params_dtype
         )
-        tp = self.moe.tp_size
         if self.awq_method is not None:
             return self.awq_method.create_weights(
                 layer,
@@ -414,7 +420,7 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
                 field,
                 shard_id,
                 self.moe.tp_rank,
-                tp,
+                self.moe.tp_size,
                 self.bits,
                 self.group_size,
                 hidden_size,
@@ -471,7 +477,7 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
         shared_experts: torch.nn.Module | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        return self.execute(
+        return _apply_grouped(
             x,
             topk_weights,
             topk_ids,
@@ -481,6 +487,8 @@ class FLPackedWNA16Experts(FusedMoEMethodBase):
             layer.w2_scales,
             layer.w13_qzeros if self.awq_method is not None else None,
             layer.w2_qzeros if self.awq_method is not None else None,
+            bits=self.bits,
+            group_size=self.group_size,
         )
 
 
@@ -500,32 +508,20 @@ class FLPackedWNA16ActOrderExperts(FLPackedWNA16Experts):
         self._validate_weights(
             layer, num_experts, hidden_size, local_width, params_dtype
         )
-        tp = self.moe.tp_size
         self.loaded = set()
         self.pending = {}
+        gate_up_width = 2 * local_width
+        packed_hidden = hidden_size * self.bits // 8
+        packed_width = local_width * self.bits // 8
+        hidden_groups = hidden_size // self.group_size
+        width_groups = local_width // self.group_size
         with torch.inference_mode(False):
             for name, shape, dtype in (
                 ("order", (num_experts, hidden_size), torch.int32),
-                (
-                    "packed13",
-                    (num_experts, 2 * local_width, hidden_size * self.bits // 8),
-                    torch.uint8,
-                ),
-                (
-                    "packed2",
-                    (num_experts, hidden_size, local_width * self.bits // 8),
-                    torch.uint8,
-                ),
-                (
-                    "scale13",
-                    (num_experts, 2 * local_width, hidden_size // self.group_size),
-                    params_dtype,
-                ),
-                (
-                    "scale2",
-                    (num_experts, hidden_size, local_width // self.group_size),
-                    params_dtype,
-                ),
+                ("packed13", (num_experts, gate_up_width, packed_hidden), torch.uint8),
+                ("packed2", (num_experts, hidden_size, packed_width), torch.uint8),
+                ("scale13", (num_experts, gate_up_width, hidden_groups), params_dtype),
+                ("scale2", (num_experts, hidden_size, width_groups), params_dtype),
             ):
                 layer.register_buffer(
                     name, torch.empty(shape, dtype=dtype), persistent=False
@@ -559,7 +555,7 @@ class FLPackedWNA16ActOrderExperts(FLPackedWNA16Experts):
                 packed = prepare_expert(
                     expert,
                     self.moe.tp_rank,
-                    tp,
+                    self.moe.tp_size,
                     params_dtype,
                     self.bits,
                     self.group_size,
@@ -598,34 +594,20 @@ class FLPackedWNA16ActOrderExperts(FLPackedWNA16Experts):
         shared_experts: torch.nn.Module | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        output = torch.empty_like(x)
-        topk = topk_ids.shape[1]
-        # Bound temporary gathered activations and route-specific input indices.
-        chunk = min(_MAX_ACT_ORDER_TOKENS, _MAX_ROUTES_PER_CHUNK // topk)
-        for start in range(0, len(x), chunk):
-            rows = slice(start, start + chunk)
-            tokens = x[rows]
-            ids = topk_ids[rows].reshape(-1, 1)
-            weights = topk_weights[rows].reshape(-1, 1)
-            order = layer.order.index_select(0, ids.flatten().long()).view(
-                len(tokens), topk, -1
-            )
-            routed = tokens[:, None, :].expand_as(order).gather(2, order.long())
-            expert_output = self.execute(
-                routed.flatten(0, 1),
-                weights,
-                ids,
-                layer.packed13,
-                layer.packed2,
-                layer.scale13,
-                layer.scale2,
-                None,
-                None,
-            )
-            torch.sum(
-                expert_output.view(len(tokens), topk, -1), dim=1, out=output[rows]
-            )
-        return output
+        return _apply_grouped(
+            x,
+            topk_weights,
+            topk_ids,
+            layer.packed13,
+            layer.packed2,
+            layer.scale13,
+            layer.scale2,
+            None,
+            None,
+            bits=self.bits,
+            group_size=self.group_size,
+            order=layer.order,
+        )
 
 
 __all__ = [

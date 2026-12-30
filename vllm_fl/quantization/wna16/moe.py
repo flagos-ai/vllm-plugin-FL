@@ -1,5 +1,5 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Select dispatched WNA16 experts for compressed-tensors and GPTQ MoE."""
+"""Select dispatched WNA16 experts for compressed-tensors, GPTQ and AWQ MoE."""
 
 from functools import wraps
 
@@ -13,7 +13,11 @@ from vllm.model_executor.layers.quantization.utils.gptq_utils import (
 )
 
 from .packed import is_supported_gptq, supports_wna16_platform
-from vllm_fl.utils import is_oot_enabled, use_flaggems_op
+from vllm_fl.utils import (
+    get_flag_gems_whitelist_blacklist,
+    is_oot_enabled,
+    use_flaggems_op,
+)
 
 logger = init_logger(__name__)
 
@@ -30,6 +34,17 @@ def _should_enable_wna16_moe() -> bool:
     if get_policy().get_per_op_order(op):
         return True
     return is_oot_enabled() and use_flaggems_op(op)
+
+
+def should_enable_packed_wna16_moe() -> bool:
+    """Honor the packed adapter switch independently of the chosen provider."""
+    if not is_oot_enabled() or not _should_enable_wna16_moe():
+        return False
+    # wna16_moe controls the adapter. fused_moe_wna16 names the dispatched op.
+    whitelist, blacklist = get_flag_gems_whitelist_blacklist()
+    if whitelist is not None:
+        return "wna16_moe" in whitelist
+    return not blacklist or "wna16_moe" not in blacklist
 
 
 def _install_compressed_tensors_moe_selector() -> bool:
@@ -133,8 +148,7 @@ def _install_gptq_moe_selector() -> None:
         use_fl = (
             is_supported_gptq(config)
             and get_dynamic_override(config, prefix) is None
-            and is_oot_enabled()
-            and use_flaggems_op("wna16_moe")
+            and should_enable_packed_wna16_moe()
         )
         if use_fl:
             from .moe_experts import FLPackedWNA16ActOrderExperts, FLPackedWNA16Experts
@@ -164,7 +178,7 @@ def _install_gptq_moe_selector() -> None:
 def install_fl_wna16_moe_selector() -> bool:
     """Install each selector independently, preserving explicit dispatch orders."""
     installed = _install_compressed_tensors_moe_selector()
-    if supports_wna16_platform() and is_oot_enabled() and use_flaggems_op("wna16_moe"):
+    if should_enable_packed_wna16_moe():
         _install_gptq_moe_selector()
         return True
     return installed

@@ -21,7 +21,7 @@ from vllm.scalar_type import scalar_types
 from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
 logger = init_logger(__name__)
-SUPPORTED_GROUP_SIZES = (128,)
+PACKED_WNA16_SUPPORTED_GROUP_SIZES = (128,)
 # GPTQ v1 stores the symmetric zero point minus one in each packed lane.
 GPTQ_ZERO_WORD = {4: 0x77777777, 8: 0x7F7F7F7F}
 GPTQ_FIELDS = ("qweight", "qzeros", "scales", "g_idx")
@@ -29,10 +29,10 @@ EXPERT_PROJECTIONS = ("w1", "w2", "w3")
 
 
 def supports_wna16_platform() -> bool:
-    from vllm.platforms import PlatformEnum, current_platform
+    from vllm.platforms import current_platform
 
     return (
-        current_platform._enum == PlatformEnum.OOT
+        current_platform.is_out_of_tree()
         and getattr(current_platform, "device_type", None) == "cuda"
     )
 
@@ -42,7 +42,7 @@ def is_supported_gptq(config: object) -> bool:
     return (
         isinstance(config, AutoGPTQConfig)
         and config.is_sym
-        and config.group_size in SUPPORTED_GROUP_SIZES
+        and config.group_size in PACKED_WNA16_SUPPORTED_GROUP_SIZES
         and (
             config.weight_bits == 4
             or (
@@ -65,7 +65,7 @@ def supports_grouped_shard(
 ) -> bool:
     """Each rank must own complete groups of down-projection inputs."""
     return (
-        group_size in SUPPORTED_GROUP_SIZES
+        group_size in PACKED_WNA16_SUPPORTED_GROUP_SIZES
         and tp_size > 0
         and intermediate_size > 0
         and intermediate_size % (tp_size * group_size) == 0
@@ -77,16 +77,16 @@ def sorted_channels(
 ) -> torch.Tensor:
     per_word = 32 // bits
     groups = projection["g_idx"]
-    q = projection["qweight"]
+    qweight = projection["qweight"]
     scales = projection["scales"]
     zeros = projection["qzeros"]
-    k, n = groups.numel(), q.size(1)
+    k, n = groups.numel(), qweight.size(1)
     if (
         groups.shape != (k,)
         or groups.dtype != torch.int32
         or k % group_size
-        or q.dtype != torch.int32
-        or q.shape != (k // per_word, n)
+        or qweight.dtype != torch.int32
+        or qweight.shape != (k // per_word, n)
         or scales.shape != (k // group_size, n)
         or zeros.dtype != torch.int32
         or zeros.shape != (k // group_size, n // per_word)
@@ -94,7 +94,9 @@ def sorted_channels(
     ):
         raise ValueError("Expected symmetric grouped AutoGPTQ projection")
     order = groups.argsort(stable=True)
-    if not torch.equal(groups[order], torch.arange(k, device=q.device) // group_size):
+    if not torch.equal(
+        groups[order], torch.arange(k, device=qweight.device) // group_size
+    ):
         raise ValueError("Incomplete activation-order groups")
     return order
 
@@ -115,8 +117,8 @@ def pack_projection(
 
 def prepare_expert(
     expert: dict[str, dict[str, torch.Tensor]],
-    rank: int,
-    tp: int,
+    tp_rank: int,
+    tp_size: int,
     dtype: torch.dtype,
     bits: int,
     group_size: int,
@@ -128,7 +130,9 @@ def prepare_expert(
         raise ValueError("Fused gate/up requires matching expert input groups")
     intermediate_order = sorted_channels(down, bits, group_size)
     intermediate = len(intermediate_order)
-    if not 0 <= rank < tp or not supports_grouped_shard(intermediate, tp, group_size):
+    if not 0 <= tp_rank < tp_size or not supports_grouped_shard(
+        intermediate, tp_size, group_size
+    ):
         raise ValueError("TP shard must contain complete sorted down groups")
     if (
         gate["qweight"].size(1) != intermediate
@@ -138,8 +142,8 @@ def prepare_expert(
         raise ValueError("Incompatible gate/up and down projection shapes")
     # Keep down scales local. Its permutation also determines which gate/up
     # outputs this rank must compute before the activation.
-    width = intermediate // tp
-    start = rank * width
+    width = intermediate // tp_size
+    start = tp_rank * width
     selected = intermediate_order[start : start + width]
     outputs = torch.arange(len(order), device=order.device)
     w13 = torch.cat(
@@ -161,8 +165,8 @@ def local_tensor(
     value: torch.Tensor,
     field: str,
     shard: str,
-    rank: int,
-    tp: int,
+    tp_rank: int,
+    tp_size: int,
     bits: int,
     group_size: int,
     hidden_size: int,
@@ -181,8 +185,8 @@ def local_tensor(
         "scales": (k // group_size, n),
     }
     if (
-        not 0 <= rank < tp
-        or not supports_grouped_shard(intermediate_size, tp, group_size)
+        not 0 <= tp_rank < tp_size
+        or not supports_grouped_shard(intermediate_size, tp_size, group_size)
         or field not in shapes
         or value.shape != shapes[field]
     ):
@@ -199,8 +203,8 @@ def local_tensor(
             raise ValueError("Expected symmetric GPTQ zero point")
         return None
     axis = 0 if down else 1
-    width = value.shape[axis] // tp
-    transposed = value.narrow(axis, rank * width, width).T.contiguous()
+    width = value.shape[axis] // tp_size
+    transposed = value.narrow(axis, tp_rank * width, width).T.contiguous()
     return transposed.view(torch.uint8) if field == "qweight" else transposed
 
 
@@ -224,8 +228,8 @@ class FLAWQW8A16MoEMethod(MoeWNA16Method):
             params_dtype,
             **attrs,
         )
-        rank = layer.moe_config.tp_rank
-        tp = layer.moe_config.tp_size
+        tp_rank = layer.moe_config.tp_rank
+        tp_size = layer.moe_config.tp_size
 
         def load(
             param: torch.nn.Parameter,
@@ -246,12 +250,12 @@ class FLAWQW8A16MoEMethod(MoeWNA16Method):
             if layer.group_size_div_factor > 1 and not weight_name.endswith("qweight"):
                 value = value.repeat_interleave(layer.group_size_div_factor, dim=1)
             axis = 1 if shard_id == "w2" else 0
-            width, remainder = divmod(value.size(axis), tp)
+            width, remainder = divmod(value.size(axis), tp_size)
             if remainder:
                 raise ValueError(
-                    f"{weight_name} cannot be evenly sharded across {tp} ranks"
+                    f"{weight_name} cannot be evenly sharded across {tp_size} ranks"
                 )
-            source = value.narrow(axis, rank * width, width)
+            source = value.narrow(axis, tp_rank * width, width)
             target = param.data[expert_id]
             if shard_id != "w2":
                 target = target.narrow(0, width if shard_id == "w3" else 0, width)
@@ -285,13 +289,14 @@ def install_packed_wna16_scheme() -> bool:
         bits = config.weight_bits
         if (
             bits not in (4, 8)
-            or config.group_size not in SUPPORTED_GROUP_SIZES
+            or config.group_size not in PACKED_WNA16_SUPPORTED_GROUP_SIZES
             or not config.zero_point
             or str(config.full_config.get("version")).lower() != "gemm"
         ):
             if bits == 8:
                 raise ValueError(
-                    "FL AWQ W8A16 requires group-128 GEMM with zero points"
+                    "FL AWQ W8A16 requires GEMM with zero points and a group "
+                    f"size in {PACKED_WNA16_SUPPORTED_GROUP_SIZES}"
                 )
             return method
 
@@ -314,7 +319,9 @@ def install_packed_wna16_scheme() -> bool:
             # Native AWQ loading assumes nibbles even when the compute path
             # falls back to vLLM. Keep the byte loader in both cases.
             method = FLAWQW8A16MoEMethod(method.quant_config, layer.moe_config)
-        if use_flaggems_op("wna16_moe"):
+        from .moe import should_enable_packed_wna16_moe
+
+        if should_enable_packed_wna16_moe():
             from .moe_experts import FLPackedWNA16Experts
 
             experts = FLPackedWNA16Experts.select(

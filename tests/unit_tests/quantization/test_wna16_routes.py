@@ -120,9 +120,7 @@ def test_wna16_registration_policy(
         install_fl_wna16_moe_selector,
     )
 
-    platform = SimpleNamespace(
-        _enum=PlatformEnum.OOT if oot else PlatformEnum.CUDA, device_type=device
-    )
+    platform = SimpleNamespace(is_out_of_tree=lambda: oot, device_type=device)
     monkeypatch.setitem(vars(platforms), "current_platform", platform)
     monkeypatch.setattr(moe, "is_oot_enabled", lambda: enabled)
     monkeypatch.setattr(
@@ -643,7 +641,7 @@ def test_packed_gptq_expert_loading(hidden, intermediate, experts, tp, bits, ord
     layer = _packed_layer(hidden, intermediate, experts, tp)
     cls = FLPackedWNA16ActOrderExperts if ordered else FLPackedWNA16Experts
     assert cls.supports_layer(layer, 128)
-    method = cls(layer.moe_config, bits=bits, group_size=128, execute=None)
+    method = cls(layer.moe_config, bits=bits, group_size=128)
     local_width = intermediate // tp
     method.create_weights(layer, experts, hidden, local_width, torch.float16)
     with pytest.raises(ValueError, match="Incomplete"):
@@ -704,20 +702,168 @@ def test_packed_moe_declines_partial_or_unsupported_groups(
     assert FLPackedWNA16Experts.select(layer, 4, group) is None
 
 
-def test_packed_moe_reference_only_supports_symmetric_int4(monkeypatch):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("provider", ["reference", "vendor"])
+def test_packed_moe_explicit_order_without_flaggems(monkeypatch, provider):
+    from vllm_fl.dispatch import SelectionPolicy, policy_context
+    from vllm_fl.quantization.wna16 import moe
 
-    from vllm_fl.dispatch import BackendImplKind, with_strict_mode
-    from vllm_fl.quantization.wna16 import moe_experts
+    monkeypatch.setattr(moe, "supports_wna16_platform", lambda: True)
+    monkeypatch.setattr(moe, "is_oot_enabled", lambda: True)
+    monkeypatch.setattr(moe, "use_flaggems_op", lambda op: False)
+    monkeypatch.delenv("VLLM_FL_FLAGOS_WHITELIST", raising=False)
+    monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST", "fused_moe_wna16")
+    policy = SelectionPolicy.from_dict(per_op_order={"fused_moe_wna16": [provider]})
+    with policy_context(policy):
+        assert moe.should_enable_packed_wna16_moe()
+        monkeypatch.setenv("VLLM_FL_FLAGOS_BLACKLIST", "wna16_moe")
+        assert not moe.should_enable_packed_wna16_moe()
+        monkeypatch.delenv("VLLM_FL_FLAGOS_BLACKLIST")
+        monkeypatch.setattr(moe, "is_oot_enabled", lambda: False)
+        assert not moe.should_enable_packed_wna16_moe()
+
+
+def test_packed_moe_missing_provider():
+    from vllm_fl.dispatch import SelectionPolicy, policy_context
+    from vllm_fl.quantization.wna16.moe_experts import FLPackedWNA16Experts
 
     layer = _packed_layer(256, 512, 3, 2)
-    reference = SimpleNamespace(kind=BackendImplKind.REFERENCE, fn=object())
-    manager = SimpleNamespace(resolve_candidates=lambda name: [reference])
-    monkeypatch.setattr(moe_experts, "get_default_manager", lambda: manager)
-    monkeypatch.setattr(moe_experts, "resolve_op", lambda name: object())
-    select = moe_experts.FLPackedWNA16Experts.select
-    assert select(layer, 4, 128) is not None
-    assert select(layer, 4, 128, awq_method=object()) is None
-    assert select(layer, 8, 128) is None
-    with with_strict_mode(), pytest.raises(RuntimeError, match="No compatible"):
-        select(layer, 8, 128)
+    order = {"fused_moe_wna16": ["vendor:unavailable"]}
+    with policy_context(SelectionPolicy.from_dict(strict=False, per_op_order=order)):
+        assert FLPackedWNA16Experts.select(layer, 8, 128) is None
+    strict = SelectionPolicy.from_dict(strict=True, per_op_order=order)
+    with policy_context(strict), pytest.raises(RuntimeError, match="fused_moe_wna16"):
+        FLPackedWNA16Experts.select(layer, 8, 128)
+
+
+def _packed_moe_case(bits, layout, dtype=torch.float16):
+    """Pack test weights from dense codes, retaining the unpacked oracle."""
+    experts, hidden, width, group = 3, 256, 128, 128
+    layer = _packed_layer(hidden, width, experts, 1)
+    layer.moe_config.in_dtype = dtype
+    generator = torch.Generator().manual_seed(35)
+    midpoint = 1 << (bits - 1)
+
+    def projection(n, k):
+        codes = torch.randint(
+            2 * midpoint, (experts, n, k), dtype=torch.uint8, generator=generator
+        )
+        scales = torch.randint(1, 4, (experts, n, k // group), generator=generator)
+        scales = (scales / (midpoint * 32)).to(dtype)
+        zeros = torch.full_like(scales, midpoint, dtype=torch.uint8)
+        if layout == "awq":
+            zeros.random_(0, 2 * midpoint, generator=generator)
+        dense = (codes.float() - zeros.repeat_interleave(group, -1)) * (
+            scales.repeat_interleave(group, -1)
+        )
+        if bits == 4:
+            codes = codes[..., ::2] | (codes[..., 1::2] << 4)
+            zeros = zeros[:, ::2] | (zeros[:, 1::2] << 4)
+        return codes, scales, zeros, dense.to(dtype).float()
+
+    w13, scales13, zeros13, dense13 = projection(2 * width, hidden)
+    w2, scales2, zeros2, dense2 = projection(hidden, width)
+    if layout == "act_order":
+        layer.packed13, layer.packed2 = w13, w2
+        layer.scale13, layer.scale2 = scales13, scales2
+        layer.order = torch.stack(
+            [torch.randperm(hidden, generator=generator) for _ in range(experts)]
+        ).int()
+    else:
+        layer.w13_qweight, layer.w2_qweight = w13, w2
+        layer.w13_scales, layer.w2_scales = scales13, scales2
+        if layout == "awq":
+            layer.w13_qzeros, layer.w2_qzeros = zeros13, zeros2
+
+    x = torch.randn(5, hidden, generator=generator).to(dtype)
+    ids = torch.tensor([[1, 0], [0, 2], [1, -1], [3, 2], [-1, 3]], dtype=torch.int32)
+    weights = torch.rand(ids.shape, generator=generator)
+    expected = torch.zeros_like(x)
+    for row, row_ids in enumerate(ids):
+        for route, expert in enumerate(row_ids):
+            if not 0 <= expert < experts:
+                continue
+            inputs = x[row]
+            if layout == "act_order":
+                inputs = inputs[layer.order[expert].long()]
+            gate, up = (dense13[expert] @ inputs.float()).to(dtype).chunk(2)
+            activated = torch.nn.functional.silu(gate) * up
+            down = (dense2[expert] @ activated.float()).to(dtype)
+            expected[row] += (down.float() * weights[row, route]).to(dtype)
+    return layer, x, weights, ids, expected
+
+
+_PACKED_OPS = ("moe_align_block_size", "fused_moe_wna16", "silu_and_mul", "moe_sum")
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("layout", ["gptq", "act_order", "awq"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_packed_moe_reference_and_chunking(monkeypatch, bits, layout, dtype):
+    from vllm_fl.dispatch import SelectionPolicy, policy_context
+    from vllm_fl.quantization.wna16 import moe_experts
+
+    monkeypatch.setattr(
+        moe_experts, "try_get_optimal_moe_config", lambda *args: {"BLOCK_SIZE_M": 4}
+    )
+    layer, x, weights, ids, expected = _packed_moe_case(bits, layout, dtype)
+    cls = (
+        moe_experts.FLPackedWNA16ActOrderExperts
+        if layout == "act_order"
+        else moe_experts.FLPackedWNA16Experts
+    )
+    policy = SelectionPolicy.from_dict(
+        strict=True, per_op_order={op: ["reference"] for op in _PACKED_OPS}
+    )
+    with policy_context(policy):
+        method = cls.select(
+            layer, bits, 128, awq_method=object() if layout == "awq" else None
+        )
+        result = method.apply(layer, x, weights, ids, None, None)
+        torch.testing.assert_close(result, expected)
+        monkeypatch.setattr(moe_experts, "_ROUTED_WORKSPACE_BYTES", 1)
+        chunked = method.apply(layer, x, weights, ids, None, None)
+        torch.testing.assert_close(chunked, result, rtol=0, atol=0)
+        empty = method.apply(layer, x[:0], weights[:0], ids[:0], None, None)
+        assert empty.shape == x[:0].shape
+
+
+def test_packed_moe_runtime_policy_and_fallback(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_fl import dispatch
+    from vllm_fl.dispatch.backends.reference.register_ops import register_builtins
+    from vllm_fl.quantization.wna16 import moe_experts
+
+    manager = dispatch.OpManager(register_builtins=False)
+    register_builtins(manager.registry)
+    fail = Mock(side_effect=RuntimeError("projection failed"), spec=[])
+    manager.registry.register_impl(
+        dispatch.OpImpl(
+            "fused_moe_wna16", "test", dispatch.BackendImplKind.DEFAULT, fail
+        )
+    )
+    monkeypatch.setattr(dispatch, "get_default_manager", lambda: manager)
+    monkeypatch.setattr(
+        moe_experts, "try_get_optimal_moe_config", lambda *args: {"BLOCK_SIZE_M": 4}
+    )
+    layer, x, weights, ids, expected = _packed_moe_case(8, "act_order")
+    order = {op: ["reference"] for op in _PACKED_OPS}
+    policy = dispatch.SelectionPolicy.from_dict
+    with dispatch.policy_context(policy(strict=True, per_op_order=order)):
+        method = moe_experts.FLPackedWNA16ActOrderExperts.select(layer, 8, 128)
+        torch.testing.assert_close(
+            method.apply(layer, x, weights, ids, None, None), expected
+        )
+        fail.assert_not_called()
+
+    order["fused_moe_wna16"] = ["flagos", "reference"]
+    strict = policy(strict=True, per_op_order=order)
+    with (
+        dispatch.policy_context(strict),
+        pytest.raises(RuntimeError, match="projection failed"),
+    ):
+        method.apply(layer, x, weights, ids, None, None)
+    with dispatch.policy_context(policy(strict=False, per_op_order=order)):
+        result = method.apply(layer, x, weights, ids, None, None)
+        torch.testing.assert_close(result, expected)
+    assert fail.call_count == 2
