@@ -9,6 +9,7 @@ from dataclasses import replace
 import torch
 
 from vllm.model_executor.kernels.linear import MPLinearKernel, MPLinearLayerConfig
+from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
 from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
 from vllm.scalar_type import scalar_types
 
@@ -333,6 +334,37 @@ class FLGPTQW8A16LinearKernel(MPLinearKernel):
         return result if bias is None else result + bias
 
 
+class FLAWQW4A16LinearMethod(AutoAWQLinearMethod):
+    """Reorder AWQ output nibbles once after loading each TP shard."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        for name in ("qweight", "qzeros"):
+            words = getattr(layer, name)
+            packed = torch.zeros_like(words)
+            for target, source in enumerate((0, 4, 1, 5, 2, 6, 3, 7)):
+                packed.bitwise_or_(((words >> (4 * source)) & 15) << (4 * target))
+            setattr(
+                layer,
+                name,
+                torch.nn.Parameter(packed.contiguous(), requires_grad=False),
+            )
+
+    def apply(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        inputs = x.reshape(-1, x.shape[-1]).contiguous()
+        output = fl_triton_w4a16_gemm(
+            inputs,
+            layer.qweight,
+            layer.scales,
+            layer.qzeros,
+            self.quant_config.group_size,
+        )
+        output = output.reshape(*x.shape[:-1], output.shape[-1])
+        return output if bias is None else output + bias
+
+
 def register_fl_wna16_linear_kernel(registry: dict) -> bool:
     """
     Register the portable Triton WNA16 adapter for CUDA-shaped OOT devices.
@@ -359,5 +391,6 @@ __all__ = [
     "FLWNA16LinearKernel",
     "FLGPTQW4A16ActOrderLinearKernel",
     "FLGPTQW8A16LinearKernel",
+    "FLAWQW4A16LinearMethod",
     "register_fl_wna16_linear_kernel",
 ]

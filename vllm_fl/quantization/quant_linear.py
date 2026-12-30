@@ -83,6 +83,8 @@ def add_oot_quant_kernel() -> None:
 
     from .wna16.linear import register_fl_wna16_linear_kernel
     from .wna16.moe import install_fl_wna16_moe_selector
+    from .wna16.packed import install_packed_wna16_scheme
 
     register_fl_wna16_linear_kernel(_POSSIBLE_KERNELS)
+    install_packed_wna16_scheme()
     install_fl_wna16_moe_selector()

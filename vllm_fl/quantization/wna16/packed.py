@@ -4,11 +4,22 @@
 
 from __future__ import annotations
 
+from functools import wraps
+
 import torch
 
 from vllm.config.vllm import get_current_vllm_config_or_none
+from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.auto_awq import (
+    AutoAWQConfig,
+    AutoAWQLinearMethod,
+)
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Method
 
+from vllm_fl.utils import is_oot_enabled, use_flaggems_op
+
+logger = init_logger(__name__)
 SUPPORTED_GROUP_SIZES = (128,)
 # GPTQ v1 stores the symmetric zero point minus one in each packed lane.
 GPTQ_ZERO_WORD = {4: 0x77777777, 8: 0x7F7F7F7F}
@@ -190,3 +201,49 @@ def local_tensor(
     width = value.shape[axis] // tp
     transposed = value.narrow(axis, rank * width, width).T.contiguous()
     return transposed.view(torch.uint8) if field == "qweight" else transposed
+
+
+def install_packed_wna16_scheme() -> bool:
+    """Extend AutoAWQ GEMM selection without changing skipped or native layers."""
+    if not supports_wna16_platform() or not is_oot_enabled():
+        return False
+
+    original = AutoAWQConfig.get_quant_method
+    if getattr(original, "_fl_wna16", False):
+        return True
+
+    @wraps(original)
+    def select(config: AutoAWQConfig, layer: torch.nn.Module, prefix: str):
+        method = original(config, layer, prefix)
+        if type(method) not in (AutoAWQLinearMethod, MoeWNA16Method):
+            return method
+        bits = config.weight_bits
+        if (
+            bits != 4
+            or config.group_size not in SUPPORTED_GROUP_SIZES
+            or not config.zero_point
+            or str(config.full_config.get("version")).lower() != "gemm"
+        ):
+            return method
+        if type(method) is AutoAWQLinearMethod:
+            from .linear import FLAWQW4A16LinearMethod
+
+            return (
+                FLAWQW4A16LinearMethod(config)
+                if use_flaggems_op("wna16_linear")
+                else method
+            )
+        if use_flaggems_op("wna16_moe"):
+            from .moe_experts import FLPackedWNA16Experts
+
+            experts = FLPackedWNA16Experts.select(
+                layer, bits, config.group_size, awq_method=method
+            )
+            if experts is not None:
+                return experts
+        logger.info_once("Using native vLLM AWQ W%dA16 MoE compute.", bits)
+        return method
+
+    select._fl_wna16 = True
+    AutoAWQConfig.get_quant_method = select
+    return True

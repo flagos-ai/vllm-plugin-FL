@@ -250,3 +250,35 @@ def test_gptq_grouped_linear(monkeypatch, bits, ordered, tp):
     ].float()
     actual = kernel.apply_weights(layer, x.half().cuda())
     torch.testing.assert_close(actual.cpu(), (x.float() @ dense).half(), rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+def test_awq_output_packed_linear():
+    from types import SimpleNamespace
+
+    from vllm_fl.quantization.wna16.linear import FLAWQW4A16LinearMethod
+
+    def pack(values):
+        reordered = values.view(-1, 8)[:, [0, 2, 4, 6, 1, 3, 5, 7]]
+        return _pack(reordered.view_as(values))
+
+    bits = 4
+    gen = torch.Generator().manual_seed(31)
+    codes = torch.randint(1 << bits, (256, 64), generator=gen)
+    zeros = torch.randint(1 << bits, (2, 64), generator=gen)
+    scales = torch.randint(1, 5, (2, 64), generator=gen).half() / 8
+    layer = torch.nn.Module()
+    layer.qweight = pack(codes)
+    layer.qzeros = pack(zeros)
+    layer.scales = scales
+    method = object.__new__(FLAWQW4A16LinearMethod)
+    method.quant_config = SimpleNamespace(group_size=128)
+    method.process_weights_after_loading(layer)
+    layer.cuda()
+    x = torch.randint(-2, 3, (5, 256), generator=gen)
+    dense = (
+        codes - zeros.repeat_interleave(128, dim=0)
+    ) * scales.float().repeat_interleave(128, dim=0)
+    actual = method.apply(layer, x.half().cuda())
+    torch.testing.assert_close(actual.cpu(), (x.float() @ dense).half(), rtol=0, atol=0)
