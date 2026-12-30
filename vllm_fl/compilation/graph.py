@@ -331,4 +331,5 @@ class GraphWrapper:
                 entry.graph.replay()
         else:
             entry.graph.replay()
+
         return entry.output

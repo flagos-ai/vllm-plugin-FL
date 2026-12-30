@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+from threading import Thread
+from unittest import TestCase
+from unittest.mock import patch
+
+from vllm_fl.models.mimo_v2 import lifetime
+from vllm_fl.dispatch.backends.flaggems.impl import mimo_public as provider
+
+
+class Loader:
+    @classmethod
+    def load_by_key_path(cls, fn):
+        return SimpleNamespace(**{lifetime.residual3._NAME: fn})
+
+
+class TestLifecycle(TestCase):
+    def test_cold_failure(self):
+        original = vars(Loader)["load_by_key_path"]
+        b = lifetime.ModelBindings()
+        with self.assertRaises(ArithmeticError):
+            with b.compiling(Loader):
+                raise ArithmeticError("compile")
+        self.assertIs(original, vars(Loader)["load_by_key_path"])
+        with self.assertRaises(RuntimeError):
+            b.finish(None)
+        b.close()
+
+    def test_worker_scope(self):
+        original = vars(Loader)["load_by_key_path"]
+        b = lifetime.ModelBindings()
+        other = SimpleNamespace(inductor_meta={})
+        ours = SimpleNamespace(inductor_meta={})
+        calls = []
+
+        def bind(obj, config):
+            self.assertIs(obj, ours)
+            calls.append("bound")
+            return lambda: calls.append("closed")
+
+        with b.compiling(Loader):
+            thread = Thread(target=Loader.load_by_key_path, args=(other,))
+            thread.start()
+            thread.join()
+            Loader.load_by_key_path(ours)
+            Loader.load_by_key_path(ours)
+        self.assertIs(original, vars(Loader)["load_by_key_path"])
+        with patch.object(lifetime.residual3, "matches", return_value=True):
+            b.finish(None, bind)
+            b.finish(None, bind)
+        b.close()
+        b.close()
+        self.assertEqual(calls, ["bound", "closed"])
+
+    def test_provider_exception_no_retry(self):
+        launches = []
+
+        def raise_after_launch(*args, **kwargs):
+            launches.append(1)
+            raise ArithmeticError("launch")
+
+        with patch.object(provider, "_available", return_value=True), patch.object(
+            provider, "_lookup", return_value=raise_after_launch
+        ):
+            fn = provider._provider("mimo_merge_out")
+            self.assertTrue(fn._is_available())
+            with self.assertRaises(ArithmeticError):
+                fn(None, None, None)
+        self.assertEqual(launches, [1])
+
+    def test_no_duplicate_fallback(self):
+        registry = SimpleNamespace(register_impl=self.fail)
+        provider.register_mimo(registry, lambda _: False)
+        fn = provider._provider("mimo_d16")
+        with self.assertRaises(RuntimeError):
+            fn((1, 1, 16))
+
+    def test_multiple_modules_rejected(self):
+        b = lifetime.ModelBindings()
+        with b.compiling(Loader):
+            for _ in range(2):
+                Loader.load_by_key_path(SimpleNamespace(inductor_meta={}))
+        with patch.object(lifetime.residual3, "matches", return_value=True):
+            with self.assertRaises(RuntimeError):
+                b.finish(None, self.fail)
+        b.close()
+
+    def test_model_provider_uses_public_namespace(self):
+        from flaggems_vllm.models import mimo_v2_6
+
+        for name in provider._MODEL_OPS:
+            with self.subTest(name=name):
+                self.assertIs(provider._lookup(name), getattr(mimo_v2_6, name, None))
+                if name in mimo_v2_6.__all__:
+                    self.assertTrue(callable(provider._lookup(name)))

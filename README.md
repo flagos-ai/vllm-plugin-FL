@@ -338,3 +338,9 @@ If you want to use the original CUDA operators, you can set the following enviro
 ```sh
 export USE_FLAGGEMS=0
 ```
+
+### MiMo V2.6 Flash RL on MetaX C550
+
+The W8A8 adapter requires the TP8 offline expert bank, a matching FP32 gate
+checkpoint, the FlagCX MetaX runtime, and the public MiMo and residual
+interfaces in FlagGems-vllm and FlagGems. See [the support matrix](docs/mimo-c550.md).

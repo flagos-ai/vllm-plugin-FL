@@ -451,6 +451,41 @@ class TestOpManagerCall:
         mgr._state.init_pid = os.getpid()
         return mgr
 
+    @patch.dict(os.environ, {"VLLM_FL_STRICT": "0"})
+    def test_worker_single_submission_restores_fallback(self, manager, registry):
+        launches = []
+
+        def primary():
+            launches.append("primary")
+            raise ArithmeticError("after write")
+
+        def other():
+            launches.append("other")
+            return 9
+
+        for kind, fn, priority in (
+            (BackendImplKind.DEFAULT, primary, 200),
+            (BackendImplKind.REFERENCE, other, 100),
+        ):
+            registry.register_impl(
+                OpImpl(
+                    op_name="worker_write",
+                    impl_id=kind.value + ".worker_write",
+                    kind=kind,
+                    fn=fn,
+                    priority=priority,
+                )
+            )
+        with pytest.raises(ArithmeticError, match="after write"):
+            with manager.single_submission():
+                with manager.single_submission():
+                    with pytest.raises(ArithmeticError, match="after write"):
+                        manager.call("worker_write")
+                manager.call("worker_write")
+        assert launches == ["primary", "primary"]
+        assert manager.call("worker_write") == 9
+        assert launches == ["primary", "primary", "primary", "other"]
+
     def test_call_invokes_implementation(self, manager, registry):
         result_value = [0]
 

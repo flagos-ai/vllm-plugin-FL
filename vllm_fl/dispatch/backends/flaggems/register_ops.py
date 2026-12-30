@@ -199,3 +199,10 @@ def register_builtins(registry) -> None:
     from .impl.mla_ops import register_mla_operators
 
     register_mla_operators(registry, allow=use_flaggems_op)
+
+    from .impl.residual3 import register_residual3
+
+    register_residual3(registry, allow=use_flaggems_op)
+    from .impl.mimo_public import register_mimo
+
+    register_mimo(registry, allow=use_flaggems_op)

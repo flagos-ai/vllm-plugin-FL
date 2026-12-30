@@ -222,13 +222,15 @@ class PyFlagcxCommunicator:
         if stream is None:
             stream = current_stream()
         flagcx_stream = self.flagcx.adaptor_stream_copy(stream)
-        self.flagcx.flagcxAllReduce(buffer_type(in_tensor.data_ptr()),
-                                buffer_type(out_tensor.data_ptr()),
-                                in_tensor.numel(),
-                                flagcxDataTypeEnum.from_torch(in_tensor.dtype),
-                                flagcxRedOpTypeEnum.from_torch(op), self.comm,
-                                flagcx_stream)
-        self.flagcx.adaptor_stream_free(flagcx_stream)
+        try:
+            self.flagcx.flagcxAllReduce(buffer_type(in_tensor.data_ptr()),
+                                    buffer_type(out_tensor.data_ptr()),
+                                    in_tensor.numel(),
+                                    flagcxDataTypeEnum.from_torch(in_tensor.dtype),
+                                    flagcxRedOpTypeEnum.from_torch(op), self.comm,
+                                    flagcx_stream)
+        finally:
+            self.flagcx.adaptor_stream_free(flagcx_stream)
         return out_tensor
 
     def all_gather(self,
@@ -246,12 +248,14 @@ class PyFlagcxCommunicator:
         if stream is None:
             stream = current_stream()
         flagcx_stream = self.flagcx.adaptor_stream_copy(stream)
-        self.flagcx.flagcxAllGather(
-            buffer_type(input_tensor.data_ptr()),
-            buffer_type(output_tensor.data_ptr()), input_tensor.numel(),
-            flagcxDataTypeEnum.from_torch(input_tensor.dtype), self.comm,
-            flagcx_stream)
-        self.flagcx.adaptor_stream_free(flagcx_stream)
+        try:
+            self.flagcx.flagcxAllGather(
+                buffer_type(input_tensor.data_ptr()),
+                buffer_type(output_tensor.data_ptr()), input_tensor.numel(),
+                flagcxDataTypeEnum.from_torch(input_tensor.dtype), self.comm,
+                flagcx_stream)
+        finally:
+            self.flagcx.adaptor_stream_free(flagcx_stream)
 
     def all_gatherv(
         self,

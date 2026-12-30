@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 
 from .io_common import make_module_tag, make_op_tag, next_exec_order
@@ -95,6 +95,7 @@ class OpManager:
         self, registry: OpRegistry | None = None, *, register_builtins: bool = True
     ) -> None:
         self._lock = threading.RLock()
+        self._single_submit_users = 0
         self._registry = registry or OpRegistry()
         self._register_builtins = register_builtins
         self._state = _OpManagerState()
@@ -127,6 +128,7 @@ class OpManager:
         with self._lock:
             self._state.initialized = False
             self._state.init_pid = -1
+            self._single_submit_users = 0
             self._state.policy_epoch += 1
             self._dispatch_cache.clear()
             self._candidates_cache.clear()
@@ -502,6 +504,23 @@ class OpManager:
 
         return result
 
+    @contextmanager
+    def single_submission(self):
+        """Disable execution retries for a dedicated worker using this manager.
+
+        A failed backend may already have enqueued writes or collectives.
+        Keep backend selection intact. Nested owners release independently.
+        """
+        pid = os.getpid()
+        with self._lock:
+            self._single_submit_users += 1
+        try:
+            yield
+        finally:
+            if os.getpid() == pid:
+                with self._lock:
+                    self._single_submit_users -= 1
+
     def call(self, op_name: str, *args, **kwargs):
         """
         Resolve and call an operator implementation with optional fallback support.
@@ -525,7 +544,7 @@ class OpManager:
             RuntimeError: If all implementations fail (fallback mode) or
                          if the primary implementation fails (strict mode)
         """
-        enable_fallback = not get_policy().strict
+        enable_fallback = not get_policy().strict and not self._single_submit_users
 
         if not enable_fallback:
             impl = self._resolve_impl(op_name)
