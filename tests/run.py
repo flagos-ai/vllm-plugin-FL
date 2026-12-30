@@ -15,7 +15,7 @@ Usage::
     # Run only functional tests (ops, compilation, distributed)
     python tests/run.py --platform cuda --device a100 --scope functional
 
-    # Run only E2E tests (including adaptation Gate — require model files)
+    # Run only E2E tests (inference, serving, concurrent — require model files)
     python tests/run.py --platform cuda --device a100 --scope e2e
 
     # Run only unit tests
@@ -59,7 +59,7 @@ from tests.utils.model_config import ModelConfig
 from tests.utils.platform_config import PlatformConfig
 from tests.utils.report import TestReport, TestResult
 
-_MODEL_E2E_TASKS = ("inference", "serving", "adaptation_gate")
+_MODEL_E2E_TASKS = ("inference", "serving", "concurrent")
 
 # ---------------------------------------------------------------------------
 # Test case descriptor
@@ -134,6 +134,18 @@ class TestRunner:
         """Discover and run tests, return 0 if all passed."""
         # Apply platform environment defaults
         self.config.apply_env_defaults()
+        if self.config.platform == "kunlunxin":
+            os.environ.pop("VLLM_FL_FLAGOS_WHITELIST", None)
+            os.environ.pop("BASH_ENV", None)
+            print("[run] Kunlunxin: FlagGems whitelist is unset in test processes.")
+        elif self.config.platform == "evas":
+            os.environ.pop("VLLM_FL_FLAGOS_WHITELIST", None)
+            os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+            print(
+                "[run] EVAS: serve/worker config: "
+                "VLLM_FL_FLAGOS_WHITELIST=<unset>, "
+                "VLLM_USE_V2_MODEL_RUNNER=<unset> (upstream default V2)."
+            )
 
         # Inject platform info as env vars for conftest.py to read
         os.environ["FL_TEST_PLATFORM"] = self.config.platform
@@ -331,10 +343,9 @@ class TestRunner:
 
         results: list[TestResult] = []
         results_lock = threading.Lock()
-        # A sharded Gate job has exactly one case, so there is no competing
-        # subprocess output to interleave. Stream it live instead of hiding up
-        # to hours of scenario progress in the parallel runner's capture
-        # buffer. Multi-case jobs keep prefixed buffering as before.
+        # A one-case job has no competing subprocess output, so stream it
+        # live. Multi-case jobs keep per-case buffered/prefixed output to
+        # prevent concurrent subprocesses from interleaving their logs.
         capture_case_output = len(cases) > 1
 
         def _ts() -> str:
@@ -418,7 +429,7 @@ class TestRunner:
         Scopes:
         - ``unit``: unit tests
         - ``functional``: component-level GPU tests (ops, compilation, distributed)
-        - ``e2e``: end-to-end model tests (including adaptation Gate)
+        - ``e2e``: end-to-end model tests (inference, serving, concurrent)
         - ``benchmark``: benchmark tests selected by platform YAML
         - ``all``: all of the above
         """
@@ -449,6 +460,8 @@ class TestRunner:
         # per-process import overhead (torch, vllm_fl) outweighs the parallelism
         # benefit and can cause memory pressure on large CI machines.
         cpu_workers = min(os.cpu_count() or 1, 16)
+        # Single-GPU tests share inherited device visibility on MetaX.
+        serialize_gpu_tests = self.config.platform == "metax"
 
         extra_args = [
             "--tb=short",
@@ -462,7 +475,8 @@ class TestRunner:
             # ordinal"). Tests with process-global state use the serial marker.
             # Both groups run serially in a second pass below.
             "-m",
-            "not multi_gpu and not serial",
+            ("not gpu and " if serialize_gpu_tests else "")
+            + "not multi_gpu and not serial",
             "--cov=vllm_fl",
             "--cov-report=term-missing",
             f"--cov-report=json:coverage-{self.config.platform}.json",
@@ -483,7 +497,7 @@ class TestRunner:
             "--tb=short",
             "-q",
             "-m",
-            "multi_gpu or serial",
+            ("gpu or " if serialize_gpu_tests else "") + "multi_gpu or serial",
             "--cov=vllm_fl",
             "--cov-append",
             "--cov-report=term-missing",
@@ -498,7 +512,7 @@ class TestRunner:
 
         print(
             f"[run] Unit tests parallel: {cpu_workers} workers (CPU-only, no device pinning); "
-            "multi_gpu and serial-marked tests run serially afterwards"
+            f"{'gpu, ' if serialize_gpu_tests else ''}multi_gpu and serial-marked tests run serially afterwards"
         )
 
         return [
@@ -522,7 +536,7 @@ class TestRunner:
     ) -> list[TestCase]:
         """Build test cases from platform YAML config for e2e tests.
 
-        For model-backed tasks, routes to the unified test module and injects
+        For inference/serving/concurrent tasks, routes to the unified test and injects
         ``FL_TEST_MODEL``/``FL_TEST_CASE`` env vars so the smoke test can
         load the correct model YAML config.
 
@@ -579,12 +593,6 @@ class TestRunner:
             elif task == "concurrent":
                 # Route to unified concurrent smoke test with env-based config
                 pytest_path = f"{test_dir}/test_concurrent_smoke.py"
-                extra_env = {
-                    "FL_TEST_MODEL": model,
-                    "FL_TEST_CASE": case,
-                }
-            elif task == "adaptation_gate":
-                pytest_path = f"{test_dir}/test_adaptation_gate.py"
                 extra_env = {
                     "FL_TEST_MODEL": model,
                     "FL_TEST_CASE": case,
@@ -699,7 +707,7 @@ class TestRunner:
         ]
 
     def _discover_e2e_tests(self) -> list[TestCase]:
-        """End-to-end model tests (including adaptation Gate)."""
+        """End-to-end model tests (inference, serving, concurrent)."""
         return self._discover_from_yaml("tests/e2e_tests")
 
     def _discover_benchmark_tests(self) -> list[TestCase]:
@@ -974,7 +982,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["all", "unit", "functional", "e2e", "benchmark"],
         default="all",
         help="Which test scope to run: unit, functional (ops/compilation/"
-        "distributed), e2e (including adaptation Gate), benchmark, or all "
+        "distributed), e2e (inference/serving/concurrent), benchmark, or all "
         "(default: all)",
     )
     parser.add_argument(
@@ -987,7 +995,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--task",
         default=None,
-        help="E2E/functional task filter (e.g., inference, adaptation_gate)",
+        help="E2E/functional task filter (e.g., inference, serving, concurrent)",
     )
     parser.add_argument(
         "--model",

@@ -29,6 +29,8 @@ _PLATFORM_VISIBLE_DEVICE_ENV: dict[str, str] = {
     "ascend": "ASCEND_RT_VISIBLE_DEVICES",
     "enflame": "TOPS_VISIBLE_DEVICES",
     "musa": "MTHREADS_VISIBLE_DEVICES",
+    "sunrise": "TANG_VISIBLE_DEVICES",
+    "evas": "EV_SET_DEVICES",
 }
 
 
@@ -37,9 +39,19 @@ def get_visible_device_env_var() -> str:
     platform = os.environ.get("FL_TEST_PLATFORM", "").lower()
     if platform in _PLATFORM_VISIBLE_DEVICE_ENV:
         return _PLATFORM_VISIBLE_DEVICE_ENV[platform]
-    if get_backend() == "ascend":
-        return "ASCEND_RT_VISIBLE_DEVICES"
+    backend = get_backend()
+    if backend in ("ascend", "sunrise"):
+        return _PLATFORM_VISIBLE_DEVICE_ENV[backend]
     return "CUDA_VISIBLE_DEVICES"
+
+
+def _evas_runtime():
+    """Return the LPU runtime; importing torch_lpu attaches ``torch.lpu``."""
+    try:
+        import torch_lpu  # noqa: F401 -- the import is what attaches torch.lpu
+    except (ImportError, OSError):
+        return None
+    return getattr(torch, "lpu", None)
 
 
 def _txda_runtime():
@@ -74,6 +86,18 @@ def _gcu_runtime():
     return torch.gcu
 
 
+def _get_sunrise_runtime():
+    """Load the vendor extension before selecting a PTPU device."""
+    runtime = getattr(torch, "ptpu", None)
+    if runtime is None:
+        try:
+            import torch_ptpu  # noqa: F401
+        except ImportError:
+            return None
+        runtime = getattr(torch, "ptpu", None)
+    return runtime
+
+
 def get_backend() -> str:
     """Detect current backend from env or hardware.
 
@@ -86,6 +110,9 @@ def get_backend() -> str:
         return "enflame" if runtime is not None and runtime.is_available() else "cpu"
     if _BACKEND:
         return {"txda": "tsingmicro", "iluvatar": "tianshu"}.get(_BACKEND, _BACKEND)
+    evas = _evas_runtime()
+    if evas is not None and evas.is_available():
+        return "evas"
     if _is_metax_backend():
         return "metax"
     # Check TXDA before CUDA: transfer_to_txda may expose CUDA-style aliases.
@@ -103,8 +130,10 @@ def get_backend() -> str:
         return {
             "hygon": "hygon",
             "iluvatar": "tianshu",
+            "kunlunxin": "kunlunxin",
             "tianshu": "tianshu",
             "thead": "thead",
+            "mthreads": "musa",
         }.get(vendor, "nvidia")
     try:
         import torch_npu  # noqa: F401
@@ -120,6 +149,9 @@ def get_backend() -> str:
             return "musa"
     except ImportError:
         pass  # torch_musa not installed; musa backend not available
+    sunrise = _get_sunrise_runtime()
+    if sunrise is not None and sunrise.is_available():
+        return "sunrise"
     return "cpu"
 
 
@@ -131,13 +163,19 @@ def is_accelerator_available() -> bool:
     if backend == "tsingmicro":
         txda = _txda_runtime()
         return txda is not None and txda.is_available()
+    if backend == "sunrise":
+        sunrise = _get_sunrise_runtime()
+        return sunrise is not None and sunrise.is_available()
+    if backend == "evas":
+        lpu = _evas_runtime()
+        return lpu is not None and lpu.is_available()
     return backend not in ("cpu", "")
 
 
 def get_device(index: int = 0) -> torch.device:
     """Get torch device for current backend."""
     backend = get_backend()
-    if backend in ("nvidia", "hygon", "tianshu", "metax", "thead"):
+    if backend in ("nvidia", "hygon", "kunlunxin", "tianshu", "metax", "thead"):
         return torch.device(f"cuda:{index}")
     elif backend == "ascend":
         return torch.device(f"npu:{index}")
@@ -150,6 +188,12 @@ def get_device(index: int = 0) -> torch.device:
         return torch.device(f"txda:{index}")
     elif backend == "enflame":
         return torch.device(f"gcu:{index}")
+    elif backend == "sunrise":
+        if _get_sunrise_runtime() is None:
+            raise RuntimeError("Sunrise selected but torch_ptpu/PTPU is unavailable")
+        return torch.device(f"ptpu:{index}")
+    elif backend == "evas":
+        return torch.device(f"lpu:{index}")
     return torch.device("cpu")
 
 
@@ -162,11 +206,12 @@ def get_device_count() -> int:
             if getattr(torch, "musa", None) and torch.musa.is_available():
                 return torch.musa.device_count()
         except ImportError:
+            # The optional MUSA backend is absent on other platforms.
             pass
         return 0
 
     backend = get_backend()
-    if backend in ("nvidia", "hygon", "tianshu", "metax", "thead"):
+    if backend in ("nvidia", "hygon", "kunlunxin", "tianshu", "metax", "thead"):
         return torch.cuda.device_count()
     elif backend == "tsingmicro":
         txda = _txda_runtime()
@@ -187,6 +232,14 @@ def get_device_count() -> int:
             return 0
     elif backend == "enflame":
         return torch.gcu.device_count()
+    elif backend == "sunrise":
+        sunrise = _get_sunrise_runtime()
+        if sunrise is not None and sunrise.is_available():
+            return sunrise.device_count()
+    elif backend == "evas":
+        lpu = _evas_runtime()
+        if lpu is not None and lpu.is_available():
+            return lpu.device_count()
     return 0
 
 

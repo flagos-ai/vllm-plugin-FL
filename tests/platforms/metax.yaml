@@ -45,6 +45,8 @@ device_overrides:
 env_defaults:
   GEMS_VENDOR: "metax"
   VLLM_PLUGINS: "fl"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
+  MACA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
   VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
 
 c550:
@@ -58,7 +60,13 @@ c550:
             - 27b_tp4_graph
             - 35b_a3b_tp4_eager
             - 35b_a3b_tp4_graph
-        adaptation_gate:
+        serving:
+          qwen3_6:
+            - 27b_tp4_eager
+            - 27b_tp4_graph
+            - 35b_a3b_tp4_eager
+            - 35b_a3b_tp4_graph
+        concurrent:
           qwen3_6:
             - 27b_tp4_eager
             - 27b_tp4_graph
@@ -71,7 +79,7 @@ c550:
             - 27b_tp4_graph
             - 35b_a3b_tp4_eager
             - 35b_a3b_tp4_graph
-        adaptation_gate:
+        serving:
           qwen3_6:
             - 27b_tp4_eager
             - 27b_tp4_graph
@@ -80,10 +88,12 @@ c550:
         concurrent:
           qwen3_6:
             - 27b_tp4_eager
+            - 27b_tp4_graph
+            - 35b_a3b_tp4_eager
             - 35b_a3b_tp4_graph
     timeouts:
       e2e:
-        adaptation_gate: 180
+        serving: 180
         concurrent: 180
     functional:
       include: "*"

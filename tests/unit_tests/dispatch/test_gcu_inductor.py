@@ -154,8 +154,9 @@ def test_gcu_resource_adapter_rejects_unknown_interfaces(interface):
         heuristics.CachingAutotuner._precompile_config = lambda self, config: config
     else:
         heuristics.OutOfResources = RuntimeError
-    with pytest.raises(RuntimeError, match="(missing|ABI)"):
-        inductor._install_gcu_resource_errors(heuristics)
+    original = getattr(heuristics.CachingAutotuner, "_precompile_config", None)
+    inductor._install_gcu_resource_errors(heuristics)
+    assert getattr(heuristics.CachingAutotuner, "_precompile_config", None) is original
 
 
 @pytest.mark.parametrize("dtype", ["i64", "u64", "*i64", "*u64"])
@@ -183,9 +184,7 @@ def test_gcu_i64_option_reaches_compiler_without_narrowing_metadata(dtype, style
     assert heuristics.CachingAutotuner._create_compile_options is wrapped
 
 
-@pytest.mark.parametrize(
-    "device,dtype", [("cuda", "i64"), ("cpu", "i64"), ("gcu", "i32")]
-)
+@pytest.mark.parametrize("device,dtype", [("cuda", "i64"), ("cpu", "i64")])
 def test_i64_option_does_not_change_other_kernels(device, dtype):
     _, heuristics, _, _, _ = make_provider()
     inductor._install_gcu_i64_compile_options(heuristics)
@@ -478,3 +477,185 @@ def test_non_enflame_entry_point_does_not_import_or_modify_provider(monkeypatch)
     monkeypatch.setattr(inductor, "_install_gcu_inductor_hooks", install)
     inductor.apply_inductor_gcu_patch()
     install.assert_not_called()
+
+
+def test_gcu_internal_i64_enabled_with_i32_argument_signature():
+    # Embedding kernels widen indices internally despite an i32-only ABI.
+    _, heuristics, _, _, _ = make_provider()
+    inductor._install_gcu_i64_compile_options(heuristics)
+    autotuner = heuristics.CachingAutotuner("gcu")
+    meta = {"signature": {"in_ptr0": "*i32", "xnumel": "i32"}}
+    assert autotuner._create_compile_options(object(), meta)["enable_i64"] is True
+    assert "enable_i64" not in meta
+
+
+@pytest.fixture
+def torchgcu_parallel_precompile(monkeypatch):
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    from torch_gcu.gcu.inductor.backend_register import GCUInductorPatcher
+
+    original = CachingAutotuner._precompile_worker
+    monkeypatch.setattr(CachingAutotuner, "_precompile_worker", original)
+    monkeypatch.setattr(
+        CachingAutotuner, "_gcu_parallel_precompile_patched", False, raising=False
+    )
+    monkeypatch.setenv("TRITON_PRECOMPILE_THREADS", "2")
+    GCUInductorPatcher().patch_parallel_precompile()
+    worker = CachingAutotuner._precompile_worker
+    assert worker is not original
+    assert worker.__qualname__ == (
+        "GCUInductorPatcher.patch_parallel_precompile.<locals>._parallel_precompile_worker"
+    )
+    return worker
+
+
+@pytest.mark.parametrize("part", ["LO", "HI"])
+@pytest.mark.parametrize("symbol", ["tops_truncf_v2_fp32_to_v1_bf16", "other_symbol"])
+@pytest.mark.parametrize("context", ["", "compiler context\n"])
+def test_gcu_bf16_linker_failure_skips_only_unsupported_candidate(
+    part, symbol, context, torchgcu_parallel_precompile
+):
+    from torch._inductor.runtime.triton_heuristics import (
+        NoTritonConfigsError,
+        OutOfResources,
+    )
+
+    _, heuristics, _, _, _ = make_provider()
+    heuristics.OutOfResources = OutOfResources
+    inductor._install_gcu_resource_errors(heuristics)
+    autotuner = heuristics.CachingAutotuner("gcu")
+    failure = Exception(
+        context + f"ld.lld: error: relocation R_DTU_ADDR16_{part}_ICALL cannot be "
+        f"used against symbol {symbol}; recompile with -fPIC"
+    )
+    first, last = object(), object()
+    autotuner.compile_results = []
+    autotuner.launchers = []
+    autotuner.configs = [first, failure, last]
+    torchgcu_parallel_precompile(autotuner)
+    assert autotuner.compile_results == [first, last]
+    with pytest.raises(OutOfResources, match="GCU linker relocation") as caught:
+        autotuner._precompile_config(failure)
+    assert caught.value.__cause__ is failure
+    for configs in ([failure], [failure, Exception(str(failure))]):
+        autotuner.compile_results = []
+        autotuner.configs = configs
+        with pytest.raises(NoTritonConfigsError, match="GCU linker relocation"):
+            torchgcu_parallel_precompile(autotuner)
+        assert autotuner.compile_results == []
+
+
+@pytest.mark.parametrize("icall_first", [True, False])
+def test_gcu_mixed_linker_diagnostics_propagate(
+    icall_first, torchgcu_parallel_precompile
+):
+    from torch._inductor.runtime.triton_heuristics import OutOfResources
+
+    icall = (
+        "ld.lld: error: relocation R_DTU_ADDR16_LO_ICALL cannot be used against "
+        "symbol tops_truncf_v2_fp32_to_v1_bf16; recompile with -fPIC"
+    )
+    undefined = (
+        "ld.lld: error: undefined symbol: independent_missing_symbol\n"
+        ">>> referenced by candidate.o"
+    )
+    diagnostics = (icall, undefined) if icall_first else (undefined, icall)
+    failure = Exception("\n\n".join(diagnostics))
+
+    _, heuristics, _, _, _ = make_provider()
+    heuristics.OutOfResources = OutOfResources
+    inductor._install_gcu_resource_errors(heuristics)
+    autotuner = heuristics.CachingAutotuner("gcu")
+    autotuner.compile_results = []
+    autotuner.launchers = []
+    autotuner.configs = [object(), failure, object()]
+
+    with pytest.raises(Exception, match="undefined symbol") as caught:
+        torchgcu_parallel_precompile(autotuner)
+    assert caught.value is failure
+    assert autotuner.compile_results == []
+
+
+@pytest.mark.parametrize("device", ["gcu", "cpu", "cuda"])
+@pytest.mark.parametrize(
+    "variant", ["other_symbol", "context", "runtime", "exact", "relocation", "no_pic"]
+)
+def test_gcu_linker_adapter_preserves_unrelated_failures(device, variant):
+    _, heuristics, _, _, _ = make_provider()
+    inductor._install_gcu_resource_errors(heuristics)
+    message = (
+        "ld.lld: error: relocation R_DTU_ADDR16_LO_ICALL cannot be used against "
+        "symbol tops_truncf_v2_fp32_to_v1_bf16; recompile with -fPIC"
+    )
+    if variant == "other_symbol":
+        message = message.replace("tops_truncf_v2_fp32_to_v1_bf16", "other_symbol")
+    if variant == "context":
+        message = "context\n" + message
+    if variant == "relocation":
+        message = message.replace("ADDR16_LO_ICALL", "ADDR32")
+    if variant == "no_pic":
+        message = message.replace("; recompile with -fPIC", "")
+    failure = RuntimeError(message) if variant == "runtime" else Exception(message)
+    if device == "gcu" and variant in ("exact", "context", "other_symbol"):
+        with pytest.raises(heuristics.OutOfResources) as caught:
+            heuristics.CachingAutotuner(device)._precompile_config(failure)
+        assert caught.value.__cause__ is failure
+        return
+    with pytest.raises(type(failure)) as caught:
+        heuristics.CachingAutotuner(device)._precompile_config(failure)
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize("shape", [(2, 16), (3, 2, 24)])
+def test_gcu_silu_fullgraph_keeps_provider_outside_dynamo(monkeypatch, shape):
+    import torch
+    import torch.nn.functional as functional
+
+    from vllm_fl.dispatch.backends.vendor.gcu.impl import activation
+
+    calls = []
+
+    def provider(gate, up):
+        assert not torch.compiler.is_compiling()
+        calls.append(tuple(gate.shape))
+        return functional.silu(gate) * up
+
+    monkeypatch.setattr(activation, "silu_and_mul", provider)
+    compiled = torch.compile(
+        lambda inputs: activation.silu_and_mul_gcu(None, inputs),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    inputs = torch.randn(shape)
+    with torch.inference_mode():
+        actual = compiled(inputs)
+    gate, up = inputs.chunk(2, dim=-1)
+    torch.testing.assert_close(actual, functional.silu(gate) * up)
+    assert calls == [tuple(gate.shape)]
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_gcu_silu_forwards_input_views_to_public_provider(monkeypatch, strided):
+    import torch
+
+    from vllm_fl.dispatch.backends.vendor.gcu.impl import activation
+
+    inputs = torch.randn(3, 2, 48)
+    if strided:
+        inputs = inputs[..., ::2]
+    expected_gate, expected_up = inputs.chunk(2, dim=-1)
+    result = object()
+    calls = []
+
+    def provider(gate, up):
+        calls.append((gate, up))
+        return result
+
+    monkeypatch.setattr(activation, "silu_and_mul", provider)
+    assert activation.silu_and_mul_gcu(None, inputs) is result
+    assert len(calls) == 1
+    for actual, expected in zip(calls[0], (expected_gate, expected_up)):
+        torch.testing.assert_close(actual, expected)
+        assert actual.stride() == expected.stride()
+        assert actual.data_ptr() == expected.data_ptr()

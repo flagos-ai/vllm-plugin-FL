@@ -44,7 +44,10 @@ def _fused_add_rms_norm_fake(
 
 
 def _silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
-    from flag_gems.fused.silu_and_mul import silu_and_mul_out
+    try:
+        from flag_gems.fused.silu_and_mul import silu_and_mul_out
+    except ImportError:  # FlagGems >= 5.5 rc moved it to deprecated
+        from flag_gems.deprecated.silu_and_mul import silu_and_mul_out
 
     d = x.shape[-1] // 2
     # The out variant launches the same FlagGems pointwise kernel and gives

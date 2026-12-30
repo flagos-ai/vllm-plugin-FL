@@ -9,18 +9,19 @@ FlagGems stay on the tested versions.
 
 | Component | Validated version or configuration |
 |---|---|
-| Prebuilt image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-ci` |
-| Image digest | `sha256:e400f2a5da8d3020f86a0129463223d637401f9c7b3c0a7157f1c7f199d7adc6` |
-| Base image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.28.0-iluvatar-ci` |
+| Prebuilt image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-dev` |
+| Base image | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1:2.3.0` |
 | Chip | Iluvatar CoreX BI-V150 |
-| vLLM | `0.32.0+empty` (`VLLM_TARGET_DEVICE=empty`, no `vllm._C`) |
+| vLLM | `0.32.0+flagos` |
 | Python | `3.12` (the image ships a `cp312` vLLM wheel) |
-| PyTorch | `2.10.0+corex.4.5.0` |
-| Driver | `4.5.0` |
-| IX-ML | `4.4.0` |
-| FlagTree | `0.7.0+iluvatar3.6`; provides the Triton runtime |
+| PyTorch | `2.13.0` |
+| Driver | `5.0.0` |
+| IX-ML | `5.0.0` |
+| CoreX | `5.0.1` |
+| FlagTree | `0.7.1a1+iluvatar3.6`; provides the Triton runtime |
 | Triton | `3.6.0` with the `iluvatar` backend; provided by FlagTree, no standalone `triton` package is expected |
-| FlagGems | `5.5.0.dev0` |
+| FlagGems | `5.4.0` |
+| FlagGems-vllm | `0.3.0.dev20261129` |
 | Dispatch policy | [`vllm_fl/dispatch/config/iluvatar.yaml`](../../vllm_fl/dispatch/config/iluvatar.yaml) |
 
 The Iluvatar dispatch policy is loaded automatically from
@@ -110,7 +111,7 @@ in scripts or shell history.
 ```bash
 docker login harbor.baai.ac.cn
 
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-ci
+export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-dev
 docker pull "$IMAGE"
 docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
 ```
@@ -121,7 +122,7 @@ software-stack table after confirming that the registry still exposes it.
 ## 4. Verify the image runtime
 
 This check confirms the CoreX stack inside the image before a service is started.
-The image was built against a `0.32.0+empty` vLLM wheel, so the build asserts
+The image was built from the FlagOS runtime base image, so the build asserts
 below are the tested contract; a device must be visible for the accelerator check
 to pass.
 
@@ -132,8 +133,8 @@ docker run --rm \
   --shm-size=64g \
   -v /dev:/dev \
   -v /lib/modules:/lib/modules \
-  -v /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1 \
-  -v /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib64/libixml.so \
+  -v /usr/local/corex-5.0.1/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1 \
+  -v /usr/local/corex-5.0.1/lib64/libixml.so:/usr/local/corex/lib64/libixml.so \
   -e GEMS_VENDOR=iluvatar \
   -e VLLM_PLUGINS=fl \
   -e USE_FLAGGEMS=1 \
@@ -149,9 +150,8 @@ import triton
 import vllm
 
 assert vllm.__version__.startswith(\"0.32.0\"), vllm.__version__
-assert \"empty\" in vllm.__version__, vllm.__version__
-assert torch.__version__.startswith(\"2.10\"), torch.__version__
-assert flag_gems.__version__.startswith(\"5.5.0\"), flag_gems.__version__
+assert torch.__version__.startswith(\"2.13\"), torch.__version__
+assert flag_gems.__version__.startswith(\"5.4.0\"), flag_gems.__version__
 assert triton.__version__.startswith(\"3.6.0\"), triton.__version__
 print(f\"vLLM={vllm.__version__}\")
 print(f\"PyTorch={torch.__version__}\")
@@ -184,8 +184,8 @@ docker run --rm -d \
   -v /lib/modules:/lib/modules \
   -v /data:/data \
   -v /mnt/share/user_homes/models:/data/models/Qwen:ro \
-  -v /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1 \
-  -v /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib64/libixml.so \
+  -v /usr/local/corex-5.0.1/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1 \
+  -v /usr/local/corex-5.0.1/lib64/libixml.so:/usr/local/corex/lib64/libixml.so \
   -e VLLM_PLUGINS=fl \
   -e USE_FLAGGEMS=1 \
   -e GEMS_VENDOR=iluvatar \
@@ -302,9 +302,10 @@ docker stop vllm-fl-iluvatar
 
 ## 7. CI dependency reuse and image maintenance
 
-The `0.28.0` base-image entry above records image ancestry only. It is **not**
-the deployment tag or a supported runtime version for this checkout. Deploy
-`v0.32.0-iluvatar-ci`; do not use an old 0.28 wheel to rebuild this environment.
+The base-image entry above records the FlagOS runtime image used to build
+the development image. It is **not** the deployment tag or a supported runtime
+version on its own. Deploy `v0.32.0-iluvatar-dev`; do not use the base runtime
+image directly without the Dockerfile build steps.
 
 Iluvatar CI reuses the FlagGems-vllm package preinstalled in the image. Setup
 reports its package version and fails if it is missing; it never installs or
@@ -314,7 +315,7 @@ version alone is not source-revision evidence. CI also reuses pytest-xdist >=3
 and installs it only if missing or too old. The checked-out plugin is always
 installed with `--no-deps --no-build-isolation -e .`.
 
-The image must already supply the CoreX runtime, empty vLLM, FlagTree/Triton,
+The image must already supply the CoreX runtime, vLLM, FlagTree/Triton,
 FlagGems, FlagGems-vllm, build tools, and test dependencies. Image metadata alone
 does not prove that these are present: run steps 4–6 in a newly created container
 and retain its package inventory, source revisions, installation log, and real

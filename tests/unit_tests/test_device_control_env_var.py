@@ -24,7 +24,6 @@ def test_enflame_aliases_use_tops_visible_devices(monkeypatch, vendor):
         "iluvatar",
         "metax",
         "mthreads",
-        "sunrise",
         "hygon",
         "thead",
         "not_a_vendor",
@@ -36,7 +35,7 @@ def test_unvalidated_vendors_preserve_vllm_base_noop(monkeypatch, vendor):
 
 
 @pytest.mark.parametrize(
-    "vendor", ["ascend", "enflame", "gcu", "tsingmicro", "not_a_vendor"]
+    "vendor", ["ascend", "enflame", "gcu", "tsingmicro", "evas", "not_a_vendor"]
 )
 def test_env_override_wins(monkeypatch, vendor):
     monkeypatch.setenv(_OVERRIDE, "CUSTOM_VISIBLE_DEVICES")
@@ -50,6 +49,7 @@ def test_env_override_wins(monkeypatch, vendor):
         ("enflame", "TOPS_VISIBLE_DEVICES"),
         ("gcu", "TOPS_VISIBLE_DEVICES"),
         ("tsingmicro", "TXDA_VISIBLE_DEVICES"),
+        ("evas", "EV_SET_DEVICES"),
     ],
 )
 def test_blank_env_override_is_ignored(monkeypatch, vendor, expected):
@@ -67,3 +67,13 @@ def test_platform_picks_up_the_dispatched_value():
 def test_tsingmicro_uses_txda_visible_devices(monkeypatch):
     monkeypatch.delenv(_OVERRIDE, raising=False)
     assert get_device_control_env_var("tsingmicro") == "TXDA_VISIBLE_DEVICES"
+
+
+def test_sunrise_uses_tang_visible_devices(monkeypatch):
+    monkeypatch.delenv(_OVERRIDE, raising=False)
+    assert get_device_control_env_var("sunrise") == "TANG_VISIBLE_DEVICES"
+
+
+def test_evas_uses_ev_set_devices(monkeypatch):
+    monkeypatch.delenv(_OVERRIDE, raising=False)
+    assert get_device_control_env_var("evas") == "EV_SET_DEVICES"

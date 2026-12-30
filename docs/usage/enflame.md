@@ -1,24 +1,161 @@
-# Enflame S60 Deployment Guide
+# Enflame GCU Deployment Guide (S60 / L600)
 
-This guide starts an OpenAI-compatible vLLM service on Enflame S60 GCUs using
-the dependency stack validated by this repository. Use the pinned image and
-install the plugin from the revision you intend to deploy; the image does not
-contain each candidate's plugin changes.
+Two runtime stacks are supported by the same plugin:
 
-## Validated software stack
+| Platform | SoC | Runtime | Worker | ViT attention |
+|---|---|---|---|---|
+| S60 | gcu300 | torch 2.13 + FlagGems + FlagGems-vllm + FlagTree (no triton/triton_gcu) | WorkerGCU | vendor FA / SDPA per platform |
+| L600 | gcu400 | torch 2.13 + FlagGems + FlagGems-vllm + FlagTree (no triton/triton_gcu) | WorkerFL (V1) | FLASH_ATTN |
 
-| Component | Validated version or configuration |
+## S60 (gcu300) FlagTree deployment
+
+Use this stack for S60. Do not install `triton` or `triton_gcu`; the FlagTree
+wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
+
+| Component | Version |
 |---|---|
-| Prebuilt image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.28.0-enflame-ci` |
-| Image manifest | `sha256:f21e53101ffcf00fa5b70b39913bd401be93c0d1834c0ae8d07684bf0690bc88` |
+| PyTorch / torch_gcu | `2.13.0+cpu` / `2.13.0+3.8.20261020` |
+| FlagTree | `0.7.1+enflame3.6` |
+| FlashAttention | `2.7.2+torch.2.13.0.gcu.3.8.20261103` |
+| FlagGems | `5.4.0` |
+| FlagGems-vllm | `0.3.0.dev20261129` |
+| vLLM | `0.32.0+flagos` |
+| TOPS runtime | `1.9.29` (`flagos-runtime-enflame-tops1.9.29:2.3.0`) |
+| Validated CI image | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-enflame-dev` |
+| CI image digest | `sha256:8baf0ab5a5ba7c0d183e7353b6070dc93fa8eb3363b9edcc521aec5706dba24f` |
+
+Set the shared S60 environment for both modes:
+
+```bash
+unset VLLM_USE_V2_MODEL_RUNNER
+export VLLM_PLUGINS=fl VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999
+export TOPS_VISIBLE_DEVICES=2,3
+export TORCH_GCU_ENABLE_INT64_AND_UINT64=1 ENABLE_I64_CHECK=0
+export OMP_NUM_THREADS=4
+MAX_NUM_SEQS=128
+```
+
+Common launch paths:
+
+```bash
+MODEL=/path/to/Qwen3.6-35B-A3B
+IMAGES=/path/to/adaptation-gate-cases/images
+```
+
+### S60 eager
+
+Use `--enforce-eager` for eager inference:
+
+```bash
+vllm serve "$MODEL" \
+  --served-model-name qwen \
+  --host 0.0.0.0 --port 8000 \
+  --tensor-parallel-size 2 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --max-num-batched-tokens 4096 \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code \
+  --enforce-eager
+```
+
+### S60 decode-only cudagraph
+
+This captures and replays decode graphs; prefill remains eager:
+
+```bash
+export TORCHGCU_INDUCTOR_ENABLE=0
+GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+vllm serve "$MODEL" \
+  --served-model-name qwen \
+  --host 0.0.0.0 --port 8000 \
+  --tensor-parallel-size 2 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --max-num-batched-tokens 4096 \
+  --allowed-local-media-path "$IMAGES" \
+  --trust-remote-code \
+  --compilation-config "$GRAPH_COMPILATION_CONFIG"
+```
+
+Notes:
+
+- `mode=NONE` disables torch.compile/Inductor; `TORCHGCU_INDUCTOR_ENABLE=0`
+  keeps this path away from the gcu300 Inductor fallback.
+- Keep `MAX_NUM_SEQS` within the Mamba cache blocks available for the model.
+- Confirm graph capture via `Capturing CUDA graphs (FULL)` in the startup log.
+- FULL graph (prefill + decode) replay is not validated; keep
+  `FULL_DECODE_ONLY` unless that path is separately verified.
+
+In another terminal, run the gate client from the checked-out plugin:
+
+```bash
+cd tools/adaptation-gate-cases
+MODEL_PATH="$MODEL" PORT=8000 SERVED_MODEL_NAME=qwen REQUEST_TIMEOUT=1200 ./run_test.sh
+```
+
+### S60 104-case gate matrix
+
+Run each model in eager and decode-only graph mode using the commands above.
+Set `MODEL` to the absolute path of `Qwen3.6-27B` or `Qwen3.6-35B-A3B` for each run.
+Use the matching model and port for the client. On a shared card group, stop
+each service before starting the next combination.
+
+Each `run_test.sh` writes five JSON files and must report 26/26; the four
+combinations total 104 requests. S60 CI sets
+`FL_ADAPTATION_GATE_REQUEST_TIMEOUT=1200` for these gate tests. The 35B-A3B
+long-text request can take more than 300 seconds on S60.
+
+For the image build requirements, see the
+[image recipe](../../docker/enflame/README.md).
+
+
+This guide starts an OpenAI-compatible vLLM service on Enflame GCUs. Use the
+versions in the platform section that matches the target hardware and install
+the plugin from the revision you intend to deploy. The S60 TorchGCU 2.11 CI
+image section below documents an earlier image; it is not the FlagTree stack
+used for the current S60 104-case validation.
+
+## Historical S60 TorchGCU 2.11 CI image
+
+| Component | Version or configuration |
+|---|---|
+| Prebuilt image | `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-enflame-ci` |
+| Image manifest | `sha256:732e3d505e89203215727189b0820dd601dc426c4b05092259bdabeec7c68b71` |
 | Accelerator / host driver | Enflame S60 / `1.10.6` |
-| vLLM | `0.28.0+empty` (`VLLM_TARGET_DEVICE=empty`) |
+| vLLM | `0.32.0+empty` (`VLLM_TARGET_DEVICE=empty`) |
 | Python | `3.12.8` |
 | PyTorch | `2.11.0+cpu` with `torch-gcu==2.11.0+3.8.20260713` |
 | FlagTree | `0.7.0+enflame3.6`, the Enflame-specific release |
 | Triton GCU | `3.6.0+1.0.20260722`; FlagTree provides the `triton` Python namespace |
-| FlagGems | `5.4.0` |
+| FlagGems | `5.5.0.dev0` |
+| TOPS SDK / TOPS ATen | `3.8.20260714` / `3.8.20260710` |
+| FlagCX / ECCL | `0.13.0` / `3.7.1.2` |
+| Preinstalled FlagGems-vllm | `0.3.0.dev1`; local wheel provenance, public source SHA unverified |
 | OpenAI SDK / pandas | `3.28.0` / `3.0.6` |
+
+The table below documents the earlier S60 TorchGCU 2.11 CI image; it is not the
+FlagTree stack used for the 104-case S60 validation above. Its package metadata
+records the following installation sources.
+Wheel hashes identify installed artifacts; they do not identify public source commits.
+
+| Component | Recorded source |
+|---|---|
+| TorchGCU | TOPS SDK bundle wheel; SHA256 `2796fc7c1a5188a5a1462679b61e6f24bf5536fdb21e5573a82a253c0239bd3e` |
+| TOPS SDK / TOPS ATen / ECCL | Vendor Debian package metadata; source commits unavailable |
+| FlagCX | Local `/sgl-workspace/FlagCX` directory; source commit unrecorded |
+| FlagTree / Triton GCU | Installed wheel metadata confirms the versions above; public source commits unrecorded |
+| FlagGems | Local `flag_gems-5.5.0.dev0` wheel; SHA256 `8bbc0a8fbf4840f5ef8fcf70ff86cdab11f0248e86e0db8ed1f7e969bdb6d5be` |
+| FlagGems-vllm | Local `flaggems_vllm-0.3.0.dev1` wheel; SHA256 `8a6ad92b7dc09987f0460362a59fdbed4d6081e3476289e82e52264e8220b1ad` |
+| vLLM | Editable `/workspace/gate-src/vllm` directory; installed version `0.32.0+empty`, source commit unrecorded |
+
+The image retains older vLLM 0.28 OCI labels. Those labels cannot establish the
+source revision of its installed 0.32 packages. The image recipe pins the official
+vLLM source for a new build; the published image's missing source revisions still
+need confirmation from its publisher before a source-reproducible rebuild can be claimed.
 
 The `+cpu` PyTorch version is the vendor package's version string; execution
 uses `torch_gcu` and the `gcu` device. Do not replace it with a generic PyTorch
@@ -30,6 +167,65 @@ Keep the plugin and its
 revision. The policy selects the GCU attention backend and retains its tested
 FlagGems exclusions. Build instructions and the rationale for the temporary
 vendor adapters are in the [image recipe](../../docker/enflame/README.md).
+
+## L600 (gcu400) FlagTree deployment
+
+Use this stack for L600. Do not install `triton` or `triton_gcu`; the FlagTree
+wheel provides the `triton` namespace/backend (`triton.backends.enflame`).
+
+| Component | Version |
+|---|---|
+| PyTorch / torch_gcu | `2.13.0+cpu` / `2.13.0` |
+| FlagTree | `0.7.0+enflame` |
+| FlashAttention | `2.7.2+torch.2.13.0.gcu.4.0.20261102` |
+| FlagGems | `5.5.0.dev1` (`FlagGems-enflame-1128-1749`) |
+| FlagGems-vllm | `0.3.0.dev1` (`FlagGems-vllm-enflame-1128-1755`) |
+| vLLM | `0.32.0` |
+| Validation image | `harbor.baai.ac.cn/plugin/flaggem-vllm-plugin-fl-torch2.13.0-l600-flagtree:v1.0` |
+
+L600 launch parameters:
+
+| Item | L600 |
+|---|---|
+| Tensor parallel | 1 |
+| Max model length | 32768 |
+| Runner | `WorkerFL` / `ModelRunnerFL` (V1) |
+| Eager GPU memory utilization | 0.85 |
+| Graph GPU memory utilization / max num seqs | 0.65 / 512 |
+
+
+Required environment:
+
+```bash
+export VLLM_PLUGINS=fl
+export VLLM_USE_V2_MODEL_RUNNER=0
+export TORCH_GCU_ENABLE_INT64_AND_UINT64=1
+export ENABLE_I64_CHECK=0
+export TORCHGCU_INDUCTOR_ENABLE=1
+export VLLM_ALLREDUCE_USE_FLASHINFER=0
+export TOPS_VISIBLE_DEVICES=0
+```
+
+Graph runs use `--gpu-memory-utilization 0.65 --max-num-seqs 512` on L600 to leave
+headroom for kernel-module loads after CUDA-graph capture and to satisfy Mamba
+cache blocks. Eager runs use `0.85`.
+
+Relevant switches:
+
+| Switch | Meaning |
+|---|---|
+| `VLLM_FL_GCU_KEEP_CUDAGRAPH_CAP=1` | keep the user capture cap; disable graph replay to avoid the known hybrid+MoE GDN-NaN compiled fallback |
+| `VLLM_FL_GCU_BREAK_NORM_FUSION` | disable the opaque gcu300 gated-RMSNorm op when debugging |
+
+Set `MODEL_ROOT` to the absolute host directory containing the model weights
+before starting the L600 image:
+
+```bash
+docker run --rm --privileged --ipc=host \
+  -v "$MODEL_ROOT:$MODEL_ROOT:ro" \
+  harbor.baai.ac.cn/plugin/flaggem-vllm-plugin-fl-torch2.13.0-l600-flagtree:v1.0 \
+  /opt/flagtree/run_gate.sh --no-wait --stamp customer
+```
 
 ## 1. Check the host and choose devices
 
@@ -43,9 +239,8 @@ docker version
 tmux -V
 ```
 
-The checked-in CI configuration uses devices `2,3`; those IDs are an example,
-not a guarantee that they are free. Do not stop another user's service to make
-room. The examples below run one model and execution mode at a time on two GCUs.
+The checked-in CI configuration uses devices `2,3`. Select two free cards
+for each local run. The examples run one model and mode at a time.
 
 Start a unique tmux session before cloning, pulling the image, or running setup
 and validation. Run the following host steps inside that session so an SSH
@@ -58,16 +253,19 @@ tmux new-session -s "enflame-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 ## 2. Prepare the checkout and models
 
 Use a private checkout at the branch, tag, or commit you intend to deploy.
-Keep model weights on the host and mount them read-only. The native test YAMLs
-expect the following two directories under `/data/models/Qwen` in the container:
+The example selects the vLLM 0.32 adaptation branch `0.5.0-dev`; before the
+Enflame PR is merged, select its reviewed commit instead of assuming the target
+branch contains the adaptation. Keep model weights on the host and mount them
+read-only. The native test YAMLs expect the following two directories under
+`/data/models/Qwen` in the container:
 
 ```bash
-git clone --branch 0.4.0-dev https://github.com/flagos-ai/vllm-plugin-FL.git
+git clone --branch 0.5.0-dev https://github.com/flagos-ai/vllm-plugin-FL.git
 cd vllm-plugin-FL
 
 export REPO_DIR="$PWD"
-export MODEL_ROOT=/data/models/Qwen
-export TOPS_VISIBLE_DEVICES=2,3  # Replace with the available device pair.
+export MODEL_ROOT=/public-flash/models
+export TOPS_VISIBLE_DEVICES=2,3
 
 test -f "$MODEL_ROOT/Qwen3.6-27B/config.json"
 test -f "$MODEL_ROOT/Qwen3.6-35B-A3B/config.json"
@@ -84,7 +282,7 @@ The digest pins the dependency image even if its tag changes. Authenticate with
 `docker login harbor.baai.ac.cn` only if required by your registry access.
 
 ```bash
-export IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.28.0-enflame-ci@sha256:f21e53101ffcf00fa5b70b39913bd401be93c0d1834c0ae8d07684bf0690bc88
+export IMAGE=harbor.baai.ac.cn/plugin/enflame002-gcu300-gems5.5.0-tree0.7.0-cxnone-plugin0.5.0-vllm0.32.0-cp312-pt213-x64-driver1.9.10:202612071554@sha256:f6f41ef49bd092e5746b4e206ec674a064f4bf2f210f9ae5990245ca4d79be6c
 docker pull "$IMAGE"
 docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
 
@@ -104,8 +302,11 @@ docker run --detach \
   --privileged \
   --ipc=host \
   --ulimit nofile=65535:65535 \
-  -p "$PORT:8000" \
+  -p "127.0.0.1:$PORT:8000" \
+  -w /workspace \
+  -v /dev:/dev \
   -v "$REPO_DIR:/workspace/vllm-plugin-FL" \
+  -v "$MODEL_ROOT:/models:ro" \
   -v "$MODEL_ROOT:/data/models/Qwen:ro" \
   -v "$LOG_DIR:/logs" \
   -e VLLM_PLUGINS=fl \
@@ -113,7 +314,8 @@ docker run --detach \
   -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=99999 \
   -e TORCH_GCU_ENABLE_INT64_AND_UINT64=1 \
   -e ENABLE_I64_CHECK=0 \
-  -e TORCHGCU_INDUCTOR_ENABLE=1 \
+  -e TORCHGCU_INDUCTOR_ENABLE=0 \
+  -e OMP_NUM_THREADS=4 \
   -e MODEL_NAME="$MODEL_NAME" \
   -e MODE="$MODE" \
   --entrypoint /bin/bash \
@@ -150,25 +352,22 @@ bash .github/scripts/enflame/setup.sh 2>&1 | tee /logs/setup.log
 ```
 
 `check.sh` requires at least two visible GCUs and creates a small GCU tensor.
-`setup.sh` verifies package versions and runs both checkout guards:
+The image supplies vLLM, flaggems-vllm, the vendor runtime, and test dependencies.
+`setup.sh` installs `pytest-xdist` and `pytest-json-report` from the configured
+mirror. It builds the checkout's wheel with a separate setuptools installation,
+installs the wheel with `--no-deps`, and checks imports and device availability.
+It preserves the image's runtime dependencies; setup still needs network access
+for the test-tool installation.
 
-- [`verify_compiler.py`](../../docker/enflame/verify_compiler.py) checks the
-  imported Triton origin and FlagTree's recorded release-file hashes.
-- [`verify_index_fill.py`](../../docker/enflame/verify_index_fill.py) checks the
-  supported FlagGems release bytes used by the GCU `index_fill` adapter.
-
-It then installs this checkout with
-`python -m pip install --no-build-isolation --no-deps -e .` and checks imports.
-Do not resolve dependencies again with a generic `pip install -U`: a dependency
-can overwrite FlagTree's Triton files while leaving its package metadata intact.
-The guards detect that corruption; metadata versions alone do not prove that
-the intended compiler is active.
+Do not resolve runtime dependencies again with a generic `pip install -U`: a
+dependency can overwrite FlagTree's Triton files while leaving its metadata
+intact. The checkout's [compiler guard](../../docker/enflame/verify_compiler.py)
+and [index_fill guard](../../docker/enflame/verify_index_fill.py) are available
+for diagnosing the image stack.
 
 ## 5. Start and query the service
 
-Continue inside the container. These examples use the native TP2 model settings
-and the S60 overrides: `max_model_len=8192`, memory utilization `0.94`, and the
-GCU collective path. Graph mode omits `--enforce-eager`.
+Continue inside the container. Use the S60 CI runtime settings for either mode.
 
 ```bash
 case "$MODEL_NAME" in
@@ -176,26 +375,46 @@ case "$MODEL_NAME" in
   *) echo "Unsupported example MODEL_NAME: $MODEL_NAME" >&2; exit 2 ;;
 esac
 mode_args=()
+unset VLLM_USE_V2_MODEL_RUNNER
+MAX_NUM_SEQS=128
 case "$MODE" in
   eager) mode_args+=(--enforce-eager) ;;
-  graph) ;;
+  graph)
+    GRAPH_COMPILATION_CONFIG='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'
+    mode_args+=(--compilation-config "$GRAPH_COMPILATION_CONFIG")
+    ;;
   *) echo "MODE must be eager or graph" >&2; exit 2 ;;
 esac
 
-vllm serve "/data/models/Qwen/$MODEL_NAME" \
+vllm serve "/models/$MODEL_NAME" \
   --served-model-name qwen \
   --host 0.0.0.0 \
   --port 8000 \
   --tensor-parallel-size 2 \
-  --max-model-len 8192 \
-  --gpu-memory-utilization 0.94 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --max-num-batched-tokens 4096 \
+  --allowed-local-media-path "$PWD/tools/adaptation-gate-cases/images" \
+  --trust-remote-code \
   "${mode_args[@]}" 2>&1 | tee "/logs/$MODEL_NAME-$MODE-server.log"
 ```
 
-Cold-cache compilation and graph capture can take substantial time. The native
-S60 e2e jobs allow 120 minutes. Follow the service log and wait for startup to
-finish before sending requests. In a second host terminal, use the host port
-selected above (8000 in this example):
+These settings match the checked-in S60 inference configurations:
+
+| Setting | Purpose |
+|---|---|
+| `gpu_memory_utilization=0.90` | Sets the vLLM device-memory budget for TP2. |
+| `max_num_seqs=128` | Caps the number of sequences scheduled together. |
+| `max_num_batched_tokens=4096` | Caps tokens processed in one scheduling iteration, including chunked prefill. |
+| `NONE` / `FULL_DECODE_ONLY` | Disables Inductor compilation and captures decode graphs. |
+
+Check the runner selection in the startup log.
+
+Cold-cache compilation and graph capture can take substantial time. S60 CI
+allows up to 60 minutes for the service to become ready. Follow the service log
+and wait for startup to finish before sending requests. In a second host
+terminal, use the host port selected above (8000 in this example):
 
 ```bash
 curl --fail http://127.0.0.1:8000/v1/models
@@ -210,58 +429,8 @@ curl --fail http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Check the returned model name and response, and retain server errors if any.
-An HTTP response is a deployment smoke check; it does not establish full model
-or adaptation Gate coverage. Stop this example server with Ctrl-C in its tmux
+Stop this example server with Ctrl-C in its tmux
 session before using the same devices for another model, mode, or test.
-
-## 6. Run the repository validation
-
-With the example server stopped, run these commands inside the private
-container and retain the generated reports and logs:
-
-```bash
-set -euo pipefail
-cd /workspace/vllm-plugin-FL
-python tests/run.py --platform enflame --device s60 --scope unit \
-  --output-dir /logs/unit 2>&1 | tee /logs/unit-console.log
-python tests/run.py --platform enflame --device s60 --scope functional \
-  --output-dir /logs/functional 2>&1 | tee /logs/functional-console.log
-python tests/run.py --platform enflame --device s60 --scope e2e --task inference \
-  --model qwen3_6 --case 27b_tp2_eager --output-dir /logs/27b-eager \
-  2>&1 | tee /logs/27b-eager-console.log
-python tests/run.py --platform enflame --device s60 --scope e2e --task inference \
-  --model qwen3_6 --case 27b_tp2_graph --output-dir /logs/27b-graph \
-  2>&1 | tee /logs/27b-graph-console.log
-python tests/run.py --platform enflame --device s60 --scope e2e --task serving \
-  --model qwen3_6 --case 35b_a3b_tp2_eager --output-dir /logs/35b-eager \
-  2>&1 | tee /logs/35b-eager-console.log
-python tests/run.py --platform enflame --device s60 --scope e2e --task serving \
-  --model qwen3_6 --case 35b_a3b_tp2_graph --output-dir /logs/35b-graph \
-  2>&1 | tee /logs/35b-graph-console.log
-```
-
-Each invocation writes to a separate output directory so its JSON/XML reports
-are preserved instead of overwritten by the next run.
-
-These are the cases selected in
-[`tests/platforms/enflame.yaml`](../../tests/platforms/enflame.yaml), with the
-original [Qwen3.6 model YAMLs](../../tests/models/qwen3_6). The 27B inference
-cases check text completion; the 35B serving cases check model listing and
-text/image chat. They do not replace the longer concurrent scenarios in the
-[adaptation Gate](../../tools/adaptation-gate-cases/README.md).
-
-Run each Gate model in both eager and graph modes, preserving the original
-requests and checks. Record the actual plugin commit, model, mode, port, and
-server arguments alongside the raw scenario JSONs. Acceptance requires every
-`summary.passed` and every request's checks to pass, rather than only a pytest
-exit code. The S60 capacity validation for 35B graph used TP2, max length 32768,
-max sequences 256, memory utilization 0.94, and FP32 Mamba state; the 8192-token
-CI smoke settings above do not reproduce that capacity test. Retain FP32 Mamba
-state and the original quality checks when repeating it.
-
-The pinned dependency image has hardware validation history, but it does not
-establish acceptance of an arbitrary plugin checkout. Re-run the relevant tests
-and original Gate for the exact revision you deploy.
 
 ## Limitations and troubleshooting
 
@@ -270,13 +439,16 @@ and original Gate for the exact revision you deploy.
   success alone does not establish GCU availability.
 - **Compiler guard fails:** retain its output and recreate the container from
   the pinned image. Do not bypass the guard or install a generic Triton wheel.
-- **Out of memory:** first check that the selected pair is available and that
-  the S60 `0.94` budget is applied. Changing context length, concurrency,
+- **Out of memory:** check that both selected cards are available and that
+  the S60 `0.90` budget is applied. Changing context length, concurrency,
   precision, or tensor parallelism requires separate validation of that new
-  configuration; it is not a passing result for the original Gate.
-- **Runner or speculative-decoding error:** Enflame uses `ModelRunnerFL` for
-  eager and graph execution. Explicit `VLLM_USE_V2_MODEL_RUNNER=1` and V2-only
-  features are unsupported. Hybrid models with speculative decoding and
+  configuration.
+- **Runner or speculative-decoding error:** Enflame does not force the runner environment variable. When unset, vLLM
+  0.32 selects the runner from Triton availability and configuration; eligible
+  configurations can select `GPUModelRunnerFLV2` automatically. Explicit `0`
+  selects the V1 runner and `1` requests V2. Record the actual runner
+  class from startup logs; a V1 result is not evidence for V2.
+  Validate the selected runner and execution mode on hardware. Hybrid models with speculative decoding and
   `mamba_cache_mode=align` are rejected because the fused Mamba state-copy path
   does not yet translate its indirect pointers to GCU addresses. Other
   speculative/cache combinations still need their own hardware validation.

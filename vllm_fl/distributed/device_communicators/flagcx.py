@@ -20,6 +20,8 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
 
+from vllm_fl.utils import _env_vendor_name
+
 logger = init_logger(__name__)
 _TXDA_ABORT_TIMEOUT_SECONDS = 5.0
 
@@ -72,6 +74,33 @@ def _load_amd_flagcx_api(api_path: Path):
     return api
 
 
+def _is_kunlunxin() -> bool:
+    vendor = _env_vendor_name()
+    if vendor:
+        return vendor == "kunlunxin"
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        return False
+    return getattr(current_platform, "vendor_name", None) == "kunlunxin"
+
+
+def _load_kunlunxin_flagcx_api(flagcx_path):
+    if flagcx_path:
+        if os.path.isdir(flagcx_path):
+            sys.path.append(flagcx_path)
+        try:
+            from plugin.interservice import flagcx_wrapper
+        except ImportError:
+            pass
+        else:
+            return flagcx_wrapper
+
+    from flagcx import api
+
+    return api
+
+
 _flagcx_path = os.getenv("FLAGCX_PATH")
 _flagcx_root = Path(_flagcx_path) if _flagcx_path else None
 _flagcx_wheel_library = None
@@ -81,11 +110,17 @@ if _flagcx_path and torch.version.hip:
 
     _flagcx_amd_source = getattr(current_platform, "vendor_name", None) == "amd"
 
+_flagcx_kunlunxin = not _flagcx_amd_source and _is_kunlunxin()
+_flagcx_packaged_library = False
 _flagcx_import_error = None
 try:
-    if _flagcx_amd_source:
-        _api_path = Path(_flagcx_path) / "src" / "flagcx" / "api.py"
-        _api = _load_amd_flagcx_api(_api_path)
+    if _flagcx_amd_source or _flagcx_kunlunxin:
+        if _flagcx_amd_source:
+            _api_path = Path(_flagcx_path) / "src" / "flagcx" / "api.py"
+            _api = _load_amd_flagcx_api(_api_path)
+        else:
+            _api = _load_kunlunxin_flagcx_api(_flagcx_path)
+            _flagcx_packaged_library = _api.__name__ == "flagcx.api"
         FLAGCXLibrary = _api.FLAGCXLibrary
         buffer_type = _api.buffer_type
         flagcxComm_t = _api.flagcxComm_t
@@ -109,17 +144,37 @@ try:
     else:
         if _flagcx_path and os.path.isdir(_flagcx_path):
             sys.path.append(_flagcx_path)
-        from plugin.interservice.flagcx_wrapper import (
-            FLAGCXLibrary,
-            buffer_type,
-            flagcxComm_t,
-            flagcxDataTypeEnum,
-            flagcxRedOpTypeEnum,
-            flagcxUniqueId,
-        )
+        try:
+            from plugin.interservice.flagcx_wrapper import (
+                FLAGCXLibrary,
+                buffer_type,
+                flagcxComm_t,
+                flagcxDataTypeEnum,
+                flagcxRedOpTypeEnum,
+                flagcxUniqueId,
+            )
+        except ImportError:
+            from vllm.platforms import current_platform
+
+            if current_platform.device_type != "ptpu":
+                raise
+            from flagcx.api import (
+                FLAGCXLibrary,
+                buffer_type,
+                flagcxComm_t,
+                flagcxDataTypeEnum,
+                flagcxRedOpTypeEnum,
+                flagcxUniqueId,
+            )
+
+            _flagcx_packaged_library = True
     _flagcx_available = True
 except (ImportError, OSError, AttributeError) as exc:
-    if not _flagcx_amd_source and not isinstance(exc, ImportError):
+    if (
+        not _flagcx_amd_source
+        and not _flagcx_kunlunxin
+        and not isinstance(exc, ImportError)
+    ):
         raise
     _flagcx_available = False
     _flagcx_import_error = exc
@@ -204,7 +259,7 @@ class PyFlagcxCommunicator:
                 raise ImportError(
                     "FlagCX Python bindings are unavailable"
                 ) from _flagcx_import_error
-            if library_path is None:
+            if library_path is None and not _flagcx_packaged_library:
                 library_path = _flagcx_wheel_library
                 if library_path is None:
                     flagcx_path = os.getenv("FLAGCX_PATH")
@@ -260,6 +315,8 @@ class PyFlagcxCommunicator:
             device_ctx = torch.musa.device(self.device)
         elif self.device.type == "npu":
             device_ctx = torch.npu.device(self.device)
+        elif self.device.type == "gcu":
+            device_ctx = torch.gcu.device(self.device)
         elif self.device.type == "ptpu":
             device_ctx = torch.device(self.device)
         elif self.device.type == "txda":
@@ -277,17 +334,37 @@ class PyFlagcxCommunicator:
                 self.comm = self.flagcx.flagcxCommInitRank(
                     self.world_size, self.unique_id, self.rank)
 
+            _all_reduce_stream_factory = None
             if self.device.type == "npu" and _flagcx_wheel_library is not None:
                 from vllm_fl.dispatch.backends.vendor.ascend.patches.flagcx import (
                     FlagCXAllReduceStream,
                 )
 
                 self._all_reduce_stream = FlagCXAllReduceStream(self.device)
+            elif self.device.type == "txda":
+                # TXDA NCCL synchronises the legacy default stream (NULL
+                # handle) while preparing a collective, which spins forever.
+                # Submitting on a dedicated stream keeps every collective on a
+                # real handle. See .../vendor/txda/patches/flagcx.py.
+                #
+                # Built inside the warmup's try/except below: the stream and
+                # event allocations happen after flagcxCommInitRank returned a
+                # live handle, so a failure here must reach the same cleanup.
+                from vllm_fl.dispatch.backends.vendor.txda.patches.flagcx import (
+                    TXDAFlagCXAllReduceStream,
+                )
+
+                _all_reduce_stream_factory = TXDAFlagCXAllReduceStream
 
             try:
+                if _all_reduce_stream_factory is not None:
+                    self._all_reduce_stream = _all_reduce_stream_factory(
+                        self.device
+                    )
                 stream = self._current_stream()
                 # A small all_reduce warms up the selected submission path.
                 data = torch.zeros(1, device=device)
+                # Keep the new output allocation alive through synchronization.
                 warmup_output = self.all_reduce(data)
                 stream.synchronize()
                 del data, warmup_output
@@ -367,6 +444,8 @@ class PyFlagcxCommunicator:
     def _current_stream(self):
         if self.device.type == "npu":
             return torch.npu.current_stream(self.device)
+        if self.device.type == "gcu":
+            return torch.gcu.current_stream(self.device)
         if self.device.type == "txda":
             # The upstream helper may cache the default stream while TXDA
             # graph preparation selects a side stream for model execution.
@@ -380,6 +459,8 @@ class PyFlagcxCommunicator:
         if self.device.type == "npu":
             # FlagCX v0.13.0's wrapper reads cuda_stream even for NPU streams.
             stream = SimpleNamespace(cuda_stream=stream.npu_stream)
+        elif self.device.type == "gcu":
+            stream = SimpleNamespace(cuda_stream=stream.gcu_stream)
         return self.flagcx.adaptor_stream_copy(stream)
 
     def all_reduce(self,
@@ -626,13 +707,21 @@ class PyFlagcxCommunicator:
         self.flagcx.adaptor_stream_free(flagcx_stream)
 
     def group_start(self):
-        if self.device.type == "npu" or _flagcx_amd_source:
+        if (
+            self.device.type == "npu"
+            or _flagcx_amd_source
+            or not getattr(self, "_legacy_unique_id_api", True)
+        ):
             self.flagcx.flagcxGroupStart(self.comm)
         else:
             self.flagcx.flagcxGroupStart()
 
     def group_end(self):
-        if self.device.type == "npu" or _flagcx_amd_source:
+        if (
+            self.device.type == "npu"
+            or _flagcx_amd_source
+            or not getattr(self, "_legacy_unique_id_api", True)
+        ):
             self.flagcx.flagcxGroupEnd(self.comm)
         else:
             self.flagcx.flagcxGroupEnd()
