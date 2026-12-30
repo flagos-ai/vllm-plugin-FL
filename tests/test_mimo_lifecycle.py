@@ -15,6 +15,35 @@ class Loader:
 
 
 class TestLifecycle(TestCase):
+    def test_no_retry_lifetime(self):
+        from contextlib import contextmanager
+
+        events = []
+
+        @contextmanager
+        def single():
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        @lifetime.during_submission
+        def run(worker):
+            events.append("write")
+            raise ArithmeticError("post write")
+
+        worker = SimpleNamespace(_mimo_bindings=lifetime.ModelBindings())
+        with patch("vllm_fl.dispatch.get_default_manager",
+                   return_value=SimpleNamespace(single_submission=single)):
+            with self.assertRaises(ArithmeticError):
+                run(worker)
+            worker._mimo_bindings.close()
+            worker._mimo_bindings = None
+            with self.assertRaises(ArithmeticError):
+                run(worker)
+        self.assertEqual(events, ["enter", "write", "exit", "write"])
+
     def test_cold_failure(self):
         original = vars(Loader)["load_by_key_path"]
         b = lifetime.ModelBindings()

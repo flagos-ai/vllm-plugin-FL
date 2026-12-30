@@ -79,3 +79,17 @@ def during_compile(fn):
             worker._release_mimo()
             raise
     return invoke
+
+
+def during_submission(fn):
+    """Apply the no-retry contract only inside a bound MiMo worker call."""
+    @wraps(fn)
+    def invoke(worker, *args, **kwargs):
+        if getattr(worker, "_mimo_bindings", None) is None:
+            return fn(worker, *args, **kwargs)
+        from vllm_fl.dispatch import get_default_manager
+
+        with get_default_manager().single_submission():
+            return fn(worker, *args, **kwargs)
+
+    return invoke

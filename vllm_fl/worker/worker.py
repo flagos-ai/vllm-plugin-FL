@@ -48,7 +48,7 @@ except ImportError:
 
 
 import vllm_fl.envs as fl_envs
-from vllm_fl.models.mimo_v2.lifetime import ModelBindings, during_compile
+from vllm_fl.models.mimo_v2.lifetime import ModelBindings, during_compile, during_submission
 from vllm.distributed.parallel_state import get_pcp_group, get_pp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -550,10 +550,8 @@ class WorkerFL(WorkerBase):
             try:
                 from vllm_fl.dispatch import get_default_manager
 
-                self._mimo_bindings.exit.enter_context(
-                    get_default_manager().single_submission()
-                )
-                install_mimo64(self.rank, self._mimo_bindings)
+                with get_default_manager().single_submission():
+                    install_mimo64(self.rank, self._mimo_bindings)
             except BaseException:
                 self._release_mimo()
                 raise
@@ -569,6 +567,7 @@ class WorkerFL(WorkerBase):
             self._mimo_bindings = None
             bindings.close()
 
+    @during_submission
     def _load_mimo_bound(self, *, load_dummy_weights: bool = False):
         ### TODO(lms): support manages a memory pool for device tensors.
         from vllm_fl.patches.moe_sum import patch_vllm_moe_sum
@@ -615,6 +614,7 @@ class WorkerFL(WorkerBase):
         self.model_runner.reload_weights()
 
     @managed_inference_mode()
+    @during_submission
     @during_compile
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -811,6 +811,7 @@ class WorkerFL(WorkerBase):
         self.model_config.max_model_len = max_model_len
         self.model_runner.max_model_len = max_model_len
 
+    @during_submission
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
         # Init kv cache connector here, because it requires
@@ -830,6 +831,7 @@ class WorkerFL(WorkerBase):
         #     context = nullcontext()
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
+    @during_submission
     @during_compile
     def compile_or_warm_up_model(self) -> CompilationTimes:
         warmup_sizes = []
@@ -1038,12 +1040,14 @@ class WorkerFL(WorkerBase):
         )
 
     @managed_inference_mode()
+    @during_submission
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
 
     @managed_inference_mode()
+    @during_submission
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -1158,6 +1162,7 @@ class WorkerFL(WorkerBase):
                 return
             self.profiler.stop()
 
+    @during_submission
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         self.model_runner._dummy_run(num_tokens, uniform_decode=True)

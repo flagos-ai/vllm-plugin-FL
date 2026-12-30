@@ -486,6 +486,37 @@ class TestOpManagerCall:
         assert manager.call("worker_write") == 9
         assert launches == ["primary", "primary", "primary", "other"]
 
+    def test_unrelated_callers_keep_fallback(self, manager, registry):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
+
+        writes = []
+
+        def primary(key):
+            writes.append(key)
+            raise ArithmeticError("partial write")
+
+        for name in ("guarded", "normal", "expired"):
+            for kind, fn, priority in (
+                (BackendImplKind.DEFAULT, primary, 200),
+                (BackendImplKind.REFERENCE, lambda key: "fallback", 100),
+            ):
+                registry.register_impl(
+                    OpImpl(
+                        op_name=name, impl_id=kind.value + "." + name,
+                        kind=kind, fn=fn, priority=priority,
+                    )
+                )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with manager.single_submission():
+                stale = copy_context()
+                other = pool.submit(manager.call, "normal", "other")
+                assert other.result(timeout=5) == "fallback"
+                with pytest.raises(ArithmeticError, match="partial write"):
+                    manager.call("guarded", "mimo")
+        assert stale.run(manager.call, "expired", "later") == "fallback"
+        assert writes == ["other", "mimo", "later"]
+
     def test_call_invokes_implementation(self, manager, registry):
         result_value = [0]
 

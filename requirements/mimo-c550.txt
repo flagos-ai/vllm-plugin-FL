@@ -2,4 +2,4 @@
 # The platform supplies MetaX PyTorch, FlagTree, mctlassEx and FlagCX.
 # FlagGems PR 13494 and FlagGems-vllm PR 2222. Refresh pins after merge.
 flag_gems @ git+https://github.com/flagos-ai/FlagGems.git@f3582c97a5c392bdb3e01d114872c410eba54ab7
-flaggems_vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@e5b5f0a7bab9ed2a5c851e45240495e2ece64116
+flaggems_vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@5c7002c6ad80ccc24d23a61d0deec02a933bca77
