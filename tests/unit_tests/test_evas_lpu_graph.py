@@ -399,19 +399,42 @@ def test_evas_kv_cache_alloc_alternates_single_die_affinity(monkeypatch):
     assert [r[3] for r in recorded] == [0, 1, 0, 1]
 
 
-def test_evas_patch_gdn_binds_packed_decode():
+def test_evas_patch_gdn_binds_packed_decode(monkeypatch):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.third_party.flash_linear_attention.ops import (
+        fused_recurrent,
+        fused_sigmoid_gating,
+    )
 
+    from vllm_fl.dispatch.backends.vendor.evas.patches import (
+        _patch_utils,
+        gdn_fused_update,
+    )
     from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_fused_update import (
         fused_recurrent_gated_delta_rule_packed_decode,
         patch_gdn_fused_update,
     )
 
-    patch_gdn_fused_update()
-    assert (
-        qwen_gdn_linear_attn.fused_recurrent_gated_delta_rule_packed_decode
-        is fused_recurrent_gated_delta_rule_packed_decode
+    mark = _patch_utils.undo_mark()
+    monkeypatch.setattr(gdn_fused_update, "_PATCHED", False)
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "fused_recurrent_gated_delta_rule_packed_decode",
+        fused_recurrent.fused_recurrent_gated_delta_rule_packed_decode,
     )
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "fused_sigmoid_gating_delta_rule_update",
+        fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update,
+    )
+    try:
+        patch_gdn_fused_update()
+        assert (
+            qwen_gdn_linear_attn.fused_recurrent_gated_delta_rule_packed_decode
+            is fused_recurrent_gated_delta_rule_packed_decode
+        )
+    finally:
+        _patch_utils.undo_to(mark)
 
 
 def test_evas_v2_graph_manager_per_desc_hidden_states():

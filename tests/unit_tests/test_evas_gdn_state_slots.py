@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_fl.dispatch.backends.vendor.evas.patches import gdn_fused_update
+from vllm_fl.dispatch.backends.vendor.evas.patches import _patch_utils, gdn_fused_update
 from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_fused_update import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
@@ -50,14 +50,25 @@ def _run(args, indices):
     )
 
 
-def test_patch_binds_the_production_call_site():
-    patch_gdn_fused_update()
+def test_patch_binds_the_production_call_site(monkeypatch):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.third_party.flash_linear_attention.ops import fused_sigmoid_gating
 
-    assert (
-        qwen_gdn_linear_attn.fused_sigmoid_gating_delta_rule_update
-        is fused_sigmoid_gating_delta_rule_update
+    mark = _patch_utils.undo_mark()
+    monkeypatch.setattr(gdn_fused_update, "_PATCHED", False)
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "fused_sigmoid_gating_delta_rule_update",
+        fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update,
     )
+    try:
+        patch_gdn_fused_update()
+        assert (
+            qwen_gdn_linear_attn.fused_sigmoid_gating_delta_rule_update
+            is fused_sigmoid_gating_delta_rule_update
+        )
+    finally:
+        _patch_utils.undo_to(mark)
 
 
 @pytest.fixture
