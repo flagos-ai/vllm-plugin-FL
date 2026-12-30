@@ -80,3 +80,9 @@ def add_oot_quant_kernel() -> None:
     register_fl_w8a8_linear_kernel(_POSSIBLE_INT8_KERNELS)
     install_packed_w8a8_scheme()
     install_fl_w8a8_moe_selector()
+
+    from .wna16.linear import register_fl_wna16_linear_kernel
+    from .wna16.moe import install_fl_wna16_moe_selector
+
+    register_fl_wna16_linear_kernel(_POSSIBLE_KERNELS)
+    install_fl_wna16_moe_selector()

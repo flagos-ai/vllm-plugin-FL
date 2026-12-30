@@ -14,6 +14,7 @@ import functools
 from vllm.logger import init_logger
 
 import vllm_fl.envs as fl_envs
+from vllm_fl.dispatch.capabilities import get_flaggems_operator
 from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
 from vllm_fl.utils import use_flaggems_op
 
@@ -54,6 +55,17 @@ def register_builtins(registry) -> None:
 
     impls = [
         # Quantization
+        OpImpl(
+            op_name="fused_moe_wna16",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(
+                backend.fused_moe_wna16,
+                functools.partial(get_flaggems_operator, "dispatch_fused_moe_kernel"),
+            ),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
         OpImpl(
             op_name="dynamic_per_token_quant_int8",
             impl_id="default.flagos",
@@ -143,7 +155,10 @@ def register_builtins(registry) -> None:
             op_name="moe_align_block_size",
             impl_id="default.flagos",
             kind=BackendImplKind.DEFAULT,
-            fn=_bind_is_available(backend.moe_align_block_size, is_avail),
+            fn=_bind_is_available(
+                backend.moe_align_block_size,
+                functools.partial(get_flaggems_operator, "moe_align_block_size"),
+            ),
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
@@ -170,7 +185,12 @@ def register_builtins(registry) -> None:
             op_name="invoke_fused_moe_triton_kernel",
             impl_id="default.flagos",
             kind=BackendImplKind.DEFAULT,
-            fn=_bind_is_available(backend.invoke_fused_moe_triton_kernel, is_avail),
+            fn=_bind_is_available(
+                backend.invoke_fused_moe_triton_kernel,
+                functools.partial(
+                    get_flaggems_operator, "invoke_fused_moe_triton_kernel"
+                ),
+            ),
             vendor=None,
             priority=BackendPriority.DEFAULT,
         ),
