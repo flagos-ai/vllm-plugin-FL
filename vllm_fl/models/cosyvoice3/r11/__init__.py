@@ -7,7 +7,7 @@ from types import MethodType
 _installed = False
 
 
-def install(model):
+def install(model, *, capture=None):
     """Run once in a dedicated process after the speech engine captures its graphs."""
     global _installed
     if _installed:
@@ -106,7 +106,7 @@ def install(model):
         if isinstance(layer, Snake):
             layer.forward = MethodType(fusions.snake, layer)
 
-    families, schemas = dispatch.install()
+    families, schemas = dispatch.install(capture=capture)
     topk_topp_sampler.apply_top_k_top_p = sampler.filter_logits
     print(
         f"R11: {len(dit.transformer_blocks)} DiT blocks, {materialized} HiFT weights, "

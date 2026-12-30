@@ -143,7 +143,8 @@ def benchmark(
     import soundfile as sf
     from cosyvoice.utils.common import set_all_random_seed
 
-    from .onset import snapshot
+    if profile != "native":
+        from .onset import snapshot
 
     if not 1 <= concurrency <= len(rows):
         raise ValueError(
@@ -204,7 +205,7 @@ def benchmark(
                 latency_p95_seconds=float(np.percentile(latency, 95)),
                 latency_s=latency,
                 ids=[row[0] for row in rows],
-                onset_cumulative=snapshot(),
+                onset_cumulative=snapshot() if profile != "native" else None,
             )
             if phase == "measured":
                 for i, (_, chunks) in enumerate(records):

@@ -136,12 +136,12 @@ def main():
         from cosyvoice3_r11.capture import Capture
 
         rows = rows[:16]
-        capture = Capture(args.output_dir / "profile")
+        capture = Capture(args.output_dir / "profile", args.model_dir, args.manifest)
     model = load(args.model_dir)
     if args.profile == "r11":
         from vllm_fl.models.cosyvoice3.r11 import install
 
-        install(model)
+        install(model, capture=capture)
     print("CosyVoice3 ready (FL TP1, 24000 Hz)", flush=True)
     if args.load_only:
         return

@@ -203,7 +203,7 @@ def kernel_table():
     return table
 
 
-def install():
+def install(*, capture=None):
     import flag_gems as fg
     import torch
 
@@ -221,6 +221,8 @@ def install():
     # threads share the same CUDA dispatcher after vLLM graph capture.
     shared = torch.library.Library("aten", "IMPL")
     _RETAIN.extend([shared, getattr(fg, "current_work_registrar", None)])
+    if capture is not None:
+        shared = capture.instrument(shared)
     kwargs = (
         {"lib": shared} if "lib" in inspect.signature(fg.only_enable).parameters else {}
     )
@@ -229,6 +231,8 @@ def install():
     audio.make_twiddles("cuda")
     acoustic = torch.library.Library("aten", "IMPL")
     _RETAIN.append(acoustic)
+    if capture is not None:
+        acoustic = capture.instrument(acoustic)
     for key, fn in table.items():
         acoustic.impl(key, fn, "CUDA")
     return len(names), len(table)

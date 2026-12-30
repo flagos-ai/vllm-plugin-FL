@@ -9,6 +9,8 @@ import hashlib
 import inspect
 import json
 import math
+import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -185,25 +187,63 @@ def origin(kernel):
     )
     fn = getattr(kernel.src, "fn", None)
     source = getattr(fn, "fn", fn)
-    if callable(source):
-        data.update(
-            module=source.__module__,
-            function=source.__qualname__,
-            source_sha256=file_sha(Path(inspect.getfile(source)).resolve()),
-        )
+    filename = inspect.getsourcefile(source) if inspect.isfunction(source) else None
+    if not filename or not Path(filename).is_file():
+        filename = getattr(kernel.src, "path", None)
+    if not filename or not Path(filename).is_file():
+        (filename,) = [
+            v
+            for v in getattr(kernel, "metadata_group", {}).values()
+            if str(v).endswith(".ttir")
+        ]
+    data.update(
+        module=getattr(source, "__module__", None),
+        function=getattr(source, "__qualname__", None),
+        source_sha256=file_sha(Path(filename).resolve()),
+    )
     return data
+
+
+def source_receipt():
+    root = Path(__file__).resolve().parents[2]
+    files = [
+        *sorted((root / "vllm_fl/models/cosyvoice3").rglob("*.py")),
+        *sorted((root / "examples/cosyvoice3_r11").glob("*.py")),
+        root / "examples/cosyvoice3_c550.py",
+    ]
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in files
+    }
 
 
 class Capture:
     """Observe JIT loads from initialization onward. Trace only the second pass."""
 
-    def __init__(self, output):
+    def __init__(self, output, model_dir, manifest, side="r11"):
         import torch
-        from triton.compiler.compiler import CompiledKernel
 
         self.output = output
         self.cfg = torch._C._profiler._ExperimentalConfig(profile_all_threads=True)
         output.mkdir(parents=True, exist_ok=False)
+        self.revision = source_receipt()
+        self.side = side
+        self.dataset = file_sha(manifest)
+        self.weights = {
+            key: file_sha(model_dir / key)
+            for key in (
+                "llm.pt",
+                "flow.pt",
+                "hift.pt",
+                "vllm/config.json",
+                "vllm/model.safetensors",
+            )
+        }
+        self.registrations = {}
+        if side == "native":
+            return
+        from triton.compiler.compiler import CompiledKernel
+
         self.stage = "init"
         self.lock = threading.Lock()
         original = CompiledKernel._init_handles
@@ -234,11 +274,82 @@ class Capture:
         # Each capture CLI owns one dedicated inference process.
         CompiledKernel._init_handles = observe
 
+    def check_worker(self, model):
+        config = model.model.llm.vllm.vllm_config
+        pc = config.parallel_config
+        worker = str(pc.worker_cls)
+        if (
+            pc.pipeline_parallel_size,
+            pc.tensor_parallel_size,
+            pc.data_parallel_size,
+        ) != (1, 1, 1):
+            raise ValueError("Capture requires TP1, PP1 and DP1")
+        if (
+            config.model_config.enforce_eager
+            or str(config.compilation_config.cudagraph_mode).endswith("NONE")
+            or str(config.model_config.dtype) != "torch.bfloat16"
+            or not model.model.fp16
+            or os.getenv("VLLM_ENABLE_V1_MULTIPROCESSING") != "0"
+        ):
+            raise ValueError(
+                "Expected graph execution and BF16/FP16 in a single process"
+            )
+        if self.side == "native":
+            forbidden = {
+                "vllm_fl",
+                "flag_gems",
+                "flaggems_vllm",
+                "flag_gems_vllm",
+                "flagtree",
+                "flagcx",
+            }
+            if worker != "vllm.v1.worker.gpu_worker.Worker" or forbidden.intersection(
+                sys.modules
+            ):
+                raise ValueError("Expected the unmodified vendor worker without FL")
+        elif "vllm_fl" not in worker:
+            raise ValueError("Missing FL worker")
+        return worker
+
+    def instrument(self, library):
+        """Annotate the actual CUDA registration. A registration alone earns no credit."""
+        import torch
+
+        registrations = self.registrations
+
+        class Observed:
+            def __getattr__(self, name):
+                return getattr(library, name)
+
+            def impl(self, key, fn, dispatch_key="", *args, **kwargs):
+                if dispatch_key != "CUDA" or not isinstance(key, str):
+                    return library.impl(key, fn, dispatch_key, *args, **kwargs)
+                target = inspect.unwrap(fn)
+                try:
+                    digest = file_sha(Path(inspect.getfile(target)))
+                except (OSError, TypeError):
+                    return library.impl(key, fn, dispatch_key, *args, **kwargs)
+                tag = f"cv3.dispatch.aten::{key}#{digest[:16]}"
+
+                @wraps(fn)
+                def invoke(*a, **kw):
+                    with torch.profiler.record_function(tag):
+                        return fn(*a, **kw)
+
+                result = library.impl(key, invoke, dispatch_key, *args, **kwargs)
+                registrations[tag] = dict(
+                    schema=key, module=target.__module__, source_sha256=digest
+                )
+                return result
+
+        return Observed()
+
     @contextmanager
     def window(self, phase, model):
         import torch
         from torch.profiler import ProfilerActivity, profile, record_function
 
+        self.check_worker(model)
         self.stage = phase
         if phase != "measured":
             yield
@@ -260,13 +371,26 @@ class Capture:
         self.stage = "done"
         path = self.output / "rank0.cv3.pt.trace.json"
         profiler.export_chrome_trace(str(path))
-        worker = model.model.llm.vllm.vllm_config.parallel_config.worker_cls
-        versions = {
-            name: metadata.version(name)
-            for name in ("torch", "vllm", "flag-gems", "flaggems-vllm", "flagtree")
-        }
+        worker = self.check_worker(model)
+        if source_receipt() != self.revision:
+            raise ValueError("Sources changed during capture")
+        packages = ["torch", "vllm", "torchaudio", "transformers"]
+        if self.side == "r11":
+            packages.extend(["flag-gems", "flaggems-vllm", "flagtree"])
+        versions = {name: metadata.version(name) for name in packages}
+        loads = self.output / "loads.jsonl"
+        meta = model.model.llm.vllm.vllm_config
         info = dict(
-            worker=str(worker),
+            worker=worker,
+            side=self.side,
+            pid=os.getpid(),
+            seed=20261110,
+            graph=str(meta.compilation_config.cudagraph_mode),
+            checkpoint=self.weights,
+            manifest=self.dataset,
+            registrations=self.registrations,
+            loads_sha256=file_sha(loads) if self.side == "r11" else None,
+            source=self.revision,
             versions=versions,
             requests=16,
             warmup=16,
@@ -277,7 +401,8 @@ class Capture:
             sha256=file_sha(path),
         )
         (self.output / "receipt.json").write_text(json.dumps(info, indent=2))
-        review(self.output / "review.csv", new=True)
+        if self.side == "r11":
+            review(self.output / "review.csv", new=True)
 
 
 if __name__ == "__main__":
