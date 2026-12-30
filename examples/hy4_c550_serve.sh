@@ -17,6 +17,8 @@ HY4_PROFILE (eager, compact915 or compact915-final), MAX_MODEL_LEN and GPU_MEMOR
 The eager profile defaults to 4096 and 0.90. compact915 uses TP8/PP2,
 FULL_DECODE_ONLY Graphs and defaults to 66560 and 0.915.
 compact915-final additionally enables the HY4 C550 kernels in this checkout.
+For tracing only, set HY4_TRACE_DIR to a fresh directory on each host.
+HY4_TRACE_GRAPHS=current (default) or reference selects nine or eight sizes.
 EOF
     exit 0
 fi
@@ -63,6 +65,10 @@ case "${NET_TRANSPORT:-rdma}" in
     tcp) export NCCL_IB_DISABLE=1 MCCL_IB_DISABLE=1 ;;
     *) echo "NET_TRANSPORT must be rdma or tcp" >&2; exit 2 ;;
 esac
+if [[ -n ${HY4_TRACE_GRAPHS:-} && ( -z ${HY4_TRACE_DIR:-} || ${HY4_PROFILE:-} != compact915-final ) ]]; then
+    echo 'HY4_TRACE_GRAPHS is only supported for compact915-final traces' >&2
+    exit 2
+fi
 case "${HY4_PROFILE:-eager}" in
     eager)
         # The baseline uses vLLM's Triton INT8 linear.
@@ -78,7 +84,11 @@ case "${HY4_PROFILE:-eager}" in
         if [[ $HY4_PROFILE == compact915-final ]]; then
             # PP2 splits 33 resident decodes into 17 and 16. Capture both
             # sizes exactly instead of padding every other step to 19.
-            graph_sizes='[1,2,4,8,16,17,19,32,64]'
+            case "${HY4_TRACE_GRAPHS:-current}" in
+                current) graph_sizes='[1,2,4,8,16,17,19,32,64]' ;;
+                reference) ;;  # Trace only. Keep the Final kernels and original eight graph sizes.
+                *) echo 'Expected current or reference for HY4_TRACE_GRAPHS' >&2; exit 2 ;;
+            esac
             export VLLM_FL_HY4_FINAL=1
             export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
             export MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"
@@ -122,6 +132,18 @@ if [[ -n ${HY4_TRACE_DIR:-} && ${HY4_PROFILE:-} == compact915-final ]]; then
         torch_profiler_use_gzip=False,torch_profiler_with_stack=False,torch_profiler_with_memory=False,
         torch_profiler_dump_cuda_time_total=False,ignore_frontend=True,max_iterations=0)))')
     set -- "$@" --profiler-config "$trace"
+    if (( !dry )); then
+        python -B - "$HY4_TRACE_DIR" "$NODE_RANK" "${HY4_TRACE_GRAPHS:-current}" "$graph_sizes" <<'PY'
+import json, sys
+from pathlib import Path
+folder, rank, graphs, sizes = sys.argv[1:]
+root = Path(folder)
+root.mkdir(parents=True, exist_ok=True)
+with (root / "trace-settings.json").open("x") as f:
+    json.dump(dict(rank=int(rank), graphs=graphs, sizes=json.loads(sizes)), f)
+    f.write("\n")
+PY
+    fi
 fi
 if (( dry )); then
     printf 'HY4_PROFILE=%q NODE_RANK=%q VLLM_FL_HY4_FINAL=%q\n' "${HY4_PROFILE:-eager}" "$NODE_RANK" "${VLLM_FL_HY4_FINAL:-0}"

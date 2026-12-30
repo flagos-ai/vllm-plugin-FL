@@ -97,3 +97,42 @@ output tokens. Omit `--lengths` to run all four lengths.
     source examples/hy4_c550/runtime.sh
     OUT=$(mktemp -d /output/short.XXXXXXXX)
     python3 -B examples/hy4_c550/benchmark.py --output "$OUT" --lengths 1024 4096
+
+## Rank-zero coverage window
+
+Stop the normal service. Check the fixed prompt offline in the installed
+rank 0 container. This uses the checkpoint tokenizer, without loading any
+weights. The SHA-256 covers the compact JSON array including its final LF.
+
+    bash examples/hy4_c550/client.sh prompt /model/tokenizer.json
+
+For a new trace, run the following in each container with the original
+network settings. Start rank 1 before rank 0. Use a fresh directory per
+rank on every run.
+
+    export HY4_TRACE_GRAPHS=current
+    HY4_TRACE_DIR=$(mktemp -d "/output/trace-pp$NODE_RANK.XXXXXXXX")
+    export HY4_TRACE_DIR
+    bash examples/hy4_c550/launch.sh > "$HY4_TRACE_DIR/service.log" 2>&1 &
+    SERVICE_PID=$!
+
+After rank 0 is healthy, inspect trace-settings.json on both ranks.
+The ranks must differ and the graph lists must agree. Current traces use
+the nine normal sizes, including 17. Only for a separate comparison,
+repeat in fresh directories with HY4_TRACE_GRAPHS=reference on both
+ranks. That omits size 17 while retaining the current Final kernels.
+
+Run in the same rank 0 shell without concurrent traffic.
+
+    OUT=$(mktemp -d /output/coverage.XXXXXXXX)
+    bash examples/hy4_c550/client.sh capture "$OUT/window" &&
+        bash examples/hy4_c550/client.sh verify-window "$OUT/window"
+
+The server tokenizer must regenerate the pinned prompt before inference.
+Warmup and measurement each issue 64 identical concurrent requests of
+4096 input and 256 output tokens with seed 0. Only measurement runs the
+profiler. Keep both ranks' trace settings, worker traces and client files.
+The offline check verifies inputs and response receipts. Operator coverage
+still requires reviewing the PP0 TP0 trace against native.json. Stop both
+services and unset HY4_TRACE_DIR and HY4_TRACE_GRAPHS on each host before
+returning to normal serving.

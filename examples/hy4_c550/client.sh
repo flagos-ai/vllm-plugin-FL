@@ -10,12 +10,14 @@ case "${1:---help}" in
         cat <<'USAGE'
 On the PP0 server, run this file with one action at a time.
 No inference:
+  client.sh prompt TOKENIZER.json       Verify the fixed 4096-token prompt.
+  client.sh verify-window RESULTS_DIR   Recheck both capture phases offline.
   client.sh plan                        Display the exact client command lines.
   client.sh new REVIEW.csv              Create an unfilled rank-0 review.
   client.sh check REVIEW.csv            Validate a completed review.
 Requires an already running service:
   MODEL_PATH=/absolute/checkpoint client.sh bench NEW_DIR
-  client.sh capture NEW_DIR             Requires TRACE_DIR on both nodes at launch.
+  client.sh capture NEW_DIR             Set HY4_TRACE_DIR (container) or TRACE_DIR (host) for PP0.
   client.sh accuracy NEW_DIR            Uses the pinned offline FlagEval image.
 Use the same IMAGE and PORT as the serving container, or specify BASE_URL.
 USAGE
@@ -27,6 +29,10 @@ USAGE
     plan)
         [[ $# == 1 ]] || exit 2
         exec python3 -B "$here/benchmark.py" --dry-run --output /results/run
+        ;;
+    prompt|verify-window)
+        [[ $# == 2 ]] || exit 2
+        exec python3 -B "$here/capture.py" "$1" "$2"
         ;;
     capture)
         [[ $# == 2 ]] || exit 2

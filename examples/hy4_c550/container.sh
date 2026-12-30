@@ -20,7 +20,10 @@ args=(--rm --init --network host --shm-size 32g --ulimit memlock=-1:-1
     -e "RES_OPTIONS=attempts:1 timeout:1" -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=1)
 if [[ -n ${TRACE_DIR:-} ]]; then
     [[ $TRACE_DIR = /* && $TRACE_DIR != *:* ]] || exit 2
-    args+=(-v "$TRACE_DIR:/trace" -e HY4_TRACE_DIR=/trace)
+    args+=(-v "$TRACE_DIR:/trace" -e HY4_TRACE_DIR=/trace -e "HY4_TRACE_GRAPHS=${HY4_TRACE_GRAPHS:-current}")
+elif [[ -n ${HY4_TRACE_GRAPHS:-} ]]; then
+    echo 'HY4_TRACE_GRAPHS requires TRACE_DIR' >&2
+    exit 2
 fi
 if [[ $# == 1 && $1 == --dry-run ]]; then
     printf '%q ' docker run "${args[@]}" "${IMAGE:-hy4-final}"; echo; exit 0
@@ -51,6 +54,8 @@ if [[ ${1:-} == --check ]]; then
     limit=${STARTUP_TIMEOUT:-1800}
     [[ $limit =~ ^[1-9][0-9]{0,4}$ ]] || exit 2
     cid=$(docker run -d "${args[@]}" -e VLLM_LOGGING_LEVEL=INFO "${IMAGE:-hy4-final}")
+    # Called by the EXIT trap below.
+    # shellcheck disable=SC2317
     cleanup() {
         local rc=$?
         trap - EXIT INT TERM
