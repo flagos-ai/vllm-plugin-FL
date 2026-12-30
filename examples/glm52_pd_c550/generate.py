@@ -31,14 +31,7 @@ def fetch(url, payload=None, timeout=60):
         return json.load(response)
 
 
-def prepare():
-    producer = f"http://{os.environ['P0_IP']}:9841"
-    consumer = f"http://{os.environ['D0_IP']}:9842"
-    for url in (producer, consumer):
-        (model,) = fetch(url + "/v1/models")["data"]
-        require(
-            (model["id"], model["max_model_len"]) == (MODEL, 67584), "wrong GLM context"
-        )
+def load_requests():
     requests = {}
     for task, (size, _, _) in TASKS.items():
         loaded = {}
@@ -50,6 +43,18 @@ def prepare():
             signature(loaded) == EXPECTED_PAYLOADS[task],
             "unexpected FlagEval request set",
         )
+    return requests
+
+
+def prepare():
+    producer = f"http://{os.environ['P0_IP']}:9841"
+    consumer = f"http://{os.environ['D0_IP']}:9842"
+    for url in (producer, consumer):
+        (model,) = fetch(url + "/v1/models")["data"]
+        require(
+            (model["id"], model["max_model_len"]) == (MODEL, 67584), "wrong GLM context"
+        )
+    requests = load_requests()
     for job in requests.values():
         count = fetch(
             producer + "/tokenize", {"model": MODEL, "messages": job["messages"]}

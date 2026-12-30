@@ -23,10 +23,21 @@ offline() {
         > "$EVAL_DIR/$2-$1.log" 2>&1
 }
 tasks=(gpqa_diamond_generative_cot math_500)
+mkdir -m 700 -- "$EVAL_DIR/requests"
 for task in "${tasks[@]}"; do
+    mkdir -m 700 -- "$EVAL_DIR/requests/$task"
     offline prepare "$task"
     tail -1 "$EVAL_DIR/$task-prepare.log"
 done
+# Reopen the exact request set as the host caller before contacting the engines.
+python3 -B - "$here" <<'CHECK_REQUESTS'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from generate import load_requests
+
+print(f"Verified {len(load_requests())} requests as the host user")
+CHECK_REQUESTS
 [[ $1 == run ]] || exit 0
 python3 -Bu "$here/generate.py"
 status=0

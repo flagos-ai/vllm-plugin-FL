@@ -172,6 +172,10 @@ bash evaluate.sh run
 ```
 
 `prepare` instead of `run` performs offline protocol verification only.
+Both modes reopen all 698 private request files under the host account and
+verify both task digests before contacting the model. The offline evaluator
+keeps its dataset cache private. Use a fresh directory owned by the caller
+on a filesystem supporting hard links and the Docker user mapping.
 The generation client checks prompt lengths, uses a maximum concurrency
 of two, temperature 0.9, top_p 1.0, top_k -1, seed 1234 and up to 64000
 generated tokens in a context of 67584. It writes one receipt per document.

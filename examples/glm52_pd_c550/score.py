@@ -64,12 +64,16 @@ def read(path):
 
 def pin(path, obj):
     """Publish only a complete file and never silently change an existing request."""
-    with tempfile.NamedTemporaryFile(
-        "w", dir=path.parent, encoding="utf-8", delete=False
-    ) as tmp:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8") as tmp:
         json.dump(obj, tmp, ensure_ascii=False, sort_keys=True, indent=2)
         tmp.write("\n")
-    try:
+        tmp.flush()
+        # Keep the dataset cache private. Hand only the new file to the
+        # owner of the bind mount, without relaxing its 0600 permissions.
+        if os.geteuid() == 0:
+            owner = ROOT.stat()
+            if owner.st_uid != 0:
+                os.fchown(tmp.fileno(), owner.st_uid, owner.st_gid)
         try:
             os.link(tmp.name, path)
         except FileExistsError:
@@ -77,8 +81,6 @@ def pin(path, obj):
                 signature(read(path)) == signature(obj),
                 f"existing artifact differs: {path}",
             )
-    finally:
-        Path(tmp.name).unlink()
 
 
 def packet(model, req):
