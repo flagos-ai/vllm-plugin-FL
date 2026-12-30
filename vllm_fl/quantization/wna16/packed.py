@@ -31,7 +31,13 @@ def is_supported_gptq(config: object) -> bool:
         isinstance(config, AutoGPTQConfig)
         and config.is_sym
         and config.group_size in SUPPORTED_GROUP_SIZES
-        and config.weight_bits == 4
+        and (
+            config.weight_bits == 4
+            or (
+                config.weight_bits == 8
+                and config.full_config.get("checkpoint_format") == "gptq"
+            )
+        )
     )
 
 

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""WNA16 linear adapter for packed groupwise INT4 weights."""
+"""WNA16 linear adapter for packed groupwise INT4 and INT8 weights."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layou
 from vllm.scalar_type import scalar_types
 
 from .kernel.w4a16_gemm import fl_triton_w4a16_gemm
+from .kernel.w8a16_gemm import gptq_w8a16_gemm
 from .packed import (
     GPTQ_ZERO_WORD,
     SUPPORTED_GROUP_SIZES,
@@ -255,6 +256,83 @@ class FLGPTQW4A16ActOrderLinearKernel(_SortedGroupKernel):
         return y if bias is None else y + bias
 
 
+class FLGPTQW8A16LinearKernel(MPLinearKernel):
+    """Consume GPTQ K-packed bytes and rank-local channels in checkpoint order."""
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @classmethod
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
+        if (
+            config.weight_type != scalar_types.uint8b128
+            or config.zero_points
+            or config.group_size not in SUPPORTED_GROUP_SIZES
+            or config.partition_weight_shape[0] % config.group_size
+            or config.partition_weight_shape[1] % 4
+            or config.act_type not in (torch.bfloat16, torch.float16)
+            or config.out_type not in (None, config.act_type)
+            or not is_oot_enabled()
+            or not use_flaggems_op("wna16_linear")
+        ):
+            return False, "requires symmetric group-128 GPTQ INT8 on a supported device"
+        if not is_gptq_linear(8):
+            return False, "requires AutoGPTQ v1 packed weights"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        words, scales, zeros, groups = self._get_weight_params(layer)
+        k, n = self.config.partition_weight_shape
+        full_k = self.config.full_weight_shape[0]
+        count = (full_k if self.config.has_g_idx else k) // self.config.group_size
+        if (
+            words.shape != (k // 4, n)
+            or words.dtype != torch.int32
+            or scales.shape != (count, n)
+            or scales.dtype != self.config.act_type
+            or not words.is_contiguous()
+            or not scales.is_contiguous()
+            or zeros.shape != (count, n // 4)
+            or not torch.all(zeros == GPTQ_ZERO_WORD[8])
+            or groups.shape != (k,)
+            or groups.dtype != torch.int32
+        ):
+            raise ValueError("Expected symmetric K-packed INT8 GPTQ v1 weights")
+        if self.config.has_g_idx:
+            counts = groups.cpu().long()
+            if (
+                counts.min() < 0
+                or counts.max() >= count
+                or counts.bincount(minlength=count).max() > self.config.group_size
+            ):
+                raise ValueError("Invalid GPTQ group indices for replicated scales")
+        else:
+            expected = torch.arange(k, device=groups.device) // self.config.group_size
+            if not torch.equal(groups - groups[0], expected):
+                raise ValueError("Expected contiguous GPTQ groups for local scales")
+
+    def apply_weights(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        words, scales, _, groups = self._get_weight_params(layer)
+        k, n = self.config.partition_weight_shape
+        a = x.reshape(-1, k)
+        out = x.new_empty((a.shape[0], n))
+        if a.shape[0]:
+            gptq_w8a16_gemm(
+                a,
+                words,
+                scales,
+                groups,
+                out,
+                group_size=self.config.group_size,
+                ordered=self.config.has_g_idx,
+            )
+        result = out.view(*x.shape[:-1], n)
+        return result if bias is None else result + bias
+
+
 def register_fl_wna16_linear_kernel(registry: dict) -> bool:
     """
     Register the portable Triton WNA16 adapter for CUDA-shaped OOT devices.
@@ -269,6 +347,7 @@ def register_fl_wna16_linear_kernel(registry: dict) -> bool:
     for kernel in (
         FLWNA16LinearKernel,
         FLGPTQW4A16ActOrderLinearKernel,
+        FLGPTQW8A16LinearKernel,
     ):
         if kernel not in candidates:
             candidates.insert(0, kernel)
@@ -279,5 +358,6 @@ def register_fl_wna16_linear_kernel(registry: dict) -> bool:
 __all__ = [
     "FLWNA16LinearKernel",
     "FLGPTQW4A16ActOrderLinearKernel",
+    "FLGPTQW8A16LinearKernel",
     "register_fl_wna16_linear_kernel",
 ]

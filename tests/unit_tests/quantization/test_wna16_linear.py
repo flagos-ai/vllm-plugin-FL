@@ -179,13 +179,13 @@ def test_wna16_local_gemm(dtype, explicit, output_dim):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+@pytest.mark.parametrize("bits,ordered", [(4, True), (8, True), (8, False)])
 @pytest.mark.parametrize("tp", [1, 2])
-def test_gptq_grouped_linear(monkeypatch, tp):
+def test_gptq_grouped_linear(monkeypatch, bits, ordered, tp):
     from types import SimpleNamespace
 
     from vllm_fl.quantization.wna16 import linear, packed
 
-    bits = 4
     quant = object.__new__(packed.AutoGPTQConfig)
     quant.is_sym = True
     quant.group_size = 128
@@ -201,15 +201,22 @@ def test_gptq_grouped_linear(monkeypatch, tp):
     config = _config(False, n=n, group_size=128)
     config.partition_weight_shape = (k, n)
     config.full_weight_shape = (k * tp, n)
-    config.has_g_idx = True
+    config.has_g_idx = ordered
     groups = torch.arange(k * tp, dtype=torch.int32) // 128
-    groups = groups[torch.randperm(k * tp, generator=gen)][-k:]
-    count = k * tp // 128
+    if ordered:
+        groups = groups[torch.randperm(k * tp, generator=gen)]
+    groups = groups[-k:]
+    count = (k * tp if ordered else k) // 128
     codes = torch.randint(1 << bits, (n, k), generator=gen)
     scales = torch.randint(1, 5, (count, n), generator=gen).half() / 8
     layer = torch.nn.Module()
-    packed = _pack(codes)
-    cls = linear.FLGPTQW4A16ActOrderLinearKernel
+    if bits == 4:
+        packed = _pack(codes)
+        cls = linear.FLGPTQW4A16ActOrderLinearKernel
+    else:
+        config.weight_type = scalar_types.uint8b128
+        packed = codes.to(torch.uint8).view(torch.int32)
+        cls = linear.FLGPTQW8A16LinearKernel
     assert cls.can_implement(config)[0]
     kernel = cls(config, "weight", "scales", "qzeros", "g_idx")
     layer.weight = parameter.PackedvLLMParameter(
@@ -231,13 +238,15 @@ def test_gptq_grouped_linear(monkeypatch, tp):
         "qzeros",
         torch.full(
             (count, n * bits // 32),
-            0x77777777,
+            0x77777777 if bits == 4 else 0x7F7F7F7F,
             dtype=torch.int32,
         ),
     )
     kernel.process_weights_after_loading(layer)
     layer.cuda()
     x = torch.randint(-2, 3, (5, k), generator=gen)
-    dense = (codes.t() - (1 << (bits - 1))) * scales[groups].float()
+    dense = (codes.t() - (1 << (bits - 1))) * scales[
+        groups if ordered else groups - groups[0]
+    ].float()
     actual = kernel.apply_weights(layer, x.half().cuda())
     torch.testing.assert_close(actual.cpu(), (x.float() @ dense).half(), rtol=0, atol=0)

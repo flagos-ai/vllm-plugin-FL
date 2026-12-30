@@ -113,6 +113,7 @@ def test_wna16_registration_policy(
     )
     from vllm_fl.quantization.wna16.linear import (
         FLGPTQW4A16ActOrderLinearKernel,
+        FLGPTQW8A16LinearKernel,
     )
     from vllm_fl.quantization.wna16.moe import (
         _should_enable_wna16_moe,
@@ -143,6 +144,7 @@ def test_wna16_registration_policy(
             assert register_fl_wna16_linear_kernel(registry) is supported
         assert registry[PlatformEnum.OOT] == (
             [
+                FLGPTQW8A16LinearKernel,
                 FLGPTQW4A16ActOrderLinearKernel,
                 FLWNA16LinearKernel,
                 native,
@@ -593,6 +595,7 @@ def _packed_layer(hidden, intermediate, experts, tp):
     return layer
 
 
+@pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,tp",
@@ -603,13 +606,12 @@ def _packed_layer(hidden, intermediate, experts, tp):
         (128, 1024, 2, 8),
     ],
 )
-def test_packed_gptq_expert_loading(hidden, intermediate, experts, tp, ordered):
+def test_packed_gptq_expert_loading(hidden, intermediate, experts, tp, bits, ordered):
     from vllm_fl.quantization.wna16.moe_experts import (
         FLPackedWNA16ActOrderExperts,
         FLPackedWNA16Experts,
     )
 
-    bits = 4
     layer = _packed_layer(hidden, intermediate, experts, tp)
     cls = FLPackedWNA16ActOrderExperts if ordered else FLPackedWNA16Experts
     assert cls.supports_layer(layer, 128)
@@ -636,7 +638,7 @@ def test_packed_gptq_expert_loading(hidden, intermediate, experts, tp, ordered):
                 ),
                 "qzeros": torch.full(
                     (k // 128, n // per_word),
-                    0x77777777,
+                    0x77777777 if bits == 4 else 0x7F7F7F7F,
                     dtype=torch.int32,
                 ),
             }
