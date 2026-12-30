@@ -85,6 +85,11 @@ cp -R "$plugin/vllm_fl/configs/moe" "$lib/vllm_fl/configs/"
     install -Dm644 LICENSE "$root/flagcx/LICENSE"
 )
 cp -R "$here/pd" "$root/pd"
-PYTHONPATH="$root/flagcx:$lib" "$py" -B "$here/check_install.py" "$plugin/vllm_fl"
+if [[ $profile == short && $role == d* ]]; then
+    # The general-purpose image carries MCTlass but lacks the GLM W13 module.
+    PATH="/opt/conda/bin:$PATH" MAX_JOBS=2 TORCH_CUDA_ARCH_LIST=8.0 \
+        "$py" -B "$here/swiglu/build.py" "$lib"
+fi
+PYTHONPATH="$root/flagcx:$lib" "$py" -B "$here/check_install.py" "$plugin/vllm_fl" "$role" "$profile"
 printf '%s %s\n' "$role" "$profile" > "$root/installed"
 echo "Installed GLM-5.2-PD $role $profile"

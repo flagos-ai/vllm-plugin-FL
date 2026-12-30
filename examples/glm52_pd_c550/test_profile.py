@@ -7,6 +7,7 @@ from pathlib import Path
 
 import benchmark
 import launch
+import readiness
 
 ENV = {
     "P0_IP": "192.0.2.1",
@@ -54,6 +55,18 @@ class ProfileTest(unittest.TestCase):
                         cfg["kv_connector_extra_config"].get("paired_pp_stages", False),
                         profile == "long",
                     )
+
+    def test_short_projection_dispatch(self):
+        for ranks in (set(range(8)), set(range(8, 16))):
+            lines = [
+                f"GLM52 native routed W2 ran rank={r} batch={b}"
+                for r in sorted(ranks)
+                for b in (14, 32)
+            ]
+            readiness.require_short_moe("\n".join(lines), ranks)
+            for invalid in ([], lines[1:], lines[:-1], lines[:-1] + lines[:1]):
+                with self.assertRaisesRegex(RuntimeError, "projection mismatch"):
+                    readiness.require_short_moe("\n".join(invalid), ranks)
 
     def test_short_is_not_qa(self):
         self.assertEqual(

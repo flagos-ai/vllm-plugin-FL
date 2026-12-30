@@ -72,7 +72,7 @@ case "$cmd" in
     install)
         docker exec -w /glm "$id" bash install.sh "$ROLE" "$PROFILE" /sources \
             > "$run/logs/install.log" 2>&1 || { tail -60 "$run/logs/install.log"; exit 1; }
-        tail -5 "$run/logs/install.log"
+        tail -10 "$run/logs/install.log"
         ;;
     worker|router)
         if [[ $cmd = router && $ROLE != p0 ]]; then exit 2; fi

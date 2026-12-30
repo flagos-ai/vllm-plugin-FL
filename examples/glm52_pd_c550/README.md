@@ -78,6 +78,25 @@ and compiles FlagCX with the interservice P2P API. It needs no network.
 plugin file contents and P2P symbols. The launch process removes image-specific
 model flags. The installation leaves the host Python environment untouched.
 
+The installer checks the six files in the [native dependency manifest](native_dependencies.json)
+on every host. Only short-profile decode hosts build the extension. The public
+image has MCTlass and the routed W2 operator but lacks GLM's W13 SwiGLU
+module. [build.py](swiglu/build.py) checks the SDK header digest and builds
+[w13.cu](swiglu/w13.cu) with a private copy of the epilogue. This preserves
+BF16 rounding of both projections before activation. Nothing is written to
+the SDK. Installation fails if either module is missing.
+
+Optionally, after installation and **before** launching workers, run this on
+D0. It tests layer 3 expert weights with two deterministic inputs at both
+14 and 32 rows. Check the four JSON records for replay equality, hashes and
+the count of differences from the independent calculation.
+
+```bash
+docker exec -w /glm -e PYTHONPATH=/opt/glm52/runtime/lib \
+  -e MACA_VISIBLE_DEVICES=0 -e CUDA_VISIBLE_DEVICES=0 "glm52-$RUN_ID-d0" \
+  /opt/conda/bin/python -B swiglu/verify.py /models/GLM-5.2-W8A8-INT8
+```
+
 ## Start and check
 
 1. On **all four hosts**, run `bash container.sh worker` within the same
@@ -100,6 +119,9 @@ KV with at most two locally computed prompt tokens at D. Then on **each
 host** run `bash container.sh verify --requests 2`. This checks eight local
 rank counters, native exponential sampling and the absence of a KV failure
 marker. The short profile also checks parallel/serial manifest equality.
+On D0 and D1, it requires both 14- and 32-row routed W2 execution markers
+on every rank. Those markers are emitted only after successful interleaved
+W13 execution. A missing marker invalidates the measurement.
 Do not send other requests between this check and the benchmark.
 
 ## Measure throughput

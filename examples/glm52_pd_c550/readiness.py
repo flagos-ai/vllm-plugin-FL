@@ -10,7 +10,6 @@ import time
 from collections import Counter
 from urllib.request import ProxyHandler, build_opener
 
-import aiohttp
 from launch import LOG, deployment
 
 
@@ -85,6 +84,8 @@ async def request(session, router, i):
 
 
 async def probe(hosts, router):
+    import aiohttp
+
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=900), trust_env=False
     ) as session:
@@ -95,6 +96,24 @@ async def probe(hosts, router):
     print(f"Probe completed 2/2, external KV={external}, local compute={local}")
     if external < 8190 or not 0 <= local <= 2:
         raise RuntimeError("Unexpected decode-side token sources")
+
+
+def require_short_moe(text, ranks):
+    # The short W2 path is only entered after the interleaved W13 SwiGLU
+    # kernel has executed successfully for the same bucket on that rank.
+    seen = {
+        (int(rank), int(batch))
+        for rank, batch in re.findall(
+            r"GLM52 native routed W2 ran rank=(\d+) batch=(\d+)", text
+        )
+    }
+    expected = {(rank, batch) for rank in ranks for batch in (14, 32)}
+    if seen != expected:
+        raise RuntimeError(
+            f"Short decode projection mismatch: missing={sorted(expected - seen)}, "
+            f"unexpected={sorted(seen - expected)}"
+        )
+    print("Verified native W13/W2 on all local short decode ranks at 14 and 32 rows")
 
 
 def verify(role, profile, requests):
@@ -118,6 +137,8 @@ def verify(role, profile, requests):
     if counts != Counter(dict.fromkeys(ranks, requests)):
         raise RuntimeError(f"{role}: expected {requests} handoffs/rank, got {counts}")
     if profile == "short":
+        if role.startswith("d"):
+            require_short_moe(text, ranks)
         matched = set(
             map(int, re.findall(r"GLM52_KV_MATCH (\d+) 6336 379404288", text))
         )
