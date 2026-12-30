@@ -33,6 +33,15 @@ cd examples/glm52_pd_c550
 bash sources.sh fetch "$PWD/sources"
 ```
 
+The GLM installer extracts the pinned FlagTree 0.5.1 toolchain into the
+container's private library directory. vLLM 0.24 imports MiniMax M3 during
+generic kernel warm-up, including on GLM workers. Its decorators pass
+`do_not_specialize_on_alignment`. [The compatibility patch](patches/glm52-flagtree.patch)
+matches the reference JIT signature. The keyword is accepted as a no-op on
+this toolchain. The installer checks both source digests and tests decorator
+construction before loading weights. The underlying compiler, GLM kernels
+and other installations are unchanged.
+
 On each worker, from the same example directory, configure one shell for the
 entire run. Use a unique run ID for every deployment and a fresh log directory.
 

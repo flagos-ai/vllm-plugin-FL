@@ -21,6 +21,15 @@ def check(source):
         if actual != wanted or not spec or not Path(spec.origin).is_relative_to(ROOT):
             raise RuntimeError(f"{package}: {actual}, {spec}")
         print(module, actual, spec.origin)
+
+    # Fail before loading the model if generic warm-up cannot create the
+    # decorator used in vllm.models.minimax_m3.common.ops.index_topk.
+    import triton
+
+    decorator = triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
+    if not callable(decorator):
+        raise RuntimeError("Invalid FlagTree warm-up decorator")
+    print("Verified FlagTree JIT warm-up signature")
     total = 0
     digest = hashlib.sha256()
     for file in sorted(source.rglob("*")):

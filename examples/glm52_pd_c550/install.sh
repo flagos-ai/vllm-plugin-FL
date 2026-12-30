@@ -53,7 +53,12 @@ tar -xf "$old" -C "$lib" --no-same-owner --strip-components=5 \
     sha256sum -c <<'SHA'
 26fba9f96d62e1204b99465160ed85b18b77c21e8c47b31b58b417fa00f220a3  triton/_C/libtriton.so
 1f9214103c4588199de09da910f60fb8dab3ae51dfc098f9f9bed3ec26a345cb  triton/_C/metaxTritonPlugin.so
+801a51570d7230187ce20eb127544c10bea9fdb39707dc06aa4f52c44d03f35c  triton/runtime/jit.py
 SHA
+    # vLLM 0.24 imports the MiniMax M3 module during generic kernel warm-up.
+    # Match the reference MetaX decorator only in this isolated toolchain.
+    git apply --no-index --whitespace=error "$here/patches/glm52-flagtree.patch"
+    echo "a982d33a3f7e606f8c3ac85fa910fbc898622fbd83d8914339e26203073d94a4  triton/runtime/jit.py" | sha256sum -c -
 )
 unset VLLM_VENDOR
 # Both wheels are pure Python. The entry points and data files must be present.
