@@ -24,9 +24,16 @@ ARG_COUNTS = {
 
 
 _MODEL_OPS = frozenset(ARG_COUNTS)
+ARG_COUNTS["mimo_audio_bmm"] = 2
 
 
 def _lookup(name):
+    if name == "mimo_audio_bmm":
+        # Audio uses the public generic FP32 implementation. The C550 fast
+        # BMM compiler cannot lower the 101 x 101 by 101 x 64 specialization.
+        from flag_gems.ops import bmm
+
+        return bmm
     try:
         import flaggems_vllm.models.mimo_v2_6 as mimo_v2_6
     except ModuleNotFoundError as exc:

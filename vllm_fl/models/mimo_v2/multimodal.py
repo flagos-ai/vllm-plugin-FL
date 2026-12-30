@@ -82,8 +82,10 @@ def mask(n, first, stop, left, right, causal, device):
         keep = keep & (i >= j)
     return keep
 
-def packed(q, k, v, cu, maxlen, causal, window, chunk=256):
+def packed(q, k, v, cu, maxlen, causal, window, chunk=256, *, bmm=None):
     import torch
+    if bmm is None:
+        bmm = torch.bmm
     if q.shape != k.shape or q.shape != v.shape or q.ndim != 3 or (not q.dtype == k.dtype == v.dtype) or (cu.ndim != 1) or (cu.dtype != torch.int32):
         raise ValueError('unexpected audio QKV')
     spans = bounds(cu.tolist(), q.size(0), maxlen)
@@ -96,10 +98,10 @@ def packed(q, k, v, cu, maxlen, causal, window, chunk=256):
         for i in range(0, n, chunk):
             e = min(i + chunk, n)
             m = mask(n, i, e, left, right, causal, q.device)
-            weights = torch.bmm(Q[:, i:e], K.transpose(1, 2)) * alpha
+            weights = bmm(Q[:, i:e], K.transpose(1, 2)) * alpha
             if m is not None:
                 weights = weights.masked_fill(~m[None, :, :], float('-inf'))
-            y = torch.bmm(torch.ops.aten._safe_softmax.default(weights, -1, None), V)
+            y = bmm(torch.ops.aten._safe_softmax.default(weights, -1, None), V)
             result[a + i:a + e].copy_(y.transpose(0, 1))
     return result
 
@@ -277,6 +279,12 @@ def _audio(model, stack, native):
     if native:
         return
 
+    from vllm_fl.dispatch import resolve_op
+
+    audio_bmm = resolve_op("mimo_audio_bmm")
+    if not callable(audio_bmm):
+        raise RuntimeError("missing FP32 audio BMM provider")
+
     def forward(self, hidden_states, cu_seqlens, max_seqlen, rope_position_embeddings=None):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError('unexpected audio capture')
@@ -284,7 +292,7 @@ def _audio(model, stack, native):
         q, k, v = [proj(hidden_states).view(n, self.num_heads, self.head_dim) for proj in (self.q_proj, self.k_proj, self.v_proj)]
         if rope_position_embeddings is not None:
             q, k = mod.apply_rotary_pos_emb(q, k, *rope_position_embeddings)
-        y = packed(q, k, v, cu_seqlens, max_seqlen, self.causal, self.window_size)
+        y = packed(q, k, v, cu_seqlens, max_seqlen, self.causal, self.window_size, bmm=audio_bmm)
         return self.out_proj(y.reshape(n, self.embed_dim))
     modules = [m for m in model.modules() if type(m) is mod.AudioEncoderAttention]
     if not modules or any(('forward' in vars(m) for m in modules)):

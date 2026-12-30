@@ -129,3 +129,9 @@ class TestLifecycle(TestCase):
                 self.assertIs(provider._lookup(name), getattr(mimo_v2_6, name, None))
                 if name in mimo_v2_6.__all__:
                     self.assertTrue(callable(provider._lookup(name)))
+
+    def test_audio_binding(self):
+        from flag_gems.ops import bmm
+
+        self.assertIs(provider._lookup("mimo_audio_bmm"), bmm)
+        self.assertNotIn("mimo_audio_bmm", provider._MODEL_OPS)

@@ -31,6 +31,39 @@ class TestAdapters(TestCase):
         with self.assertRaises(ValueError):
             mm.separate(q, k, v, [0, 71, 71, 149], 64, 0.25)
 
+    def test_audio_bmm_provider(self):
+        q, k, v = [
+            torch.randn(101, 2, 64, generator=torch.Generator().manual_seed(i))
+            for i in range(3)
+        ]
+        cuts = torch.tensor([0, 101], dtype=torch.int32)
+        calls = []
+
+        def product(a, b):
+            calls.append((tuple(a.shape), tuple(b.shape), a.dtype, b.dtype))
+            return torch.bmm(a, b)
+
+        ref = mm.packed(q, k, v, cuts, 101, False, (-1, -1))
+        got = mm.packed(q, k, v, cuts, 101, False, (-1, -1), bmm=product)
+        torch.testing.assert_close(ref, got, rtol=0, atol=0)
+        self.assertEqual(
+            calls,
+            [
+                ((2, 101, 64), (2, 64, 101), torch.float32, torch.float32),
+                ((2, 101, 101), (2, 101, 64), torch.float32, torch.float32),
+            ],
+        )
+
+    def test_audio_bmm_error_propagates(self):
+        q = torch.zeros(3, 1, 64)
+        cuts = torch.tensor([0, 3], dtype=torch.int32)
+        with patch.object(
+            torch, "bmm", side_effect=RuntimeError("submission failed")
+        ) as product:
+            with self.assertRaisesRegex(RuntimeError, "submission failed"):
+                mm.packed(q, q, q, cuts, 3, False, (-1, -1), bmm=product)
+            product.assert_called_once()
+
     def test_audio_both_directions(self):
         rng = torch.Generator().manual_seed(86)
         q, k, v = [torch.randn(17, 2, 16, generator=rng) for _ in range(3)]
