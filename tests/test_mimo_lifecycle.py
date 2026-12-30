@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-from types import SimpleNamespace
 from threading import Thread
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from vllm_fl.models.mimo_v2 import lifetime
 from vllm_fl.dispatch.backends.flaggems.impl import mimo_public as provider
+from vllm_fl.models.mimo_v2 import lifetime
 
 
 class Loader:
@@ -34,8 +34,10 @@ class TestLifecycle(TestCase):
             raise ArithmeticError("post write")
 
         worker = SimpleNamespace(_mimo_bindings=lifetime.ModelBindings())
-        with patch("vllm_fl.dispatch.get_default_manager",
-                   return_value=SimpleNamespace(single_submission=single)):
+        with patch(
+            "vllm_fl.dispatch.get_default_manager",
+            return_value=SimpleNamespace(single_submission=single),
+        ):
             with self.assertRaises(ArithmeticError):
                 run(worker)
             worker._mimo_bindings.close()
@@ -47,9 +49,8 @@ class TestLifecycle(TestCase):
     def test_cold_failure(self):
         original = vars(Loader)["load_by_key_path"]
         b = lifetime.ModelBindings()
-        with self.assertRaises(ArithmeticError):
-            with b.compiling(Loader):
-                raise ArithmeticError("compile")
+        with self.assertRaises(ArithmeticError), b.compiling(Loader):
+            raise ArithmeticError("compile")
         self.assertIs(original, vars(Loader)["load_by_key_path"])
         with self.assertRaises(RuntimeError):
             b.finish(None)
@@ -88,8 +89,9 @@ class TestLifecycle(TestCase):
             launches.append(1)
             raise ArithmeticError("launch")
 
-        with patch.object(provider, "_available", return_value=True), patch.object(
-            provider, "_lookup", return_value=raise_after_launch
+        with (
+            patch.object(provider, "_available", return_value=True),
+            patch.object(provider, "_lookup", return_value=raise_after_launch),
         ):
             fn = provider._provider("mimo_merge_out")
             self.assertTrue(fn._is_available())
@@ -109,14 +111,19 @@ class TestLifecycle(TestCase):
         with b.compiling(Loader):
             for _ in range(2):
                 Loader.load_by_key_path(SimpleNamespace(inductor_meta={}))
-        with patch.object(lifetime.residual3, "matches", return_value=True):
-            with self.assertRaises(RuntimeError):
-                b.finish(None, self.fail)
+        with (
+            patch.object(lifetime.residual3, "matches", return_value=True),
+            self.assertRaises(RuntimeError),
+        ):
+            b.finish(None, self.fail)
         b.close()
 
     def test_model_provider_uses_public_namespace(self):
+        import flag_gems
         from flaggems_vllm.models import mimo_v2_6
 
+        if flag_gems.vendor_name == "metax":
+            self.assertFalse(provider._MODEL_OPS.difference(mimo_v2_6.__all__))
         for name in provider._MODEL_OPS:
             with self.subTest(name=name):
                 self.assertIs(provider._lookup(name), getattr(mimo_v2_6, name, None))

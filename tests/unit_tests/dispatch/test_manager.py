@@ -476,12 +476,16 @@ class TestOpManagerCall:
                     priority=priority,
                 )
             )
-        with pytest.raises(ArithmeticError, match="after write"):
-            with manager.single_submission():
-                with manager.single_submission():
-                    with pytest.raises(ArithmeticError, match="after write"):
-                        manager.call("worker_write")
+        with (
+            pytest.raises(ArithmeticError, match="after write"),
+            manager.single_submission(),
+        ):
+            with (
+                manager.single_submission(),
+                pytest.raises(ArithmeticError, match="after write"),
+            ):
                 manager.call("worker_write")
+            manager.call("worker_write")
         assert launches == ["primary", "primary"]
         assert manager.call("worker_write") == 9
         assert launches == ["primary", "primary", "primary", "other"]
@@ -503,17 +507,19 @@ class TestOpManagerCall:
             ):
                 registry.register_impl(
                     OpImpl(
-                        op_name=name, impl_id=kind.value + "." + name,
-                        kind=kind, fn=fn, priority=priority,
+                        op_name=name,
+                        impl_id=kind.value + "." + name,
+                        kind=kind,
+                        fn=fn,
+                        priority=priority,
                     )
                 )
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with manager.single_submission():
-                stale = copy_context()
-                other = pool.submit(manager.call, "normal", "other")
-                assert other.result(timeout=5) == "fallback"
-                with pytest.raises(ArithmeticError, match="partial write"):
-                    manager.call("guarded", "mimo")
+        with ThreadPoolExecutor(max_workers=1) as pool, manager.single_submission():
+            stale = copy_context()
+            other = pool.submit(manager.call, "normal", "other")
+            assert other.result(timeout=5) == "fallback"
+            with pytest.raises(ArithmeticError, match="partial write"):
+                manager.call("guarded", "mimo")
         assert stale.run(manager.call, "expired", "later") == "fallback"
         assert writes == ["other", "mimo", "later"]
 
