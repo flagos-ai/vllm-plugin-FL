@@ -254,16 +254,21 @@ def test_gptq_grouped_linear(monkeypatch, bits, ordered, tp):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
-def test_awq_output_packed_linear():
+@pytest.mark.parametrize("bits", [4, 8])
+def test_awq_output_packed_linear(bits):
     from types import SimpleNamespace
 
-    from vllm_fl.quantization.wna16.linear import FLAWQW4A16LinearMethod
+    from vllm_fl.quantization.wna16.linear import (
+        FLAWQW4A16LinearMethod,
+        FLAWQW8A16LinearMethod,
+    )
 
     def pack(values):
+        if bits == 8:
+            return values.to(torch.uint8).view(torch.int32)
         reordered = values.view(-1, 8)[:, [0, 2, 4, 6, 1, 3, 5, 7]]
         return _pack(reordered.view_as(values))
 
-    bits = 4
     gen = torch.Generator().manual_seed(31)
     codes = torch.randint(1 << bits, (256, 64), generator=gen)
     zeros = torch.randint(1 << bits, (2, 64), generator=gen)
@@ -272,7 +277,8 @@ def test_awq_output_packed_linear():
     layer.qweight = pack(codes)
     layer.qzeros = pack(zeros)
     layer.scales = scales
-    method = object.__new__(FLAWQW4A16LinearMethod)
+    cls = FLAWQW4A16LinearMethod if bits == 4 else FLAWQW8A16LinearMethod
+    method = object.__new__(cls)
     method.quant_config = SimpleNamespace(group_size=128)
     method.process_weights_after_loading(layer)
     layer.cuda()

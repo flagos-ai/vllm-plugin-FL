@@ -570,6 +570,34 @@ def test_hygon_aiter_alignment_replay(has_map, ignore_invalid):
         assert (experts[length // block :] == -1).all()
 
 
+def test_oot_quant_registration_keeps_all_wna16_selectors(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_fl.quantization import quant_linear
+    from vllm_fl.quantization.wna16 import moe, packed
+
+    compressed = Mock(return_value=False)
+    monkeypatch.setattr(moe, "_install_compressed_tensors_moe_selector", compressed)
+    for module in (moe, packed):
+        monkeypatch.setattr(module, "supports_wna16_platform", lambda: True)
+        monkeypatch.setattr(module, "is_oot_enabled", lambda: True)
+        monkeypatch.setattr(module, "use_flaggems_op", lambda op: True)
+    monkeypatch.setattr(packed.AutoAWQConfig, "TYPE_MAP", {})
+    for config in (packed.AutoAWQConfig, moe.AutoGPTQConfig):
+        monkeypatch.setattr(config, "get_quant_method", lambda *args: None)
+
+    quant_linear.add_oot_quant_kernel()
+    compressed.assert_called_once_with()
+    awq, gptq = (
+        packed.AutoAWQConfig.get_quant_method,
+        moe.AutoGPTQConfig.get_quant_method,
+    )
+    assert awq._fl_wna16 and gptq._fl_wna16
+    quant_linear.add_oot_quant_kernel()
+    assert packed.AutoAWQConfig.get_quant_method is awq
+    assert moe.AutoGPTQConfig.get_quant_method is gptq
+
+
 def _packed_layer(hidden, intermediate, experts, tp):
     from types import SimpleNamespace
 
@@ -674,3 +702,22 @@ def test_packed_moe_declines_partial_or_unsupported_groups(
 
     layer = _packed_layer(hidden, intermediate, 2, tp)
     assert FLPackedWNA16Experts.select(layer, 4, group) is None
+
+
+def test_packed_moe_reference_only_supports_symmetric_int4(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_fl.dispatch import BackendImplKind, with_strict_mode
+    from vllm_fl.quantization.wna16 import moe_experts
+
+    layer = _packed_layer(256, 512, 3, 2)
+    reference = SimpleNamespace(kind=BackendImplKind.REFERENCE, fn=object())
+    manager = SimpleNamespace(resolve_candidates=lambda name: [reference])
+    monkeypatch.setattr(moe_experts, "get_default_manager", lambda: manager)
+    monkeypatch.setattr(moe_experts, "resolve_op", lambda name: object())
+    select = moe_experts.FLPackedWNA16Experts.select
+    assert select(layer, 4, 128) is not None
+    assert select(layer, 4, 128, awq_method=object()) is None
+    assert select(layer, 8, 128) is None
+    with with_strict_mode(), pytest.raises(RuntimeError, match="No compatible"):
+        select(layer, 8, 128)

@@ -365,6 +365,27 @@ class FLAWQW4A16LinearMethod(AutoAWQLinearMethod):
         return output if bias is None else output + bias
 
 
+class FLAWQW8A16LinearMethod(AutoAWQLinearMethod):
+    """Execute FlagOS-Compressor's AWQ W8A16 layout."""
+
+    def apply(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        qweight = layer.qweight.view(torch.uint8)
+        qzeros = layer.qzeros.view(torch.uint8)
+        codes = qweight.reshape(layer.qweight.shape[0], -1).to(x.dtype)
+        zeros = qzeros.reshape(layer.qzeros.shape[0], -1)
+        groups = (
+            torch.arange(codes.shape[0], device=x.device)
+            // self.quant_config.group_size
+        )
+        weight = codes - zeros.index_select(0, groups).to(x.dtype)
+        weight = weight * layer.scales.index_select(0, groups).to(x.dtype)
+        output = x.reshape(-1, x.shape[-1]) @ weight
+        output = output.reshape(*x.shape[:-1], output.shape[-1])
+        return output if bias is None else output + bias
+
+
 def register_fl_wna16_linear_kernel(registry: dict) -> bool:
     """
     Register the portable Triton WNA16 adapter for CUDA-shaped OOT devices.
@@ -392,5 +413,6 @@ __all__ = [
     "FLGPTQW4A16ActOrderLinearKernel",
     "FLGPTQW8A16LinearKernel",
     "FLAWQW4A16LinearMethod",
+    "FLAWQW8A16LinearMethod",
     "register_fl_wna16_linear_kernel",
 ]

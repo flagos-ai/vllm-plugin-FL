@@ -16,6 +16,7 @@ from vllm.model_executor.layers.quantization.auto_awq import (
 )
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Method
+from vllm.scalar_type import scalar_types
 
 from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
@@ -203,6 +204,69 @@ def local_tensor(
     return transposed.view(torch.uint8) if field == "qweight" else transposed
 
 
+class FLAWQW8A16MoEMethod(MoeWNA16Method):
+    """Load output-packed AWQ bytes into rank-local WNA16 expert weights."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **attrs,
+    ) -> None:
+        super().create_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **attrs,
+        )
+        rank = layer.moe_config.tp_rank
+        tp = layer.moe_config.tp_size
+
+        def load(
+            param: torch.nn.Parameter,
+            loaded_weight: torch.Tensor,
+            weight_name: str,
+            shard_id: str,
+            expert_id: int,
+            return_success: bool = False,
+        ) -> bool | None:
+            if shard_id not in EXPERT_PROJECTIONS or not 0 <= expert_id < num_experts:
+                raise ValueError(
+                    f"Unexpected AWQ expert {expert_id} projection {shard_id}"
+                )
+            value = loaded_weight
+            if not weight_name.endswith("scales"):
+                value = value.contiguous().view(torch.uint8)
+            value = value.T
+            if layer.group_size_div_factor > 1 and not weight_name.endswith("qweight"):
+                value = value.repeat_interleave(layer.group_size_div_factor, dim=1)
+            axis = 1 if shard_id == "w2" else 0
+            width, remainder = divmod(value.size(axis), tp)
+            if remainder:
+                raise ValueError(
+                    f"{weight_name} cannot be evenly sharded across {tp} ranks"
+                )
+            source = value.narrow(axis, rank * width, width)
+            target = param.data[expert_id]
+            if shard_id != "w2":
+                target = target.narrow(0, width if shard_id == "w3" else 0, width)
+            if source.shape != target.shape:
+                raise ValueError(
+                    f"{weight_name}: expected {target.shape}, got {source.shape}"
+                )
+            target.copy_(source)
+            return True if return_success else None
+
+        for prefix in ("w13", "w2"):
+            for field in ("qweight", "scales", "qzeros"):
+                getattr(layer, f"{prefix}_{field}").weight_loader = load
+
+
 def install_packed_wna16_scheme() -> bool:
     """Extend AutoAWQ GEMM selection without changing skipped or native layers."""
     if not supports_wna16_platform() or not is_oot_enabled():
@@ -211,6 +275,7 @@ def install_packed_wna16_scheme() -> bool:
     original = AutoAWQConfig.get_quant_method
     if getattr(original, "_fl_wna16", False):
         return True
+    AutoAWQConfig.TYPE_MAP.setdefault(8, scalar_types.uint8)
 
     @wraps(original)
     def select(config: AutoAWQConfig, layer: torch.nn.Module, prefix: str):
@@ -219,20 +284,36 @@ def install_packed_wna16_scheme() -> bool:
             return method
         bits = config.weight_bits
         if (
-            bits != 4
+            bits not in (4, 8)
             or config.group_size not in SUPPORTED_GROUP_SIZES
             or not config.zero_point
             or str(config.full_config.get("version")).lower() != "gemm"
         ):
+            if bits == 8:
+                raise ValueError(
+                    "FL AWQ W8A16 requires group-128 GEMM with zero points"
+                )
             return method
-        if type(method) is AutoAWQLinearMethod:
-            from .linear import FLAWQW4A16LinearMethod
 
-            return (
-                FLAWQW4A16LinearMethod(config)
-                if use_flaggems_op("wna16_linear")
-                else method
-            )
+        if type(method) is AutoAWQLinearMethod:
+            from .linear import FLAWQW4A16LinearMethod, FLAWQW8A16LinearMethod
+
+            if use_flaggems_op("wna16_linear"):
+                return (
+                    FLAWQW4A16LinearMethod(config)
+                    if bits == 4
+                    else FLAWQW8A16LinearMethod(config)
+                )
+            if bits == 8:
+                raise ValueError("AWQ W8A16 GEMM requires wna16_linear")
+            return method
+
+        if bits == 8:
+            if layer.moe_config.ep_size != 1:
+                raise ValueError("AWQ W8A16 expert loading requires EP size 1")
+            # Native AWQ loading assumes nibbles even when the compute path
+            # falls back to vLLM. Keep the byte loader in both cases.
+            method = FLAWQW8A16MoEMethod(method.quant_config, layer.moe_config)
         if use_flaggems_op("wna16_moe"):
             from .moe_experts import FLPackedWNA16Experts
 
