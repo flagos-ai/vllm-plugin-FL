@@ -11,7 +11,7 @@ from vllm_fl.utils import get_flag_gems_whitelist_blacklist
 logger = init_logger(__name__)
 
 
-def _initialize_fl_runtime(rank: int) -> None:
+def _initialize_fl_runtime(rank: int, *, nvidia_worker=None) -> None:
     """Install FL dispatch hooks before model/operator construction."""
     from vllm.platforms import current_platform
 
@@ -50,7 +50,9 @@ def _initialize_fl_runtime(rank: int) -> None:
         )
 
         configure_pointwise_codegen()
-        common["registrar"] = inference_registrar(flag_gems.registrar)
+        common["registrar"] = inference_registrar(
+            flag_gems.registrar, worker=nvidia_worker
+        )
     if whitelist:
         logger.info("[FlagGems] Enable only the following ops: %s", whitelist)
         flag_gems.only_enable(include=whitelist, **common)

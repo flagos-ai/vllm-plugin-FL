@@ -45,8 +45,12 @@ def _clone_scale_bytes(clone):
     return clone_with_scales
 
 
-def inference_registrar(base):
+def inference_registrar(base, *, worker=None):
     """Preserve CUDA kernels while letting Torch handle Autograd dispatch."""
+
+    from vllm_fl.patches.qwen4_vision_norm import vision_norm_patch
+
+    patch_norm = vision_norm_patch(worker)
 
     class NvidiaInferenceRegistrar(base):
         def register_impl(self, key, fn, extra_dispatch_keys=()):
@@ -67,6 +71,8 @@ def inference_registrar(base):
             )
             if key == "clone":
                 fn = _clone_scale_bytes(fn)
+            elif key == "native_layer_norm" and patch_norm is not None:
+                fn = patch_norm(fn)
             return super().register_impl(key, fn, keep)
 
     return NvidiaInferenceRegistrar

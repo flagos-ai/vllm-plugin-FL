@@ -32,7 +32,7 @@ class NvidiaWorkerFL(NativeGPUWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._fl_io_dump_initialized = False
-        _initialize_fl_runtime(self.rank)
+        _initialize_fl_runtime(self.rank, nvidia_worker=self)
 
     def init_device(self):
         from vllm.platforms import current_platform
