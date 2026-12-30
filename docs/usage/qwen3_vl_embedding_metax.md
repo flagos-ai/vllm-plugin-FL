@@ -59,9 +59,10 @@ bash "$APP/evaluate.sh" bench --lengths 1024 4096
 cat /work/results/bench/summary.json
 ```
 
-For coverage and throughput together, start a fresh service and run
-`bash examples/qwen3_vl_embedding_metax/evaluate.sh profile` and then
-`bash examples/qwen3_vl_embedding_metax/evaluate.sh bench`. To test
+For coverage, collect the separate native reference and start a fresh FL
+service with `bash "$APP/serve.sh" coverage`. Follow the
+[paired profile and review steps](../../examples/qwen3_vl_embedding_metax/README.md#slot-mapping-and-coverage-review).
+For combined runs, follow FL profiling with `bash "$APP/evaluate.sh" bench`. To test
 retrieval instead, stop the service with Ctrl+C, run
 `python3 "$APP/prepare.py" retrieval /mteb` and
 `bash "$APP/serve.sh" retrieval` in the first shell and run

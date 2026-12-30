@@ -563,6 +563,12 @@ class WorkerFL(WorkerBase):
     @instrument(span_name="Init device")
     def init_device(self):
         _apply_worker_vendor_patches()
+        self._slot_observer = None
+        slot_dir = os.environ.get("VLLM_FL_QWEN3_SLOT_DIR")
+        if slot_dir and self.rank == 0 and self._defer_embedding_aten:
+            from vllm_fl.models.qwen3_vl_embedding_slots import SlotObserver
+
+            self._slot_observer = SlotObserver(slot_dir)
         if self.device_config.device_type == current_platform.device_type:
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
@@ -1692,12 +1698,16 @@ class WorkerFL(WorkerBase):
                     delay_iterations=delay_iterations,
                     max_iterations=max_iterations,
                 )
+            if self._slot_observer is not None:
+                self._slot_observer.begin()
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
                 return
             try:
                 self.profiler.stop()
+                if self._slot_observer is not None:
+                    self._slot_observer.end()
             finally:
                 if self.profiler_config.profiler == "proton":
                     # Proton output names are fixed when the wrapper is constructed.

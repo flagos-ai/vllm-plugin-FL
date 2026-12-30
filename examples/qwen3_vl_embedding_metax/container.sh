@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# MODEL_DIR=... GPU=0 PORT=8000 bash container.sh [archive|retrieval|check]
+# MODEL_DIR=... GPU=0 PORT=8000 bash container.sh [archive|coverage|retrieval|check]
 # Optional WHEELHOUSE is a directory with the hash-pinned transformers wheel.
 set -euo pipefail
 umask 077
@@ -11,7 +11,7 @@ if [[ $mode == --help ]]; then
     cat <<'HELP'
 python3 prepare.py model /model/path
 python3 prepare.py retrieval /mteb/path  # retrieval only
-MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|retrieval|native]
+MODEL_DIR=/model/path GPU=0 PORT=8000 bash container.sh [check|archive|coverage|retrieval|native]
 The release image pins PyTorch 2.10.0+metax3.9.0.8 for E1.
 Use a BF16 checkpoint and one idle C550. Set WHEELHOUSE for offline wheel install.
 Set OUTPUT_DIR to a writable directory for logs and results.
@@ -19,13 +19,14 @@ native: rebuild an independent MetaX reference for the same three profile window
     docker build --pull -t qwen-e1-native -f Dockerfile.native .
     MODEL_DIR=/model/path GPU=0 bash container.sh native
     docker exec CONTAINER bash /example/evaluate.sh profile
-Stop before switching modes. Fill the FL review.csv and verify the pair on the host:
+Stop before switching modes. Repeat profile with container.sh coverage.
+Verify the pair on the host, fill the FL review.csv manually, then run review:
+    python3 evaluate.py slots --run /archive/run --native /native/run
     python3 evaluate.py review --run /archive/run --native /native/run
 check: validate /health and stop immediately. No inference requests.
 archive: keep the E1 server up. Use the printed container ID in another terminal:
     docker exec CONTAINER bash /example/evaluate.sh profile
     docker exec CONTAINER bash /example/evaluate.sh bench
-    docker exec CONTAINER bash /example/evaluate.sh review
 Review the three trace windows and fill results/profile/review.csv before review.
 For throughput alone, omit profile and review. Optionally prepare once before bench:
     docker exec CONTAINER bash /example/evaluate.sh prepare
@@ -41,10 +42,10 @@ HELP
     exit 0
 fi
 case "$mode" in
-    archive|check) preset=archive ;;
+    archive|check|coverage) preset=archive ;;
     native) preset=native; base=${E1_NATIVE_IMAGE:-qwen-e1-native} ;;
     retrieval) preset=retrieval ;;
-    *) echo 'Use archive, retrieval, native or check' >&2; exit 2 ;;
+    *) echo 'Use archive, coverage, retrieval, native or check' >&2; exit 2 ;;
 esac
 gpu=${GPU:-0}
 port=${PORT:-8000}
@@ -63,6 +64,9 @@ docker image inspect --format '{{.Id}}' "$base" > "$work/image.txt"
     \( -name '*.py' -o -name '*.sh' -o -name '*.txt' -o -name '*.json' \) \
     -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$work/source.sha256"
 args=()
+if [[ $mode == coverage ]]; then
+    args+=(-e VLLM_FL_QWEN3_SLOT_DIR=/work/slot-mapping)
+fi
 if [[ -n ${WHEELHOUSE:-} ]]; then
     test -d "$WHEELHOUSE"
     args+=(--mount "type=bind,src=$(realpath "$WHEELHOUSE"),dst=/wheels,readonly")

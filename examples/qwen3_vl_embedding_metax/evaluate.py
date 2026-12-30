@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -253,20 +254,39 @@ def capture(length, out):
 
     warm, measured = (payloads(length, phase) for phase in ("warmup", "profiled"))
     (out / "warmup.json").write_bytes(encode(replay(length, warm)))
+    mode = os.environ["E1_PRESET"]
+    slots = RESULTS.parent / "slot-mapping"
+    details = dict(
+        inputs={
+            phase: hashlib.sha256(b"\n".join(rows) + b"\n").hexdigest()
+            for phase, rows in (("warmup", warm), ("profiled", measured))
+        },
+        length=length,
+        warmup_sha256=digest(out / "warmup.json"),
+    )
+    if mode == "archive" and slots.is_dir():
+        details["nonce"] = uuid.uuid4().hex
+        with (slots / "pending.json").open("x") as stream:
+            json.dump(details, stream)
     seen = files()
     request("start_profile", b"{}")
     try:
         result = replay(length, measured)
+        (out / "requests.json").write_bytes(encode(result))
     finally:
         request("stop_profile", b"{}")
-    (out / "requests.json").write_bytes(encode(result))
+    if "nonce" in details:
+        details["slot_sha256"] = digest(slots / f"{length}.json")
+    runtime = RESULTS.parent / "runtime-archive.json"
+    if mode == "native" or not runtime.exists():
+        runtime = RESULTS.parent / "runtime.json"
     (trace,) = files() - seen
     if not trace.stat().st_size:
         raise ValueError("Profiler returned an empty trace")
     return dict(
-        length=length,
-        mode=os.environ["E1_PRESET"],
-        warmup_sha256=digest(out / "warmup.json"),
+        **details,
+        mode=mode,
+        runtime_sha256=digest(runtime),
         requests_sha256=digest(out / "requests.json"),
         trace=str(trace.relative_to(TRACES)),
         sha256=digest(trace),
@@ -274,7 +294,7 @@ def capture(length, out):
     )
 
 
-def review(file):
+def review(file, *, slot_verified=False):
     with file.open(newline="") as source:
         parsed = csv.DictReader(source)
         if parsed.fieldnames != ["id", "function", "decision", "evidence"]:
@@ -291,6 +311,8 @@ def review(file):
             or not (row["evidence"] or "").strip()
         ):
             raise ValueError("Supply a decision and runtime evidence for each ID")
+        if row["id"] == "20" and row["decision"] == "hit" and not slot_verified:
+            raise ValueError("Slot hit requires verified handle and device evidence")
         hits += row["decision"] == "hit"
     return dict(
         reviewer_hits=hits,
@@ -347,12 +369,15 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "For coverage, run profile first, then bench. Review each operator across all "
+            "For coverage, profile native and FL (serve.sh coverage), then run slots. "
+            "Review each operator across all "
             "applicable traces in /work/results/profile/review.csv. Record hit, miss, mixed "
             "or unknown plus evidence. Only hits count. retrieval service: run retrieval."
         ),
     )
-    parser.add_argument("action", choices=("bench", "profile", "retrieval", "review"))
+    parser.add_argument(
+        "action", choices=("bench", "profile", "retrieval", "slots", "review")
+    )
     add_lengths(
         parser, "Bench only: time 1024 requests per selected length (default: all)."
     )
@@ -360,7 +385,7 @@ def main():
     parser.add_argument(
         "--native",
         type=Path,
-        help="Also verify a separate native capture and match request identities",
+        help="Independent native capture, required for slots and review",
     )
     args = parser.parse_args()
     action = args.action
@@ -368,15 +393,27 @@ def main():
     if action != "bench" and args.lengths is not None:
         parser.error("--lengths applies to bench only")
     lengths = selected_lengths(parser, args.lengths)
-    if action != "review" and (args.run or args.native):
-        parser.error("--run and --native apply to review only")
-    if action == "review":
+    if action not in ("slots", "review") and (args.run or args.native):
+        parser.error("--run and --native apply to slots and review only")
+    if action in ("slots", "review"):
+        if not args.native:
+            parser.error("Provide the independent native capture with --native")
         run = args.run or RESULTS.parent
         requests = verify_capture(run, "archive")
-        if args.native and verify_capture(args.native, "native") != requests:
+        if verify_capture(args.native, "native") != requests:
             raise ValueError("Mismatched native and FL request hashes")
-        report = review(run / "results/profile/review.csv")
-        report["verified_native_pair"] = args.native is not None
+        verified = False
+        if action == "slots" or (run / "slot-mapping").exists():
+            from slot_evidence import verify_slots
+
+            proof = verify_slots(run, args.native, REFERENCE)
+            if action == "slots":
+                print(json.dumps(proof))
+                return 0
+            verified = proof["verified_slot_bindings"]
+        report = review(run / "results/profile/review.csv", slot_verified=verified)
+        report["verified_native_pair"] = True
+        report["verified_slot_bindings"] = verified
         print(json.dumps(report))
         return int(not report["passed"])
     mode = os.environ["E1_PRESET"]
