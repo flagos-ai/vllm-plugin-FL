@@ -63,18 +63,35 @@ def dynamic_per_token_quant_int8_flaggems_vllm(
     Import and runtime failures propagate to dispatch, which then tries the
     local FlagGems/Triton implementation before the PyTorch reference.
     """
+    if torch.compiler.is_compiling():
+        return _quantize_for_graph(x)
     if not fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
         return dynamic_per_token_quant_int8_flaggems_triton(x)
 
     from flaggems_vllm.ops.scaled_int8_quant import scaled_int8_quant
 
     output, scale, _ = scaled_int8_quant(
-        x,
+        x.contiguous(),
         scale=None,
         azp=None,
         symmetric=True,
     )
     return output, scale
+
+
+_quantize_for_graph = torch.library.custom_op(
+    "vllm_fl::flaggems_dynamic_per_token_quant_int8",
+    dynamic_per_token_quant_int8_flaggems_vllm,
+    mutates_args=(),
+)
+
+
+@_quantize_for_graph.register_fake
+def _fake_dynamic_per_token_quant_int8(x):
+    output = torch.empty_like(
+        x, dtype=torch.int8, memory_format=torch.contiguous_format
+    )
+    return output, x.new_empty((x.numel() // x.shape[-1], 1), dtype=torch.float32)
 
 
 def dynamic_per_token_quant_int8_flaggems_triton(

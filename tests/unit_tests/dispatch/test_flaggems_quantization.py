@@ -127,3 +127,44 @@ def test_local_triton_quant_matches_reference_on_cuda(device):
 
     assert torch.equal(actual_q, expected_q)
     torch.testing.assert_close(actual_scale, expected_scale, rtol=0, atol=1e-7)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("use_flaggems_vllm", [False, True])
+def test_dynamic_int8_quant_compiles_with_variable_token_count(
+    monkeypatch, use_flaggems_vllm
+):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA or ROCm")
+    if use_flaggems_vllm:
+        pytest.importorskip("flaggems_vllm.ops.scaled_int8_quant")
+    quantize = dynamic_per_token_quant_int8_flaggems_vllm
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", str(int(use_flaggems_vllm)))
+
+    def quantize_and_flatten(x):
+        q, scale = quantize(x)
+        return q.view(-1), scale
+
+    compiled = torch.compile(
+        quantize_and_flatten, dynamic=True, fullgraph=True, backend="eager"
+    )
+    for tokens in (2, 35):
+        transposed = torch.randn(5120, tokens, device="cuda", dtype=torch.bfloat16).t()
+        contiguous = transposed.contiguous()
+        expected_q, expected_scale = quantize(contiguous)
+        for x in (contiguous, transposed):
+            actual_q, actual_scale = quantize(x)
+            torch.testing.assert_close(
+                actual_q, expected_q, rtol=0, atol=0, check_stride=True
+            )
+            torch.testing.assert_close(
+                actual_scale, expected_scale, rtol=0, atol=0, check_stride=True
+            )
+            actual = compiled(x)
+            torch.testing.assert_close(
+                actual,
+                (expected_q.view(-1), expected_scale),
+                rtol=0,
+                atol=0,
+                check_stride=True,
+            )

@@ -27,17 +27,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     fused_experts as _vllm_fused_experts,
 )
 
-import vllm_fl.envs as fl_envs
-
-
-def _flaggems_fused_experts_impl(**kwargs) -> torch.Tensor:
-    """Resolve FlagGems lazily after the platform runtime is initialized."""
-    if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
-        import flaggems_vllm as fused_ops
-    else:
-        import flag_gems as fused_ops
-
-    return fused_ops.fused_experts_impl(**kwargs)
+from vllm_fl.ops.fused_moe import fused_moe
 
 
 def _validate_w8a8_contract(
@@ -52,11 +42,10 @@ def _validate_w8a8_contract(
     w1_bias: torch.Tensor | None,
     w2_bias: torch.Tensor | None,
 ) -> None:
-    """Validate the exact channel-wise FlagGems W8A8 tensor contract."""
+    """Validate the channel-wise W8A8 tensor contract."""
     if activation is not MoEActivation.SILU:
         raise NotImplementedError(
-            "FlagGems fused_experts_impl currently supports only silu, "
-            f"got {activation.value}"
+            f"The W8A8 adapter currently supports only silu, got {activation.value}"
         )
     if hidden_states.ndim != 2 or not hidden_states.is_contiguous():
         raise ValueError("FlagGems W8A8 MoE requires contiguous [M, K] activations")
@@ -219,12 +208,11 @@ class VllmFunctionalW8A8Experts(TritonExperts):
 
 
 class FlagGemsW8A8Experts(TritonExperts):
-    """Keep inputs floating-point and let FlagGems own the full W8A8 pipeline.
+    """Pass floating-point inputs to the plugin's dispatched MoE operations.
 
     The checkpoint contract is ``w1=[E,2I,K]``, ``w2=[E,K,I]`` with
-    per-channel scales ``[E,2I,1]`` and ``[E,K,1]``. FlagGems produces the
-    two dynamic activation scales internally as ``[M,1]`` and
-    ``[M*top_k,1]``.
+    per-channel scales ``[E,2I,1]`` and ``[E,K,1]``. The two projections use
+    dynamic activation scales of shape ``[M,1]`` and ``[M*top_k,1]``.
     """
 
     @property
@@ -290,7 +278,7 @@ class FlagGemsW8A8Experts(TritonExperts):
             quant_config.w2_bias,
         )
 
-        result = _flaggems_fused_experts_impl(
+        result = fused_moe.fused_experts_impl(
             hidden_states=hidden_states,
             w1=w1,
             w2=w2,

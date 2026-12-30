@@ -18,7 +18,10 @@ import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from vllm_fl.quantization.w8a8 import moe_experts
+from vllm_fl.dispatch import SelectionPolicy, policy_context
+from vllm_fl.dispatch.capabilities import get_flaggems_operator
+from vllm_fl.ops.fused_moe import fused_moe
+from vllm_fl.quantization.w8a8 import dynamic_per_token_quant_int8, moe_experts
 
 
 def _apply_arguments():
@@ -141,9 +144,9 @@ def test_vllm_functional_experts_call_only_native_vllm(monkeypatch):
         fake_vllm_fused_experts,
     )
     monkeypatch.setattr(
-        moe_experts,
-        "_flaggems_fused_experts_impl",
-        lambda **kwargs: pytest.fail("NVIDIA must not dispatch through FlagGems"),
+        fused_moe,
+        "fused_experts_impl",
+        lambda **kwargs: pytest.fail("Native experts must not call FL MoE"),
     )
     quant_config = _quant_config()
     arguments = _apply_arguments()
@@ -163,7 +166,7 @@ def test_vllm_functional_experts_call_only_native_vllm(monkeypatch):
     )
 
 
-def test_functional_experts_calls_flaggems_with_exact_w8a8_contract(monkeypatch):
+def test_functional_experts_call_fl_with_exact_w8a8_contract(monkeypatch):
     calls = []
 
     def fake_fused_experts_impl(**kwargs):
@@ -171,8 +174,8 @@ def test_functional_experts_calls_flaggems_with_exact_w8a8_contract(monkeypatch)
         return torch.full_like(kwargs["hidden_states"], 3)
 
     monkeypatch.setattr(
-        moe_experts,
-        "_flaggems_fused_experts_impl",
+        fused_moe,
+        "fused_experts_impl",
         fake_fused_experts_impl,
     )
     quant_config = _quant_config()
@@ -201,11 +204,107 @@ def test_functional_experts_calls_flaggems_with_exact_w8a8_contract(monkeypatch)
     )
 
 
+def test_w8a8_reference_projections_with_remote_routes(monkeypatch):
+    # Run the dispatched projections on CPU without requiring a Triton device.
+    def quantize(A, **kwargs):
+        assert kwargs["quant_dtype"] == torch.int8
+        assert kwargs["per_act_token_quant"]
+        return dynamic_per_token_quant_int8(A)
+
+    monkeypatch.setattr(fused_moe, "tl", torch)
+    monkeypatch.setattr(fused_moe, "moe_kernel_quantize_input", quantize)
+    monkeypatch.setattr(
+        fused_moe, "try_get_optimal_moe_config", lambda *a, **kw: {"BLOCK_SIZE_M": 2}
+    )
+    args = _apply_arguments()
+    args.update(
+        topk_ids=torch.tensor([[0, 2], [2, 1]], dtype=torch.int32),
+        topk_weights=torch.tensor([[0.25, 0.75], [0.5, 0.5]]),
+        global_num_experts=3,
+        expert_map=torch.tensor([0, 1, -1], dtype=torch.int32),
+    )
+    config = _quant_config()
+    config.w1_scale.fill_(0.25)
+    config.w2_scale.fill_(0.25)
+    config.w2_scale[1, ::2] *= 2
+    ops = (
+        "moe_align_block_size",
+        "invoke_fused_moe_triton_kernel",
+        "silu_and_mul",
+        "moe_sum",
+    )
+    policy = SelectionPolicy.from_dict(
+        strict=True, per_op_order={op: ["reference"] for op in ops}
+    )
+    instance = SimpleNamespace(quant_config=config)
+    with policy_context(policy):
+        moe_experts.FlagGemsW8A8Experts.apply(instance, **args)
+
+    expected = torch.nn.functional.silu(args["hidden_states"])
+    expected[0] *= 0.25
+    expected[1, 1::2] *= 0.5
+    torch.testing.assert_close(args["output"], expected, rtol=0.02, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "projection,alignment",
+    [("flagos", "flagos"), ("flagos", "reference"), ("reference", "reference")],
+)
+def test_w8a8_experts_apply_channel_scales(projection, alignment):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    order = {
+        "moe_align_block_size": [alignment],
+        "invoke_fused_moe_triton_kernel": [projection],
+        "silu_and_mul": [projection],
+        "moe_sum": [projection],
+    }
+    for op in ("moe_align_block_size", "invoke_fused_moe_triton_kernel", "moe_sum"):
+        if "flagos" in order[op] and get_flaggems_operator(op) is None:
+            pytest.skip(f"requires FlagGems {op}")
+
+    # Reproduce the scale regression on the original TP2 expert shard.
+    tokens, experts, hidden, intermediate, top_k = 128, 256, 2048, 256, 8
+    if projection == "reference":
+        tokens, experts, hidden, intermediate, top_k = 4, 4, 64, 32, 2
+    x = torch.ones((tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(tokens * top_k, device=x.device, dtype=torch.int32)
+    args = _apply_arguments()
+    args.update(
+        hidden_states=x,
+        output=torch.empty_like(x),
+        w1=torch.ones(
+            (experts, 2 * intermediate, hidden), device=x.device, dtype=torch.int8
+        ),
+        w2=torch.ones(
+            (experts, hidden, intermediate), device=x.device, dtype=torch.int8
+        ),
+        topk_weights=torch.full((tokens, top_k), 1 / top_k, device=x.device),
+        topk_ids=(ids % experts).view(tokens, top_k),
+        global_num_experts=experts,
+    )
+    config = _quant_config()
+    config.w1_scale = torch.full(
+        (experts, 2 * intermediate, 1), 1 / hidden, device=x.device
+    )
+    config.w2_scale = torch.full(
+        (experts, hidden, 1), 1 / intermediate, device=x.device
+    )
+    instance = SimpleNamespace(quant_config=config)
+    with policy_context(SelectionPolicy.from_dict(strict=True, per_op_order=order)):
+        moe_experts.FlagGemsW8A8Experts.apply(instance, **args)
+    # Unit projections and normalized router weights give SiLU(1) per channel.
+    torch.testing.assert_close(
+        args["output"], torch.nn.functional.silu(x), rtol=0.02, atol=0
+    )
+
+
 def test_functional_experts_rejects_prequantized_input(monkeypatch):
     monkeypatch.setattr(
-        moe_experts,
-        "_flaggems_fused_experts_impl",
-        lambda **kwargs: pytest.fail("FlagGems fused_experts must not run"),
+        fused_moe,
+        "fused_experts_impl",
+        lambda **kwargs: pytest.fail("FL fused_experts must not run"),
     )
     instance = SimpleNamespace(
         quant_config=_quant_config(),
@@ -222,9 +321,9 @@ def test_functional_experts_rejects_activation_not_supported_by_flaggems(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        moe_experts,
-        "_flaggems_fused_experts_impl",
-        lambda **kwargs: pytest.fail("FlagGems fused_experts must not run"),
+        fused_moe,
+        "fused_experts_impl",
+        lambda **kwargs: pytest.fail("FL fused_experts must not run"),
     )
     arguments = _apply_arguments()
     arguments["activation"] = MoEActivation.GELU
@@ -250,9 +349,9 @@ def test_functional_experts_rejects_incompatible_weight_scale(
     bad_scale,
 ):
     monkeypatch.setattr(
-        moe_experts,
-        "_flaggems_fused_experts_impl",
-        lambda **kwargs: pytest.fail("FlagGems fused_experts must not run"),
+        fused_moe,
+        "fused_experts_impl",
+        lambda **kwargs: pytest.fail("FL fused_experts must not run"),
     )
     quant_config = _quant_config()
     setattr(quant_config, scale_name, bad_scale)

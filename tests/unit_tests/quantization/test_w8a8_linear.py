@@ -116,6 +116,7 @@ def test_oot_quant_registry_inherits_mxfp8_candidates(monkeypatch):
 
 def test_w8a8_linear_uses_common_flaggems_policy(monkeypatch):
     monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
+    monkeypatch.setattr(linear, "_resolve_scaled_mm", lambda: object())
     policy_calls = []
 
     def allow_flaggems(op_name):
@@ -141,7 +142,33 @@ def test_w8a8_linear_policy_disable_falls_back_to_native_candidate(monkeypatch):
     assert "disabled by policy" in reason
 
 
-def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_w8a8_linear_fp8_only_provider_falls_back_to_native_candidate(
+    monkeypatch, enabled
+):
+    monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
+    monkeypatch.setattr(linear, "use_flaggems_op", lambda op_name: True)
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", enabled)
+    from vllm import platforms
+
+    monkeypatch.setitem(
+        vars(platforms), "current_platform", SimpleNamespace(device_type="cpu")
+    )
+
+    def fp8_only(*args, **kwargs):
+        raise RuntimeError("requires FP8")
+
+    monkeypatch.setattr(linear, "get_flaggems_operator", lambda name: fp8_only)
+
+    supported, reason = linear.FLW8A8DynamicLinearKernel.is_supported()
+
+    assert supported is False
+    assert "INT8 scaled-mm provider" in reason
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch, enabled):
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", str(int(enabled)))
     calls = []
     x = torch.ones((2, 4), dtype=torch.bfloat16)
     x_q = torch.ones((2, 4), dtype=torch.int8)
@@ -155,14 +182,19 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
         "_dynamic_per_token_quant_int8",
         lambda value: (x_q, x_scale),
     )
-    flag_gems = ModuleType("flag_gems")
+    package = "flaggems_vllm" if enabled else "flag_gems"
+    flag_gems = ModuleType(package)
 
     def fake_scaled_mm(*args, **kwargs):
         calls.append((args, kwargs))
         return expected
 
-    flag_gems.scaled_mm = fake_scaled_mm
-    monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
+    setattr(
+        flag_gems,
+        "triton_scaled_mm" if package != "flag_gems" else "scaled_mm",
+        fake_scaled_mm,
+    )
+    monkeypatch.setitem(sys.modules, package, flag_gems)
 
     kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
     kernel.layer_param_names = [
@@ -180,6 +212,8 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
         azp_adj=None,
     )
 
+    monkeypatch.setattr(linear, "_supports_int8", lambda op, device, dtype: True)
+    kernel._scaled_mm = linear._resolve_scaled_mm()
     output = kernel.apply_weights(layer, x)
 
     assert torch.equal(output, expected)
@@ -198,6 +232,7 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
 def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     monkeypatch,
 ):
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", "0")
     checkpoint_weight = torch.tensor(
         [
             [12, -7, 3, 9],
@@ -243,14 +278,6 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
         "input_zero_point",
         "azp_adj",
     ]
-    kernel.process_weights_after_loading(layer)
-
-    assert layer.weight.shape == (4, 3)
-    assert layer.weight.stride() == (3, 1)
-    assert torch.equal(layer.weight, checkpoint_weight.t().contiguous())
-    assert layer.weight_scale.shape == (3,)
-    assert layer.weight_scale.dtype == torch.float32
-    assert torch.equal(layer.weight_scale, checkpoint_scale.reshape(-1))
 
     monkeypatch.setattr(
         linear,
@@ -281,7 +308,47 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     flag_gems.scaled_mm = fake_scaled_mm
     monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
 
+    monkeypatch.setattr(linear, "_supports_int8", lambda op, device, dtype: True)
+    kernel.process_weights_after_loading(layer)
+    assert layer.weight.shape == (4, 3)
+    assert layer.weight.stride() == (3, 1)
+    assert torch.equal(layer.weight, checkpoint_weight.t().contiguous())
+    assert layer.weight_scale.shape == (3,)
+    assert layer.weight_scale.dtype == torch.float32
+    assert torch.equal(layer.weight_scale, checkpoint_scale.reshape(-1))
+
     actual = kernel.apply_weights(layer, x, bias)
 
     assert actual.shape == (1, 2, 3)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_int8_provider_probes_model_dtype_and_scales(monkeypatch, enabled):
+    from vllm import platforms
+
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", enabled)
+    monkeypatch.setitem(
+        vars(platforms), "current_platform", SimpleNamespace(device_type="cpu")
+    )
+    model = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        linear,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(model_config=model),
+    )
+    calls = []
+
+    def scaled_mm(x, weight, tokens, channels, *, out_dtype, bias):
+        calls.append(out_dtype)
+        product = x.int() @ weight.int()
+        if out_dtype == torch.float16:
+            return product.half()
+        return (product * tokens * channels).to(out_dtype)
+
+    monkeypatch.setattr(linear, "get_flaggems_operator", lambda name: scaled_mm)
+    assert linear._resolve_scaled_mm() is scaled_mm
+    assert linear._resolve_scaled_mm() is scaled_mm
+    model.dtype = torch.float16
+    assert linear._resolve_scaled_mm() is None
+    assert calls == [torch.bfloat16, torch.float16]
