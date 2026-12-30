@@ -33,7 +33,12 @@ def probe(worker, install=False):
 
     experts = []
     linear = Counter()
+    gated_norms = Counter()
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+
     for layer in worker.model_runner.get_model().modules():
+        if isinstance(layer, RMSNormGated):
+            gated_norms[type(layer).__module__ + "." + type(layer).__name__] += 1
         method = getattr(layer, "quant_method", None)
         kernel = getattr(method, "kernel", None)
         if kernel is not None:
@@ -48,6 +53,7 @@ def probe(worker, install=False):
         rank=worker.rank,
         experts=experts,
         linear=dict(linear),
+        gated_norms=dict(gated_norms),
         replay=dict(worker.wna16_test_replays),
     )
 
@@ -55,13 +61,16 @@ def probe(worker, install=False):
 def verify(model, tokenizer, mode):
     from vllm import LLM, SamplingParams
 
+    piecewise = mode == "full-piecewise"
     compilation = dict(
-        mode=0,
+        mode=3 if piecewise else 0,
         backend="eager",
-        cudagraph_mode="FULL_DECODE_ONLY",
-        cudagraph_capture_sizes=[1, 2],
+        cudagraph_mode="FULL_AND_PIECEWISE" if piecewise else "FULL_DECODE_ONLY",
+        cudagraph_capture_sizes=[1, 2, 32, 64, 128] if piecewise else [1, 2],
         cudagraph_num_of_warmups=2,
     )
+    if piecewise:
+        compilation["pass_config"] = dict(fuse_norm_quant=False, fuse_act_quant=False)
     llm = LLM(
         model=model,
         tokenizer=tokenizer,
@@ -135,6 +144,8 @@ def check_result(result):
         counts = last["replay"]
         if mode != "eager":
             assert counts["FULL-1"] and counts["FULL-2"]
+        if mode == "full-piecewise":
+            assert first["replay"]["PIECEWISE-32"] and counts["PIECEWISE-64"]
 
 
 @pytest.mark.skipif(
@@ -145,7 +156,7 @@ def test_wna16_gptq():
     result = verify(
         os.environ["FL_GPTQ_MODEL"],
         os.environ["FL_GPTQ_TOKENIZER"],
-        os.environ.get("FL_GPTQ_MODE", "eager"),
+        os.environ.get("FL_GPTQ_MODE", "full-piecewise"),
     )
     if output := os.environ.get("FL_GPTQ_RESULT"):
         Path(output).write_text(json.dumps(result, indent=2))

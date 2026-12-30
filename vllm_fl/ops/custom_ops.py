@@ -3,11 +3,12 @@
 import logging
 import sys
 
-from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.custom_op import CustomOp, PluggableLayer, op_registry_oot
 
 from .activation import *  # noqa F403 F401
 from .fused_moe import *  # noqa F403 F401
 from .layernorm import *  # noqa F403 F401
+from .rms_norm_gated import RMSNormGatedFL
 from .rotary_embedding import *  # noqa F403 F401
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ OOT_OPS = {
     "silu_and_mul_with_clamp": (SiluAndMulWithClampFL, "SiluAndMulWithClamp"),  # noqa F405
     "gelu_and_mul": (GeluAndMulFL, "GeluAndMul"),  # noqa F405
     "rms_norm": (RMSNormFL, "RMSNorm"),  # noqa F405
+    "rms_norm_gated": (RMSNormGatedFL, "RMSNormGated"),
     "rotary_embedding": (RotaryEmbeddingFL, "RotaryEmbedding"),  # noqa F405
     # NOTE: fused_moe is NOT registered via PluggableLayer/CustomOp.register_oot.
     # In vllm >= 0.24.0, FusedMoE is a factory function (not a class), so the
@@ -126,7 +128,16 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
     if not fused_moe_enabled:
         _patch_unquantized_moe_oracle(prefer_flaggems_experts=False)
 
+    from vllm.platforms import current_platform
+
     for op_name in ops_to_register:
+        if op_name == "rms_norm_gated":
+            # These upstream dispatch paths call the fused FLA rmsnorm_fn.
+            # Other OOT platforms may use a native or vendor implementation.
+            if not (current_platform.is_rocm() or current_platform.is_xpu()):
+                continue
+            if "RMSNormGated" in op_registry_oot:
+                continue
         if op_name not in OOT_OPS:
             logger.warning(f"OOT op '{op_name}' not found in OOT_OPS, skipping.")
             continue
@@ -144,16 +155,14 @@ def register_oot_ops(whitelist: list[str] | None = None) -> None:
             )
         else:
             CustomOp.register_oot(_decorated_op_cls=op_cls, name=registration_name)
-            if op_name == "silu_and_mul_with_clamp":
-                # The OOT lookup key is a class name; public controls use the
-                # upstream snake_case name. The replacement accepts both aliases.
+            if op_name in ("silu_and_mul_with_clamp", "rms_norm_gated"):
+                # Keep the class name for OOT lookup and the upstream operator
+                # name for compilation controls.
                 op_cls.name = op_name
 
     # Apply platform-specific monkey-patches unconditionally (outside the OOT
     # registration loop) so they run even when the whitelist is empty or all ops
     # are excluded. Each patch function is idempotent.
-    from vllm.platforms import current_platform
-
     # Apply Ascend NPU monkey-patches if running on NPU.
     # These replace upstream module-level functions (e.g. in qwen3_next) with
     # Ascend implementations that bypass the CustomOp/dispatch path.
