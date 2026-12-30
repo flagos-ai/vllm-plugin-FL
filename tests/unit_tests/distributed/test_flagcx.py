@@ -78,10 +78,12 @@ def _wheel_layout(tmp_path, api_source=_API_SOURCE):
     return root
 
 
+@pytest.mark.parametrize("vendor", ["ascend", "nvidia"])
 @pytest.mark.parametrize("library_path", [None, "explicit/libflagcx.so"])
 def test_wheel_layout_uses_direct_api_and_paired_library(
-    load_flagcx, monkeypatch, tmp_path, library_path
+    load_flagcx, monkeypatch, tmp_path, library_path, vendor
 ):
+    monkeypatch.setenv("GEMS_VENDOR", vendor)
     root = _wheel_layout(tmp_path)
     monkeypatch.setenv("FLAGCX_PATH", str(root))
     monkeypatch.syspath_prepend(str(tmp_path))
