@@ -1301,8 +1301,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             value = value.contiguous()
             key, value = self.reshape_and_cache(key, value, kv_cache, attn_metadata)
 
-        # Handle pooling model branch (encoder attention)
-        if attn_metadata.model_runner_type == "pooling":
+        # Causal pooling can read cached prefixes and must use decoder attention.
+        if attn_metadata.model_runner_type == "pooling" and not attn_metadata.causal:
             attn_output = self._forward_encoder_attention(
                 query, key, value, attn_metadata, output
             )
