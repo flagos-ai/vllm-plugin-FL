@@ -1,0 +1,186 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+
+"""Recognize packed checkpoints and load rank-local WNA16 expert weights."""
+
+from __future__ import annotations
+
+import torch
+
+from vllm.config.vllm import get_current_vllm_config_or_none
+from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+
+SUPPORTED_GROUP_SIZES = (128,)
+# GPTQ v1 stores the symmetric zero point minus one in each packed lane.
+GPTQ_ZERO_WORD = {4: 0x77777777, 8: 0x7F7F7F7F}
+GPTQ_FIELDS = ("qweight", "qzeros", "scales", "g_idx")
+EXPERT_PROJECTIONS = ("w1", "w2", "w3")
+
+
+def supports_wna16_platform() -> bool:
+    from vllm.platforms import PlatformEnum, current_platform
+
+    return (
+        current_platform._enum == PlatformEnum.OOT
+        and getattr(current_platform, "device_type", None) == "cuda"
+    )
+
+
+def is_supported_gptq(config: object) -> bool:
+    """Accept AutoGPTQ layouts, including compatible AutoRound exports."""
+    return (
+        isinstance(config, AutoGPTQConfig)
+        and config.is_sym
+        and config.group_size in SUPPORTED_GROUP_SIZES
+        and config.weight_bits == 4
+    )
+
+
+def is_gptq_linear(bits: int) -> bool:
+    # MPLinearLayerConfig alone cannot distinguish checkpoint packing conventions.
+    context = get_current_vllm_config_or_none()
+    config = getattr(context, "quant_config", None)
+    return is_supported_gptq(config) and config.weight_bits == bits
+
+
+def supports_grouped_shard(
+    intermediate_size: int, tp_size: int, group_size: int
+) -> bool:
+    """Each rank must own complete groups of down-projection inputs."""
+    return (
+        group_size in SUPPORTED_GROUP_SIZES
+        and tp_size > 0
+        and intermediate_size > 0
+        and intermediate_size % (tp_size * group_size) == 0
+    )
+
+
+def sorted_channels(
+    projection: dict[str, torch.Tensor], bits: int, group_size: int
+) -> torch.Tensor:
+    per_word = 32 // bits
+    groups = projection["g_idx"]
+    q = projection["qweight"]
+    scales = projection["scales"]
+    zeros = projection["qzeros"]
+    k, n = groups.numel(), q.size(1)
+    if (
+        groups.shape != (k,)
+        or groups.dtype != torch.int32
+        or k % group_size
+        or q.dtype != torch.int32
+        or q.shape != (k // per_word, n)
+        or scales.shape != (k // group_size, n)
+        or zeros.dtype != torch.int32
+        or zeros.shape != (k // group_size, n // per_word)
+        or not (zeros == GPTQ_ZERO_WORD[bits]).all()
+    ):
+        raise ValueError("Expected symmetric grouped AutoGPTQ projection")
+    order = groups.argsort(stable=True)
+    if not torch.equal(groups[order], torch.arange(k, device=q.device) // group_size):
+        raise ValueError("Incomplete activation-order groups")
+    return order
+
+
+def pack_projection(
+    projection: dict[str, torch.Tensor],
+    inputs: torch.Tensor,
+    outputs: torch.Tensor,
+    bits: int,
+) -> torch.Tensor:
+    """Convert input-packed GPTQ words to output-major bytes."""
+    words = projection["qweight"].index_select(1, outputs)
+    if bits == 8:
+        return words.T.contiguous().view(torch.uint8).index_select(1, inputs)
+    codes = (words[inputs // 8] >> ((inputs % 8) * 4)[:, None]) & 15
+    return (codes[::2] | (codes[1::2] << 4)).T.to(torch.uint8).contiguous()
+
+
+def prepare_expert(
+    expert: dict[str, dict[str, torch.Tensor]],
+    rank: int,
+    tp: int,
+    dtype: torch.dtype,
+    bits: int,
+    group_size: int,
+) -> tuple[torch.Tensor, ...]:
+    """Keep gate/up outputs aligned with the sorted input groups of down."""
+    gate, up, down = (expert[name] for name in ("w1", "w3", "w2"))
+    order = sorted_channels(gate, bits, group_size)
+    if not torch.equal(order, sorted_channels(up, bits, group_size)):
+        raise ValueError("Fused gate/up requires matching expert input groups")
+    intermediate_order = sorted_channels(down, bits, group_size)
+    intermediate = len(intermediate_order)
+    if not 0 <= rank < tp or not supports_grouped_shard(intermediate, tp, group_size):
+        raise ValueError("TP shard must contain complete sorted down groups")
+    if (
+        gate["qweight"].size(1) != intermediate
+        or up["qweight"].size(1) != intermediate
+        or down["qweight"].size(1) != len(order)
+    ):
+        raise ValueError("Incompatible gate/up and down projection shapes")
+    # Keep down scales local. Its permutation also determines which gate/up
+    # outputs this rank must compute before the activation.
+    width = intermediate // tp
+    start = rank * width
+    selected = intermediate_order[start : start + width]
+    outputs = torch.arange(len(order), device=order.device)
+    w13 = torch.cat(
+        [pack_projection(branch, order, selected, bits) for branch in (gate, up)]
+    )
+    s13 = torch.cat([branch["scales"][:, selected].T for branch in (gate, up)])
+    w2 = pack_projection(down, selected, outputs, bits)
+    s2 = down["scales"][start // group_size : (start + width) // group_size].T
+    return (
+        order.to(torch.int32),
+        w13,
+        w2,
+        s13.to(dtype).contiguous(),
+        s2.to(dtype).contiguous(),
+    )
+
+
+def local_tensor(
+    value: torch.Tensor,
+    field: str,
+    shard: str,
+    rank: int,
+    tp: int,
+    bits: int,
+    group_size: int,
+    hidden_size: int,
+    intermediate_size: int,
+) -> torch.Tensor | None:
+    """Slice contiguous GPTQ groups on the projection's TP partition axis."""
+    per_word = 32 // bits
+    down = shard == "w2"
+    k, n = (
+        (intermediate_size, hidden_size) if down else (hidden_size, intermediate_size)
+    )
+    shapes = {
+        "g_idx": (k,),
+        "qzeros": (k // group_size, n // per_word),
+        "qweight": (k // per_word, n),
+        "scales": (k // group_size, n),
+    }
+    if (
+        not 0 <= rank < tp
+        or not supports_grouped_shard(intermediate_size, tp, group_size)
+        or field not in shapes
+        or value.shape != shapes[field]
+    ):
+        raise ValueError(f"Unexpected {shard}.{field} shape {value.shape} or TP shard")
+    if field != "scales" and value.dtype != torch.int32:
+        raise ValueError(f"Expected packed GPTQ int32 for {field}")
+    if field == "g_idx":
+        expected = torch.arange(k, device=value.device, dtype=value.dtype) // group_size
+        if not torch.equal(value, expected):
+            raise ValueError("Noncanonical group index in no-act-order weights")
+        return None
+    if field == "qzeros":
+        if not torch.all(value == GPTQ_ZERO_WORD[bits]):
+            raise ValueError("Expected symmetric GPTQ zero point")
+        return None
+    axis = 0 if down else 1
+    width = value.shape[axis] // tp
+    transposed = value.narrow(axis, rank * width, width).T.contiguous()
+    return transposed.view(torch.uint8) if field == "qweight" else transposed

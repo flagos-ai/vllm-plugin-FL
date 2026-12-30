@@ -105,11 +105,14 @@ def test_wna16_registration_policy(
     from vllm import platforms
     from vllm.platforms import PlatformEnum
 
-    from vllm_fl import utils
     from vllm_fl.dispatch import SelectionPolicy, policy_context
     from vllm_fl.quantization.wna16 import (
         FLWNA16LinearKernel,
+        moe,
         register_fl_wna16_linear_kernel,
+    )
+    from vllm_fl.quantization.wna16.linear import (
+        FLGPTQW4A16ActOrderLinearKernel,
     )
     from vllm_fl.quantization.wna16.moe import (
         _should_enable_wna16_moe,
@@ -119,10 +122,10 @@ def test_wna16_registration_policy(
     platform = SimpleNamespace(
         _enum=PlatformEnum.OOT if oot else PlatformEnum.CUDA, device_type=device
     )
-    monkeypatch.setattr(platforms, "_current_platform", platform)
-    monkeypatch.setattr(utils, "is_oot_enabled", lambda: enabled)
+    monkeypatch.setitem(vars(platforms), "current_platform", platform)
+    monkeypatch.setattr(moe, "is_oot_enabled", lambda: enabled)
     monkeypatch.setattr(
-        utils, "use_flaggems_op", lambda name: flagos and name == "fused_moe_wna16"
+        moe, "use_flaggems_op", lambda name: flagos and name == "fused_moe_wna16"
     )
     policy = SelectionPolicy.from_dict(
         per_op_order={"fused_moe_wna16": order} if order else None
@@ -139,7 +142,13 @@ def test_wna16_registration_policy(
         for _ in range(2):
             assert register_fl_wna16_linear_kernel(registry) is supported
         assert registry[PlatformEnum.OOT] == (
-            [FLWNA16LinearKernel, native] if supported else [native]
+            [
+                FLGPTQW4A16ActOrderLinearKernel,
+                FLWNA16LinearKernel,
+                native,
+            ]
+            if supported
+            else [native]
         )
 
 
@@ -557,3 +566,109 @@ def test_hygon_aiter_alignment_replay(has_map, ignore_invalid):
         assert routes == expected
         assert (sorted_ids[length:] == ids.numel()).all()
         assert (experts[length // block :] == -1).all()
+
+
+def _packed_layer(hidden, intermediate, experts, tp):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    layer = torch.nn.Module()
+    layer.apply_router_weight_on_input = False
+    layer.moe_config = SimpleNamespace(
+        num_experts=experts,
+        num_local_experts=experts,
+        num_logical_experts=experts,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+        tp_size=tp,
+        tp_rank=tp - 1,
+        ep_size=1,
+        activation=MoEActivation.SILU,
+        has_bias=False,
+        is_lora_enabled=False,
+        in_dtype=torch.float16,
+        moe_parallel_config=SimpleNamespace(use_batched_activation_format=False),
+    )
+    return layer
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize(
+    "hidden,intermediate,experts,tp",
+    [
+        (128, 256, 2, 1),
+        (256, 768, 3, 2),
+        (384, 512, 2, 4),
+        (128, 1024, 2, 8),
+    ],
+)
+def test_packed_gptq_expert_loading(hidden, intermediate, experts, tp, ordered):
+    from vllm_fl.quantization.wna16.moe_experts import (
+        FLPackedWNA16ActOrderExperts,
+        FLPackedWNA16Experts,
+    )
+
+    bits = 4
+    layer = _packed_layer(hidden, intermediate, experts, tp)
+    cls = FLPackedWNA16ActOrderExperts if ordered else FLPackedWNA16Experts
+    assert cls.supports_layer(layer, 128)
+    method = cls(layer.moe_config, bits=bits, group_size=128, execute=None)
+    local_width = intermediate // tp
+    method.create_weights(layer, experts, hidden, local_width, torch.float16)
+    with pytest.raises(ValueError, match="Incomplete"):
+        method.process_weights_after_loading(layer)
+
+    per_word = 32 // bits
+    for expert in range(experts):
+        for shard in ("w1", "w2", "w3"):
+            down = shard == "w2"
+            k, n = (intermediate, hidden) if down else (hidden, intermediate)
+            groups = torch.arange(k, dtype=torch.int32) // 128
+            values = {
+                "scales": torch.arange(k // 128)
+                .half()[:, None]
+                .expand(-1, n)
+                .contiguous(),
+                "g_idx": groups.flip(0) if ordered else groups,
+                "qweight": torch.full(
+                    (k // per_word, n), expert + 1, dtype=torch.int32
+                ),
+                "qzeros": torch.full(
+                    (k // 128, n // per_word),
+                    0x77777777,
+                    dtype=torch.int32,
+                ),
+            }
+            for field, value in values.items():
+                name = ("w2_" if down else "w13_") + field
+                param = getattr(layer, name)
+                assert param.weight_loader(
+                    param, value, f"experts.{name}", shard, expert, return_success=True
+                )
+
+    method.process_weights_after_loading(layer)
+    gate_up = layer.packed13 if ordered else layer.w13_qweight
+    down_scales = layer.scale2 if ordered else layer.w2_scales
+    assert gate_up.shape == (experts, 2 * local_width, hidden * bits // 8)
+    assert down_scales.shape == (experts, hidden, local_width // 128)
+    assert torch.all(down_scales[..., 0] == (intermediate - local_width) // 128)
+    if ordered:
+        assert torch.all(layer.order[:, 0] == hidden - 128)
+
+
+@pytest.mark.parametrize(
+    "hidden,intermediate,tp,group",
+    [
+        (2048, 512, 8, 128),
+        (192, 512, 2, 128),
+        (256, 512, 2, 64),
+    ],
+)
+def test_packed_moe_declines_partial_or_unsupported_groups(
+    hidden, intermediate, tp, group
+):
+    from vllm_fl.quantization.wna16.moe_experts import FLPackedWNA16Experts
+
+    layer = _packed_layer(hidden, intermediate, 2, tp)
+    assert FLPackedWNA16Experts.select(layer, 4, group) is None

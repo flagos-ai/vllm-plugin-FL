@@ -175,3 +175,69 @@ def test_wna16_local_gemm(dtype, explicit, output_dim):
     expected = inputs.float() @ dense
     actual = kernel.apply_weights(layer, inputs.to(device="cuda", dtype=dtype))
     torch.testing.assert_close(actual.cpu(), expected.to(dtype), rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP")
+@pytest.mark.parametrize("tp", [1, 2])
+def test_gptq_grouped_linear(monkeypatch, tp):
+    from types import SimpleNamespace
+
+    from vllm_fl.quantization.wna16 import linear, packed
+
+    bits = 4
+    quant = object.__new__(packed.AutoGPTQConfig)
+    quant.is_sym = True
+    quant.group_size = 128
+    quant.weight_bits = bits
+    quant.full_config = {"checkpoint_format": "gptq"}
+    monkeypatch.setattr(
+        packed,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(quant_config=quant),
+    )
+    gen = torch.Generator().manual_seed(23)
+    k, n = 256, 64
+    config = _config(False, n=n, group_size=128)
+    config.partition_weight_shape = (k, n)
+    config.full_weight_shape = (k * tp, n)
+    config.has_g_idx = True
+    groups = torch.arange(k * tp, dtype=torch.int32) // 128
+    groups = groups[torch.randperm(k * tp, generator=gen)][-k:]
+    count = k * tp // 128
+    codes = torch.randint(1 << bits, (n, k), generator=gen)
+    scales = torch.randint(1, 5, (count, n), generator=gen).half() / 8
+    layer = torch.nn.Module()
+    packed = _pack(codes)
+    cls = linear.FLGPTQW4A16ActOrderLinearKernel
+    assert cls.can_implement(config)[0]
+    kernel = cls(config, "weight", "scales", "qzeros", "g_idx")
+    layer.weight = parameter.PackedvLLMParameter(
+        data=packed.t().contiguous(),
+        input_dim=0,
+        output_dim=1,
+        packed_dim=0,
+        packed_factor=32 // bits,
+        weight_loader=None,
+    )
+    layer.scales = parameter.GroupQuantScaleParameter(
+        data=scales.clone(),
+        input_dim=0,
+        output_dim=1,
+        weight_loader=None,
+    )
+    layer.register_buffer("g_idx", groups)
+    layer.register_buffer(
+        "qzeros",
+        torch.full(
+            (count, n * bits // 32),
+            0x77777777,
+            dtype=torch.int32,
+        ),
+    )
+    kernel.process_weights_after_loading(layer)
+    layer.cuda()
+    x = torch.randint(-2, 3, (5, k), generator=gen)
+    dense = (codes.t() - (1 << (bits - 1))) * scales[groups].float()
+    actual = kernel.apply_weights(layer, x.half().cuda())
+    torch.testing.assert_close(actual.cpu(), (x.float() @ dense).half(), rtol=0, atol=0)

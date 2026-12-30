@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 
 from vllm.model_executor.kernels.linear import MPLinearKernel, MPLinearLayerConfig
@@ -11,9 +13,17 @@ from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layou
 from vllm.scalar_type import scalar_types
 
 from .kernel.w4a16_gemm import fl_triton_w4a16_gemm
+from .packed import (
+    GPTQ_ZERO_WORD,
+    SUPPORTED_GROUP_SIZES,
+    is_gptq_linear,
+    supports_wna16_platform,
+)
 from .repack import repack_uint4_kpacked_to_npacked
 from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
+_PACKED_INT4_ZERO = -2004318072  # 0x88888888 as signed int32
+_ACT_ORDER_TILE = 32
 TRITON_W4A16_SUPPORTED_GROUP_SIZES = (-1, 32, 64, 128, 256)
 
 
@@ -150,27 +160,124 @@ class FLWNA16LinearKernel(MPLinearKernel):
         return output.reshape(*x.shape[:-1], output_size)
 
 
+class _SortedGroupKernel(FLWNA16LinearKernel):
+    """Restore contiguous K groups and apply the same input permutation."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        _, _, zeros, groups = self._get_weight_params(layer)
+        # AutoGPTQ stores zero minus one in each nibble. uint4b8 uses zero=8.
+        if not torch.all(zeros == GPTQ_ZERO_WORD[4]):
+            raise ValueError("Noncanonical GPTQ zero points")
+        order = torch.argsort(groups, stable=True)
+        expected = (
+            torch.arange(len(order), device=order.device) // self.config.group_size
+        )
+        if not torch.equal(groups[order], expected):
+            raise ValueError("Incomplete activation-order scale groups")
+        layer.register_buffer("gptq_input_order", order, persistent=False)
+        self.w_zp_name = None
+        super().process_weights_after_loading(layer)
+        packed = getattr(layer, self.w_q_name)
+        packed.data = packed.data.index_select(0, order)
+
+    def apply_weights(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return super().apply_weights(
+            layer, x.index_select(-1, layer.gptq_input_order), bias
+        )
+
+
+class FLGPTQW4A16ActOrderLinearKernel(_SortedGroupKernel):
+    """Use replicated scales when a TP shard contains partial GPTQ groups."""
+
+    @classmethod
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
+        if (
+            not config.has_g_idx
+            or config.weight_type != scalar_types.uint4b8
+            or config.group_size not in SUPPORTED_GROUP_SIZES
+            or not is_gptq_linear(4)
+        ):
+            return False, "requires symmetric GPTQ with act-order and groups of 128"
+        return FLWNA16LinearKernel.can_implement(replace(config, has_g_idx=False))
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.config.partition_weight_shape[0] == self.config.full_weight_shape[0]:
+            return super().process_weights_after_loading(layer)
+
+        _, scales, zeros, groups = self._get_weight_params(layer)
+        num_groups = self.config.full_weight_shape[0] // self.config.group_size
+        if scales.shape[0] != num_groups or not torch.all(zeros == GPTQ_ZERO_WORD[4]):
+            raise ValueError(
+                "Expected replicated GPTQ scales and symmetric zero points"
+            )
+        ids = groups.cpu().long()
+        if ids.min() < 0 or ids.max() >= num_groups:
+            raise ValueError("Invalid GPTQ group index in input shard")
+        counts = ids.bincount(minlength=num_groups)
+        if counts.max() > self.config.group_size:
+            raise ValueError("Too many local channels in a GPTQ group")
+
+        # Only local channels contribute to the rank's partial product. Pad each
+        # scale group to GEMM tiles of 32 and encode padding weights as zero.
+        tiles = (counts + _ACT_ORDER_TILE - 1) // _ACT_ORDER_TILE
+        ends = (tiles * _ACT_ORDER_TILE).cumsum(0)
+        starts = ends - tiles * _ACT_ORDER_TILE
+        offsets = counts.cumsum(0) - counts
+        sorted_ids, order = ids.sort(stable=True)
+        slots = starts[sorted_ids] + torch.arange(len(ids)) - offsets[sorted_ids]
+        gather = torch.zeros(int(ends[-1]), dtype=torch.long)
+        gather[slots] = order
+        self.w_zp_name = None
+        FLWNA16LinearKernel.process_weights_after_loading(self, layer)
+        packed, scales, _, _ = self._get_weight_params(layer)
+        device = packed.device
+        padded = packed.new_full((len(gather), packed.shape[1]), _PACKED_INT4_ZERO)
+        padded.index_copy_(
+            0, slots.to(device), packed.index_select(0, order.to(device))
+        )
+        packed.data = padded
+        scales.data = scales.repeat_interleave(tiles.to(device), dim=0)
+        layer.register_buffer("gptq_input_order", gather.to(device), persistent=False)
+
+    def apply_weights(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if self.config.partition_weight_shape[0] == self.config.full_weight_shape[0]:
+            return super().apply_weights(layer, x, bias)
+        packed, scales, _, _ = self._get_weight_params(layer)
+        a = x.index_select(-1, layer.gptq_input_order)
+        y = fl_triton_w4a16_gemm(
+            a.reshape(-1, a.shape[-1]), packed, scales, None, _ACT_ORDER_TILE
+        )
+        y = y.reshape(*x.shape[:-1], y.shape[-1])
+        return y if bias is None else y + bias
+
+
 def register_fl_wna16_linear_kernel(registry: dict) -> bool:
     """
     Register the portable Triton WNA16 adapter for CUDA-shaped OOT devices.
     """
-    from vllm.platforms import PlatformEnum, current_platform
+    from vllm.platforms import PlatformEnum
 
-    if current_platform._enum != PlatformEnum.OOT:
-        return False
-
-    if getattr(current_platform, "device_type", None) != "cuda":
+    if not supports_wna16_platform():
         return False
 
     candidates = registry.setdefault(PlatformEnum.OOT, [])
 
-    if FLWNA16LinearKernel not in candidates:
-        candidates.insert(0, FLWNA16LinearKernel)
+    for kernel in (
+        FLWNA16LinearKernel,
+        FLGPTQW4A16ActOrderLinearKernel,
+    ):
+        if kernel not in candidates:
+            candidates.insert(0, kernel)
 
     return True
 
 
 __all__ = [
     "FLWNA16LinearKernel",
+    "FLGPTQW4A16ActOrderLinearKernel",
     "register_fl_wna16_linear_kernel",
 ]

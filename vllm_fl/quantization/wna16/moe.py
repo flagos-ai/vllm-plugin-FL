@@ -1,23 +1,27 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Select dispatched WNA16 experts for compressed-tensors MoE."""
+"""Select dispatched WNA16 experts for compressed-tensors and GPTQ MoE."""
+
+from functools import wraps
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+from vllm.model_executor.layers.quantization.utils.gptq_utils import (
+    get_dynamic_override,
+)
+
+from .packed import is_supported_gptq, supports_wna16_platform
+from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
 logger = init_logger(__name__)
 
 
 def _should_enable_wna16_moe() -> bool:
-    from vllm.platforms import PlatformEnum, current_platform
-
     from vllm_fl.dispatch import get_policy
-    from vllm_fl.utils import is_oot_enabled, use_flaggems_op
 
-    if (
-        current_platform._enum != PlatformEnum.OOT
-        or current_platform.device_type != "cuda"
-    ):
+    if not supports_wna16_platform():
         return False
 
     # An explicit dispatch order can select vendor or reference implementations
@@ -28,7 +32,7 @@ def _should_enable_wna16_moe() -> bool:
     return is_oot_enabled() and use_flaggems_op(op)
 
 
-def install_fl_wna16_moe_selector() -> bool:
+def _install_compressed_tensors_moe_selector() -> bool:
     """Install modular experts for the standard packed W4A16 scheme."""
     if not _should_enable_wna16_moe():
         return False
@@ -113,6 +117,57 @@ def install_fl_wna16_moe_selector() -> bool:
     scheme.process_weights_after_loading = process_weights_after_loading_fl
     scheme.apply = apply_fl
     return True
+
+
+def _install_gptq_moe_selector() -> None:
+    """Select a supported packed GPTQ expert method at model construction."""
+    original = AutoGPTQConfig.get_quant_method
+    if getattr(original, "_fl_wna16", False):
+        return
+
+    @wraps(original)
+    def select(config: AutoGPTQConfig, layer: torch.nn.Module, prefix: str):
+        if not isinstance(layer, RoutedExperts):
+            return original(config, layer, prefix)
+
+        use_fl = (
+            is_supported_gptq(config)
+            and get_dynamic_override(config, prefix) is None
+            and is_oot_enabled()
+            and use_flaggems_op("wna16_moe")
+        )
+        if use_fl:
+            from .moe_experts import FLPackedWNA16ActOrderExperts, FLPackedWNA16Experts
+
+            experts_cls = (
+                FLPackedWNA16ActOrderExperts
+                if config.desc_act
+                else FLPackedWNA16Experts
+            )
+            experts = experts_cls.select(layer, config.weight_bits, config.group_size)
+            if experts is not None:
+                logger.info_once(
+                    "Using %s for GPTQ INT%d MoE.",
+                    experts_cls.__name__,
+                    config.weight_bits,
+                )
+                return experts
+            logger.info_once(
+                "Using native vLLM GPTQ W%dA16 MoE selection.", config.weight_bits
+            )
+        return original(config, layer, prefix)
+
+    select._fl_wna16 = True
+    AutoGPTQConfig.get_quant_method = select
+
+
+def install_fl_wna16_moe_selector() -> bool:
+    """Install each selector independently, preserving explicit dispatch orders."""
+    installed = _install_compressed_tensors_moe_selector()
+    if supports_wna16_platform() and is_oot_enabled() and use_flaggems_op("wna16_moe"):
+        _install_gptq_moe_selector()
+        return True
+    return installed
 
 
 __all__ = ["install_fl_wna16_moe_selector"]
