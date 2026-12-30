@@ -1,0 +1,54 @@
+diff --git a/vllm_fl/ops/fused_moe/fused_moe_utils.py b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+--- a/vllm_fl/ops/fused_moe/fused_moe_utils.py
++++ b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+@@ -447,6 +447,8 @@
+         if glm52_int8_moe and 1024 <= num_tokens <= 2048:
+             gemm1_config = _METAX_GLM52_PREFILL_MOE_GEMM1_CONFIG
+             gemm2_config = _METAX_GLM52_PREFILL_MOE_GEMM2_CONFIG
++        elif glm52_int8_moe and num_tokens in (4096, 8192):
++            gemm1_config = _METAX_GLM52_PREFILL_MOE_GEMM1_CONFIG
+         elif glm52_int8_moe and num_tokens == 7:
+             gemm1_config = _METAX_GLM52_M7_MOE_GEMM1_CONFIG
+             gemm2_config = _METAX_GLM52_M7_MOE_GEMM2_CONFIG
+diff --git a/vllm_fl/patches/glm_moe_dsa_v024.py b/vllm_fl/patches/glm_moe_dsa_v024.py
+--- a/vllm_fl/patches/glm_moe_dsa_v024.py
++++ b/vllm_fl/patches/glm_moe_dsa_v024.py
+@@ -91,6 +91,38 @@
+         from vllm.distributed import get_tp_group
+
+         row_start, row_end = logits._glm52_rows
++        tp = get_tp_group()
++        if (
++            tp.world_size == 16
++            and indices.shape[0] >= 512
++            and indices.shape[0] % tp.world_size == 0
++            and indices.shape[1] == top_k == 2048
++            and indices.is_contiguous()
++            and num_rows == row_end - row_start == indices.shape[0] // tp.world_size
++        ):
++            import torch.distributed as dist
++
++            local = indices.new_empty((num_rows, top_k))
++            top_k_per_row_prefill(
++                logits,
++                starts[row_start:row_end],
++                ends[row_start:row_end],
++                local,
++                num_rows,
++                stride0,
++                stride1,
++                top_k,
++            )
++            dist.all_gather_into_tensor(indices, local, group=tp.device_group)
++            if not getattr(sharded_top_k_per_row_prefill, "_gather_logged", False):
++                sharded_top_k_per_row_prefill._gather_logged = True
++                print(
++                    f"GLM-5.2 Prefill TopK AllGather ran rank={tp.rank_in_group} "
++                    f"rows={indices.shape[0]} local_rows={num_rows}",
++                    flush=True,
++                )
++            return
++
+         # Every row has exactly one writer, so zero is the SUM identity.
+         indices.zero_()
+         if row_end > row_start:

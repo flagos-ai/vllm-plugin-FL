@@ -1,0 +1,367 @@
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py
+@@ -17,6 +17,9 @@
+ from vllm.v1.attention.backends.mla.flashmla_sparse import (
+     FlashMLASparseBackend,
+     FlashMLASparseImpl,
++)
++from vllm.v1.attention.backends.mla.sparse_utils import (
++    triton_convert_req_index_to_global_index,
+ )
+
+ from ..ops.flashmla import flash_mla_sparse_decode, flash_mla_sparse_fwd
+@@ -71,9 +74,53 @@
+     def __init__(self, *args, **kwargs) -> None:
+         super().__init__(*args, **kwargs)
+         self._sparse_decode_buffers = {}
++        self._writes_logical_topk = (
++            "indexer" not in kwargs or kwargs["indexer"] is not None
++        )
+         global _local_group
+         if _local_group is None:
+             _init_local_group()
++
++    def _forward_bf16_kv(self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata):
++        shared = self.topk_indices_buffer
++        if (
++            shared is None
++            or q.shape[0] not in (1, 14, 32)
++            or q.shape[1:] != (4, 576)
++            or topk_indices.shape[1] != 2048
++            or attn_metadata.max_query_len != 1
++            or attn_metadata.block_size != 64
++        ):
++            if self._writes_logical_topk and shared is not None:
++                shared._glm52_physical_topk = None
++            return super()._forward_bf16_kv(
++                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
++            )
++
++        # Consecutive skip layers read the logical map produced by the last
++        # indexer. A different metadata object can have a different block table.
++        previous = getattr(shared, "_glm52_physical_topk", None)
++        if (
++            self._writes_logical_topk
++            or previous is None
++            or previous[0] is not attn_metadata
++            or previous[1] != q.shape[0]
++        ):
++            mapped = triton_convert_req_index_to_global_index(
++                attn_metadata.req_id_per_token,
++                attn_metadata.block_table,
++                topk_indices,
++                BLOCK_SIZE=64,
++                NUM_TOPK_TOKENS=2048,
++                return_valid_counts=False,
++            )
++            shared._glm52_physical_topk = (attn_metadata, q.shape[0], mapped)
++        else:
++            mapped = previous[2]
++
++        # Both low-batch MetaX branches pass a static all_valid=False to the
++        # checked sparse kernel. Neither consumes the optional row counts.
++        return self._bf16_flash_mla_kernel(q, kv_c_and_k_pe_cache, mapped)
+
+     def _bf16_flash_mla_kernel(
+         self,
+@@ -86,7 +133,7 @@
+         kv_cache = kv_cache.view(-1, 1, kv_cache.shape[-1])
+
+         if num_tokens <= MAX_DECODE_ENTRY_TOKENS:
+-            if num_tokens == 25 and _local_size == 8 and num_heads * _local_size == 32:
++            if num_tokens == 32 and _local_size == 8 and num_heads * _local_size == 32:
+                 return self._sparse_decode_head_packing_kernel(
+                     q, kv_cache, topk_indices
+                 )
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py b/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
+@@ -468,3 +468,163 @@
+
+
+ CudaCommunicator.all_reduce = _compile_friendly_all_reduce
++
++"""Hierarchical reductions for the two GLM-5.2 decode nodes."""
++import json
++import os
++from pathlib import Path
++
++import torch
++
++_hier_owner = None
++_hier_local = None
++_hier_cross = None
++_hier_shards = {}
++_pair_receive = {}
++_hier_capture = None
++_hier_seen_shapes = set()
++_hier_replayed_shapes = set()
++_stock_reduce = CudaCommunicator.all_reduce
++_stock_prepare = CudaCommunicator.prepare_communication_buffer_for_model
++
++
++def _hier_note(event, **fields):
++    rank = dist.get_rank()
++    line = json.dumps(dict(event=event, rank=rank, pid=os.getpid(), **fields))
++    with Path(f"/var/log/glm52-pd/hier-ar-rank{rank}.jsonl").open("a") as f:
++        f.write(line + "\n")
++
++
++def _hier_eligible(owner, tensor):
++    return (owner is _hier_owner and tensor.ndim == 2 and tensor.shape[0] in (14, 32)
++            and tensor.shape[1] == 6144 and tensor.dtype == torch.bfloat16
++            and tensor.device == _hier_shards[tensor.shape[0]].device and tensor.is_contiguous())
++
++
++def _hier_sum(buf, shard, local, cross):
++    flat = buf.view(-1)
++    dist.reduce_scatter_tensor(shard, flat, op=dist.ReduceOp.SUM, group=local)
++    received = _pair_receive[buf.shape[0]]
++    dist.all_gather_into_tensor(received.view(-1), shard, group=cross)
++    torch.add(received[0], received[1], out=shard)
++    dist.all_gather_into_tensor(flat, shard, group=local)
++    return buf
++
++
++@torch.library.custom_op("glm52_hier::tp_sum_", mutates_args=("input_",))
++def _opaque_tp_sum(input_: torch.Tensor) -> None:
++    # Shape-based dispatch happens with real tensors, after Dynamo/Inductor dispatch.
++    if not _hier_eligible(_hier_owner, input_):
++        _stock_reduce(_hier_owner, input_)
++        return
++    b = input_.shape[0]
++    if _hier_capture is not None:
++        _hier_capture._glm52_sum_counts[b] = _hier_capture._glm52_sum_counts.get(b, 0) + 1
++    elif b not in _hier_seen_shapes and not torch.cuda.is_current_stream_capturing():
++        _hier_seen_shapes.add(b)
++        _hier_note("first_eager_shape", batch=b, shape=list(input_.shape))
++    _hier_sum(input_, _hier_shards[b], _hier_local, _hier_cross)
++
++
++@_opaque_tp_sum.register_fake
++def _opaque_tp_sum_fake(input_):
++    return None
++
++
++def _hier_reduce(self, input_):
++    if self is not _hier_owner:
++        return _stock_reduce(self, input_)
++    torch.ops.glm52_hier.tp_sum_.default(input_)
++    return input_
++
++
++def _hier_graph_evidence():
++    from vllm_fl.compilation.graph import Graph
++    original = Graph.graph
++    class HierGraph(original):
++        def capture_begin(self, *args, **kwargs):
++            global _hier_capture
++            original.capture_begin(self, *args, **kwargs)
++            self._glm52_sum_counts = {}
++            _hier_capture = self
++
++        def capture_end(self, *args, **kwargs):
++            global _hier_capture
++            try:
++                result = original.capture_end(self, *args, **kwargs)
++            finally:
++                _hier_capture = None
++            if self._glm52_sum_counts:
++                _hier_note("captured", graph=id(self), counts=self._glm52_sum_counts)
++            return result
++
++        def replay(self):
++            result = original.replay(self)
++            for b, calls in self._glm52_sum_counts.items():
++                if b not in _hier_replayed_shapes and os.path.isfile("/var/log/glm52-pd/hier-ar-accept-traffic"):
++                    # Only the first pertinent graph per shape fences its submitted work.
++                    torch.cuda.current_stream().synchronize()
++                    _hier_replayed_shapes.add(b)
++                    _hier_note("first_replay_completed", graph=id(self), batch=b, sums=calls, after_health=True)
++            return result
++    Graph.graph = HierGraph
++
++
++def _hier_prepare(self, model):
++    global _hier_owner, _hier_local, _hier_cross, _hier_shards
++    _stock_prepare(self, model)
++    from vllm.distributed import get_tp_group
++    tp = get_tp_group()
++    if self is not tp.device_communicator or _hier_owner is self:
++        return
++    from vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla import flashmla_sparse as mla
++    if _hier_owner is not None or torch.cuda.is_current_stream_capturing():
++        raise RuntimeError("Hierarchical TP16 initialization must run once before graph capture")
++    rank = dist.get_rank()
++    lr = torch.cuda.current_device()
++    host = os.environ["VLLM_HOST_IP"]
++    group = mla._local_group
++    members = list(range((rank // 8) * 8, (rank // 8 + 1) * 8))
++    if (dist.get_world_size() != 16 or tp.ranks != list(range(16)) or self.world_size != 16 or group is None
++            or dist.get_process_group_ranks(group) != members or mla._local_rank != rank % 8
++            or mla._local_size != 8 or lr != rank % 8 or host != (os.environ["D0_IP"] if rank < 8 else os.environ["D1_IP"])):
++        raise RuntimeError(f"Unexpected Decode TP16/MLA topology: rank={rank}, device={lr}, host={host}")
++    # Warm the already-existing local communicator before measuring the incremental pair-group footprint.
++    device = torch.device("cuda", lr)
++    warm = torch.full((32,6144), rank+1, dtype=torch.bfloat16, device=device)
++    shard = torch.empty(warm.numel() // 8, dtype=warm.dtype, device=device)
++    shards = {b: shard[:b * 6144 // 8] for b in (14,32)}
++    dist.reduce_scatter_tensor(shard, warm.view(-1), op=dist.ReduceOp.SUM, group=group)
++    dist.all_gather_into_tensor(warm.view(-1), shard, group=group)
++    torch.cuda.synchronize()
++    free_before = torch.cuda.mem_get_info()[0]
++    pair = None
++    for r in range(8):
++        ranks = [r, r+8]
++        created = dist.new_group(ranks, backend=tp.torch_distributed_backend)
++        if rank in ranks:
++            pair = created
++    pair_members = [rank % 8, rank % 8 + 8]
++    if dist.get_process_group_ranks(pair) != pair_members:
++        raise RuntimeError(f"Unexpected paired ranks on {rank}")
++    receive = torch.empty((2, shard.numel()), dtype=warm.dtype, device=device)
++    for b, piece in shards.items():
++        _pair_receive[b] = receive.flatten()[:2 * piece.numel()].view(2, -1)
++    for b in (14,32):
++        x = warm[:b]
++        x.fill_(rank+1)
++        y = _hier_sum(x, shards[b], group, pair)
++        if y is not x or not (y == 136).all().item():
++            raise RuntimeError(f"B{b} in-place TP16 hierarchical SUM failed during warmup on {rank}")
++    torch.cuda.synchronize()
++    free_after = torch.cuda.mem_get_info()[0]
++    _hier_local, _hier_cross, _hier_shards, _hier_owner = group, pair, shards, self
++    _hier_graph_evidence()
++    _hier_note("ready", host=host, local_rank=lr, local_members=members, pair_members=pair_members,
++               local_group_reused=True, workspace_bytes=shard.numel()*shard.element_size(),
++               pair_op="gather_add", pair_receive_bytes=receive.numel()*receive.element_size(),
++               eager_warmup_passed=[14,32], free_before_pair=free_before, free_after_pair=free_after)
++
++
++CudaCommunicator.prepare_communication_buffer_for_model = _hier_prepare
++CudaCommunicator.all_reduce = _hier_reduce
+diff --git a/vllm_fl/ops/fused_moe/fused_moe_utils.py b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+--- a/vllm_fl/ops/fused_moe/fused_moe_utils.py
++++ b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+@@ -36,6 +36,50 @@
+ # Set by the GLM-5.2 loader patch when W13 and its scales are stored with
+ # gate/up columns interleaved for the mctlass SwiGLU epilogue.
+ INTERLEAVED_W13 = False
++
++
++_NATIVE_W2_ENABLED = True
++_native_w2_by_device = {}
++
++
++def _try_glm52_native_w2(a, w, out, a_scale, w_scale, route, sorted_ids, expert_ids, padded):
++    from mctlassEx import FusedMoeGEMM
++
++    rows = a.shape[0]
++    if (rows not in (112, 256) or tuple(a.shape) != (rows, 128)
++            or tuple(w.shape) != (256, 6144, 128) or tuple(out.shape) != (rows // 8, 8, 6144)
++            or a_scale is None or tuple(a_scale.shape) != (rows, 1)
++            or w_scale is None or tuple(w_scale.shape) != (256, 6144, 1)
++            or tuple(route.shape) != (rows // 8, 8) or sorted_ids is None
++            or (a.dtype, w.dtype, out.dtype) != (torch.int8, torch.int8, torch.bfloat16)
++            or any(t.dtype != torch.float32 for t in (a_scale, w_scale, route))
++            or any(t.dtype != torch.int32 for t in (sorted_ids, expert_ids, padded))
++            or any(t.device != a.device or not t.is_contiguous()
++                   for t in (a, w, out, a_scale, w_scale, route, sorted_ids, expert_ids, padded))):
++        return False
++    device = a.device.index
++    if device not in _native_w2_by_device:
++        _native_w2_by_device[device] = FusedMoeGEMM(), {}
++    op, alignment = _native_w2_by_device[device]
++    view = out.view(rows, 1, 6144)
++    first_shape = rows not in alignment
++    if first_shape:
++        alignment[rows] = op.get_kernel_m(a, w, view, 256, rows, 6144, 128, 1, mul_weight=True)
++    if alignment[rows] != 16:
++        return False
++    try:
++        op(rows, 6144, 128, 256, sorted_ids.numel(), 1, a, w, view, a_scale, w_scale, None,
++           route.view(rows, 1), sorted_ids, expert_ids, padded, True, mul_weight=True)
++    finally:
++        # Its Python wrapper saves all tensor arguments on the handle. Clear the
++        # last layer references while retaining its validated native handle.
++        for name in ("A", "B", "C", "scale_a", "scale_b", "bias", "topk_weights", "token_ids",
++                     "expert_ids", "num_tokens_post_padded"):
++            setattr(op, name, None)
++    if first_shape:
++        rank = torch.distributed.get_rank()
++        print(f"GLM52 native routed W2 ran rank={rank} batch={rows // 8}", flush=True)
++    return True
+
+
+ def uses_interleaved_w13(w13: torch.Tensor) -> bool:
+@@ -496,7 +540,7 @@
+             and self._lora_context is None
+             and activation == MoEActivation.SILU
+             and expert_map is None
+-            and num_tokens in (14, 25, 64)
++            and num_tokens in (14, 32, 64)
+             and gemm1_config["BLOCK_SIZE_M"] == 16
+         )
+         if use_mctlass_swiglu:
+@@ -588,28 +632,38 @@
+             quantization_emulation=self.quantization_emulation,
+         )
+
+-        _invoke_fused_moe_triton_kernel(
+-            qintermediate_cache2,
+-            w2,
+-            intermediate_cache3,
+-            a2q_scale,
+-            self.w2_scale,
+-            topk_weights,
+-            sorted_token_ids,
+-            expert_ids,
+-            num_tokens_post_padded,
+-            not apply_router_weight_on_input,
+-            1,
+-            gemm2_config,
+-            compute_type=compute_type,
+-            use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+-            use_int8_w8a8=self.quant_config.use_int8_w8a8,
+-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
+-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
+-            per_channel_quant=self.per_act_token_quant,
+-            block_shape=self.block_shape,
+-            B_bias=self.w2_bias,
+-        )
++        native_w2 = (
++            _NATIVE_W2_ENABLED and glm52_int8_moe and use_mctlass_swiglu
++            and num_tokens in (14, 32) and top_k_num == 8 and gemm2_config["BLOCK_SIZE_M"] == 16
++            and self.block_shape is None and self.per_act_token_quant and self.w2_bias is None
++            and not apply_router_weight_on_input and _try_glm52_native_w2(
++                qintermediate_cache2, w2, intermediate_cache3, a2q_scale, self.w2_scale,
++                topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded,
++            )
++        )
++        if not native_w2:
++            _invoke_fused_moe_triton_kernel(
++                qintermediate_cache2,
++                w2,
++                intermediate_cache3,
++                a2q_scale,
++                self.w2_scale,
++                topk_weights,
++                sorted_token_ids,
++                expert_ids,
++                num_tokens_post_padded,
++                not apply_router_weight_on_input,
++                1,
++                gemm2_config,
++                compute_type=compute_type,
++                use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
++                use_int8_w8a8=self.quant_config.use_int8_w8a8,
++                use_int8_w8a16=self.quant_config.use_int8_w8a16,
++                use_int4_w4a16=self.quant_config.use_int4_w4a16,
++                per_channel_quant=self.per_act_token_quant,
++                block_shape=self.block_shape,
++                B_bias=self.w2_bias,
++            )
+
+         # LoRA w2: applied to intermediate_cache3 before moe_sum, using the
+         # unquantized intermediate_cache2 as the lora_a input.  Reuses the
