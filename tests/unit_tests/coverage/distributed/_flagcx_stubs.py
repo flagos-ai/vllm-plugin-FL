@@ -2,7 +2,7 @@
 """Shared CPU stubs for testing ``vllm_fl.distributed.kv_transfer`` modules.
 
 The modules under test import a large surface of vLLM internals plus the
-FlagCX wrapper (``plugin.interservice.flagcx_wrapper``) at import time.  None
+FlagCX device communicator at import time.  None
 of those are installed in the CPU test environment.  This helper installs the
 *minimum* leaf modules in ``sys.modules`` via ``monkeypatch.setitem`` so that
 ``vllm_fl.distributed.kv_transfer.flagcx_connector`` / ``...flagcx_stats``
@@ -10,7 +10,7 @@ execute their real code, with only the external boundaries stubbed:
 
 * every vLLM import used by the connector (``vllm.config``, parallel_state,
   kv_connector framework, attention/kv-cache spec classes, ...);
-* ``plugin.interservice.flagcx_wrapper.FLAGCXLibrary`` — the native FlagCX
+* ``vllm_fl.distributed.device_communicators.flagcx.FLAGCXLibrary`` — the native FlagCX
   library boundary (mocked with :class:`unittest.mock.Mock`);
 * ``torch.distributed`` is never touched: the connector only calls
   ``get_tensor_model_parallel_rank`` / ``get_tensor_model_parallel_world_size``
@@ -148,6 +148,16 @@ class FlagcxStubEnv:
                 self._connector_metadata = None
 
         # The native FlagCX boundary.
+        library = Mock(return_value=self.flagcx_lib)
+        setitem(
+            sys_modules_target(),
+            "vllm_fl.distributed.device_communicators.flagcx",
+            _leaf(
+                "vllm_fl.distributed.device_communicators.flagcx",
+                FLAGCXLibrary=library,
+                _flagcx_wheel_library=None,
+            ),
+        )
         setitem(
             sys_modules_target(),
             "plugin.interservice.flagcx_wrapper",
@@ -174,6 +184,15 @@ class FlagcxStubEnv:
             setitem,
             TransferTopology=_StubTransferTopology,
             get_current_attn_backends=lambda cfg: [],
+            get_current_attn_backends_and_specs=lambda cfg, kv, backends: (
+                backends,
+                None,
+                None,
+            ),
+            check_compressed_kernel_split=lambda cfg, kv, size: None,
+            sliding_window_transfer_blocks=lambda g: (
+                (g.window + g.block_size - 1) // g.block_size + 1 if g.window else 0
+            ),
         )
         setitem(
             sys_modules_target(),
@@ -188,6 +207,7 @@ class FlagcxStubEnv:
                 setitem,
                 KVConnectorBase_V1=KVConnectorBase_V1,
                 KVConnectorMetadata=object,
+                KVConnectorTransferResults=SimpleNamespace,
                 KVConnectorRole=SimpleNamespace(SCHEDULER="scheduler", WORKER="worker"),
                 SupportsHMA=object,
             ),
@@ -298,7 +318,7 @@ class FlagcxStubEnv:
             "vllm.v1.worker.utils",
             _leaf(
                 "vllm.v1.worker.utils",
-                select_common_block_size=lambda bs, backends: bs,
+                select_common_block_size=lambda bs, backends, specs, names: bs,
             ),
         )
         setitem(
@@ -398,7 +418,9 @@ class _StubTransferTopology:
 
 class _Group:
     def __init__(self, spec, layer_names):
-        self.kv_cache_spec = spec
+        self.kv_cache_specs = dict.fromkeys(layer_names, spec)
+        self.window = getattr(spec, "sliding_window", None)
+        self.block_size = getattr(spec, "block_size", 16)
         self.layer_names = layer_names
 
 
@@ -470,5 +492,11 @@ def make_kv_cache_config(
         groups = [_Group(_FullSpec(), ["model.layers.0.self_attn.attn"])]
     return SimpleNamespace(
         kv_cache_groups=groups,
+        transfer_groups=tuple(groups),
+        transfer_group_ids=tuple(range(len(groups))),
+        transfer_group_index_by_layer={
+            name: i for i, group in enumerate(groups) for name in group.layer_names
+        },
+        select_transfer_block_ids=lambda ids: tuple(ids),
         has_mamba_layers=has_mamba,
     )

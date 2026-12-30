@@ -295,13 +295,13 @@ class TestRegisterWiring:
         fl.register()
         assert os.environ["VLLM_MOE_SKIP_PADDING"] == "0"
 
-    def test_tsingmicro_defaults_to_v1_runner(self, monkeypatch):
+    def test_tsingmicro_does_not_override_runner(self, monkeypatch):
         import os
 
         monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
         self._vendor(monkeypatch, "tsingmicro")
         fl.register()
-        assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0"
+        assert "VLLM_USE_V2_MODEL_RUNNER" not in os.environ
 
     def test_multiproc_method_defaults_to_spawn(self, monkeypatch):
         import os

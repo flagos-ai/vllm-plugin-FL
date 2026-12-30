@@ -216,6 +216,43 @@ class TestPairingStacks:
         finally:
             d.disable_io_dump()
 
+    @pytest.mark.parametrize("raise_inside", [False, True])
+    def test_limited_nested_call_preserves_parent(self, tmp_path, raise_inside):
+        from vllm_fl.dispatch.manager import OpManager
+
+        def call(fn, x):
+            return OpManager._call_with_hooks(None, "nested", fn, (x,), {})
+
+        def inner(x):
+            if raise_inside:
+                raise RuntimeError("inner")
+            return x + 2
+
+        def outer(x):
+            if raise_inside:
+                with pytest.raises(RuntimeError, match="inner"):
+                    call(inner, x)
+            else:
+                assert call(inner, x).item() == 3
+            return x + 10
+
+        d.enable_io_dump(
+            str(tmp_path),
+            ops=["nested"],
+            max_calls=1,
+            with_values=True,
+            with_metas=True,
+            with_print=False,
+            with_torch_funcs=False,
+        )
+        try:
+            assert call(outer, torch.ones(1)).item() == 11
+        finally:
+            d.disable_io_dump()
+        (output,) = tmp_path.rglob("*_output.pt")
+        assert output.name == "call_1_output.pt"
+        assert torch.load(output, weights_only=True)["result"].item() == 11
+
     def test_dump_output_without_pairing_warns(self, caplog):
         """_dump_output logs a warning and returns when pairing is absent."""
         with caplog.at_level(logging.WARNING, logger="vllm_fl.dispatch.io_dump"):

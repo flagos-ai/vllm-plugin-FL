@@ -430,9 +430,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # rc1's runner owns the phase: batch composition alone cannot tell
         # initial prefill from a later chunk or a prefix-cache hit.
         attn_state = getattr(common_attn_metadata, "attn_state", None)
-        if attn_state is None and getattr(
-            self.vllm_config, "use_v2_model_runner", False
-        ):
+        if attn_state is None:
             attn_state = get_ascend_v2_attention_state(
                 common_attn_metadata,
                 seq_lens,
@@ -440,10 +438,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 getattr(self.speculative_config, "method", None),
             )
         assert attn_state is not None, "Ascend metadata requires an attention state"
-        if (
-            getattr(self.vllm_config, "use_v2_model_runner", False)
-            and attn_state == AscendAttentionState.DecodeOnly
-        ):
+        if attn_state == AscendAttentionState.DecodeOnly:
             query_start_loc_cpu, seq_lens = pad_ascend_v2_decode_metadata(
                 common_attn_metadata, query_start_loc_cpu, seq_lens
             )

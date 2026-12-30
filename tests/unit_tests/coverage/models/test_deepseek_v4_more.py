@@ -1345,6 +1345,8 @@ def _real_vllm_config(
 
     hf_config = SimpleNamespace(
         compress_ratios=compress_ratios,
+        layer_types=[f"layer_{i}" for i in range(len(compress_ratios))],
+        compress_rates={f"layer_{i}": ratio for i, ratio in enumerate(compress_ratios)},
         num_hidden_layers=1,
         sliding_window=128,
         index_topk=64,

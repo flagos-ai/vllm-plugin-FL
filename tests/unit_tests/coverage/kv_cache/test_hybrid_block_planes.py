@@ -43,7 +43,6 @@ def _install_stubs():
     ifaces = SimpleNamespace(
         AttentionSpec=type("AttentionSpec", (), {"__init__": None}),
         MambaSpec=type("MambaSpec", (), {"__init__": None}),
-        UniformTypeKVCacheSpecs=type("UniformTypeKVCacheSpecs", (), {"__init__": None}),
     )
     models = _Spec("vllm.model_executor.models", ModelRegistry=SimpleNamespace())
     math_utils = _Spec("vllm.utils.math_utils", cdiv=lambda a, b: -(-a // b))
@@ -57,7 +56,6 @@ def _install_stubs():
         "vllm.v1.kv_cache_interface",
         AttentionSpec=ifaces.AttentionSpec,
         MambaSpec=ifaces.MambaSpec,
-        UniformTypeKVCacheSpecs=ifaces.UniformTypeKVCacheSpecs,
     )
     stubs = {
         "vllm": _Spec("vllm"),

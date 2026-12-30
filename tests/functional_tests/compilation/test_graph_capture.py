@@ -70,19 +70,13 @@ class TestWeakRefTensors:
 
     def test_weak_ref_tensors_function(self):
         """Test weak_ref_tensors function exists."""
-        try:
-            from vllm_fl.compilation.graph import weak_ref_tensors
+        from vllm_fl.compilation.graph import weak_ref_tensors
 
-            assert weak_ref_tensors is not None
-        except Exception:
-            pytest.skip("weak_ref_tensors not available")
+        assert weak_ref_tensors is not None
 
     def test_weak_ref_tensors_with_cuda_tensor(self, device):
         """Test weak_ref_tensors with GPU tensor."""
-        try:
-            from vllm_fl.compilation.graph import weak_ref_tensors
-        except Exception:
-            pytest.skip("weak_ref_tensors not available")
+        from vllm_fl.compilation.graph import weak_ref_tensors
 
         tensor = torch.randn(4, 8, device=device)
         result = weak_ref_tensors(tensor)
@@ -173,10 +167,7 @@ class TestGraphCacheManagement:
 
     def test_graph_entry_storage(self):
         """Test storing graph entries in cache."""
-        try:
-            from vllm_fl.compilation.graph import GraphEntry
-        except Exception:
-            pytest.skip("GraphEntry not available")
+        from vllm_fl.compilation.graph import GraphEntry
 
         @dataclass(frozen=True)
         class MockBatchDescriptor:

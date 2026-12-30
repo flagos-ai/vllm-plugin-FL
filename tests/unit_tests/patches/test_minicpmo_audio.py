@@ -35,7 +35,9 @@ def unpatched_info(monkeypatch):
 def _budget(info, limits):
     model_config = SimpleNamespace(
         max_model_len=2048,
-        get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=False),
+        get_multimodal_config=lambda: SimpleNamespace(
+            enable_mm_embeds=False, is_mm_embeds_enabled=lambda modality: False
+        ),
     )
     info.ctx = SimpleNamespace(model_config=model_config)
     info.allowed_mm_limits = limits
@@ -101,3 +103,12 @@ def test_preserves_native_override(unpatched_info):
     MiniCPMOProcessingInfo.get_mm_max_tokens_per_item = native
     assert patch_minicpmo_audio_budget() is False
     assert MiniCPMOProcessingInfo.get_mm_max_tokens_per_item is native
+
+
+def test_preserves_legacy_audio_size(unpatched_info, monkeypatch):
+    monkeypatch.setattr(
+        unpatched_info, "get_max_audio_tokens", lambda: 175, raising=False
+    )
+    assert patch_minicpmo_audio_budget() is True
+    limits = {"image": 0, "video": 0, "audio": 1}
+    assert _budget(unpatched_info, limits).mm_max_toks_per_item == {"audio": 175}

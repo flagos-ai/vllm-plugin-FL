@@ -21,6 +21,10 @@ logger = init_logger(__name__)
 
 
 class CommunicatorFL(DeviceCommunicatorBase):
+    @staticmethod
+    def _create_flagcx_communicator(group, device):
+        return PyFlagcxCommunicator(group=group, device=device)
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -47,7 +51,7 @@ class CommunicatorFL(DeviceCommunicatorBase):
         )
         self.pyflagcx_comm: Optional[PyFlagcxCommunicator] = None
         if self.world_size > 1:
-            self.pyflagcx_comm = PyFlagcxCommunicator(
+            self.pyflagcx_comm = self._create_flagcx_communicator(
                 group=self.cpu_group,
                 device=self.device,
             )

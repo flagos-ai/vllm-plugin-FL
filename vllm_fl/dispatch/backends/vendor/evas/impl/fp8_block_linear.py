@@ -17,7 +17,7 @@ import logging
 
 import torch
 
-from vllm.model_executor.kernels.linear import Fp8BlockScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8.block_base import Fp8BlockLinearKernel
 
 from ..local.e4m3 import dequant_e4m3, quant_act_per_block
 from ..local.gems_ops import get_gems_op
@@ -127,7 +127,7 @@ def _dequant_reference(
     return torch.matmul(a, w.t()).to(out_dtype)
 
 
-class EvasFp8BlockScaledMMLinearKernel(Fp8BlockScaledMMLinearKernel):
+class EvasFp8BlockScaledMMLinearKernel(Fp8BlockLinearKernel):
     """Block-scaled FP8 linear kernel served by the evas W8A8 Triton GEMM."""
 
     # The activation quantizer is invoked here rather than by the base class:

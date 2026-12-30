@@ -79,7 +79,9 @@ def test_only_optional_load_hints_change_on_real_upstream_jit(
             "_prefill_logits",
             "qsa_select_paged_decode",
             "qsa_select_paged_prefill",
-            "_expand_qsa_indices_kernel",
+            "qsa_selected_tokens"
+            if hasattr(module, "qsa_selected_tokens")
+            else "_expand_qsa_indices_kernel",
         )
     }
     old_hashes = {name: kernel.cache_key for name, kernel in kernels.items()}

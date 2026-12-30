@@ -44,7 +44,7 @@ from datetime import datetime
 from statistics import mean
 
 # total runs for each case
-RUNS = 4
+RUNS = 3
 
 # skip first N runs
 SKIP_FIRST = 1

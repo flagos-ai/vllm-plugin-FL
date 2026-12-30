@@ -184,8 +184,10 @@ def fixture(
     config.inductor_compile_config = {}
     config.splitting_ops = split
     config.use_inductor_graph_partition = inductor
-    # vLLM 0.32 fields read by CompilationConfig.__post_init__ (the stub
+    # vLLM 0.36 fields read by CompilationConfig.__post_init__ (the stub
     # executes upstream's real defaults).
+    config.cudagraph_copy_inputs = False
+    config.encoder_cudagraph_max_token_budget = 5120
     config.cudagraph_mm_encoder = False
     config.encoder_cudagraph_token_budgets = []
     config.encoder_cudagraph_max_vision_items_per_batch = 0
@@ -730,7 +732,7 @@ def test_actual_fx_all_reduce_partition_excludes_graph_wrapper():
 
 
 def run_actual_load_model_dispatch_guard(device, mode, warmup):
-    runner = node(SOURCE / "vllm_fl/worker/model_runner.py", "ModelRunnerFL")
+    runner = node(SOURCE / "vllm_fl/worker/worker.py", "WorkerFL")
     load = next(
         item for item in runner.body if getattr(item, "name", None) == "load_model"
     )
@@ -757,7 +759,11 @@ def run_actual_load_model_dispatch_guard(device, mode, warmup):
             "__builtins__": {**vars(builtins), "__import__": dispatch_import},
             "current_platform": SimpleNamespace(device_type=device),
             "CompilationMode": Mode,
-            "self": SimpleNamespace(compilation_config=SimpleNamespace(mode=mode)),
+            "self": SimpleNamespace(
+                vllm_config=SimpleNamespace(
+                    compilation_config=SimpleNamespace(mode=mode)
+                )
+            ),
         },
     )
 

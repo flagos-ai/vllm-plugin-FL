@@ -262,9 +262,6 @@ class _VllmStubTree:
         self._leaf("vllm.utils.math_utils", cdiv=lambda a, b: -(-a // b))
         self._leaf(
             "vllm.utils.torch_utils",
-            is_quantized_kv_cache=lambda dtype: (
-                isinstance(dtype, str) and dtype not in ("auto", "bf16", "fp16")
-            ),
         )
         backend_mod = self._leaf(
             "vllm.v1.attention.backend",
@@ -305,7 +302,13 @@ class _VllmStubTree:
             "vllm.v1.attention.ops.merge_attn_states",
             merge_attn_states=lambda *a, **k: None,
         )
-        self._leaf("vllm.v1.kv_cache_interface", AttentionSpec=object)
+        self._leaf(
+            "vllm.v1.kv_cache_interface",
+            is_quantized_kv_cache=lambda dtype: (
+                isinstance(dtype, str) and dtype not in ("auto", "bf16", "fp16")
+            ),
+            AttentionSpec=object,
+        )
 
         # vllm.triton_utils.triton is set after the fake triton module below
         # is built, so both impl/quantization.py (direct ``import triton``)

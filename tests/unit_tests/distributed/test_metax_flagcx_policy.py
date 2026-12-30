@@ -80,7 +80,8 @@ def test_requested_metax_flagcx_cannot_silently_fall_back(
     cls.body = [
         node
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("__init__", "_create_flagcx_communicator")
     ]
 
     class Base:
@@ -195,68 +196,48 @@ def test_only_metax_flagcx_adds_opaque_collective_boundary(
 
 
 @pytest.mark.parametrize(
-    "vendor,device,backend,v2,expected",
+    "vendor,device,backend,expected",
     [
         (
             "metax",
             "cuda",
             "flagcx",
-            True,
             "vllm_fl.distributed.metax_communicator.MetaxCommunicatorFL",
         ),
         (
             "metax",
             "cuda",
-            "flagcx",
-            False,
-            "vllm_fl.distributed.communicator.CommunicatorFL",
-        ),
-        (
-            "metax",
-            "cuda",
-            "flagcx",
-            None,
-            "vllm_fl.distributed.communicator.CommunicatorFL",
-        ),
-        (
-            "metax",
-            "cuda",
             "nccl",
-            True,
             "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator",
         ),
         (
             "nvidia",
             "cuda",
             "flagcx",
-            True,
             "vllm_fl.distributed.communicator.CommunicatorFL",
         ),
         (
             "mthreads",
             "musa",
             "flagcx",
-            True,
             "vllm_fl.distributed.communicator.CommunicatorFL",
         ),
         (
             "ascend",
             "npu",
             "flagcx",
-            True,
             "vllm_fl.distributed.communicator.CommunicatorFL",
         ),
         (
             "iluvatar",
             "cuda",
             "flagcx",
-            True,
             "vllm_fl.dispatch.backends.vendor.iluvatar.communicator.IluvatarCommunicatorFL",
         ),
     ],
 )
 def test_resolved_metax_v2_flagcx_selects_cuda_graph_bridge(
-    vendor, device, backend, v2, expected
+    vendor, device, backend, expected
 ):
     path = ROOT / "vllm_fl/platform.py"
     cls = next(
@@ -271,9 +252,7 @@ def test_resolved_metax_v2_flagcx_selects_cuda_graph_bridge(
         and node.name == "get_device_communicator_cls"
     )
     method.decorator_list = []
-    namespace = _compile(
-        [method], path, {"_metax_uses_v2_runner": lambda: v2, "logger": Mock()}
-    )
+    namespace = _compile([method], path, {"logger": Mock()})
     platform = SimpleNamespace(
         vendor_name=vendor, device_type=device, dist_backend=backend
     )

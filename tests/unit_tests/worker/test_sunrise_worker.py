@@ -47,7 +47,6 @@ def worker_module(monkeypatch):
             self.local_rank = local_rank
             self.rank = rank
             self.distributed_init_method = "tcp://127.0.0.1:12345"
-            self.use_v2_model_runner = getattr(cfg, "use_v2_model_runner", False)
 
         def _init_workspace_and_model_runner(self):
             events.append("runner")
@@ -225,12 +224,8 @@ def test_other_platforms_cannot_use_sunrise_worker(worker_module):
     assert worker_module.events == []
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_runner_selection_preserves_the_native_config(
-    worker_module, monkeypatch, use_v2
-):
+def test_runner_selection_preserves_the_native_config(worker_module, monkeypatch):
     state = worker_module
-    state.config.use_v2_model_runner = use_v2
     native_runner = Mock(return_value="v1_runner")
     v2_runner = Mock(return_value="v2_runner")
     for name, attr, runner in (
@@ -242,10 +237,6 @@ def test_runner_selection_preserves_the_native_config(
         monkeypatch.setitem(sys.modules, module.__name__, module)
     worker = state.module.SunriseWorker(state.config)
     worker.device = "ptpu:0"
-    assert worker.use_v2_model_runner is use_v2
-    assert worker._make_model_runner() == ("v2_runner" if use_v2 else "v1_runner")
-    selected, unselected = (
-        (v2_runner, native_runner) if use_v2 else (native_runner, v2_runner)
-    )
-    selected.assert_called_once_with(state.config, worker.device)
-    unselected.assert_not_called()
+    assert worker._make_model_runner() == "v2_runner"
+    v2_runner.assert_called_once_with(state.config, worker.device)
+    native_runner.assert_not_called()

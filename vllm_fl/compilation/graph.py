@@ -15,7 +15,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
 from vllm.forward_context import (
@@ -31,7 +30,6 @@ if TYPE_CHECKING:
     from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
 
 logger = init_logger(__name__)
-
 
 # FL-specific: platform-agnostic weak_ref_tensors
 def _weak_ref_npu_tensor(value: Any) -> Any:
@@ -326,13 +324,9 @@ def make_metax_graph_wrapper(
     graph_runtime: Any | None = None,
 ) -> "CUDAGraphWrapper | GraphWrapper":
     """Build the wrapper from the config passed by the upstream compiler."""
-    if vllm_config.use_v2_model_runner:
-        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
 
-        return CUDAGraphWrapper(runnable, vllm_config, runtime_mode, cudagraph_options)
-    return GraphWrapper(
-        runnable, vllm_config, runtime_mode, cudagraph_options, graph_runtime
-    )
+    return CUDAGraphWrapper(runnable, vllm_config, runtime_mode, cudagraph_options)
 
 
 class GraphWrapper:
@@ -455,8 +449,6 @@ class GraphWrapper:
                 self.runtime_mode.name,
                 entry.batch_descriptor,
             )
-        # validate that cudagraph capturing is legal at this point.
-        validate_cudagraph_capturing_enabled()
 
         # FL-specific (txda only): TXDA needs one eager warmup iteration
         # before capture so flaggems/triton kernels are compiled and their

@@ -65,13 +65,41 @@ device_overrides:
     cases:
       - qwen3_6/27b_tp2_eager
       - qwen3_6/27b_tp2_graph
-      - qwen3_6/35b_a3b_tp2_eager
-      - qwen3_6/35b_a3b_tp2_graph
+      - qwen4/35b_a3b_tp2_eager
+      - qwen4/35b_a3b_tp2_graph
     llm:
       max_model_len: 262144
     serve:
       stream: true
       max_tokens: 1024
+    override_groups:
+      # Reuse Qwen3.6's TP2 modes, inference prompts and online gate cases.
+      # Only H20 runs these cases with the Qwen4 checkpoint and parsers.
+      - cases:
+          - qwen4/35b_a3b_tp2_eager
+          - qwen4/35b_a3b_tp2_graph
+        base_model: qwen3_6
+        llm:
+          model: "/data/models/Qwen/Qwen4-35B-A3B"
+          pipeline_parallel_size: null
+          disable_custom_all_reduce: null
+          max_num_seqs: 128
+          gpu_memory_utilization: 0.90
+          trust_remote_code: true
+          enable_prefix_caching: true
+          enable_flashinfer_autotune: false
+          kv_cache_dtype: nvfp4
+          attention_config:
+            indexer_kv_dtype: fp8
+        serve:
+          served_model_name: "Qwen4-35B-A3B"
+          extra_args:
+            - "--no-enable-flashinfer-autotune"
+            - "--enable-auto-tool-choice"
+            - "--tool-call-parser"
+            - "qwen4"
+            - "--reasoning-parser"
+            - "qwen4"
 
 # Features not supported on this platform.
 # Test cases whose model name contains any of these strings will be skipped.
@@ -110,14 +138,7 @@ a100:
       exclude: []
     unit:
       include: "*"
-      # Excluded pending upstream reconciliation of the #689 forward-sync
-      # merge, which paired the 0.4.0-line registry implementation (native
-      # present -> skip fallback, no _libs) with #615's fallback-behavior
-      # tests, and carried 0.28-targeted musa tests onto the 0.32 stack.
-      exclude:
-        - test_op_schema_registry.py
-        - test_musa_collective_splitting.py
-        - test_musa_accelerator_patch.py
+      exclude: []
     benchmark:
       pr:
         enabled: true
@@ -131,42 +152,42 @@ h20:
   tests:
     unit:
       include: "*"
-      # Same #689-reconciliation excludes as a100 (see above); the registry
-      # pair also failed h20-only before the rebase (dsw-worker Hopper
-      # specificity, bisection 11-03) — tracked with the upstream owner.
-      exclude:
-        - test_op_schema_registry.py
-        - test_musa_collective_splitting.py
-        - test_musa_accelerator_patch.py
+      exclude: []
     e2e:
       pr:
         inference:
-          qwen3_6: ["27b_tp2_eager", "35b_a3b_tp2_graph"]
+          qwen3_6: ["27b_tp2_eager"]
+          qwen4: ["35b_a3b_tp2_graph"]
         serving:
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
+          qwen4:
             - "35b_a3b_tp2_eager"
             - "35b_a3b_tp2_graph"
         concurrent:
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
+          qwen4:
             - "35b_a3b_tp2_eager"
             - "35b_a3b_tp2_graph"
       nightly:
         inference:
-          qwen3_6: ["27b_tp2_eager", "35b_a3b_tp2_graph"]
+          qwen3_6: ["27b_tp2_eager"]
+          qwen4: ["35b_a3b_tp2_graph"]
         serving:
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
+          qwen4:
             - "35b_a3b_tp2_eager"
             - "35b_a3b_tp2_graph"
         concurrent:
           qwen3_6:
             - "27b_tp2_eager"
             - "27b_tp2_graph"
+          qwen4:
             - "35b_a3b_tp2_eager"
             - "35b_a3b_tp2_graph"
     timeouts:

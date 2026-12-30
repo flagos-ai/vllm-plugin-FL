@@ -10,6 +10,7 @@ GPU functional tests.
 
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -442,42 +443,74 @@ def test_worker_build_transfer_params_empty_remote_skips(worker_env):
         worker.shutdown()
 
 
-def test_worker_build_transfer_params_group_count_mismatch_skips(worker_env):
-    """A local/remote KV-group count mismatch logs and skips the request."""
+@pytest.mark.parametrize(
+    ("local", "remote", "message"),
+    [
+        ([[1]], [[1], [2]], "KV group count mismatch"),
+        ([[1], [2]], [[1], [2]], "KV group count mismatch"),
+        ([[1]], [[1, 2, 3]], "insufficient local blocks"),
+    ],
+)
+def test_worker_rejects_invalid_block_plan(worker_env, local, remote, message):
     fc = worker_env.fc
     worker = worker_env.make_worker(role="kv_producer")
     try:
-        send_meta = fc.SendBlockMeta(
-            p_req_id="p1",
-            transfer_id="t1",
-            local_block_ids=[[1]],
-            ready=threading.Event(),
-        )
-        agent_meta = _agent_meta(fc, req_blocks={"d1": ("t1", [[1], [2]])})
-        src, dst, sizes = worker._build_transfer_params(
-            [("d1", send_meta)], agent_meta, [], []
-        )
-        assert (src, dst, sizes) == ([], [], [])
+        send_meta = fc.SendBlockMeta("p1", "t1", local, threading.Event())
+        agent_meta = _agent_meta(fc, req_blocks={"d1": ("t1", remote)})
+        with pytest.raises(ValueError, match=f"d1.*{message}"):
+            worker._build_transfer_params([("d1", send_meta)], agent_meta, [], [])
     finally:
         worker.shutdown()
 
 
-def test_worker_build_transfer_params_local_shorter_skips(worker_env):
-    """Fewer local blocks than remote blocks logs and skips the request."""
+@pytest.mark.parametrize("invalid", [[[5], [6]], [[5, 6]]])
+def test_sender_rejects_mixed_batch_before_writing(worker_env, monkeypatch, invalid):
+    """A valid descriptor before a bad request must never reach FlagCX."""
     fc = worker_env.fc
     worker = worker_env.make_worker(role="kv_producer")
     try:
-        send_meta = fc.SendBlockMeta(
-            p_req_id="p1",
-            transfer_id="t1",
-            local_block_ids=[[1]],
-            ready=threading.Event(),
+        socket = Mock()
+        monkeypatch.setattr(fc, "make_zmq_socket", lambda *args: socket)
+        worker.kv_caches_base_addr = [1000]
+        worker.block_len_per_layer = [64]
+        worker.kv_block_len_per_layer = [64]
+        worker.registered_layer_names = ["layer"]
+        worker.registered_layer_indices = [0]
+        worker.registered_group_indices = [0]
+        pending = worker.reqs_need_send.reqs
+        for tid, block in (("a", 1), ("b", 2)):
+            pending[tid] = fc.SendBlockMeta(tid, tid, [[block]], threading.Event())
+            pending[tid].ready.set()
+        meta = _agent_meta(
+            fc,
+            req_blocks={"valid": ("a", [[4]]), "invalid": ("b", invalid)},
+            kv_caches_base_addr=[5000],
+            block_lens=[64],
+            kv_block_lens=[64],
+            registered_layer_names=["layer"],
+            registered_layer_indices=[0],
+            registered_group_indices=[0],
         )
-        agent_meta = _agent_meta(fc, req_blocks={"d1": ("t1", [[1, 2, 3]])})
-        src, dst, sizes = worker._build_transfer_params(
-            [("d1", send_meta)], agent_meta, [], []
-        )
-        assert (src, dst, sizes) == ([], [], [])
+
+        def send():
+            worker._sender_worker(b"id", worker._encoder.encode(meta), "inproc://test")
+
+        send()
+        write = worker_env.flagcx_lib.flagcxP2pBatchWriteSync
+        socket.send_multipart.assert_called_once_with((b"id", fc.TRANS_ERROR))
+        write.assert_not_called()
+        assert not worker.finished_sending_reqs.set
+        assert set(pending) == {"a", "b"}
+        assert all(not m.sent_ranks and not m.active_ranks for m in pending.values())
+
+        # Retrying with an empty destination for b still transfers a exactly once.
+        meta.req_blocks["invalid"] = ("b", [[]])
+        send()
+        socket.send_multipart.assert_called_with((b"id", fc.TRANS_DONE))
+        write.assert_called_once()
+        assert write.call_args.args[1:] == ([1064], [5256], [64])
+        assert worker.finished_sending_reqs.set == {"a", "b"}
+        assert not pending
     finally:
         worker.shutdown()
 
@@ -699,7 +732,10 @@ def test_worker_receive_kv_error_reply_records_failure(worker_env):
 
         asyncio.run(run())
         assert worker.xfer_stats.data["num_failed_recvs"] == [1]
-        assert "d2" not in worker.finished_recving_reqs.set
+        assert "d2" not in worker._pull_pending
+        results = worker.get_transfer_results()
+        assert results.finished_recving == results.failed_recving == {"d2"}
+        assert not worker.get_transfer_results().failed_recving
     finally:
         worker.shutdown()
 
@@ -733,3 +769,20 @@ def test_agent_metadata_msgspec_roundtrip(worker_env):
     assert restored.req_blocks == {"d1": ("t1", [[1, 2], [3]])}
     assert restored.kv_caches_base_addr == [100, 200]
     assert restored.registered_group_indices == [0, 1]
+
+
+def test_failed_peer_drains_with_last_peer(worker_env):
+    import asyncio
+
+    worker = worker_env.make_worker(role="kv_consumer")
+    try:
+        worker._pull_pending["d"] = 2
+        asyncio.run(worker._finish_pull(["d"], failed=True))
+        interim = worker.get_transfer_results()
+        assert not interim.finished_recving and not interim.failed_recving
+        asyncio.run(worker._finish_pull(["d"], failed=False))
+        results = worker.get_transfer_results()
+        assert results.finished_recving == results.failed_recving == {"d"}
+        assert not worker._pull_pending and not worker._pull_failed
+    finally:
+        worker.shutdown()

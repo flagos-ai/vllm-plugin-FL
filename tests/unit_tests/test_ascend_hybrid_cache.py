@@ -6,7 +6,7 @@ import pytest
 import torch
 
 pytest.importorskip("vllm.v1.kv_cache_interface")
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_fl.kv_cache.ascend.hybrid import (
     dense_attention_view,
@@ -17,7 +17,7 @@ from vllm_fl.kv_cache.ascend.hybrid import (
 
 @pytest.mark.parametrize("existing_padding", [None, 8192, 16384])
 def test_attention_only_stage_uses_global_hybrid_page_size(existing_padding):
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=4,
         num_kv_heads=2,
         head_size=128,
@@ -39,7 +39,7 @@ def test_dense_state_views_share_attention_key_pages(num_blocks):
     page_bytes = conv_bytes + 2 * state_bytes
     raw = torch.zeros(num_blocks * page_bytes, dtype=torch.uint8)
     conv, state = dense_mamba_views(raw, shapes, dtypes, num_blocks)
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=1,
         num_kv_heads=8,
         head_size=4,

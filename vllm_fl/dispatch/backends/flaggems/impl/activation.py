@@ -39,10 +39,20 @@ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
     ):
         return musa_silu_and_mul(x)
 
-    from flaggems_vllm import silu_and_mul as gems_silu_and_mul
-
     d = x.shape[-1] // 2
     x1, x2 = x[..., :d], x[..., d:]
+    if (
+        getattr(current_platform, "vendor_name", None) == "nvidia"
+        and x.device.type == "cuda"
+        and x.dtype == torch.bfloat16
+        and not (torch.is_grad_enabled() and x.requires_grad)
+    ):
+        from .nvidia_activation import silu_and_mul_bf16
+
+        return silu_and_mul_bf16(x1, x2)
+
+    from flaggems_vllm import silu_and_mul as gems_silu_and_mul
+
     return gems_silu_and_mul(x1, x2)
 
 

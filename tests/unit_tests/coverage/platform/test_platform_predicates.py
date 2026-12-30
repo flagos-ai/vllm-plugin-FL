@@ -55,51 +55,6 @@ def platform_stub(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _metax_uses_v2_runner
-# ---------------------------------------------------------------------------
-
-
-class TestMetaxUsesV2Runner:
-    """The V2-runner probe reads the live global vLLM config."""
-
-    def test_true_when_config_reports_v2(self, monkeypatch):
-        fake_config_mod = SimpleNamespace(
-            get_current_vllm_config_or_none=lambda: SimpleNamespace(
-                use_v2_model_runner=True
-            )
-        )
-        import sys as _sys
-        from types import ModuleType
-
-        fake = ModuleType("vllm.config")
-        fake.get_current_vllm_config_or_none = (
-            fake_config_mod.get_current_vllm_config_or_none
-        )
-        monkeypatch.setitem(_sys.modules, "vllm.config", fake)
-        assert pl._metax_uses_v2_runner() is True
-
-    def test_false_when_no_config(self, monkeypatch):
-        import sys as _sys
-        from types import ModuleType
-
-        fake = ModuleType("vllm.config")
-        fake.get_current_vllm_config_or_none = lambda: None
-        monkeypatch.setitem(_sys.modules, "vllm.config", fake)
-        assert pl._metax_uses_v2_runner() is False
-
-    def test_false_when_v1_runner(self, monkeypatch):
-        import sys as _sys
-        from types import ModuleType
-
-        fake = ModuleType("vllm.config")
-        fake.get_current_vllm_config_or_none = lambda: SimpleNamespace(
-            use_v2_model_runner=False
-        )
-        monkeypatch.setitem(_sys.modules, "vllm.config", fake)
-        assert pl._metax_uses_v2_runner() is False
-
-
-# ---------------------------------------------------------------------------
 # _vllm_c_available
 # ---------------------------------------------------------------------------
 
@@ -465,14 +420,12 @@ class TestBackendSelection:
         platform_stub.dist_backend = "flagcx"
         platform_stub.vendor_name = "kunlunxin"
         platform_stub.device_type = "xpu"
-        monkeypatch.setattr(pl, "_metax_uses_v2_runner", lambda: False)
         path = pl.PlatformFL.get_device_communicator_cls.__func__(platform_stub)
         assert path.endswith("distributed.communicator.CommunicatorFL")
 
     def test_communicator_flagcx_metax_v2(self, platform_stub, monkeypatch):
         platform_stub.dist_backend = "flagcx"
         platform_stub.vendor_name = "metax"
-        monkeypatch.setattr(pl, "_metax_uses_v2_runner", lambda: True)
         path = pl.PlatformFL.get_device_communicator_cls.__func__(platform_stub)
         assert path.endswith("metax_communicator.MetaxCommunicatorFL")
 
@@ -480,7 +433,6 @@ class TestBackendSelection:
         platform_stub.dist_backend = "flagcx"
         platform_stub.vendor_name = "amd"
         platform_stub.device_type = "cuda"
-        monkeypatch.setattr(pl, "_metax_uses_v2_runner", lambda: False)
         path = pl.PlatformFL.get_device_communicator_cls.__func__(platform_stub)
         assert path.endswith("cuda_flagcx_communicator.CudaFlagcxCommunicatorFL")
 

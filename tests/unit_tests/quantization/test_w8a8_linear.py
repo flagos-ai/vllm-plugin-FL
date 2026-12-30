@@ -18,9 +18,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear import (
-    Int8ScaledMMLinearLayerConfig,
-)
 from vllm.platforms import PlatformEnum
 
 from vllm_fl.quantization.w8a8 import linear
@@ -52,7 +49,7 @@ def test_w8a8_linear_accepts_only_canonical_dynamic_token_scheme(
     expected,
     message,
 ):
-    config = Int8ScaledMMLinearLayerConfig(
+    config = linear.Int8LinearLayerConfig(
         is_channelwise=channelwise,
         is_static_input_scheme=static_input,
         input_symmetric=input_symmetric,
@@ -164,14 +161,14 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
     flag_gems.scaled_mm = fake_scaled_mm
     monkeypatch.setitem(sys.modules, "flag_gems", flag_gems)
 
-    kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
-    kernel.layer_param_names = [
-        "weight",
-        "weight_scale",
-        "input_scale",
-        "input_zero_point",
-        "azp_adj",
-    ]
+    monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
+    monkeypatch.setattr(linear, "use_flaggems_op", lambda _: True)
+    kernel = linear.FLW8A8DynamicLinearKernel(
+        linear.Int8LinearLayerConfig(
+            is_channelwise=True, is_static_input_scheme=False, input_symmetric=True
+        ),
+        ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"],
+    )
     layer = SimpleNamespace(
         weight=weight,
         weight_scale=weight_scale,
@@ -235,14 +232,14 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     layer.register_parameter("input_zero_point", None)
     layer.register_parameter("azp_adj", None)
 
-    kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
-    kernel.layer_param_names = [
-        "weight",
-        "weight_scale",
-        "input_scale",
-        "input_zero_point",
-        "azp_adj",
-    ]
+    monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
+    monkeypatch.setattr(linear, "use_flaggems_op", lambda _: True)
+    kernel = linear.FLW8A8DynamicLinearKernel(
+        linear.Int8LinearLayerConfig(
+            is_channelwise=True, is_static_input_scheme=False, input_symmetric=True
+        ),
+        ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"],
+    )
     kernel.process_weights_after_loading(layer)
 
     assert layer.weight.shape == (4, 3)

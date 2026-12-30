@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+from vllm.config.compilation import PassConfig
+from vllm.config.utils import hash_config
 
 from vllm_fl.platform import PlatformFL
 
@@ -22,6 +24,22 @@ def config_for_platform(backend="inductor", mode=CompilationMode.VLLM_COMPILE):
     compilation = CompilationConfig(
         backend=backend,
         mode=mode,
+        # The full engine resolves runtime defaults before hashing. This
+        # stand-alone fixture configures its pass choices explicitly.
+        ir_enable_torch_wrap=False,
+        use_inductor_graph_partition=False,
+        pass_config=PassConfig(
+            fuse_norm_quant=False,
+            fuse_act_quant=False,
+            fuse_attn_quant=False,
+            fuse_allreduce_rms=False,
+            enable_qk_norm_rope_fusion=False,
+            fuse_rope_kvcache_cat_mla=False,
+            fuse_act_padding=False,
+            fuse_mla_dual_rms_norm=False,
+            fuse_rope_kvcache=False,
+            fuse_qk_norm_rope_kvcache=False,
+        ),
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         compile_sizes=[1, 8],
         inductor_compile_config={
@@ -126,12 +144,12 @@ def test_codegen_version_invalidates_cache_without_mutating_user_config(
     PlatformFL.check_and_update_config(config)
     assert config.additional_config is user
     assert user == {"customer_option": [1, 3]}
-    first_hash = config.compilation_config.compute_hash()
+    first_hash = hash_config(config.compilation_config)
     PlatformFL.check_and_update_config(config)
-    assert config.compilation_config.compute_hash() == first_hash
+    assert hash_config(config.compilation_config) == first_hash
     monkeypatch.setenv("FL_GCU_PRESERVE_DTYPE_CODEGEN", "0")
     PlatformFL.check_and_update_config(config)
-    assert config.compilation_config.compute_hash() != first_hash
+    assert hash_config(config.compilation_config) != first_hash
 
 
 def test_other_vendor_does_not_change_additional_config(monkeypatch):
@@ -200,9 +218,9 @@ def test_codegen_cache_preserves_existing_callable_pass(monkeypatch):
     options["post_grad_custom_post_pass"] = user_pass
     simulate_platform(monkeypatch, "enflame")
     PlatformFL.check_and_update_config(config)
-    initial_hash = config.compilation_config.compute_hash()
+    initial_hash = hash_config(config.compilation_config)
     graph = object()
     options["post_grad_custom_post_pass"](graph)
     assert calls == [graph]
     PlatformFL.check_and_update_config(config)
-    assert config.compilation_config.compute_hash() == initial_hash
+    assert hash_config(config.compilation_config) == initial_hash

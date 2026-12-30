@@ -31,16 +31,35 @@ op_backends:
     - reference
 
 flagos_blacklist:
-  # FlagGems master (6fe7709e7717) with Triton 3.6 cannot lower E8M0
-  # storage operations used by Humming MXFP8/MXFP4 scales. Keep the
-  # native implementations for padding, scalar fill, and advanced indexing.
+  # Use Torch to avoid a malformed Autograd key even in direct use_gems calls.
+  # https://github.com/flagos-ai/FlagGems/issues/13061
+  - index_backward
+  # Some tuned im2col tiles leave vision outputs unwritten without raising.
+  # https://github.com/flagos-ai/FlagGems/issues/13067
+  # https://github.com/flagos-ai/FlagGems/issues/5224
+  - im2col
+  # Keep out-of-place mul on ATen pending diagnosis of the Qwen4 CUDA Graph
+  # replay fault. In-place mul_ stays on FlagGems.
+  # https://github.com/flagos-ai/FlagGems/issues/13090
+  - mul
+  # Use native padding, fill and indexing for MXFP8/MXFP4 scale storage
+  # because Triton cannot lower E8M0 pointers.
+  # https://github.com/flagos-ai/FlagGems/issues/13062
+  # https://github.com/flagos-ai/FlagTree/issues/2115
   - pad
   - constant_pad_nd
   - fill_scalar_
-  # FlagGems master (6fe7709e) infers int64 for floating arange arguments without an
+  # An earlier FlagGems build inferred int64 for floating arange arguments without an
   # explicit dtype. NaViT position-bin boundaries then become all zeros,
   # corrupting MiniCPM-V 4.7 image and video embeddings.
   - arange_start
+  # Preserve the default NVIDIA correctness exclusions when opting into
+  # Hopper attention. See nvidia.yaml for the affected shapes and dtypes.
+  - topk
+  - _scaled_dot_product_attention_math
+  - maximum
+  - true_divide
+  - scatter_
   # Inherited exclusions: current per-item correctness evidence is pending.
   - index_put_
   - index_put

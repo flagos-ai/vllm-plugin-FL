@@ -2,7 +2,6 @@
 
 """Contract tests for the FL adaptation of vLLM v0.28.0 GPUWorker."""
 
-import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -191,15 +190,15 @@ def test_worker_keeps_target_lifecycle_contract():
     assert not missing, f"WorkerFL is missing v0.28.0 methods: {missing}"
 
 
-def test_worker_selects_v1_or_v2_model_runner():
+def test_worker_uses_only_upstream_runner_api():
     import inspect
 
     from vllm_fl.worker.worker import WorkerFL
 
     source = inspect.getsource(WorkerFL.init_device)
     assert "GPUModelRunnerV2" in source
-    assert "vllm_fl.worker.model_runner" in source
-    assert "ModelRunnerFL" in source
+    assert "vllm_fl.worker.model_runner" not in source
+    assert "vllm.v1.worker.gpu.model_runner" in source
 
 
 def test_platform_accepts_v2_model_runner(monkeypatch):
@@ -227,7 +226,6 @@ def test_platform_accepts_v2_model_runner(monkeypatch):
             cudagraph_mode=CUDAGraphMode.NONE,
         ),
         attention_config=None,
-        use_v2_model_runner=True,
     )
 
     PlatformFL.check_and_update_config(vllm_config)
@@ -266,32 +264,17 @@ def test_gcu_v2_dispatch_warmup_follows_successful_model_load(monkeypatch, fail_
     )
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_gcu_worker_constructs_selected_runner(monkeypatch, use_v2):
+def test_gcu_worker_constructs_native_runner(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    # Importing the shared v0.28 runner imports the graph adapter. On a
-    # CPU-only test host, use PyTorch's always-importable CUDA graph class
-    # for this factory-only contract; no graph or device operation is run.
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_platform, "device_type", "cuda", raising=False)
     from vllm_fl.dispatch.backends.vendor.gcu.worker import model_runner_v2
     from vllm_fl.dispatch.backends.vendor.gcu.worker.worker import WorkerGCU
-    from vllm_fl.worker import model_runner
 
     factory = Mock(return_value=object())
-    module, name = (
-        (model_runner_v2, "GPUModelRunnerFLV2")
-        if use_v2
-        else (model_runner, "ModelRunnerFL")
-    )
-    monkeypatch.setattr(module, name, factory)
+    monkeypatch.setattr(model_runner_v2, "GPUModelRunnerFLV2", factory)
     config, device = object(), object()
-    worker = SimpleNamespace(
-        use_v2_model_runner=use_v2, vllm_config=config, device=device
-    )
+    worker = SimpleNamespace(vllm_config=config, device=device)
     result = WorkerGCU._make_model_runner(worker)
     assert result is factory.return_value
     factory.assert_called_once_with(config, device)
@@ -312,29 +295,6 @@ def test_v2_initializes_uva_before_upstream_buffers(monkeypatch):
     assert events == ["uva", ("config", "device")]
 
 
-def test_compat_does_not_hide_transitive_import_error(monkeypatch):
-    from vllm_fl.dispatch.backends.vendor.iluvatar.patches import worker_compat
-
-    monkeypatch.setattr(worker_compat, "apply_worker_symbols_032", lambda: None)
-
-    def broken(name):
-        raise ModuleNotFoundError("missing dependency", name="unrelated_dependency")
-
-    monkeypatch.setattr(importlib, "import_module", broken)
-    with pytest.raises(ModuleNotFoundError, match="missing dependency"):
-        worker_compat.apply_import_compat()
-
-
-def test_compat_preserves_existing_old_module(monkeypatch):
-    from vllm_fl.dispatch.backends.vendor.iluvatar.patches import worker_compat
-
-    calls = []
-    monkeypatch.setattr(worker_compat, "apply_worker_symbols_032", lambda: None)
-    monkeypatch.setattr(importlib, "import_module", lambda name: calls.append(name))
-    worker_compat.apply_import_compat()
-    assert calls == ["vllm.model_executor.layers.batch_invariant"]
-
-
 def test_vendor_update_config_synchronizes_worker_and_runner(monkeypatch):
     import vllm.config
 
@@ -351,37 +311,6 @@ def test_vendor_update_config_synchronizes_worker_and_runner(monkeypatch):
     assert worker.vllm_config.model_config is new_config
     with pytest.raises(ValueError, match="not supported"):
         worker.update_config({"unsupported": {}})
-
-
-def test_compat_aliases_missing_module_and_is_idempotent(monkeypatch):
-    import sys
-
-    from vllm_fl.dispatch.backends.vendor.iluvatar.patches import worker_compat
-
-    old = "vllm.model_executor.layers.batch_invariant"
-    new = "vllm.model_executor.determinism.batch_invariant"
-    replacement = SimpleNamespace(init_batch_invariance=object())
-    calls = []
-    monkeypatch.delitem(sys.modules, old, raising=False)
-    # Ensure pytest restores the real module after this test mutates the alias.
-    monkeypatch.setitem(sys.modules, old, None)
-    monkeypatch.setattr(worker_compat, "apply_worker_symbols_032", lambda: None)
-
-    def load(name):
-        calls.append(name)
-        if name == old:
-            module = sys.modules.get(old)
-            if module is None:
-                raise ModuleNotFoundError(name, name=old)
-            return module
-        assert name == new
-        return replacement
-
-    monkeypatch.setattr(importlib, "import_module", load)
-    worker_compat.apply_import_compat()
-    worker_compat.apply_import_compat()
-    assert sys.modules[old] is replacement
-    assert calls == [old, new, old]
 
 
 def test_worker_installs_pipeline_after_base_initialization(monkeypatch):
@@ -443,11 +372,9 @@ def test_shared_v2_route_preserves_upstream_for_other_platforms(vendor):
 
 
 @pytest.mark.parametrize("vendor", [False, True])
-@pytest.mark.parametrize("v2,pooling", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("pooling", [False, True])
 @pytest.mark.parametrize("last_rank", [False, True])
-def test_pooling_pipeline_state_is_consumed(
-    monkeypatch, vendor, v2, pooling, last_rank
-):
+def test_pooling_pipeline_state_is_consumed(monkeypatch, vendor, pooling, last_rank):
     import inspect
     from contextlib import nullcontext
     from unittest.mock import Mock
@@ -468,7 +395,7 @@ def test_pooling_pipeline_state_is_consumed(
 
     def execute(*args):
         assert not runner.pending
-        runner.pending = v2 and pooling
+        runner.pending = pooling
         return None if last_rank else module.IntermediateTensors({})
 
     def pool():
@@ -479,7 +406,6 @@ def test_pooling_pipeline_state_is_consumed(
     runner.execute_model, runner.pool = execute, pool
     instance = SimpleNamespace(
         model_runner=runner,
-        use_v2_model_runner=v2,
         _pp_send_work=[],
         annotate_profile=lambda _: nullcontext(),
         vllm_config=SimpleNamespace(
@@ -491,9 +417,49 @@ def test_pooling_pipeline_state_is_consumed(
     for _ in range(2):
         assert method(instance, SimpleNamespace(total_num_scheduled_tokens=1)) is None
         assert not runner.pending
-    assert runner.calls == (2 if v2 and pooling else 0)
+    assert runner.calls == (2 if pooling else 0)
     assert group.isend_tensor_dict.call_count == (0 if last_rank else 2)
     if not last_rank:
         handles = group.isend_tensor_dict.return_value
         assert instance._pp_send_work == (handles[1:] if vendor else handles)
         handles[-1].wait.assert_called_once()
+
+
+@pytest.mark.parametrize("last_rank", [False, True])
+@pytest.mark.parametrize("pooling", [False, True])
+@pytest.mark.parametrize("seqs,tokens", [(32, 128), (64, 16)])
+def test_warmup_sampler_follows_pipeline_rank(
+    monkeypatch, last_rank, pooling, seqs, tokens
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import vllm.distributed
+
+    from vllm_fl.worker.runtime import _warmup_sampler
+
+    monkeypatch.setattr(
+        vllm.distributed,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=last_rank),
+    )
+    hidden = object() if last_rank else None
+    runner = Mock(is_pooling_model=pooling)
+    runner._dummy_run.return_value = None, hidden
+    worker = SimpleNamespace(
+        model_runner=runner,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=seqs, max_num_batched_tokens=tokens
+        ),
+    )
+    _warmup_sampler(worker)
+    if pooling:
+        runner._dummy_run.assert_not_called()
+    else:
+        runner._dummy_run.assert_called_once_with(
+            num_tokens=min(seqs, tokens), skip_eplb=True
+        )
+    if last_rank and not pooling:
+        runner._dummy_sampler_run.assert_called_once_with(hidden_states=hidden)
+    else:
+        runner._dummy_sampler_run.assert_not_called()

@@ -12,7 +12,7 @@ from functools import wraps
 import numpy as np
 import torch
 
-from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from . import kv_zeroer
 
@@ -131,13 +131,7 @@ def translate_mamba_copy_buffers(copy_bufs) -> None:
 
 def _mamba_tensors(kv_cache_config, kv_caches):
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        for name in group.layer_names:
-            layer_spec = (
-                spec.kv_cache_specs[name]
-                if isinstance(spec, UniformTypeKVCacheSpecs)
-                else spec
-            )
+        for name, layer_spec in group.kv_cache_specs.items():
             if isinstance(layer_spec, MambaSpec):
                 # The real 0.28 runner returns an int8 page tensor here; the
                 # bound layer's conv/SSM views share this backing storage.
@@ -213,6 +207,11 @@ def apply_mamba_copy_gcu_patch() -> None:
         return
     from vllm.v1.worker import mamba_utils
 
-    from vllm_fl.worker.model_runner import ModelRunnerFL
+    # The native 0.36 runner uses MambaSpecDecodeGPUContext. It does
+    # not upload the legacy host-side copy table these hooks translate.
+    if not hasattr(mamba_utils, "do_mamba_copy_block"):
+        return
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    _install_mamba_hooks(ModelRunnerFL, mamba_utils)
+    if hasattr(GPUModelRunner, "_get_mamba_bufs"):
+        _install_mamba_hooks(GPUModelRunner, mamba_utils)

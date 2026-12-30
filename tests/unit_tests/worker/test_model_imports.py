@@ -29,8 +29,9 @@ MODEL_IMPORTS = [
         ["MixtralForCausalLM"],
     ),
     (
-        "vllm.model_executor.models.qwen2_moe",
-        ["Qwen2MoeForCausalLM"],
+        # vLLM 0.36 registers Qwen2MoeForCausalLM via the Transformers backend.
+        "vllm.model_executor.models.transformers",
+        ["TransformersMoEForCausalLM"],
     ),
     (
         "vllm.model_executor.models.qwen3_moe",

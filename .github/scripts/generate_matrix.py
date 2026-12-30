@@ -219,9 +219,11 @@ def check_model_paths(
         print(f"[check-models] {status}: {model}/{case} -> {model_path}")
         if not exists:
             message = f"{model}/{case} requires model path: {model_path}"
+            config_path = f"tests/models/{model}/{case}.yaml"
+            if not (REPO_ROOT / config_path).is_file():
+                config_path = f"tests/platforms/{platform}.yaml"
             print(
-                f"::error file=tests/models/{model}/{case}.yaml,"
-                f"title=Missing test model::{message}",
+                f"::error file={config_path},title=Missing test model::{message}",
                 file=sys.stderr,
             )
             missing += 1
@@ -268,6 +270,7 @@ def load_changed_files(path: str) -> list[str] | None:
 def filter_e2e_by_changes(
     entries: list[dict],
     changed_files: list[str],
+    platform: str,
 ) -> list[dict]:
     """Narrow the e2e matrix when only model config files changed.
 
@@ -298,10 +301,21 @@ def filter_e2e_by_changes(
 
     print(f"[filter] Only model configs changed, affected: {sorted(affected_models)}")
 
+    from tests.utils.platform_config import PlatformConfig
+
     filtered: list[dict] = []
     for entry in entries:
+        config = PlatformConfig.load(platform, device=entry["device"])
         cases = json.loads(entry["cases"])
-        kept = [c for c in cases if c["model"] in affected_models]
+        kept = []
+        for case in cases:
+            model = case["model"]
+            overrides = config.get_device_case_overrides(model, case["case"])
+            if (
+                model in affected_models
+                or overrides.get("base_model") in affected_models
+            ):
+                kept.append(case)
         if kept:
             filtered.append({**entry, "cases": json.dumps(kept, separators=(",", ":"))})
     return filtered
@@ -484,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.changed_files and ci_stage != "pr":
         changed = load_changed_files(args.changed_files)
         if changed:
-            e2e_matrix = filter_e2e_by_changes(e2e_matrix, changed)
+            e2e_matrix = filter_e2e_by_changes(e2e_matrix, changed, args.platform)
 
     e2e_json = json.dumps(e2e_matrix, separators=(",", ":"))
     functional_json = json.dumps(functional_matrix, separators=(",", ":"))

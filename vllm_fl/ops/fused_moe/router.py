@@ -10,13 +10,15 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     rocm_aiter_grouped_topk,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask as _get_padding_mask,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     FusedTopKBiasRouter,
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
-    _get_padding_mask,
     fused_topk as upstream_fused_topk,
 )
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
@@ -337,6 +339,20 @@ class GroupedTopKRouterFL(GroupedTopKRouter):
             routed_scaling_factor=self.routed_scaling_factor,
             e_score_correction_bias=self.e_score_correction_bias,
         )
+
+        # FL providers do not accept is_padding. Match vLLM's post-routing
+        # mask without changing the provider ABI or the valid token rows.
+        if getattr(self, "masks_padding", getattr(self, "skip_padding", False)):
+            padding = _get_padding_mask(router_logits.shape[0])
+            if padding is not None:
+                topk_weights = topk_weights.masked_fill(padding[:, None], 0)
+                from vllm.platforms import current_platform
+
+                # Only providers with invalid-route handling can receive -1.
+                # Other providers need a valid gather index even for zero weights.
+                vendor = getattr(current_platform, "vendor_name", None)
+                masked_id = -1 if vendor in ("nvidia", "metax") else 0
+                topk_ids = topk_ids.masked_fill(padding[:, None], masked_id)
 
         return topk_weights, topk_ids
 

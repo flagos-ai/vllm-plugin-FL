@@ -3,9 +3,8 @@
 
 The shim replaces the V2 runner's _compute_slot_mappings_kernel, which
 FlagTree's XPU backend cannot lower because its padding program returns early
-after emitting tensor work. These tests cover the patch mechanics; the
-rewritten kernel's numerical equivalence is verified on hardware, since
-compiling it requires the XPU Triton backend.
+after emitting tensor work. The CPU doubles below exercise the
+patch and the kernel's indexing arithmetic independently of device compilation.
 """
 
 import sys
@@ -142,3 +141,74 @@ def test_rewritten_kernel_keeps_the_upstream_signature(fake_block_table, stub_tr
         "PAD_ID",
         "TRITON_BLOCK_SIZE",
     ]
+
+
+@pytest.mark.parametrize(
+    "cp_size,rank,expected",
+    [
+        (1, 0, [12, 13, 14, 15, 16, 17]),
+        (2, 0, [12, 13, -1, -1, 14, 15]),
+        (2, 1, [-1, -1, 12, 13, -1, -1]),
+    ],
+)
+def test_slot_mapping_with_padding_and_mixed_groups(
+    stub_triton, monkeypatch, cp_size, rank, expected
+):
+    """Run the patched kernel body with CPU-backed Triton pointer operations."""
+    import numpy as np
+
+    tl = stub_triton.tl
+    memory = np.full(256, -99, dtype=np.int64)
+
+    def bind(offset, values):
+        memory[offset : offset + len(values)] = values
+        return offset
+
+    def load(index, mask=True, other=0):
+        if np.ndim(index) == 0:
+            if 56 <= index < 67:
+                return np.bool_(memory[index])
+            return memory[index]
+        # Mask before indexing. A dummy request has no block-table row.
+        return np.where(mask, memory[np.where(mask, index, 0)], other)
+
+    def store(index, values, mask):
+        memory[index[mask]] = np.broadcast_to(values, mask.shape)[mask]
+
+    tl.load, tl.store, tl.arange, tl.where = load, store, np.arange, np.where
+    tl.num_programs = lambda dim: 3
+    tl.program_id = lambda dim: program[dim]
+    monkeypatch.setattr(
+        sys.modules["vllm.v1.worker.gpu.buffer_utils"],
+        "_load_ptr",
+        lambda addr, dtype: memory[addr],
+    )
+    kernel = block_table_compat._build_kernel()
+    # Two real table rows, but only row 1 is scheduled. The last token is
+    # from a dummy request and positions beyond it are padding.
+    bind(80, [8, 9, 3, 4])
+    for group in range(3):
+        for batch in range(3):
+            program = (group, batch)
+            kernel(
+                10,
+                bind(0, [1, -1]),
+                bind(8, [0, 6, 7]),
+                bind(16, [0, 1, 2, 3, 4, 5, 9999]),
+                bind(32, [80] * 3),
+                bind(40, [2] * 3),
+                bind(48, [4] * 3),
+                bind(56, [1, 1, 0]),
+                bind(64, [1, 0, 0]),
+                128,
+                10,
+                rank,
+                cp_size,
+                2,
+                -1,
+                4,
+            )
+    np.testing.assert_array_equal(
+        memory[128:158].reshape(3, 10),
+        [expected + [-1] * 4, [12, 13, 14, 15, 16, 17] + [-1] * 4, [-1] * 10],
+    )

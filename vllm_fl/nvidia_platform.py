@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 
-"""FL runtime integration with the native vLLM 0.32 CUDA platform."""
+"""FL runtime integration with the native vLLM CUDA platform."""
 
 import os
 from typing import TYPE_CHECKING

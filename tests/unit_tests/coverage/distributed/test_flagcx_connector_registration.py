@@ -140,7 +140,7 @@ class TestSyncBlockSizeWithKernel:
         try:
             worker.block_size = 16
 
-            def select(block_size, backends):
+            def select(block_size, backends, specs, names):
                 return 4
 
             worker.vllm_config.cache_config.block_size = 16
@@ -170,14 +170,9 @@ class TestSyncBlockSizeWithKernel:
 class TestRegisterKvCaches:
     def _worker(self, env, role="kv_both", spec=None):
         if spec is not None:
-            group = type(
-                "G",
-                (),
-                {
-                    "kv_cache_spec": spec,
-                    "layer_names": ["model.layers.0.self_attn.attn"],
-                },
-            )()
+            from tests.unit_tests.coverage.distributed._flagcx_stubs import _Group
+
+            group = _Group(spec, ["model.layers.0.self_attn.attn"])
             config = make_kv_cache_config(groups=[group])
         else:
             config = make_kv_cache_config()
@@ -214,10 +209,8 @@ class TestRegisterKvCaches:
             assert worker.registered_layer_indices == [0, 1]
             assert worker.registered_group_indices == [0, 0]
             assert len(registrations) == 1  # shared storage
-            # blocks-first halves: kv_block_len = block_len // 2
-            assert worker.kv_block_len_per_layer[0] == (
-                worker.block_len_per_layer[0] // 2
-            )
+            # LBHNC keeps K and V together for each head.
+            assert worker.kv_block_len_per_layer[0] == (worker.block_len_per_layer[0])
             assert worker.rpc_port == 12345
             assert worker.kv_cache_device == shared.device
         finally:
@@ -290,52 +283,17 @@ class TestRegisterKvCaches:
         finally:
             worker.shutdown()
 
-    def test_mixed_devices_assert(self, worker_env):
-        """Regions on different devices fail the device-consistency check."""
-
-        class _Region:
-            """Namespace region view: only device/ptr/stride matter here."""
-
-            def __init__(self, device, data_ptr=0, stride=64, element_size=1):
-                self.device = device
-                self._ptr = data_ptr
-                self._stride = stride
-                self._elem = element_size
-
-            def data_ptr(self):
-                return self._ptr
-
-            def stride(self, dim):
-                return self._stride
-
-            def element_size(self):
-                return self._elem
-
-            def untyped_storage(self):
-                class _Storage:
-                    def __init__(self, addr, nbytes):
-                        self._addr = addr
-                        self._nbytes = nbytes
-
-                    def data_ptr(self):
-                        return self._addr
-
-                    def nbytes(self):
-                        return self._nbytes
-
-                return _Storage(self._ptr, self._stride)
-
-        worker = self._worker(worker_env, role="kv_both")
+    def test_mixed_devices_rejected_before_registration(self, worker_env):
+        worker = self._worker(worker_env)
         try:
-            worker.kv_topo = _Topo()
-            cpu_a = _Region(torch.device("cpu"))
-            cpu_b = _Region(torch.device("meta"))
-            with pytest.raises(AssertionError):
+            first, second = (f"model.layers.{i}.self_attn.attn" for i in range(2))
+            worker._layer_specs[second] = worker._layer_specs[first]
+            worker._layer_group_indices[second] = 0
+            with pytest.raises(ValueError, match="share a device"):
                 worker.register_kv_caches(
-                    {
-                        "model.layers.0.self_attn.attn": [cpu_a, cpu_b],
-                    }
+                    {first: _layer_cache(), second: _layer_cache().to("meta")}
                 )
+            worker_env.flagcx_lib.flagcxP2pRegister.assert_not_called()
         finally:
             worker.shutdown()
 

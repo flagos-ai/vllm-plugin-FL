@@ -17,6 +17,61 @@ import torch.nn.functional as F
 pytestmark = [pytest.mark.gpu, pytest.mark.flaggems]
 
 
+@pytest.mark.parametrize(
+    "has_api, aggregate, preferred, expected",
+    [
+        (True, True, True, False),
+        (True, False, True, True),
+        (True, None, True, False),
+        (False, False, True, False),
+        (True, True, False, False),
+        (True, True, None, None),
+    ],
+)
+def test_pointwise_store_selection(
+    monkeypatch, has_api, aggregate, preferred, expected
+):
+    from flaggems_vllm.utils import codegen_config_utils
+    from triton.language import core
+
+    from vllm_fl.patches.nvidia_gems import configure_pointwise_codegen
+
+    config = SimpleNamespace()
+    if preferred is not None:
+        config.prefer_block_pointer = preferred
+    monkeypatch.setattr(codegen_config_utils, "get_codegen_config", lambda: config)
+    pointer = SimpleNamespace(__triton_aggregate__=aggregate)
+    if aggregate is None:
+        monkeypatch.delattr(core, "_block_ptr", raising=False)
+    else:
+        monkeypatch.setattr(core, "_block_ptr", pointer, raising=False)
+    if has_api:
+        monkeypatch.setattr(core, "make_block_ptr", lambda: None, raising=False)
+    else:
+        monkeypatch.delattr(core, "make_block_ptr", raising=False)
+    configure_pointwise_codegen()
+    configure_pointwise_codegen()
+    assert getattr(config, "prefer_block_pointer", None) is expected
+
+
+def test_nvidia_pointwise_real_block_pointer_api(backend, monkeypatch):
+    if backend != "nvidia":
+        pytest.skip("NVIDIA codegen policy")
+    from flaggems_vllm.utils.codegen_config_utils import get_codegen_config
+    from triton.language import core
+
+    from vllm_fl.patches.nvidia_gems import configure_pointwise_codegen
+
+    config = get_codegen_config()
+    monkeypatch.setattr(config, "prefer_block_pointer", True)
+    configure_pointwise_codegen()
+    pointer = getattr(core, "_block_ptr", None)
+    if pointer is None or getattr(pointer, "__triton_aggregate__", False):
+        assert not config.prefer_block_pointer
+    elif callable(getattr(core, "make_block_ptr", None)):
+        assert config.prefer_block_pointer
+
+
 @pytest.fixture(scope="module")
 def providers(backend):
     if backend != "nvidia":
@@ -29,7 +84,9 @@ def providers(backend):
     from vllm_fl.dispatch.backends.flaggems.impl.rotary import (
         rotary_embedding_flaggems,
     )
+    from vllm_fl.patches.nvidia_gems import configure_pointwise_codegen
 
+    configure_pointwise_codegen()
     return SimpleNamespace(
         silu=(gems_silu_and_mul, flaggems_vllm.silu_and_mul),
         rotary=(gems_rope_forward, flaggems_vllm.apply_rotary_pos_emb),

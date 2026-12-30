@@ -249,3 +249,53 @@ def test_enflame_ci_preserves_coverage_with_tp2_defaults():
     # through standard jobs.
     nightly = config.device_tests["s60"]["tests"]["e2e"]["nightly"]
     assert {"27b_tp2_graph", "35b_a3b_tp2_graph"} <= set(nightly["serving"]["qwen3_6"])
+
+
+@pytest.mark.parametrize("mode", ["eager", "graph"])
+def test_qwen4_h20_reuses_qwen36_tp2_cases(mode):
+    from tests.e2e_tests.chat_cases import validate_gate_chat_cases
+
+    case = f"35b_a3b_tp2_{mode}"
+    cfg = ModelConfig.load("qwen4", case, platform="nvidia", device="h20")
+    source = ModelConfig.load("qwen3_6", case, platform="nvidia", device="h20")
+    assert source.model == "/data/models/Qwen/Qwen3.6-35B-A3B"
+    assert cfg.generate == source.generate
+    assert cfg.serve.chat_cases == source.serve.chat_cases
+    assert cfg.serve.request_model(cfg.model) == "Qwen4-35B-A3B"
+    for flag in ("--tool-call-parser", "--reasoning-parser"):
+        assert cfg.serve.extra_args[cfg.serve.extra_args.index(flag) + 1] == "qwen4"
+    assert "disable_custom_all_reduce" not in cfg.engine
+    assert cfg.model == "/data/models/Qwen/Qwen4-35B-A3B"
+    assert cfg.engine["tensor_parallel_size"] == 2
+    assert cfg.engine["enforce_eager"] == (mode == "eager")
+    assert ("--enforce-eager" in cfg.serve_args()) == (mode == "eager")
+    assert cfg.engine["max_model_len"] == 262144
+    assert cfg.serve.stream is True
+    assert cfg.serve.max_tokens == 1024
+    assert cfg.engine["kv_cache_dtype"] == "nvfp4"
+    assert cfg.engine["attention_config"]["indexer_kv_dtype"] == "fp8"
+    assert validate_gate_chat_cases(cfg.serve.chat_cases)["total"] == 26
+
+
+@pytest.mark.parametrize("stage", ["pr", "nightly"])
+def test_qwen4_h20_ci_preserves_original_modes(stage):
+    # CI selects the PR matrix, then tests/run.py filters its default
+    # nightly inventory against that allowlist. Both need the same cases.
+    config = platform_config.PlatformConfig.load("nvidia", device="h20")
+    suite = config.get_e2e_tests()
+    for task in ("inference", "serving", "concurrent"):
+        cases = suite.get_cases(stage=stage, task=task, model="qwen4")
+        modes = ["graph"] if task == "inference" else ["eager", "graph"]
+        assert {item["case"] for item in cases} == {
+            f"35b_a3b_tp2_{mode}" for mode in modes
+        }
+
+
+def test_shared_case_requires_target_checkpoint(monkeypatch):
+    monkeypatch.setattr(
+        platform_config.PlatformConfig,
+        "get_device_case_overrides",
+        lambda self, model, case: {"base_model": "qwen3_6"},
+    )
+    with pytest.raises(ValueError, match="llm.model"):
+        ModelConfig.load("qwen4", "35b_a3b_tp2_graph", platform="nvidia", device="h20")

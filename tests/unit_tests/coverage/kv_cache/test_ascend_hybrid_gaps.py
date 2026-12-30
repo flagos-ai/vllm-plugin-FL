@@ -70,15 +70,8 @@ def _install_vllm_stubs():
         shapes: tuple = ()
         dtypes: tuple = ()
 
-    class UniformTypeKVCacheSpecs:
-        """Stub of the per-group spec wrapper."""
-
-        def __init__(self, kv_cache_specs):
-            self.kv_cache_specs = kv_cache_specs
-
     iface.AttentionSpec = AttentionSpec
     iface.MambaSpec = MambaSpec
-    iface.UniformTypeKVCacheSpecs = UniformTypeKVCacheSpecs
     v1 = types.ModuleType("vllm.v1")
     v1.__path__ = []
     kv_cache_dir = types.ModuleType("vllm.v1.worker")
@@ -148,7 +141,6 @@ finally:
 
 AttentionSpec = _iface.AttentionSpec
 MambaSpec = _iface.MambaSpec
-UniformTypeKVCacheSpecs = _iface.UniformTypeKVCacheSpecs
 
 
 class TestUsesDenseHybridCache:
@@ -436,7 +428,7 @@ def _dense_config(
 
     class _Group:
         def __init__(self, spec, names):
-            self.kv_cache_spec = spec
+            self.kv_cache_specs = dict.fromkeys(names, spec)
             self.layer_names = names
 
     groups = []
@@ -532,17 +524,21 @@ class TestAllocateDenseHybrid:
         )
         # block_size=4 makes the attention state slab 4*4*8*2 = 256 bytes,
         # matching the mamba slab above (the two pools overlay coherently).
-        cfg.kv_cache_groups[0].kv_cache_spec = AttentionSpec(
-            block_size=4,
-            num_kv_heads=4,
-            head_size=8,
-            head_size_v=8,
-            page_size_bytes=page,
-            dtype=torch.float16,
-            tokens_per_state=1,
+        cfg.kv_cache_groups[0].kv_cache_specs[cfg.kv_cache_groups[0].layer_names[0]] = (
+            AttentionSpec(
+                block_size=4,
+                num_kv_heads=4,
+                head_size=8,
+                head_size_v=8,
+                page_size_bytes=page,
+                dtype=torch.float16,
+                tokens_per_state=1,
+            )
         )
         group = types.SimpleNamespace(
-            kv_cache_spec=cfg.kv_cache_groups[0].kv_cache_spec,
+            kv_cache_spec=cfg.kv_cache_groups[0].kv_cache_specs[
+                cfg.kv_cache_groups[0].layer_names[0]
+            ],
             kernel_block_size=2,
             kernel_block_stride=None,
             kv_cache_group_id=0,
@@ -635,8 +631,8 @@ class TestAllocateDenseHybrid:
         name_b = "model.layers.1.self_attn.attn"
 
         class _Group:
-            kv_cache_spec = spec
             layer_names = [name_a, name_b]
+            kv_cache_specs = dict.fromkeys(layer_names, spec)
 
         tensor_a = types.SimpleNamespace(
             size=3 * page,
@@ -693,8 +689,8 @@ class TestAllocatePlanarLayout:
         attn_name = "model.layers.0.self_attn.attn"
 
         class _Group:
-            kv_cache_spec = attn
             layer_names = [attn_name]
+            kv_cache_specs = dict.fromkeys(layer_names, attn)
 
         cfg = types.SimpleNamespace(
             kv_cache_tensors=[types.SimpleNamespace(host_resident=False)],
@@ -738,7 +734,7 @@ class TestAllocatePlanarLayout:
             )
 
     def test_uniform_type_spec_unwrapped(self):
-        """UniformTypeKVCacheSpecs groups contribute their per-layer spec."""
+        """The manager exposes the spec under the exact layer name."""
         inner = AttentionSpec(
             block_size=2,
             num_kv_heads=2,
@@ -750,7 +746,7 @@ class TestAllocatePlanarLayout:
         )
 
         class _Group:
-            kv_cache_spec = UniformTypeKVCacheSpecs({"model.layers.0.mamba": inner})
+            kv_cache_specs = {"model.layers.0.mamba": inner}
             layer_names = ["model.layers.0.mamba"]
 
         cfg = types.SimpleNamespace(
@@ -772,14 +768,16 @@ class TestAllocatePlanarLayout:
         page = conv_bytes + 2 * state_bytes
         cfg = _dense_config(conv_bytes=conv_bytes, state_bytes=state_bytes)
         # Inflate the attention head count so 2*state_bytes exceeds the page.
-        cfg.kv_cache_groups[0].kv_cache_spec = AttentionSpec(
-            block_size=2,
-            num_kv_heads=16,
-            head_size=8,
-            head_size_v=8,
-            page_size_bytes=page,
-            dtype=torch.float16,
-            tokens_per_state=1,
+        cfg.kv_cache_groups[0].kv_cache_specs[cfg.kv_cache_groups[0].layer_names[0]] = (
+            AttentionSpec(
+                block_size=2,
+                num_kv_heads=16,
+                head_size=8,
+                head_size_v=8,
+                page_size_bytes=page,
+                dtype=torch.float16,
+                tokens_per_state=1,
+            )
         )
         with pytest.raises(ValueError, match="convolution prefix"):
             hybrid.allocate_ascend_kv_cache(
@@ -807,8 +805,8 @@ class TestAllocatePlanarLayout:
         mamba_name = "model.layers.0.mamba"
 
         class _Group:
-            kv_cache_spec = mamba
             layer_names = [mamba_name]
+            kv_cache_specs = dict.fromkeys(layer_names, mamba)
 
         cfg = types.SimpleNamespace(
             kv_cache_tensors=[types.SimpleNamespace(host_resident=False)],
@@ -843,10 +841,12 @@ class TestAllocatePlanarLayout:
         cfg = _dense_config(attention=False, mamba=True)
         # The config's page is conv + 2*state, but a mis-declared mamba
         # spec claims half the state bytes — its padding check fails.
-        cfg.kv_cache_groups[0].kv_cache_spec = MambaSpec(
-            page_size_bytes=page,
-            shapes=((1, conv_bytes), (2, state_bytes // 8)),
-            dtypes=(torch.uint8, torch.float16),
+        cfg.kv_cache_groups[0].kv_cache_specs[cfg.kv_cache_groups[0].layer_names[0]] = (
+            MambaSpec(
+                page_size_bytes=page,
+                shapes=((1, conv_bytes), (2, state_bytes // 8)),
+                dtypes=(torch.uint8, torch.float16),
+            )
         )
         with pytest.raises(ValueError, match="padding must match"):
             hybrid.allocate_ascend_kv_cache(
@@ -862,8 +862,8 @@ class TestAllocatePlanarLayout:
         other_name = "model.layers.0.other"
 
         class _Group:
-            kv_cache_spec = _Other()
             layer_names = [other_name]
+            kv_cache_specs = dict.fromkeys(layer_names, _Other())
 
         cfg = types.SimpleNamespace(
             kv_cache_tensors=[types.SimpleNamespace(host_resident=False)],

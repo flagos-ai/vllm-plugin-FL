@@ -152,3 +152,45 @@ def test_nvidia_scale_storage_cuda_graph_replays_changed_inputs(gems_policy, dty
     expected = run()
     graph.replay()
     _assert_storage_equal(actual, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize(
+    "memory_format", [torch.preserve_format, torch.contiguous_format]
+)
+def test_nvidia_inference_clone(gems_policy, dtype, memory_format):
+    from vllm_fl.patches.nvidia_gems import inference_registrar
+
+    flag_gems, blacklist = gems_policy
+    source = _scales(dtype).T
+    expected = source.clone(memory_format=memory_format)
+    context = flag_gems.use_gems(exclude=blacklist)
+    context.registrar = inference_registrar(flag_gems.registrar)
+    with context:
+        assert "clone" in flag_gems.current_work_registrar.get_all_keys()
+        actual = source.clone(memory_format=memory_format)
+    assert source.data_ptr() != actual.data_ptr()
+    assert expected.stride() == actual.stride()
+    _assert_storage_equal(actual, expected)
+
+
+@pytest.mark.gpu
+def test_nvidia_inference_fake_dispatch(gems_policy):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_fl.patches.nvidia_gems import inference_registrar
+
+    flag_gems, blacklist = gems_policy
+    context = flag_gems.use_gems(exclude=blacklist)
+    context.registrar = inference_registrar(flag_gems.registrar)
+    with context:
+        assert {"sin", "pow.Scalar"} <= set(
+            flag_gems.current_work_registrar.get_all_keys()
+        )
+        with FakeTensorMode():
+            x = torch.empty((2, 128), device="cuda")
+            assert torch.pow(2.0, x.sin()).shape == x.shape
+        data = torch.ones(8, device="cuda")
+        result = torch.pow(2.0, data.sin())
+    torch.testing.assert_close(result, torch.pow(2.0, data.sin()))

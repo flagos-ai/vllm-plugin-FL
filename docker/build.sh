@@ -25,8 +25,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---- Version defaults (override via environment variables) ----
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
-UV_VERSION="${UV_VERSION:-0.7.12}"
-CUDA_VERSION="${CUDA_VERSION:-12.8.1}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-22.04}"
 VLLM_VERSION="${VLLM_VERSION:-0.19.0}"
 METAX_BASE_IMAGE="${METAX_BASE_IMAGE:-}"
@@ -38,8 +36,8 @@ AMD_FLAGOS_RUNTIME_IMAGE="${AMD_FLAGOS_RUNTIME_IMAGE:-harbor.baai.ac.cn/flagos-r
 AMD_VLLM_VERSION="${AMD_VLLM_VERSION:-0.32.0}"
 AMD_PYTHON_VERSION="${AMD_PYTHON_VERSION:-3.12}"
 AMD_FLAGTREE_VERSION="${AMD_FLAGTREE_VERSION:-0.7.0+amd3.6}"
-AMD_FLAGGEMS_COMMIT="${AMD_FLAGGEMS_COMMIT:-292cec32414fbfea3745df5e5d640dd0fad210d7}"
-AMD_FLAGCX_COMMIT="${AMD_FLAGCX_COMMIT:-591cfbf}"
+AMD_FLAGGEMS_COMMIT="${AMD_FLAGGEMS_COMMIT:-292cec32414fbfea3745df5e5d640dd0fad210d7}"  # 2026-11-16 UTC
+AMD_FLAGCX_COMMIT="${AMD_FLAGCX_COMMIT:-591cfbf}"  # 2026-10-29 UTC
 MUSA_BASE_IMAGE="${MUSA_BASE_IMAGE:-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0}"
 MUSA_VERSION="${MUSA_VERSION:-5.2.0}"
 MUSA_VLLM_VERSION="${MUSA_VLLM_VERSION:-0.32.0}"
@@ -57,8 +55,8 @@ KUNLUNXIN_VLLM_VERSION="0.32.0"
 HYGON_BASE_IMAGE="${HYGON_BASE_IMAGE:-}"
 HYGON_VLLM_VERSION="${HYGON_VLLM_VERSION:-0.32.0}"
 THEAD_VLLM_VERSION="${THEAD_VLLM_VERSION:-0.32.0}"
-FLAGGEMS_VERSION="${FLAGGEMS_VERSION:-62d70b9e858ec407572153ee8cdf65cc24a637d5}"
-VLLM_PLUGIN_FL_VERSION="${VLLM_PLUGIN_FL_VERSION:-ffa2ee3eb3831f3873dd0966d12fc8e0b4e6e3d4}"
+FLAGGEMS_VERSION="${FLAGGEMS_VERSION:-62d70b9e858ec407572153ee8cdf65cc24a637d5}"  # 2026-07-01 UTC
+VLLM_PLUGIN_FL_VERSION="${VLLM_PLUGIN_FL_VERSION:-ffa2ee3eb3831f3873dd0966d12fc8e0b4e6e3d4}"  # 2026-07-01 UTC
 
 # ---- Build options ----
 PLATFORM="${PLATFORM:-cuda}"
@@ -104,11 +102,9 @@ OPTIONS:
 
 VERSIONS (override via environment variables):
     PYTHON_VERSION       Python version (default: ${PYTHON_VERSION})
-    UV_VERSION           uv version (default: ${UV_VERSION})
     VLLM_VERSION         vLLM version (default: ${VLLM_VERSION})
     UBUNTU_VERSION       Ubuntu version (default: ${UBUNTU_VERSION})
-  CUDA:
-    CUDA_VERSION         CUDA version (default: ${CUDA_VERSION})
+  CUDA uses the prebuilt Harbor image pinned in docker/cuda/Dockerfile.
   Sunrise:
     SUNRISE_BASE_IMAGE   Sunrise vendor stack (default: ${SUNRISE_BASE_IMAGE})
     SUNRISE_VLLM_VERSION vLLM empty version (default: ${SUNRISE_VLLM_VERSION})
@@ -158,7 +154,7 @@ EXAMPLES:
     # Build CUDA dev image
     ./build.sh --target dev
 
-    # Build the NVIDIA vLLM 0.32 native CUDA CI image
+    # Use the prebuilt NVIDIA vLLM 0.36.0 runtime for CI
     ./build.sh --platform cuda --target ci
 
     # Build the Ascend dev image
@@ -238,9 +234,6 @@ fi
 
 BUILD_CONTEXT="${SCRIPT_DIR}/${PLATFORM}"
 DOCKERFILE="${BUILD_CONTEXT}/Dockerfile"
-if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
-    DOCKERFILE="${SCRIPT_DIR}/cuda/Dockerfile.ci"
-fi
 if [[ ! -f "${DOCKERFILE}" ]]; then
     err "Dockerfile not found: ${DOCKERFILE}"
 fi
@@ -254,33 +247,12 @@ fi
 # Platform-specific build args and auto-tag
 BUILD_ARGS=()
 
-if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
-    # The CI recipe preserves the official 0.32 CUDA stack. Other CUDA targets
-    # retain their existing toolkit-based Dockerfile and version defaults.
-    VLLM_VERSION="0.32.0"
-    BUILD_CONTEXT="${SCRIPT_DIR}/.."
-    if [[ "${IMAGE_NAME}" == "harbor.baai.ac.cn/flagscale/vllm-plugin-fl" ]]; then
-        IMAGE_NAME="harbor.baai.ac.cn/plugin/vllm-plugin-fl"
-    fi
-    BUILD_ARGS+=(
-        --build-arg "INDEX_URL=${INDEX_URL}"
-        --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
-    )
+if [[ "${PLATFORM}" == "cuda" ]]; then
+    # Derive the display version and default tag from the published image.
+    VLLM_VERSION=$(sed -nE 's/^FROM [^ ]*-vllm([0-9.]+)-.*/\1/p' "$DOCKERFILE")
+    VLLM_VERSION="${VLLM_VERSION:-prebuilt}"
     if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="v${VLLM_VERSION}-cuda-ci"
-    fi
-elif [[ "${PLATFORM}" == "cuda" ]]; then
-    BUILD_ARGS+=(
-        --build-arg "UBUNTU_VERSION=${UBUNTU_VERSION}"
-        --build-arg "CUDA_VERSION=${CUDA_VERSION}"
-        --build-arg "PYTHON_VERSION=${PYTHON_VERSION}"
-        --build-arg "VLLM_VERSION=${VLLM_VERSION}"
-        --build-arg "UV_VERSION=${UV_VERSION}"
-        --build-arg "INDEX_URL=${INDEX_URL}"
-        --build-arg "EXTRA_INDEX_URL=${EXTRA_INDEX_URL}"
-    )
-    if [[ -z "${IMAGE_TAG}" ]]; then
-        IMAGE_TAG="cuda${CUDA_VERSION}-ubuntu${UBUNTU_VERSION}-py${PYTHON_VERSION}-${TARGET}"
+        IMAGE_TAG="v${VLLM_VERSION}-cuda-${TARGET}"
     fi
 elif [[ "${PLATFORM}" == "ascend" ]]; then
     case "${TARGET}" in
@@ -447,10 +419,8 @@ FULL_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
 msg "Building image: ${FULL_IMAGE}"
 msg "  Platform:       ${PLATFORM}"
 msg "  Target:         ${TARGET}"
-if [[ "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ]]; then
-    msg "  Stack:          official vLLM 0.32.0 CUDA 12.9 / native extensions / FlagTree 317a0249 / FlagGems 6fe7709e7717"
-elif [[ "${PLATFORM}" == "cuda" ]]; then
-    msg "  CUDA:           ${CUDA_VERSION}"
+if [[ "${PLATFORM}" == "cuda" ]]; then
+    msg "  Stack:          prebuilt Harbor image pinned in docker/cuda/Dockerfile"
 elif [[ "${PLATFORM}" == "ascend" ]]; then
     msg "  Base image:     ${ASCEND_BASE_IMAGE:-pinned in docker/ascend/Dockerfile}"
     msg "  Vendor stack:   preserved from the pinned FlagOS runtime image"
@@ -472,7 +442,7 @@ elif [[ "${PLATFORM}" == "kunlunxin" ]]; then
     msg "  Driver:         ${KUNLUNXIN_DRIVER_VERSION}"
     msg "  Kunlunxin PyTorch: ${KUNLUNXIN_TORCH_VERSION}"
 fi
-if [[ "${PLATFORM}" != "ascend" && "${PLATFORM}" != "sunrise" && ! ( "${PLATFORM}" == "cuda" && "${TARGET}" == "ci" ) ]]; then
+if [[ "${PLATFORM}" != "ascend" && "${PLATFORM}" != "sunrise" && "${PLATFORM}" != "cuda" ]]; then
     msg "  Ubuntu:         ${UBUNTU_VERSION}"
     msg "  Python:         ${PYTHON_VERSION}"
 fi
@@ -483,7 +453,7 @@ docker_build() {
     docker build \
         -f "${DOCKERFILE}" \
         --target "${TARGET}" \
-        "${BUILD_ARGS[@]}" \
+        ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
         ${NO_CACHE} \
         "${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}" \
         -t "${FULL_IMAGE}" \

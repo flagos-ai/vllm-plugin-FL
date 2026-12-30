@@ -45,7 +45,7 @@ from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 
 from vllm_fl.dispatch.io_common import managed_inference_mode
-from vllm_fl.worker.runtime import _initialize_fl_runtime
+from vllm_fl.worker.runtime import _initialize_fl_runtime, _warmup_sampler
 
 logger = init_logger(__name__)
 
@@ -73,10 +73,6 @@ class WorkerGCU(GPUWorker):
         _initialize_fl_runtime(self.rank)
 
     def _make_model_runner(self):
-        if not self.use_v2_model_runner:
-            from vllm_fl.worker.model_runner import ModelRunnerFL
-
-            return ModelRunnerFL(self.vllm_config, self.device)
         from .model_runner_v2 import GPUModelRunnerFLV2
 
         return GPUModelRunnerFLV2(self.vllm_config, self.device)
@@ -185,8 +181,6 @@ class WorkerGCU(GPUWorker):
                 current_platform.dist_backend,
             )
 
-            if self.use_v2_model_runner:
-                logger.info_once("Using V2 Model Runner")
             warn_if_flashinfer_kernels_missing()
 
             # Set random seed.
@@ -264,12 +258,11 @@ class WorkerGCU(GPUWorker):
             # The empty runtime omits optional native warmup dependencies.
             logger.warning("kernel_warmup skipped: %s", error)
 
-        if self.use_v2_model_runner:  # noqa: SIM102
-            if self.vllm_config.kernel_config.enable_jit_warmup:
-                # A workspace resize after capture frees what the graphs point at.
-                warmup_kernels(
-                    self.model_runner, self.execute_model, self.sample_tokens
-                )
+        if self.vllm_config.kernel_config.enable_jit_warmup:
+            # A workspace resize after capture frees what the graphs point at.
+            warmup_kernels(
+                self.model_runner, self.execute_model, self.sample_tokens
+            )
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -350,27 +343,7 @@ class WorkerGCU(GPUWorker):
 
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
-        if not self.use_v2_model_runner and get_pp_group().is_last_rank:
-            # V1: Warm up sampler and preallocate memory buffer for logits and other
-            # sampling related tensors of max possible shape to avoid memory
-            # fragmentation issue.
-            # NOTE: This is called after `capture_model` on purpose to prevent
-            # memory buffers from being cleared by `torch.accelerator.empty_cache`.
-            max_num_reqs = min(
-                self.scheduler_config.max_num_seqs,
-                self.scheduler_config.max_num_batched_tokens,
-            )
-
-            # We skip EPLB here since we don't want to record dummy metrics
-            hidden_states, last_hidden_states = self.model_runner._dummy_run(
-                num_tokens=max_num_reqs,
-                skip_eplb=True,
-                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-            )
-            if self.model_runner.is_pooling_model:
-                self.model_runner._dummy_pooler_run(hidden_states)
-            else:
-                self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+        _warmup_sampler(self)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

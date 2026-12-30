@@ -18,8 +18,8 @@ from __future__ import annotations
 import torch
 
 from vllm.model_executor.kernels.linear import (
-    Int8ScaledMMLinearKernel,
-    Int8ScaledMMLinearLayerConfig,
+    Int8LinearKernel,
+    Int8LinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 
@@ -34,7 +34,7 @@ FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
 
 
-class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
+class FLW8A8DynamicLinearKernel(Int8LinearKernel):
     """Use FlagGems scaled-mm with the vLLM dynamic-W8A8 contract.
 
     Runtime operands are ``A=[M,K] int8``, ``B=[K,N] int8``,
@@ -56,7 +56,7 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
     @classmethod
     def can_implement(
         cls,
-        config: Int8ScaledMMLinearLayerConfig,
+        config: Int8LinearLayerConfig,
     ) -> tuple[bool, str | None]:
         if not config.is_channelwise:
             return False, "requires per-channel weights"
@@ -120,9 +120,8 @@ def register_fl_w8a8_linear_kernel(registry: dict) -> bool:
     """Prepend FlagGems while retaining native INT8 kernels as fallback."""
     from vllm.platforms import PlatformEnum
 
-    # PlatformFL always selects through the OOT registry. On NVIDIA that list
-    # has already inherited CUDA's native Cutlass/Triton candidates, so
-    # prepending here keeps them available as ordered fallbacks.
+    # OOT vendors may inherit native candidates here. NvidiaPlatformFL uses
+    # the CUDA registry directly, so its native INT8 ordering stays unchanged.
     candidates = registry.setdefault(PlatformEnum.OOT, [])
     if FLW8A8DynamicLinearKernel not in candidates:
         candidates.insert(0, FLW8A8DynamicLinearKernel)

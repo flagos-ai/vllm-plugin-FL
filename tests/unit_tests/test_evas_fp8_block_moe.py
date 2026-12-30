@@ -396,6 +396,7 @@ def fp8_loader(monkeypatch, lpu_policy):
         method.moe, kFp8Static128BlockSym, kFp8Dynamic128Sym
     )
     method.block_quant = True
+    method.per_act_token_quant = False  # kFp8Dynamic128Sym uses group scales
     method.moe_block_shape = [128, 128]
     method.weight_scale_name = "weight_scale_inv"
     method.quant_config = SimpleNamespace(activation_scheme="dynamic")
@@ -440,17 +441,26 @@ def test_loader_binds_converted_parameters_and_rebinds_on_reload(
     monkeypatch.setattr(fp8_scheme, "is_weights_pre_processed", lambda: False)
     monkeypatch.setattr(current_platform, "is_fp8_fnuz", lambda: False)
     original = layer.w13_weight
-    original.split_dim = lambda: 9
+    # vLLM 0.36 preserves the registered parameter for CUDA Graph reload.
+    # The separate invalid-placement test checks a bad split dimension.
+    before = original.data_ptr()
+    converted = {}
 
     def convert(**kwargs):
+        converted["w13"] = kwargs["w13"].detach().clone()
+        converted["w13"].view(torch.uint8).bitwise_xor_(1)
         return tuple(
-            kwargs[name].detach().clone()
+            converted["w13"] if name == "w13" else kwargs[name].detach().clone()
             for name in ("w13", "w2", "w13_scale", "w2_scale")
         )
 
     monkeypatch.setattr(fp8_scheme, "convert_to_fp8_moe_kernel_format", convert)
     method.process_weights_after_loading(layer)
-    assert layer.w13_weight is not original
+    assert layer.w13_weight is original
+    assert layer.w13_weight.data_ptr() == before
+    assert torch.equal(
+        layer.w13_weight.view(torch.uint8), converted["w13"].view(torch.uint8)
+    )
     assert method.moe_kernel.fused_experts._loaded_weights[0] is layer.w13_weight
 
     layer.w13_weight = torch.nn.Parameter(original.detach(), requires_grad=False)

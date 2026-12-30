@@ -53,12 +53,8 @@ class MambaSpec:
         return self.page_size_padded
 
 
-class UniformTypeKVCacheSpecs:
-    pass
-
-
 def metadata_group(spec, names):
-    return SimpleNamespace(kv_cache_spec=spec, layer_names=names)
+    return SimpleNamespace(kv_cache_specs=dict.fromkeys(names, spec), layer_names=names)
 
 
 def tensor_config(size, names, layer_stride, block_stride, offset=0):
@@ -110,7 +106,6 @@ class AscendKVLayoutTests(unittest.TestCase):
         interface = modules["vllm.v1.kv_cache_interface"]
         interface.AttentionSpec = AttentionSpec
         interface.MambaSpec = MambaSpec
-        interface.UniformTypeKVCacheSpecs = UniformTypeKVCacheSpecs
         modules["vllm.v1.worker.utils"].allocate_kv_cache = self.allocate
         module_patch = patch.dict(sys.modules, modules)
         module_patch.start()
@@ -263,7 +258,9 @@ class AscendKVLayoutTests(unittest.TestCase):
 
     def test_dense_mamba_padding_cannot_separate_its_state_from_key(self):
         config, group = self.dense_fixture()
-        config.kv_cache_groups[1].kv_cache_spec.page_size_padded = 80
+        next(
+            iter(config.kv_cache_groups[1].kv_cache_specs.values())
+        ).page_size_padded = 80
         config.kv_cache_tensors[1].block_stride = 80
         with self.assertRaises((ValueError, NotImplementedError)):
             self.hybrid.allocate_ascend_kv_cache(
@@ -297,7 +294,10 @@ class AscendKVLayoutTests(unittest.TestCase):
         config, group = self.dense_fixture()
         # Same total page size but a different conv/SSM split would alias
         # different scheduler block IDs across the overlaid groups.
-        config.kv_cache_groups[1].kv_cache_spec.shapes = ((5,), (7,))
+        next(iter(config.kv_cache_groups[1].kv_cache_specs.values())).shapes = (
+            (5,),
+            (7,),
+        )
         with self.assertRaisesRegex(ValueError, "Overlaid Ascend dense pools"):
             self.hybrid.allocate_ascend_kv_cache(
                 config, "cpu", SimpleNamespace(name="LBNHC"), [2, 4], [group], True

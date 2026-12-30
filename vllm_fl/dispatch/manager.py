@@ -497,10 +497,17 @@ class OpManager:
         op_tag = make_op_tag(op_name)
 
         try:
-            dump_before(op_name, args, kwargs, exec_order=order,
-                        module_tag=module_tag, op_tag=op_tag)
+            admitted = dump_before(
+                op_name, args, kwargs, exec_order=order,
+                module_tag=module_tag, op_tag=op_tag,
+            )
         except Exception as e:
             logger.debug(f"dump_before hook failed for '{op_name}': {e}")
+            admitted = False
+
+        # A rejected nested call must not consume its parent's pending pair.
+        if not admitted:
+            return fn(*args, **kwargs)
 
         try:
             result = fn(*args, **kwargs)

@@ -18,12 +18,8 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
-from vllm_fl.dispatch.backends.vendor.iluvatar.patches.worker_compat import (
-    apply_import_compat,
-)
 from vllm_fl.dispatch.io_common import managed_inference_mode
 
-apply_import_compat()
 from vllm_fl.worker.worker import (
     AsyncIntermediateTensors,
     WorkerFL as BaseWorkerFL,
@@ -209,8 +205,7 @@ class IluvatarWorkerFL(BaseWorkerFL):
                 scheduler_output, intermediate_tensors
             )
             if (
-                self.use_v2_model_runner
-                and self.model_runner.is_pooling_model
+                self.model_runner.is_pooling_model
                 and output is None
             ):
                 output = self.model_runner.pool()  # type: ignore
@@ -234,7 +229,7 @@ class IluvatarWorkerFL(BaseWorkerFL):
         # Metadata is reaped by GroupCoordinator; only wait on device sends.
         self._pp_send_work = handles[1:]
 
-        if self.use_v2_model_runner and self.model_runner.is_pooling_model:
+        if self.model_runner.is_pooling_model:
             self.model_runner.pool()
 
         return None

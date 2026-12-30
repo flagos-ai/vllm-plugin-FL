@@ -14,53 +14,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2] / "vllm_fl"
 
 
-@pytest.mark.parametrize("with_runtime", [False, True])
-def test_full_graph_wrapper_keeps_platform_selection_and_runtime(with_runtime):
-    tree = ast.parse((ROOT / "worker/model_runner.py").read_text())
-    branch = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If)
-        and "cudagraph_mode.has_full_cudagraphs()" in ast.unparse(node.test)
-        and any(
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "resolve_obj_by_qualname"
-            for statement in node.body
-            for call in ast.walk(statement)
-        )
-    )
-    model, config, runtime = object(), object(), object() if with_runtime else None
-    calls = []
-    wrapped_model = object()
-
-    def wrapper(runnable, vllm_config, *, runtime_mode, **kwargs):
-        calls.append((runnable, vllm_config, runtime_mode, kwargs))
-        return wrapped_model
-
-    def resolve(name):
-        assert name == "platform.GraphWrapper"
-        return wrapper
-
-    runner = NS(model=model, vllm_config=config, graph_runtime=runtime)
-    namespace = {
-        "self": runner,
-        "cudagraph_mode": NS(has_full_cudagraphs=lambda: True),
-        "CUDAGraphMode": NS(FULL="full"),
-        "resolve_obj_by_qualname": resolve,
-        "current_platform": NS(
-            get_static_graph_wrapper_cls=lambda: "platform.GraphWrapper"
-        ),
-    }
-    exec(
-        compile(ast.Module(body=branch.body, type_ignores=[]), "full-wrapper", "exec"),
-        namespace,
-    )
-    expected_kwargs = {"graph_runtime": runtime} if with_runtime else {}
-    assert calls == [(model, config, "full", expected_kwargs)]
-    assert runner.model is wrapped_model
-
-
 def _ascend_phase_helpers():
     tree = ast.parse(
         (ROOT / "dispatch/backends/vendor/ascend/impl/attention.py").read_text()
@@ -140,79 +93,6 @@ def test_ascend_dummy_rejects_mixed_batch(method):
         helpers.get_ascend_dummy_attention_state(
             create_mixed_batch=True, speculative_method=method
         )
-
-
-@pytest.mark.parametrize("with_runtime", [False, True])
-def test_profile_finally_clears_decoder_once_and_restores_state(with_runtime):
-    tree = ast.parse((ROOT / "worker/model_runner.py").read_text())
-    cleanup = next(
-        node.finalbody
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Try)
-        and any(
-            isinstance(statement, ast.Expr)
-            and isinstance(statement.value, ast.Call)
-            and isinstance(statement.value.func, ast.Name)
-            and statement.value.func.id == "set_cudagraph_capturing_enabled"
-            for statement in node.finalbody
-        )
-    )
-    calls = []
-    wrapper_instance = NS(graph_pool="profile-pool")
-    breakable_instance = NS(graph_pool="profile-breakable-pool")
-    wrapper = NS(
-        clear_all_graphs=lambda: calls.append("decoder"),
-        _all_instances=[wrapper_instance],
-    )
-    breakable = NS(
-        clear_all_graphs=lambda: calls.append("breakable"),
-        _all_instances=[breakable_instance],
-    )
-
-    def clear_decoder_graphs():
-        wrapper.clear_all_graphs()
-        calls.append("tasks")
-
-    dispatcher = NS(cudagraph_keys={"full": {1, 2}}, keys_initialized=True)
-    runner = NS(
-        graph_runtime=NS(clear_decoder_graphs=clear_decoder_graphs)
-        if with_runtime
-        else None,
-        cudagraph_dispatcher=dispatcher,
-        lora_config="lora-config",
-        maybe_remove_all_loras=lambda config: calls.append(config),
-        _cleanup_profiling_kv_cache=lambda: calls.append("kv-cache"),
-    )
-    counter = NS(num_cudagraph_captured=9)
-    namespace = {
-        "self": runner,
-        "set_cudagraph_capturing_enabled": lambda enabled: calls.append(enabled),
-        "GraphWrapper": wrapper,
-        "CUDAGraphWrapper": NS(
-            clear_all_graphs=lambda: calls.append("upstream"), _all_instances=[]
-        ),
-        "BreakableCUDAGraphWrapper": breakable,
-        "encoder_cudagraph_manager": NS(clear=lambda: calls.append("encoder")),
-        "original_pools": {
-            id(wrapper_instance): "original-pool",
-            id(breakable_instance): "original-breakable-pool",
-        },
-        "compilation_counter": counter,
-        "saved_num_cudagraph_captured": 3,
-    }
-    exec(
-        compile(ast.Module(body=cleanup, type_ignores=[]), "profile-finally", "exec"),
-        namespace,
-    )
-    expected = [False, "upstream", "decoder"]
-    if with_runtime:
-        expected.append("tasks")
-    assert calls == expected + ["breakable", "encoder", "lora-config", "kv-cache"]
-    assert wrapper_instance.graph_pool == "original-pool"
-    assert breakable_instance.graph_pool == "original-breakable-pool"
-    assert dispatcher.cudagraph_keys == {"full": set()}
-    assert not dispatcher.keys_initialized
-    assert counter.num_cudagraph_captured == 3
 
 
 def _module(monkeypatch, name, **attributes):
@@ -466,11 +346,10 @@ def _configure(monkeypatch, *, breakable=False):
     return module._configure_ascend_compilation
 
 
-def _config(enabled=None, *, eager=False, use_v2=False):
+def _config(enabled=None, *, eager=False):
     options = {} if enabled is None else {"enable_npugraph_ex": enabled}
     return NS(
         additional_config={"ascend_compilation_config": options},
-        use_v2_model_runner=use_v2,
         model_config=NS(enforce_eager=eager),
         parallel_config=NS(use_ubatching=False),
         compilation_config=NS(mode="vllm", cudagraph_mode="decode", pass_config=NS()),
@@ -570,13 +449,12 @@ def test_graph_disabled_allows_breakable_switch(monkeypatch, eager, mode):
 
 
 @pytest.mark.parametrize("enabled", [None, False])
-@pytest.mark.parametrize("use_v2", [False, True])
-def test_full_decode_uses_runner_native_capture(monkeypatch, enabled, use_v2):
+def test_full_decode_uses_runner_native_capture(monkeypatch, enabled):
     monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
-    config = _config(enabled, use_v2=use_v2)
+    config = _config(enabled)
     _configure(monkeypatch)(config)
     compilation = config.compilation_config
-    assert compilation.mode == ("none" if use_v2 else "vllm")
+    assert compilation.mode == "none"
     assert compilation.cudagraph_mode == "decode"
     assert compilation.backend == "eager"
     assert not compilation.use_inductor and compilation.splitting_ops == []
