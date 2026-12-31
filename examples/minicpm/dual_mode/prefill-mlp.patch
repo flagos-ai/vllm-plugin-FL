@@ -1,0 +1,60 @@
+--- a/src/flag_gems/fused/minicpm/_group_a8_mlp.py
++++ b/src/flag_gems/fused/minicpm/_group_a8_mlp.py
+@@ -328,6 +328,34 @@
+     return q, s
+
+
++_MAX_PANEL_ROWS = 8192
++
++
++def _project_prefill_panel(gu, wdn, sdn, rows, padded, config, activated):
++    from .e401_gu_down import activation_exact_groups, project_down
++
++    block_m, block_n, block_k, warps, stages, group = config
++    width, output_width = wdn.shape[1], wdn.shape[0]
++    buffer_rows = min(padded, _MAX_PANEL_ROWS)
++    activations = torch.empty((buffer_rows, width), device=gu.device, dtype=torch.int8)
++    scales = torch.empty(buffer_rows, device=gu.device, dtype=torch.float32)
++    output = torch.empty((padded, output_width), device=gu.device, dtype=torch.bfloat16)
++    for start in range(0, padded, buffer_rows):
++        stop = min(start + buffer_rows, padded)
++        panel_rows = stop - start
++        real_rows = min(stop, rows) - start
++        activation_exact_groups[(panel_rows,)](
++            gu[start:stop], activations, scales, real_rows, panel_rows,
++            PANEL=True, WARPS=16, ACTIVATED=activated, num_warps=16, num_stages=1,
++        )
++        project_down[(panel_rows // block_m * (output_width // block_n),)](
++            activations, wdn, output[start:stop], scales, sdn, output_width,
++            width, BM=block_m, BN=block_n, BK=block_k, GROUP=group,
++            NPM=panel_rows // block_m, num_warps=warps, num_stages=stages,
++        )
++    return output[:rows]
++
++
+ def _prefill_mlp(q,s,m,wgu,sgu,wdn,sdn,*,force_panel=False):
+     from . import w8a8 as W,fused_layers as F,_packed_pair_reader as P,_h128_basis as H
+     k=q.shape[1];f=sgu.numel()//2
+@@ -347,19 +375,11 @@
+     if not force_panel and 512 <= m < 2048 and f == 6144:
+         F._mark("e405_short_gu", f"E405 original GU-down for short prefill m={m}")
+     if (m >= 2048 or force_panel) and f == 6144 and wdn.shape[0] == 2048 and gu.dtype == torch.bfloat16 and gu.is_contiguous():
+-        from .e401_gu_down import activation_exact_groups, project_down
+-        bm, bn, bk, nw, ns, group = W._cfg(m, f, wdn.shape[0])
+-        a8 = torch.empty((pad, f), device=q.device, dtype=torch.int8)
+-        scale = torch.empty(pad, device=q.device, dtype=torch.float32)
+-        out = torch.empty((pad, wdn.shape[0]), device=q.device, dtype=torch.bfloat16)
+-        activation_exact_groups[(pad,)](
+-            gu, a8, scale, m, pad, PANEL=True, WARPS=16, ACTIVATED=activated, num_warps=16, num_stages=1)
+-        project_down[(pad // bm * (wdn.shape[0] // bn),)](
+-            a8, wdn, out, scale, sdn, wdn.shape[0], f, BM=bm, BN=bn, BK=bk, GROUP=group,
+-            NPM=pad // bm, num_warps=nw, num_stages=ns)
++        config = W._cfg(m, f, wdn.shape[0])
++        out = _project_prefill_panel(gu, wdn, sdn, m, pad, config, activated)
+         shape = "wide" if m >= 8192 else "prefill"
+         F._mark("e401_gu_panel_" + shape, f"E401 GU 48-group K64 panel active m={m} shape={shape}")
+-        return out[:m]
++        return out
+     q2,s2=_e350_quant(gu,m,f,pad)
+     out=torch.empty((pad,wdn.shape[0]),device=q.device,dtype=torch.bfloat16)
+     bm,bn,bk,nw,ns,grp=W._cfg(m,f,wdn.shape[0])

@@ -14,6 +14,12 @@ fl_vllm_environment_variables: dict[str, Callable[[], Any]] = {
         "FLAGGEMS_ENABLE_OPLIST_PATH", "/tmp/flaggems_enable_oplist.txt"
     ),
     "USE_FLAGGEMS": use_flaggems,
+    "VLLM_FL_ILUVATAR_PAGED_ATTENTION": lambda: (
+        os.environ.get("VLLM_FL_ILUVATAR_PAGED_ATTENTION", "0").lower() in ("1", "true")
+    ),
+    "VLLM_FL_ILUVATAR_FUSED_ROPE_CACHE": lambda: (
+        os.environ.get("VLLM_FL_ILUVATAR_FUSED_ROPE_CACHE", "0").lower() in ("1", "true")
+    ),
     "VLLM_FL_USE_FLAGGEMS_VLLM": lambda: (
         os.environ.get("VLLM_FL_USE_FLAGGEMS_VLLM", "0").lower() in ("1", "true")
     ),
