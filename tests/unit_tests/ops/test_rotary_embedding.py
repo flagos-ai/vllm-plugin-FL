@@ -212,3 +212,40 @@ class TestRotaryEmbeddingFL:
         mock_cached_op.assert_called_once()
         call_args = mock_cached_op.call_args
         assert call_args[0][0] is layer
+
+
+def test_patch_routes_standard_rotary_subclasses():
+    from vllm.model_executor.layers.rotary_embedding import (
+        FourierRotaryEmbedding,
+        Llama3RotaryEmbedding,
+    )
+
+    from vllm_fl.ops.rotary_embedding import (
+        RotaryEmbeddingFL,
+        patch_oot_rotary_embedding_subclasses,
+    )
+
+    saved = {}
+    for cls in (Llama3RotaryEmbedding, FourierRotaryEmbedding):
+        saved[cls] = (
+            "forward_oot" in cls.__dict__,
+            cls.__dict__.get("forward_oot"),
+        )
+        if "forward_oot" in cls.__dict__:
+            delattr(cls, "forward_oot")
+
+    try:
+        patch_oot_rotary_embedding_subclasses()
+
+        assert Llama3RotaryEmbedding.forward_oot is RotaryEmbeddingFL.forward_oot
+        assert "forward_oot" not in FourierRotaryEmbedding.__dict__
+
+        # Calling the patch again is harmless.
+        patch_oot_rotary_embedding_subclasses()
+        assert Llama3RotaryEmbedding.forward_oot is RotaryEmbeddingFL.forward_oot
+    finally:
+        for cls, (existed, original) in saved.items():
+            if existed:
+                setattr(cls, "forward_oot", original)
+            elif "forward_oot" in cls.__dict__:
+                delattr(cls, "forward_oot")
