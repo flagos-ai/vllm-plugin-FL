@@ -32,9 +32,15 @@ _PLATFORM_VISIBLE_DEVICE_ENV: dict[str, str] = {
 }
 
 
-def get_visible_device_env_var() -> str:
-    """Return the env var that pins device visibility for this platform."""
+def get_visible_device_env_var(*, process_local: bool = False) -> str:
+    """Return the env var that pins device visibility for this platform.
+
+    MUSA workers use a process-local mask over the devices assigned to the
+    container by the Moore Threads runtime.
+    """
     platform = os.environ.get("FL_TEST_PLATFORM", "").lower()
+    if process_local and (platform == "musa" or (not platform and _BACKEND == "musa")):
+        return "MUSA_VISIBLE_DEVICES"
     if platform in _PLATFORM_VISIBLE_DEVICE_ENV:
         return _PLATFORM_VISIBLE_DEVICE_ENV[platform]
     # Fallback: infer from backend
@@ -78,6 +84,8 @@ def get_device(index: int = 0) -> torch.device:
         return torch.device(f"npu:{index}")
     elif backend == "tianshu":
         return torch.device(f"cuda:{index}")
+    elif backend == "musa":
+        return torch.device(f"musa:{index}")
     return torch.device("cpu")
 
 
@@ -100,7 +108,7 @@ def get_device_count() -> int:
         except ImportError:
             pass
         return 0
-    if platform == "musa":
+    if platform == "musa" or _BACKEND == "musa":
         try:
             import torch_musa  # noqa: F401
 

@@ -13,8 +13,12 @@ def pytest_addoption(parser):
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_setupnodes(config, specs):
     variable = config.getoption("test_device_env")
-    if not variable:
-        return
+    if variable:
+        assign_visible_devices(specs, variable)
+
+
+def assign_visible_devices(specs, variable):
+    """Pin each gateway spec to a device so its replacements inherit the slot."""
     inherited = os.environ.get(variable, "").strip()
     devices = (
         [item.strip() for item in inherited.split(",") if item.strip()]

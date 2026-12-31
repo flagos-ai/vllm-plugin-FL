@@ -153,6 +153,11 @@ def patch_cuda_stream_for_musa():
         import torch
         import torch.cuda as torch_cuda
         import torch_musa
+        from torch_musa.core.stream import (
+            current_stream as musa_current_stream,
+            set_stream as musa_set_stream,
+            stream as musa_stream,
+        )
 
         if getattr(torch_cuda, "_musa_stream_patched", False):
             return
@@ -196,7 +201,8 @@ def patch_cuda_stream_for_musa():
         except Exception as e:
             logger.warning("Failed to patch aux_stream for MUSA: %s", e)
 
-        # --- torch.cuda.stream() context manager -> torch.musa.stream() ---
+        # TorchAda mirrors CUDA overrides onto torch.musa. Use the core
+        # functions so these shims cannot call themselves through that alias.
         _orig_cuda_stream_ctx = torch_cuda.stream
 
         def _cuda_stream_ctx_musa(stream):
@@ -204,7 +210,7 @@ def patch_cuda_stream_for_musa():
                 import contextlib
                 return contextlib.nullcontext()
             if isinstance(stream, torch_musa.Stream):
-                return torch.musa.stream(stream)
+                return musa_stream(stream)
             return _orig_cuda_stream_ctx(stream)
 
         torch_cuda.stream = _cuda_stream_ctx_musa
@@ -214,7 +220,7 @@ def patch_cuda_stream_for_musa():
 
         def _set_stream_musa(stream):
             if isinstance(stream, torch_musa.Stream):
-                torch.musa.set_stream(stream)
+                musa_set_stream(stream)
                 try:
                     from vllm.utils.torch_utils import _current_stream_tls
                     _current_stream_tls.value = stream
@@ -229,10 +235,11 @@ def patch_cuda_stream_for_musa():
         _orig_current_stream = torch_cuda.current_stream
 
         def _current_stream_musa(device=None):
-            try:
-                return torch.musa.current_stream(device)
-            except Exception:
-                return _orig_current_stream(device)
+            if device is None or isinstance(device, int):
+                return musa_current_stream(device)
+            if torch.device(device).type == "musa":
+                return musa_current_stream(device)
+            return _orig_current_stream(device)
 
         torch_cuda.current_stream = _current_stream_musa
 

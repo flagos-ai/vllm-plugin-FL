@@ -1,20 +1,13 @@
 # Copyright (c) 2025 BAAI. All rights reserved.
 
 """
-Functional tests for distributed collective operations.
-Tests correctness of collective operations like all_reduce, reduce_scatter, etc.
-
-NOTE: These tests require multiple GPUs and a distributed environment.
-They are designed to be run with pytest-mpi or similar multi-process test runners.
+CPU reference and mock tests for distributed collective operations.
 """
 
 from unittest.mock import MagicMock
 
 import pytest
 import torch
-
-# Mark all tests as requiring multiple GPUs
-pytestmark = [pytest.mark.multi_gpu, pytest.mark.gpu]
 
 
 class TestCollectiveOpsBasic:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model contracts and regression coverage."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +13,7 @@ from torch import nn
 from transformers import PreTrainedTokenizerFast
 from transformers.configuration_utils import PretrainedConfig
 
-from vllm_fl.models.glm5.config import Glm5NextTextConfig
+from vllm_fl.models.glm5.config import Glm5NextConfig, Glm5NextTextConfig
 from vllm_fl.models.glm5.loader import audit_packed_weights
 from vllm_fl.models.glm5.model import Glm5NextForCausalLM, Glm5NextModel
 from vllm_fl.models.glm5.multimodal import Glm5NextForConditionalGeneration
@@ -219,6 +220,24 @@ def test_sparse_checkpoint_alias_keeps_schema_and_hf_validation():
         config.layer_types = ["invalid", "linear_attention"]
         with pytest.raises(ValueError):
             config.validate_layer_type()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_sparse_checkpoint_alias_round_trips(tmp_path, nested):
+    layers = ["linear_attention", "deepseek_sparse_attention"]
+    text_config = Glm5NextTextConfig(num_hidden_layers=2, layer_types=layers)
+    config = Glm5NextConfig(text_config=text_config) if nested else text_config
+
+    config.validate_layer_type()
+    config.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text())
+    assert (saved["text_config"] if nested else saved)["layer_types"] == layers
+    restored = type(config).from_pretrained(tmp_path)
+    restored.validate_layer_type()
+    restored_text = restored.text_config if nested else restored
+
+    assert text_config.layer_types == layers
+    assert restored_text.layer_types == layers
 
 
 @pytest.mark.parametrize("channels", [1, 3, 4])

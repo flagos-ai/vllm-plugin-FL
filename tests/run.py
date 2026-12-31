@@ -602,7 +602,7 @@ class TestRunner:
         num_devices = get_device_count()
         workers = max(num_devices, 1)
 
-        visible_env_var = get_visible_device_env_var()
+        visible_env_var = get_visible_device_env_var(process_local=True)
         print(
             f"[run] Functional tests parallel: {workers} workers, "
             f"device isolation via {visible_env_var}"
@@ -631,12 +631,21 @@ class TestRunner:
             include_expr = " or ".join(func_filter.include)
             extra_args.extend(["-k", include_expr])
 
+        extra_env = {}
+        if (
+            self.config.platform == "musa"
+            and num_devices
+            and not os.environ.get("FL_BACKEND")
+        ):
+            extra_env["FL_BACKEND"] = "musa"
+
         return [
             TestCase(
                 name=f"functional ({self.config.platform})",
                 pytest_path=test_path,
                 task="functional",
                 extra_args=extra_args,
+                extra_env=extra_env,
             )
         ]
 
@@ -821,7 +830,11 @@ class TestRunner:
                 )
 
         # Build subprocess env: process env → tc.extra_env → extra_env_override
-        env = {**os.environ}
+        env = dict(
+            os.environ,
+            FL_TEST_PLATFORM=self.config.platform,
+            FL_TEST_DEVICE=self.config.device,
+        )
         if tc.extra_env:
             env.update(tc.extra_env)
         if extra_env_override:

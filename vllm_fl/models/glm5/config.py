@@ -5,6 +5,8 @@ These classes preserve the released checkpoint's nested text/vision schema
 and expose the aliases consumed by vLLM's KDA, MLA, MoE, and multimodal paths.
 """
 
+from copy import copy
+
 from transformers.configuration_utils import PretrainedConfig
 
 
@@ -192,19 +194,25 @@ class Glm5NextTextConfig(PretrainedConfig):
             getattr(configuration_utils, "ALLOWED_LAYER_TYPES", ()),
         )
         alias = "deepseek_sparse_attention"
-        canonical = alias if not allowed or alias in allowed else "sparse"
+        canonical = next(
+            (name for name in (alias, "indexed_attention", "sparse") if name in allowed),
+            alias,
+        )
         return [canonical if kind == alias else kind for kind in layer_types]
+
+    def _validation_view(self):
+        view = copy(self)
+        view.layer_types = self._validation_layer_types(self.layer_types)
+        return view
 
     def validate_layer_type(self):
         """Validate the checkpoint's sparse alias without rewriting its schema."""
-        from copy import copy
+        if hasattr(PretrainedConfig, "validate_layer_type"):
+            super(Glm5NextTextConfig, self._validation_view()).validate_layer_type()
 
-        validate = getattr(super(), "validate_layer_type", None)
-        if validate is None:
-            return None
-        view = copy(self)
-        view.layer_types = self._validation_layer_types(self.layer_types)
-        return super(Glm5NextTextConfig, view).validate_layer_type()
+    def validate(self):
+        if hasattr(PretrainedConfig, "validate"):
+            super(Glm5NextTextConfig, self._validation_view()).validate()
 
     @property
     def is_moe(self) -> bool:
@@ -272,6 +280,25 @@ class Glm5NextConfig(PretrainedConfig):
         self.image_end_token_id = image_end_token_id
         self.video_start_token_id = video_start_token_id
         self.video_end_token_id = video_end_token_id
+
+    def validate_layer_type(self):
+        text_config = getattr(self, "text_config", None)
+        if isinstance(text_config, Glm5NextTextConfig):
+            text_config.validate_layer_type()
+        elif hasattr(PretrainedConfig, "validate_layer_type"):
+            super().validate_layer_type()
+
+    def validate(self):
+        validate = getattr(super(), "validate", None)
+        if validate is None:
+            return
+        text_config = getattr(self, "text_config", None)
+        if isinstance(text_config, Glm5NextTextConfig):
+            view = copy(self)
+            view.text_config = text_config._validation_view()
+            super(Glm5NextConfig, view).validate()
+        else:
+            validate()
 
     def get_text_config(self, decoder: bool = False):
         del decoder
