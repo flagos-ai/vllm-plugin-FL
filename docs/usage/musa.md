@@ -284,6 +284,12 @@ they do not establish a latency or throughput guarantee.
   can pin host memory but cannot map it into the device address space.
   `VLLM_USE_V2_MODEL_RUNNER=0` still selects the V1 `ModelRunnerFL`; hybrid
   GDN/mamba models need `mamba_cache_mode=none` on that path.
+- Torch profiler graph-capture traces (`profiler_config.capture_torch_profiler`,
+  written under `capture_traces`) are V1-only on MUSA: the default upstream V2
+  `GPUModelRunner.capture_model()` does not create a Torch profiler. Use
+  `VLLM_USE_V2_MODEL_RUNNER=0` with the V1 `ModelRunnerFL` when capture traces
+  are required. Online Torch profiler usage still maps
+  `ProfilerActivity.CUDA` to MUSA/`PrivateUse1`.
 - FULL cudagraph mode is unsupported; graph runs stay PIECEWISE.
 - MoE `topk_softmax` is routed through the plugin dispatch (FlagGems/reference).
   The 0.32 `is_padding` mask is applied after the FL routing kernel when the
