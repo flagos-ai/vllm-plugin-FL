@@ -7344,6 +7344,14 @@ class ModelRunnerFL(
         Then initialize the cudagraph_dispatcher based on the resolved
         cudagraph_mode.
         """
+        if (
+            current_platform.device_type == "musa"
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        ):
+            from vllm_fl.platform import _validate_musa_full_decode_backends
+
+            _validate_musa_full_decode_backends(attention_backends)
+
         min_cg_support = AttentionCGSupport.ALWAYS
         min_cg_attn_backend = None
 

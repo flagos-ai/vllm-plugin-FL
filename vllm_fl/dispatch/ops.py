@@ -9,9 +9,16 @@ This module defines the abstract base class that all backends must implement.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from typing import Optional, Union
 
 import torch
+
+# Keep the public two-argument attention_backend API for external providers.
+# Providers that validate a full vLLM request can read it during dispatch.
+attention_selector: ContextVar[tuple | None] = ContextVar(
+    "attention_selector", default=None
+)
 
 
 class VLLMFLBackendBase(ABC):
