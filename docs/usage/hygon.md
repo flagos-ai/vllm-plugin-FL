@@ -298,6 +298,50 @@ Runtime removals that the plugin had to drop (0.32 has no replacement):
   `MultiModalRegistry.get_dummy_mm_inputs` / `supports_multimodal_inputs`,
   `_reshape_kv_cache_tensors`, `_seq_lens_cpu` on `CommonAttentionMetadata`.
 
+## MLA (DeepSeek-V2/V3) support
+
+MLA models (DeepSeek-V2/V3 style latent attention) have no usable upstream
+backend on this stack: the DCU wheel ships no `vllm._flashmla_C` and the
+upstream MLA prefill selector raises `No valid MLA prefill backend found`.
+Without the pieces below those models fail at startup.
+
+The plugin adds a dense PyTorch MLA path and selects it only for `use_mla=True`:
+
+- `vllm_fl/dispatch/backends/vendor/hygon/impl/attention/mla.py` —
+  `HygonMLABackend` / `HygonMLAImpl`. Decode is weight-absorbed MQA written in
+  plain PyTorch (paged latent-cache gather, matmul, softmax, float32 math); the
+  KV cache write is plain PyTorch too.
+- `vllm_fl/dispatch/backends/vendor/hygon/impl/attention/mla_prefill.py` —
+  `HygonSDPAMLAPrefillBackend`, dense SDPA prefill mirroring the upstream
+  `cpu_sdpa.py` backend.
+- `PlatformFL.get_mla_prefill_backend_cls()` returns that prefill backend when
+  `vendor_name == "hygon"`; other vendors keep the upstream selector.
+- Non-MLA attention is untouched: the Hygon `attention_backend` implementation
+  raises for `use_mla=False`, so FlagGems keeps serving the GQA path.
+
+Limits:
+
+- Dense MLA only. DSV3.2-style sparse attention (DSA) raises
+  `NotImplementedError` instead of degrading silently.
+- `head_size=576` (`kv_lora_rank=512` + `qk_rope_head_dim=64`), block size 16,
+  `kv_cache_dtype="auto"`.
+- Correctness first, not tuned: decode processes one request at a time in
+  float32, so throughput is far below a native MLA kernel.
+- `torch.index_select` cannot be used here: FlagGems overrides it at the aten
+  dispatcher level and permutes the whole input first, which copies the entire
+  KV cache on every decode step and OOMs. The decode path gathers rows through
+  `F.embedding` instead.
+- No production MLA checkpoint was available on the validation machine, so the
+  math is validated against a dense reference in unit tests only; end-to-end
+  runs used a tiny randomly initialised DeepSeek-V2 MoE model.
+
+Validated on one BW1101 DCU (TP1) with a 2-layer DeepSeek-V2 MoE smoke model
+(`kv_lora_rank=512`, `qk_rope_head_dim=64`): `vllm serve` reaches the ready state
+and serves `/v1/models` and `/v1/completions` in both eager mode and the default
+graph mode (piecewise capture). Those runs used the earlier FlagOS 2.2 r10
+image (DTK 26.04, Python 3.10, `0.32.0+empty`); MLA has not yet been
+re-validated on the Runtime 2.3.0 image.
+
 ## Validation scope
 
 - **Runtime 2.3.0 CI image** (`sha256:748eb4bc174e…`).
