@@ -495,6 +495,42 @@ class TritonExpertsFL(TritonExperts):
             )
             return
 
+        # MThreads has a separate, out-of-place FlagGems-vllm implementation.
+        # Keep the staged path for unsupported semantics and legacy FlagGems.
+        if (
+            getattr(runtime_platform, "device_type", None) == "musa"
+            and fl_envs.VLLM_FL_MUSA_FUSED_MOE
+            and fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM
+            and use_flaggems()
+            and self._lora_context is None
+            and activation == MoEActivation.SILU
+            and self.quant_config.gemm1_clamp_limit is None
+            and not self.quant_config.is_quantized
+            and self.quant_config.weight_quant_dtype is None
+            and hidden_states.dtype == w1.dtype == w2.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and self.w1_bias is None
+            and self.w2_bias is None
+            and expert_map is None
+            and not apply_router_weight_on_input
+        ):
+            import flaggems_vllm
+
+            output.copy_(
+                flaggems_vllm.fused_experts_impl(
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_weights,
+                    topk_ids,
+                    activation=activation.value,
+                    global_num_experts=global_num_experts,
+                )
+            )
+            return
+
         # Fast path (no LoRA, NVIDIA only): single fused FlagGems call.
         if (
             self._lora_context is None

@@ -44,6 +44,99 @@ class _SupportedNativeExperts:
         return True, None
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "enabled",
+        "default",
+        "legacy",
+        "disabled",
+        "lora",
+        "clamp",
+        "quant",
+        "weight_only",
+        "bias",
+        "expert_map",
+        "weight_on_input",
+        "fp16",
+        "other_platform",
+    ],
+)
+def test_musa_fused_experts_opt_in(monkeypatch, case):
+    import torch
+
+    module = _import_fused_moe_utils()
+    platform = SimpleNamespace(
+        device_type="cpu" if case == "other_platform" else "musa",
+        is_cuda=lambda: False,
+    )
+    monkeypatch.setattr(module, "_get_current_platform", lambda: platform)
+    monkeypatch.setattr(module, "use_flaggems", lambda: case != "disabled")
+    monkeypatch.setenv("VLLM_FL_USE_FLAGGEMS_VLLM", "0" if case == "legacy" else "1")
+    if case == "default":
+        monkeypatch.delenv("VLLM_FL_MUSA_FUSED_MOE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_FL_MUSA_FUSED_MOE", "1")
+
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    x = torch.ones((2, 4), dtype=dtype)
+    w1 = torch.ones((2, 8, 4), dtype=dtype)
+    w2 = torch.ones((2, 4, 4), dtype=dtype)
+    weights = torch.ones((2, 1))
+    ids = torch.zeros((2, 1), dtype=torch.int32)
+    output = torch.zeros_like(x)
+    package = types.ModuleType("flaggems_vllm")
+    fused = package.fused_experts_impl = Mock(return_value=x)
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", package)
+
+    class StagedPath(Exception):
+        pass
+
+    experts = SimpleNamespace(
+        _lora_context=object() if case == "lora" else None,
+        quant_config=SimpleNamespace(
+            gemm1_clamp_limit=1.0 if case == "clamp" else None,
+            is_quantized=case == "quant",
+            weight_quant_dtype=torch.int8 if case == "weight_only" else None,
+            use_int4_w4a16=False,
+        ),
+        w1_bias=x if case == "bias" else None,
+        w2_bias=None,
+        moe_problem_size=Mock(side_effect=StagedPath),
+    )
+
+    def apply():
+        module.TritonExpertsFL.apply(
+            experts,
+            output,
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            module.MoEActivation.SILU,
+            2,
+            ids if case == "expert_map" else None,
+            None,
+            None,
+            x,
+            x,
+            None,
+            case == "weight_on_input",
+        )
+
+    if case == "enabled":
+        apply()
+        fused.assert_called_once_with(
+            x, w1, w2, weights, ids, activation="silu", global_num_experts=2
+        )
+        torch.testing.assert_close(output, x)
+    else:
+        with pytest.raises(StagedPath):
+            apply()
+        fused.assert_not_called()
+
+
 @pytest.mark.parametrize("vendor", ["nvidia", "kunlunxin"])
 @pytest.mark.parametrize("use_fused_package", [False, True])
 def test_experts_apply_resolves_platform_before_vendor_dispatch(
