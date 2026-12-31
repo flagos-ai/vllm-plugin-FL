@@ -48,6 +48,7 @@ except ImportError:
 
 
 import vllm_fl.envs as fl_envs
+from vllm_fl.models.mimo_v2.lifetime import ModelBindings, during_compile, during_submission
 from vllm.distributed.parallel_state import get_pcp_group, get_pp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -532,6 +533,42 @@ class WorkerFL(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if getattr(self, "_mimo_bindings", None) is None and (
+            os.getenv("FLAGGEMS_VLLM_MOE_INT8") == "1"
+            and os.getenv("FLAGGEMS_VLLM_MOE_INT8_WEIGHTS")
+            and not load_dummy_weights
+            and "MiMoV2OmniForCausalLM" in (self.model_config.hf_config.architectures or [])
+            and self.vllm_config.parallel_config.tensor_parallel_size == 8
+            and self.model_config.max_model_len == 66560
+            and self.vllm_config.scheduler_config.max_num_batched_tokens == 16384
+            and not self.vllm_config.cache_config.enable_prefix_caching
+            and torch.cuda.is_available()
+            and "c550" in torch.cuda.get_device_name().lower()
+        ):
+            from vllm_fl.models.mimo_v2.attention.router64 import install as install_mimo64
+            self._mimo_bindings = ModelBindings()
+            try:
+                from vllm_fl.dispatch import get_default_manager
+
+                with get_default_manager().single_submission():
+                    install_mimo64(self.rank, self._mimo_bindings)
+            except BaseException:
+                self._release_mimo()
+                raise
+        try:
+            return self._load_mimo_bound(load_dummy_weights=load_dummy_weights)
+        except BaseException:
+            self._release_mimo()
+            raise
+
+    def _release_mimo(self):
+        bindings = getattr(self, "_mimo_bindings", None)
+        if bindings is not None:
+            self._mimo_bindings = None
+            bindings.close()
+
+    @during_submission
+    def _load_mimo_bound(self, *, load_dummy_weights: bool = False):
         ### TODO(lms): support manages a memory pool for device tensors.
         from vllm_fl.patches.moe_sum import patch_vllm_moe_sum
 
@@ -540,7 +577,16 @@ class WorkerFL(WorkerBase):
         # and initialized the distributed environment.
         patch_vllm_moe_sum()
         with set_current_vllm_config(self.vllm_config):
-            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            bindings = getattr(self, "_mimo_bindings", None)
+            if bindings is None or load_dummy_weights:
+                self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            else:
+                from vllm_fl.fp32_guard import loading
+                from vllm_fl.models.mimo_v2.multimodal import install
+                from vllm_fl.models.mimo_v2.prefill import handle_scope
+                with loading(), handle_scope(bindings):
+                    self.model_runner.load_model(load_dummy_weights=False)
+                install(self.get_model(), bindings)
         if current_platform.device_type == "musa":
             mismatched = [
                 (name, param.device)
@@ -568,6 +614,8 @@ class WorkerFL(WorkerBase):
         self.model_runner.reload_weights()
 
     @managed_inference_mode()
+    @during_submission
+    @during_compile
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
@@ -763,6 +811,7 @@ class WorkerFL(WorkerBase):
         self.model_config.max_model_len = max_model_len
         self.model_runner.max_model_len = max_model_len
 
+    @during_submission
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
         # Init kv cache connector here, because it requires
@@ -782,6 +831,8 @@ class WorkerFL(WorkerBase):
         #     context = nullcontext()
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
+    @during_submission
+    @during_compile
     def compile_or_warm_up_model(self) -> CompilationTimes:
         warmup_sizes = []
         if self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE:
@@ -944,6 +995,9 @@ class WorkerFL(WorkerBase):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
 
+        bindings = getattr(self, "_mimo_bindings", None)
+        if bindings is not None:
+            bindings.finish(self.model_config)
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
@@ -986,12 +1040,14 @@ class WorkerFL(WorkerBase):
         )
 
     @managed_inference_mode()
+    @during_submission
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
 
     @managed_inference_mode()
+    @during_submission
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -1106,6 +1162,7 @@ class WorkerFL(WorkerBase):
                 return
             self.profiler.stop()
 
+    @during_submission
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         self.model_runner._dummy_run(num_tokens, uniform_decode=True)
@@ -1368,6 +1425,7 @@ class WorkerFL(WorkerBase):
         )
 
     def shutdown(self) -> None:
+        self._release_mimo()
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
         if self.profiler is not None:

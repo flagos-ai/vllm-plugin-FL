@@ -1,0 +1,5 @@
+# Optional MiMo C550 source pins for vLLM 0.24.0 on the vendor runtime.
+# The platform supplies MetaX PyTorch, FlagTree, mctlassEx and FlagCX.
+# FlagGems PR 13494 and FlagGems-vllm PR 2222. Refresh pins after merge.
+flag_gems @ git+https://github.com/flagos-ai/FlagGems.git@f3582c97a5c392bdb3e01d114872c410eba54ab7
+flaggems_vllm @ git+https://github.com/flagos-ai/FlagGems-vllm.git@3e9b9bd32aa714a9c289a2365d4ffd5d0fc5d7dc

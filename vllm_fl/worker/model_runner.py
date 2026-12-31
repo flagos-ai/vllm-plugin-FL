@@ -18,6 +18,7 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, cast
 
 import numpy as np
+import os
 import torch
 import torch.distributed
 import torch.nn as nn
@@ -909,6 +910,20 @@ class ModelRunnerFL(
         self.arange_np = np.arange(arange_size, dtype=np.int64)
         self.query_pos = self._make_buffer(arange_size, dtype=torch.int64)
         self._arange_scratch = np.empty(arange_size, dtype=np.int64)
+        # Resident row staging belongs to this W8A8 worker.
+        self._mimo_adapter = None
+        if (self.device.type == 'cuda' and self.max_num_reqs > 0
+                and os.getenv('FLAGGEMS_VLLM_MOE_INT8') == '1'
+                and os.getenv('FLAGGEMS_VLLM_MOE_INT8_WEIGHTS')
+                and 'MiMoV2OmniForCausalLM' in (self.model_config.hf_config.architectures or [])
+                and not self.cache_config.enable_prefix_caching
+                and 'c550' in torch.cuda.get_device_name().lower()
+                and self.model_config.max_model_len == 66560
+                and self.scheduler_config.max_num_batched_tokens == 16384
+                and getattr(self.model_config.hf_config,'model_type','') == 'mimo_v2'
+                and self.parallel_config.tensor_parallel_size == 8):
+            self._mimo_adapter = torch.arange(min(64, self.max_num_reqs) + 1, device=self.device, dtype=torch.int32)
+
 
         # Layer pairings for cross-layer KV sharing.
         # If an Attention layer `layer_name` is in the keys of this dict, it
@@ -2021,7 +2036,24 @@ class ModelRunnerFL(
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        self.input_batch.block_table.commit_block_table(num_reqs)
+        from .mimo_state import maybe_commit, maybe_prepare
+        eligible = (
+            self.device.type == 'cuda' and self.parallel_config.tensor_parallel_size == 8
+            and getattr(self.model_config.hf_config,'model_type',None) == 'mimo_v2'
+            and 0 < num_reqs <= min(64, self.max_num_reqs) and not self.use_async_spec_decode
+            and self.speculative_config is None
+            and self._mimo_adapter is not None and 0 < num_reqs <= total_num_scheduled_tokens <= self.max_num_tokens
+            and not self.enable_prompt_embeds and not self.uses_mrope and not self.uses_xdrope_dim
+            and not scheduler_output.scheduled_spec_decode_tokens and not scheduler_output.scheduled_encoder_inputs
+            and not self.input_batch.req_prompt_embeds
+            and all(not self.requests[r].mm_features for r in self.input_batch.req_ids[:num_reqs])
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        self._mimo_pending_sample = None
+        if not eligible:
+            self._mimo_saved_sample = None
+        if not maybe_commit(self, num_reqs, eligible):
+            self.input_batch.block_table.commit_block_table(num_reqs)
 
         # Get request indices.
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
@@ -2079,12 +2111,14 @@ class ModelRunnerFL(
         # NOTE(woosuk): We use torch.index_select instead of np.take here
         # because torch.index_select is much faster than np.take for large
         # tensors.
-        torch.index_select(
-            self.input_batch.token_ids_cpu_tensor.flatten(),
-            0,
-            token_indices_tensor,
-            out=self.input_ids.cpu[:total_num_scheduled_tokens],
-        )
+        resident_input = maybe_prepare(self, num_reqs, cu_num_tokens, eligible)
+        if not resident_input:
+            torch.index_select(
+                self.input_batch.token_ids_cpu_tensor.flatten(),
+                0,
+                token_indices_tensor,
+                out=self.input_ids.cpu[:total_num_scheduled_tokens],
+            )
         if self.enable_prompt_embeds:
             is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
             torch.index_select(
@@ -2138,7 +2172,28 @@ class ModelRunnerFL(
         # Note: pad query_start_loc to be non-decreasing, as kernels
         # like FlashAttention requires that
         self.query_start_loc.np[num_reqs + 1 :].fill(cu_num_tokens[-1])
-        self.query_start_loc.copy_to_gpu()
+        from .mimo_input import use_new_inputs, query_prefix, combine_inputs, last_offsets
+        use_mimo_inputs = eligible and use_new_inputs(
+            self, scheduler_output, num_reqs, total_num_scheduled_tokens,
+            self.max_num_tokens, self._mimo_adapter is not None,
+        )
+        if use_mimo_inputs:
+            # Use the registered out overload for the existing query prefix scan.
+            # Reject an unregistered worker before submitting any scan.
+            if not getattr(self, "_mimo_cumsum_out_checked", False):
+                import flag_gems
+                if "cumsum.out" not in flag_gems.all_registered_keys():
+                    raise RuntimeError("FlagGems cumsum.out was not registered in this worker")
+                self._mimo_cumsum_out_checked = True
+            cumsum_out = torch.ops.aten.cumsum.out
+            self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+            self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+            if int(cu_num_tokens[-1]) != total_num_scheduled_tokens:
+                raise RuntimeError("inconsistent batch sum before scan")
+            query_prefix(self.num_scheduled_tokens.gpu[:num_reqs],
+                             self.query_start_loc.gpu, cumsum_out, total=int(cu_num_tokens[-1]))
+        else:
+            self.query_start_loc.copy_to_gpu()
         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
 
         # Compute optimistic seq_lens (assumes all draft tokens from previous
@@ -2235,27 +2290,41 @@ class ModelRunnerFL(
                 cpu_values,
             )
         else:
-            self.num_computed_tokens[:num_reqs].copy_(
-                self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
-                non_blocking=True,
+            resident = None
+            if use_mimo_inputs and self.use_async_scheduling:
+                from .mimo_input import bind_previous_thresholds
+                from .mimo_state import publish_lengths
+                pending = bind_previous_thresholds(
+                    self, num_reqs, num_tokens_np, scheduler_output)
+                resident = publish_lengths(self, pending, num_reqs, num_tokens_np)
+                self._mimo_pending_sample = pending if resident is None else resident
+            if resident is None:
+                self.num_computed_tokens[:num_reqs].copy_(
+                    self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
+                    non_blocking=True,
+                )
+
+        if use_mimo_inputs:
+            from vllm.v1.worker.gpu.input_batch import prepare_pos_seq_lens
+            prepare_pos_seq_lens(self._mimo_adapter[:num_reqs], query_start_loc,
+                                 self.num_computed_tokens, self.positions, self.seq_lens)
+        else:
+            self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+            self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+            req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
+
+            self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
+            self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+            self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+            num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
+            self.positions[:total_num_scheduled_tokens] = (
+                self.num_computed_tokens[req_indices_gpu].to(torch.int64)
+                + self.query_pos.gpu[:total_num_scheduled_tokens]
             )
-
-        self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-        self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
-        req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
-
-        self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
-        self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-        self.num_scheduled_tokens.copy_to_gpu(num_reqs)
-        num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        self.positions[:total_num_scheduled_tokens] = (
-            self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-            + self.query_pos.gpu[:total_num_scheduled_tokens]
-        )
-        self.seq_lens[:num_reqs] = (
-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-        )
-        self.seq_lens[num_reqs:].fill_(0)
+            self.seq_lens[:num_reqs] = (
+                self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+            )
+            self.seq_lens[num_reqs:].fill_(0)
 
         if self.common_attention_metadata_graph is None:
             self.input_batch.block_table.compute_slot_mapping(
@@ -2265,12 +2334,22 @@ class ModelRunnerFL(
             )
 
         # Copy the tensors to the GPU.
-        self._prepare_input_ids(
-            scheduler_output,
-            num_reqs,
-            total_num_scheduled_tokens,
-            cu_num_tokens,
-        )
+        if resident_input and not use_mimo_inputs:
+            raise RuntimeError("invalid staged batch")
+        if use_mimo_inputs:
+            from vllm_fl.dispatch import resolve_op
+            restore_sample_and_logits = resolve_op("mimo_restore_sample_and_logits")
+            prepared_logits = combine_inputs(
+                self, num_reqs, total_num_scheduled_tokens, query_start_loc,
+                last_offsets(self, query_start_loc), restore_sample_and_logits, staged=resident_input,
+            )
+        else:
+            self._prepare_input_ids(
+                scheduler_output,
+                num_reqs,
+                total_num_scheduled_tokens,
+                cu_num_tokens,
+            )
 
         if self.uses_mrope:
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -2300,7 +2379,7 @@ class ModelRunnerFL(
             # from these partial requests, we do so for simplicity.
             # We will ignore the sampled tokens from the partial requests.
             # TODO: Support prompt logprobs.
-            logits_indices = query_start_loc[1:] - 1
+            logits_indices = prepared_logits if use_mimo_inputs else query_start_loc[1:] - 1
             spec_decode_metadata = None
             num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
         else:
@@ -3894,6 +3973,16 @@ class ModelRunnerFL(
             if self.input_batch.prev_sampled_token_ids is None:
                 assert sampled_token_ids.shape[-1] == 1
                 self.input_batch.prev_sampled_token_ids = sampled_token_ids
+                pending = getattr(self, "_mimo_pending_sample", None)
+                self._mimo_pending_sample = None
+                self._mimo_saved_sample = None
+                if pending is not None:
+                    from .mimo_input import publish_previous_counts
+                    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+                    self._mimo_saved_sample = publish_previous_counts(
+                        self, scheduler_output, sampled_token_ids, pending,
+                        get_num_sampled_and_rejected,
+                    )
             self.input_batch.prev_req_id_to_index = {
                 req_id: i
                 for i, req_id in enumerate(self.input_batch.req_ids)
@@ -5440,6 +5529,9 @@ class ModelRunnerFL(
                 self.model = model_loader.load_model(
                     vllm_config=self.vllm_config, model_config=self.model_config
                 )
+                if self._mimo_adapter is not None and not load_dummy_weights:
+                    from .mimo_vocab import bind_text_embedding
+                    bind_text_embedding(self.model)
                 get_state_cls = getattr(self.model, "get_legacy_model_state_cls", None)
                 if get_state_cls is not None:
                     self.model_state = get_state_cls()(self)

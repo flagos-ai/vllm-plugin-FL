@@ -146,6 +146,19 @@ def grouped_topk_flaggems(
     bias,
     scoring_func=0,
 ):
+    from vllm_fl.platform import _mimo_requested
+    if (_mimo_requested() and scoring_func == 1 and n_group == 1 and topk_group == 1 and topk == 8
+            and renormalize and routed_scaling_factor == 1.0 and scores.ndim == 2
+            and scores.shape[1] == 256 and bias is not None):
+        import torch
+        from flaggems_vllm import topk_sigmoid
+        if bias.dtype != torch.float32 or bias.shape != (256,):
+            raise ValueError("FP32 checkpoint bias required")
+        weights = scores.new_empty((scores.shape[0], 8), dtype=torch.float32)
+        ids = weights.new_empty(weights.shape, dtype=torch.int32)
+        src = torch.empty_like(ids)
+        topk_sigmoid(weights, ids, src, scores.contiguous(), True, bias.contiguous())
+        return weights, ids
     if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
         from flaggems_vllm import grouped_topk
     else:

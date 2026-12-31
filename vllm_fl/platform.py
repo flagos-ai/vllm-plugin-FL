@@ -134,6 +134,12 @@ dist_backend_dict = {
 }
 
 
+def _mimo_requested():
+    return os.getenv("FLAGGEMS_VLLM_MOE_INT8") == "1" and bool(
+        os.getenv("FLAGGEMS_VLLM_MOE_INT8_WEIGHTS")
+    )
+
+
 def _flagcx_backend_enabled() -> bool:
     # The wheel (flagcx.api) is the supported install shape; FLAGCX_PATH names
     # a legacy source tree and is only a fallback (tests, kunlunxin CI). The
@@ -215,7 +221,8 @@ class PlatformFL(Platform):
     torch_device_fn = device_info.torch_device_fn
     ray_device_key: str = "GPU"
     dist_backend: str = (
-        "flagcx" if _flagcx_backend_enabled() else dist_backend_dict.get(device_name, "nccl")
+        "nccl" if vendor_name == "metax" and _mimo_requested() else (
+            "flagcx" if _flagcx_backend_enabled() else dist_backend_dict.get(device_name, "nccl"))
     )
     # Dispatched per vendor via VENDOR_DEVICE_MAP so a logical device ID can be
     # translated into the ordinal visible to this process. Leaving the
@@ -365,6 +372,11 @@ class PlatformFL(Platform):
         model_config = vllm_config.model_config
 
         parallel_config.worker_cls = "vllm_fl.worker.worker.WorkerFL"
+
+        if cls.vendor_name == "metax" and _mimo_requested():
+            from vllm_fl.quantization.mimo_mxfp4 import with_platform_quantization
+
+            with_platform_quantization(vllm_config, cls)
 
         cache_config = vllm_config.cache_config
         if cache_config and cache_config.block_size is None:
@@ -587,6 +599,8 @@ class PlatformFL(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        if cls.vendor_name == "metax" and _mimo_requested():
+            return "vllm_fl.distributed.cx_tp.StrictTP"
         if cls.dist_backend == "flagcx":
             logger.info("Using CommunicatorFL for communication.")
             return "vllm_fl.distributed.communicator.CommunicatorFL"  # noqa
@@ -755,6 +769,8 @@ class PlatformFL(Platform):
 
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
+        if cls.vendor_name == "metax" and _mimo_requested():
+            return True
         # PTPU: route collectives through torch.ops.vllm.* custom ops so that
         # Dynamo treats FlagCX/PCCL all-reduce as an opaque op (traced via its
         # fake impl only) instead of stepping into the real communicator, whose

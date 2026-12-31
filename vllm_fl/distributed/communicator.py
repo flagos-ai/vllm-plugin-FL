@@ -26,7 +26,8 @@ class CommunicatorFL(DeviceCommunicatorBase):
         global_world_size: int | None = None,
         tcp_store_group=None,
     ):
-        super().__init__(
+        # Initialise the common device group once, without allocating a second communicator.
+        DeviceCommunicatorBase.__init__(self,
             cpu_group,
             device,
             device_group,

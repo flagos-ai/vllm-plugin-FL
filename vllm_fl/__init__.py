@@ -247,6 +247,8 @@ def _patch_ascend_torch_accelerator() -> None:
 def register_model():
     """Register FL-specific models not yet upstream."""
     _patch_ascend_torch_accelerator()
+    if os.environ.get("VLLM_MEDIA_CONNECTOR") == "mimo_fl_av":
+        from . import mimo_fl_av  # noqa: F401 - register only this connector
 
     # General plugins are loaded independently in spawned model-inspection and
     # worker processes, so all runtime compatibility hooks must be idempotent.
@@ -265,6 +267,19 @@ def register_model():
     apply_qwen3_8_flash_next_patches()
 
     from vllm.platforms import current_platform
+
+    if (getattr(current_platform, "vendor_name", None) == "metax"
+            and os.getenv("FLAGGEMS_VLLM_MOE_INT8") == "1"
+            and os.getenv("FLAGGEMS_VLLM_MOE_INT8_WEIGHTS")):
+        from vllm_fl.patches.metax_c550_kv_warps import (
+            apply_metax_c550_kv_warps_patch,
+        )
+        from vllm_fl.patches.mimo_v2_fp8_qkv import apply_mimo_v2_fp8_qkv_patch
+        from vllm_fl.quantization.mimo_mxfp4 import register_mimo_mxfp4_config
+
+        register_mimo_mxfp4_config()
+        apply_mimo_v2_fp8_qkv_patch()
+        apply_metax_c550_kv_warps_patch(current_platform)
 
     if current_platform.device_type == "cpu" and _arm_cpu_platform() is not None:
         from vllm_fl.patches.arm_cpu_gdn import (
