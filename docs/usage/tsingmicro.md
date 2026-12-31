@@ -365,6 +365,7 @@ eight concurrent requests. Keep the selected device list in `env.sh`.
 ```bash
 source /work/task/env.sh
 export TXDA_LAUNCH_KERNEL_SYNC=0
+export VLLM_FL_USE_FLAGGEMS_ATTN=1
 export MODEL_PATH=/models/Qwen/Qwen3.6-27B
 export PORT=18280
 cd /work/vllm-plugin-FL/tools/adaptation-gate-cases

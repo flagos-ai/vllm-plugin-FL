@@ -1,0 +1,216 @@
+# Copyright (c) 2026 BAAI. All rights reserved.
+"""Contract tests for the LPU GDN decode adapter.
+
+The LPU path delegates to the public ``flaggems_vllm`` EVAS kernels; these
+CPU tests pin slot and argument forwarding plus fail-fast behavior when the
+provider or an LPU tensor is missing.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_fl.dispatch.backends.vendor.evas.patches import gdn_fused_update
+from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_fused_update import (
+    fused_recurrent_gated_delta_rule_packed_decode,
+    fused_sigmoid_gating_delta_rule_update,
+    patch_gdn_fused_update,
+)
+
+
+def _inputs(num_slots, num_tokens, hv=2, h=1, k_dim=3, v_dim=4):
+    torch.manual_seed(0)
+    # Distinct per-slot state so using the wrong slot changes the output.
+    state = torch.zeros(num_slots, hv, v_dim, k_dim)
+    for slot in range(1, num_slots):
+        state[slot] = float(slot)
+    return dict(
+        A_log=torch.zeros(hv),
+        a=torch.randn(1, num_tokens, hv),
+        b=torch.randn(1, num_tokens, hv),
+        dt_bias=torch.zeros(hv),
+        q=torch.randn(1, num_tokens, h, k_dim),
+        k=torch.randn(1, num_tokens, h, k_dim),
+        v=torch.randn(1, num_tokens, hv, v_dim),
+        initial_state=state,
+    )
+
+
+def _run(args, indices):
+    return fused_sigmoid_gating_delta_rule_update(
+        cu_seqlens=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        ssm_state_indices=torch.tensor(indices),
+        **args,
+    )
+
+
+def test_patch_binds_the_production_call_site():
+    patch_gdn_fused_update()
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+
+    assert (
+        qwen_gdn_linear_attn.fused_sigmoid_gating_delta_rule_update
+        is fused_sigmoid_gating_delta_rule_update
+    )
+
+
+@pytest.fixture
+def evas_inputs(monkeypatch):
+    args = _inputs(num_slots=4, num_tokens=3)
+    # Only the device check is needed before tensor normalization.
+    args["q"] = SimpleNamespace(
+        device=SimpleNamespace(type="lpu"), shape=args["q"].shape
+    )
+    monkeypatch.setattr(gdn_fused_update, "dense_lpu_tensor", lambda tensor: tensor)
+    return args
+
+
+def test_mixed_batch_preserves_extra_slot_for_provider(monkeypatch, evas_inputs):
+    calls = []
+
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        return kwargs["v"], kwargs["initial_state"]
+
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
+    out, state = _run(evas_inputs, [1, 2, 3, 4])
+    assert calls[-1]["ssm_state_indices"].tolist() == [1, 2, 3, 4]
+    assert calls[-1]["cu_seqlens"].tolist() == [0, 1, 2, 3]
+    assert out is evas_inputs["v"]
+    assert state is evas_inputs["initial_state"]
+
+
+def test_non_lpu_update_fails_fast():
+    args = _inputs(num_slots=4, num_tokens=3)
+    with pytest.raises(RuntimeError, match="requires LPU tensors"):
+        _run(args, [1, 2, 3])
+
+
+def test_missing_provider_update_fails_fast(monkeypatch, evas_inputs):
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (None, None))
+    with pytest.raises(
+        RuntimeError,
+        match="flaggems_vllm.fused_sigmoid_gating_delta_rule_update",
+    ):
+        _run(evas_inputs, [1, 2, 3])
+
+
+def test_evas_public_update_is_called_once_with_state_and_args(
+    monkeypatch, evas_inputs
+):
+    calls = []
+
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        return kwargs["v"], kwargs["initial_state"]
+
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
+    for expected_calls in (1, 2):
+        out, state = _run(evas_inputs, [1, 2, 3])
+        assert len(calls) == expected_calls
+        assert out is evas_inputs["v"]
+        assert state is calls[-1]["initial_state"] is evas_inputs["initial_state"]
+    kwargs = calls[-1]
+    assert kwargs["inplace_final_state"] is True
+    assert kwargs["num_accepted_tokens"] is None
+    assert kwargs["is_kda"] is False
+    assert kwargs["beta"] == 1.0
+    assert kwargs["threshold"] == 20.0
+    assert kwargs["scale"] is None
+    assert kwargs["ssm_state_indices"].tolist() == [1, 2, 3]
+    assert kwargs["cu_seqlens"].tolist() == [0, 1, 2, 3]
+    assert kwargs["use_qk_l2norm_in_kernel"] is False
+
+
+def test_evas_public_update_passes_l2norm_and_scale(monkeypatch, evas_inputs):
+    calls = []
+
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        return kwargs["v"], kwargs["initial_state"]
+
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
+    evas_inputs["use_qk_l2norm_in_kernel"] = True
+    evas_inputs["scale"] = 0.25
+    _run(evas_inputs, [1, 2, 3])
+    assert calls[-1]["use_qk_l2norm_in_kernel"] is True
+    assert calls[-1]["scale"] == 0.25
+
+
+def test_evas_type_error_after_write_propagates_without_retry(monkeypatch, evas_inputs):
+    error = TypeError("fault after state write")
+    calls = []
+
+    def evas_update(**kwargs):
+        calls.append(kwargs)
+        kwargs["initial_state"].add_(1)
+        raise error
+
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (evas_update, None))
+    state = evas_inputs["initial_state"]
+    expected = state + 1
+
+    with pytest.raises(TypeError) as exc:
+        _run(evas_inputs, [1, 2, 3])
+
+    assert exc.value is error
+    assert len(calls) == 1
+    torch.testing.assert_close(state, expected)
+
+
+def test_packed_decode_routes_to_provider(monkeypatch):
+    calls = []
+
+    def evas_packed(**kwargs):
+        calls.append(kwargs)
+        return kwargs["out"], kwargs["initial_state"]
+
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (None, evas_packed))
+    monkeypatch.setattr(gdn_fused_update, "dense_lpu_tensor", lambda tensor: tensor)
+    mixed = SimpleNamespace(device=SimpleNamespace(type="lpu"))
+    out = torch.zeros(2, 3)
+    state = torch.zeros(2, 3, 4, 5)
+    res_out, res_state = fused_recurrent_gated_delta_rule_packed_decode(
+        mixed_qkv=mixed,
+        a=1,
+        b=2,
+        A_log=3,
+        dt_bias=4,
+        scale=0.5,
+        initial_state=state,
+        out=out,
+        ssm_state_indices=5,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert res_out is out
+    assert res_state is state
+    kwargs = calls[-1]
+    assert kwargs["mixed_qkv"] is mixed
+    assert kwargs["scale"] == 0.5
+    assert kwargs["ssm_state_indices"] == 5
+    assert kwargs["use_qk_l2norm_in_kernel"] is True
+
+
+def test_packed_decode_fails_fast_without_lpu_or_provider(monkeypatch):
+    call = dict(
+        mixed_qkv=SimpleNamespace(device=SimpleNamespace(type="cpu")),
+        a=None,
+        b=None,
+        A_log=None,
+        dt_bias=None,
+        scale=1.0,
+        initial_state=None,
+        out=None,
+        ssm_state_indices=None,
+    )
+    with pytest.raises(RuntimeError, match="requires LPU tensors"):
+        fused_recurrent_gated_delta_rule_packed_decode(**call)
+
+    call["mixed_qkv"] = SimpleNamespace(device=SimpleNamespace(type="lpu"))
+    monkeypatch.setattr(gdn_fused_update, "_evas_gdn_ops", lambda: (None, None))
+    with pytest.raises(
+        RuntimeError,
+        match="flaggems_vllm.fused_recurrent_gated_delta_rule_packed_decode",
+    ):
+        fused_recurrent_gated_delta_rule_packed_decode(**call)

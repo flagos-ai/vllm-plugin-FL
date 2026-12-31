@@ -12,93 +12,73 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Extend the published 0.32 CoreX stack without replacing its runtime packages.
-# This Dockerfile is not the recipe that originally produced the published image.
-ARG ILUVATAR_BASE_IMAGE=harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-ci
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1:2.3.0
+ARG FLAGOS_DAILY_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-daily/simple
+ARG FLAGOS_ILUVATAR_INDEX_URL=https://resource.flagos.net/repository/flagos-pypi-iluvatar/simple
 
 # ---------- base stage ----------
-FROM ${ILUVATAR_BASE_IMAGE} AS base
+FROM ${BUILD_BASE_IMAGE} AS base
 
-ARG ILUVATAR_BASE_IMAGE
-ARG VLLM_VERSION=0.32.0
-ARG TORCH_VERSION=2.10.0
-ARG DRIVER_VERSION=4.5.0
-ARG BUILD_DATE=unknown
-ARG VCS_REF=unknown
-ARG IMAGE_VERSION=unknown
-ARG IMAGE_STAGE=dev
-ARG SOURCE_URL=https://github.com/flagos-ai/vllm-plugin-FL
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-c"]
 
-LABEL org.opencontainers.image.title="vllm-plugin-fl" \
-      org.opencontainers.image.description="Iluvatar BI-V150 image for vllm-plugin-FL (vLLM 0.32)" \
-      org.opencontainers.image.source="${SOURCE_URL}" \
-      org.opencontainers.image.created="${BUILD_DATE}" \
-      org.opencontainers.image.revision="${VCS_REF}" \
-      org.opencontainers.image.version="${IMAGE_VERSION}" \
-      org.opencontainers.image.base.name="${ILUVATAR_BASE_IMAGE}" \
-      io.flagos.accelerator.backend="iluvatar" \
-      io.flagos.image.stage="${IMAGE_STAGE}" \
-      io.flagos.vllm.version="${VLLM_VERSION}" \
-      io.flagos.torch.version="${TORCH_VERSION}" \
-      io.flagos.driver.version="${DRIVER_VERSION}"
+ARG COREX_VERSION=5.0.1
+ARG VLLM_VERSION=0.32.0+flagos
+ARG FLAGGEMS_VLLM_VERSION=0.3.0.dev20261129
+ARG FLAGOS_DAILY_INDEX_URL
+ARG FLAGOS_ILUVATAR_INDEX_URL
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    VLLM_PLUGINS=fl \
-    GEMS_VENDOR=iluvatar
+# Install FlagGems-vLLM
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
+        --extra-index-url "${FLAGOS_DAILY_INDEX_URL}" \
+        "flaggems-vllm==${FLAGGEMS_VLLM_VERSION}"
 
-RUN env -u PYTHONPATH python - <<'PY'
-from importlib.metadata import PackageNotFoundError, version
-
-def dist(*names):
-    for name in names:
-        try:
-            return version(name)
-        except PackageNotFoundError:
-            continue
-    raise SystemExit(f"none of {names} installed")
-
-vllm = dist("vllm")
-torch = dist("torch")
-flag_gems = dist("flag-gems", "flag_gems")
-
-assert vllm.startswith("0.32.0"), vllm
-assert "empty" in vllm, vllm
-assert torch.startswith("2.10"), torch
-assert flag_gems.startswith("5.5.0"), flag_gems
-print(f"vLLM {vllm} / torch {torch} / FlagGems {flag_gems} - base stack OK")
-PY
+# Install vLLM
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
+        --extra-index-url "${FLAGOS_ILUVATAR_INDEX_URL}" \
+        "vllm==${VLLM_VERSION}"
 
 WORKDIR /workspace
+
 
 # ---------- dev stage ----------
 FROM base AS dev
 
-RUN python -m pip install --no-cache-dir \
-        pytest==8.4.1 \
-        pytest-cov \
-        pytest-json-report \
-        ruff \
-        pre-commit
-
-WORKDIR /workspace
-
-# ---------- ci stage ----------
-FROM dev AS ci
-
-RUN python -m pip install --no-cache-dir \
+# Install dev/test tools
+RUN PYTHONPATH=/opt/triton \
+    pip install --no-cache-dir \
+        pytest \
         "pytest-xdist>=3.0.0" \
+        pytest-cov \
         pytest-timeout \
         pytest-metadata \
+        pytest-json-report \
+        "numpy<2" \
+        "scipy==1.14.1" \
+        av \
+        soundfile \
+        soxr \
+        mistral_common[audio] \
         requests \
         openai \
         pillow \
         decorator \
+        modelscope \
         pyyaml \
-        sqlalchemy
+        sqlalchemy \
+        ruff \
+        pre-commit \
+        ninja \
+        cmake
 
-WORKDIR /workspace
 
-# ---------- release stage ----------
-FROM base AS release
+# ---------- test stage ----------
+FROM base AS test
 
-WORKDIR /workspace
+# Install vLLM-Plugin-FL wheel package for SVT
+
+# Minimal test environment - inherits vLLM and FlagGems from base
+LABEL maintainer="FlagOS Contributors" \
+      description="FlagOS vLLM-Plugin-FL environment with FlagGems"

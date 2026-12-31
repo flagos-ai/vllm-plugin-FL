@@ -43,4 +43,6 @@ op_backends:
 
 # FlagOS operator blacklist
 flagos_blacklist:
+  # Use the native mm.out path to avoid FlagGems PPU graph-mode faults.
+  - mm_out
 

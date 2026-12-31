@@ -55,7 +55,7 @@ op_backends:
 
 # Baseline exclusions originated with FlagGems 3b406c36 / FlagTree ascend3.5.
 # The v2 empty-buffer exclusions below also cover the FlagGems 5.4 image.
-# ATen exclusions use implementation function names, not torch schema names.
+# Use an overload-qualified ATen key when only one overload must stay native.
 # Vendor-auto-excluded ops (to_copy, copy_, cat, exponential_) need no duplicate
 # entry here. Performance preferences belong in op_backends above.
 flagos_blacklist:
@@ -64,9 +64,9 @@ flagos_blacklist:
   # the canonical scalar inequality kernel remains enabled.
   - not_equal_scalar_
   - not_equal_
-  # The canonical tensor ne_ misreads stride-2 views (17/561 wrong values
-  # on FlagGems 5.4). Preserve native in-place tensor comparisons.
-  - ne_
+  # Tensor ne_ misreads stride-2 views on 5.4 and still overwrites adjacent
+  # elements on f0a14dd1. After FlagGems #11492, bare ne_ also excludes ne_.Scalar.
+  - ne_.Tensor
   # qwen-vllm_for_ascend (3b406c36) wraps argmax twice with LibEntry,
   # failing sampler warmup with "Invalid Runtime Function". Use torch_npu.
   - argmax
@@ -86,6 +86,10 @@ flagos_blacklist:
   # 5120 groups, T=15, K=4, padding=3. Keep conv2d enabled: the
   # native conv1d path passes text/image serving with that override active.
   - conv1d
+  # Generic FlagGems convolution (_conv_kernel, src/flag_gems/ops/convolution.py:472)
+  # launches with coreDim=69632 > 65535 (EE1003) on 910C Qwen3.6 multimodal image
+  # requests. Keep conv2d enabled; track upstream fix in flagos-ai/FlagGems#12255.
+  - convolution
   # Qwen3.6-27B TP2 r2 plog identifies FlagGems 5.4's shared pad
   # kernel _pad_jit_function_1 (hash 17118823940470532360) as the
   # vector-core fault. Both registered entries use that implementation.

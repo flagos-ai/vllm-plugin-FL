@@ -18,7 +18,10 @@ _PARAMETERS = (
 
 @functools.lru_cache(maxsize=1)
 def _get_kernel():
-    from triton.backends.enflame.compiler import GCUOptions
+    try:  # FlagTree (L600)
+        from triton.backends.enflame.compiler import GCUOptions
+    except ImportError:  # triton_gcu (S60)
+        from triton_gcu.triton.compiler import GCUOptions
 
     if "enable_i64" not in {field.name for field in dataclasses.fields(GCUOptions)}:
         raise RuntimeError(

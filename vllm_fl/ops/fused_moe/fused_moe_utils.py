@@ -241,6 +241,18 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
         _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.XPU]
     elif current_platform.is_cpu():
         _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.CPU]
+    elif getattr(current_platform, "vendor_name", "") in ("enflame", "gcu"):
+        # Enflame GCU reports vendor_name="enflame", device_type="gcu" and
+        # answers False to is_cuda()/is_rocm()/is_xpu()/is_cpu(), so without
+        # this branch USE_FLAGGEMS=0 (or VLLM_FL_PREFER=vendor) leaves
+        # _AVAILABLE_BACKENDS unbound and vLLM dies with UnboundLocalError
+        # while building the MoE layers.  The Triton candidates are the
+        # generic ones; the vllm_fl dispatch layer still routes to the
+        # vendor/reference implementation it actually has registered.
+        _AVAILABLE_BACKENDS = [
+            UnquantizedMoeBackend.TRITON,
+            UnquantizedMoeBackend.BATCHED_TRITON,
+        ]
     elif getattr(current_platform, "vendor_name", "") in ("iluvatar", "hygon"):
         # TODO(corex): remove when PlatformFL is_cuda()/is_cuda_alike() is
         # true. CoreX reports device_type=cuda but is_cuda()=False, so
@@ -286,6 +298,22 @@ def select_unquantized_moe_backend_oot(
         if moe_config.moe_backend not in ("auto", "triton"):
             raise NotImplementedError("Unsupported explicit Ascend MoE backend")
         return UnquantizedMoeBackend.TRITON, TritonExpertsFL
+
+    if getattr(current_platform, "vendor_name", None) == "evas":
+        from vllm_fl.dispatch.backends.vendor.evas.impl.moe.moe_experts import (
+            EvasUnquantizedExperts,
+        )
+        from vllm_fl.utils import is_oot_enabled
+
+        if not is_oot_enabled() or "fused_moe" in (get_oot_blacklist() or []):
+            raise RuntimeError("EVAS unquantized MoE requires fused_moe OOT support")
+        if moe_config.moe_backend not in ("auto", "triton"):
+            raise ValueError("Unsupported explicit EVAS unquantized MoE backend")
+        if moe_config.is_lora_enabled:
+            raise NotImplementedError("EVAS unquantized MoE does not support LoRA")
+        if moe_config.moe_parallel_config.use_batched_activation_format:
+            raise ValueError("EVAS unquantized MoE requires standard activations")
+        return UnquantizedMoeBackend.TRITON, EvasUnquantizedExperts
 
     # Accelerator OOT platforms use the FL Triton experts when FlagGems is
     # enabled. CPU must continue into the v0.28 architecture-aware oracle.
@@ -458,13 +486,100 @@ def _metax_moe_device_name(device_index):
     return torch.cuda.get_device_name(device_index)
 
 
+def _is_metax_plain_silu(activation, activation_config) -> bool:
+    """Whether the call uses plain SiLU with default activation settings.
+
+    The fused FlagGems call does not forward ``activation_config``, so any
+    clamp/alpha/beta/situ setting must keep the step-by-step fallback.
+    """
+    if activation != MoEActivation.SILU:
+        return False
+    if activation_config is None:
+        return True
+    if getattr(activation_config, "clamp_limit", None) is not None:
+        return False
+    alpha = getattr(activation_config, "alpha", 1.0)
+    beta = getattr(activation_config, "beta", 0.0)
+    if alpha is not None and float(alpha) != 1.0:
+        return False
+    if beta is not None and float(beta) != 0.0:
+        return False
+    if getattr(activation_config, "activation_situ_beta", None) is not None:
+        return False
+    return getattr(activation_config, "activation_situ_linear_beta", None) is None
+
+
+def _metax_fused_moe_supports_invalid_route_masking() -> bool:
+    """Whether the installed FlagGems-vllm masks invalid routes in fused MoE.
+
+    FlagGems-vllm #1982 adds ``topk_ids``/``num_experts`` masking to the MetaX
+    fused ``moe_sum`` helper. Older builds leave skipped GEMM2 cache slots
+    unwritten and can feed them into the reduction, so keep the step-by-step
+    fallback until the provider exposes the masking parameters.
+    """
+    import inspect
+
+    module = _public_fused_moe_module()
+    if module is None or "_metax" not in getattr(module, "__name__", ""):
+        return False
+    moe_sum_fn = getattr(module, "moe_sum", None)
+    if moe_sum_fn is None:
+        return False
+    try:
+        parameters = inspect.signature(moe_sum_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"topk_ids", "num_experts"} <= set(parameters)
+
+
+def _fused_experts_impl_accepts_inplace(fused_experts_impl) -> bool:
+    """Whether the public ``fused_experts_impl`` accepts the ``inplace`` kwarg.
+
+    FlagGems-vllm main (#1982) removed ``inplace`` from the public
+    ``fused_experts_impl`` signature, while the release/v0.3.0 backport (#1995)
+    still accepts it with a default of ``False``. Probe the resolved public
+    entry so both builds are called with a compatible parameter set instead of
+    raising ``TypeError``.
+    """
+    import inspect
+
+    try:
+        parameters = inspect.signature(fused_experts_impl).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "inplace" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+def _is_metax_fast_path_supported(
+    quant_config, expert_map, activation, activation_config
+) -> bool:
+    """Whether an unquantized MetaX call can take the fused FlagGems MoE path."""
+    return (
+        _is_metax_plain_silu(activation, activation_config)
+        and quant_config.quant_dtype is None
+        and quant_config.weight_quant_dtype is None
+        and not (
+            quant_config.use_fp8_w8a8
+            or quant_config.use_int8_w8a8
+            or quant_config.use_int8_w8a16
+            or quant_config.use_int4_w4a16
+        )
+        and expert_map is None
+    )
+
+
 class TritonExpertsFL(TritonExperts):
+    _qwen38_silu_out = None
+
     def __init__(self, moe_config, quant_config):
         super().__init__(moe_config, quant_config)
-        self._qwen38_clear_invalid = None
-        self._qwen38_silu_out = None
-        platform = current_platform
-        if getattr(platform, "vendor_name", None) == "metax":
+        if (
+            getattr(current_platform, "vendor_name", None) == "metax"
+            and getattr(moe_config, "device", None) is not None
+        ):
             from vllm_fl.dispatch.backends.vendor.metax.impl.qwen3_8_flash_next.mctlass_moe import (
                 direct_outputs_supported,
                 silu_activation_out,
@@ -473,7 +588,7 @@ class TritonExpertsFL(TritonExperts):
             device = torch.device(moe_config.device)
             if (
                 device.type == "cuda"
-                and self.activation_config.clamp_limit is None
+                and _is_metax_plain_silu(moe_config.activation, self.activation_config)
                 and direct_outputs_supported(
                     moe_config, quant_config, _metax_moe_device_name(device.index)
                 )
@@ -604,14 +719,34 @@ class TritonExpertsFL(TritonExperts):
             )
             return
 
-        # Fast path (no LoRA, NVIDIA only): single fused FlagGems call.
-        if (
-            self._lora_context is None
-            and current_platform.is_cuda()
-            and self._qwen38_silu_out is None
-        ):
+        # Fast path (no LoRA): single fused FlagGems call. CUDA vendors use it
+        # directly; unquantized MetaX with plain SiLU and a fixed FlagGems-vllm
+        # build uses the MetaX fused backend, which also avoids the
+        # step-by-step unfused numerical trajectory.
+        # Qwen's two-stage path owns the output buffers and GEMM selection.
+        can_fuse = self._lora_context is None and self._qwen38_silu_out is None
+        metax_fast_path = (
+            can_fuse
+            and getattr(current_platform, "vendor_name", None) == "metax"
+            and _is_metax_fast_path_supported(
+                self.quant_config,
+                expert_map,
+                activation,
+                self.activation_config,
+            )
+            and _metax_fused_moe_supports_invalid_route_masking()
+        )
+        if can_fuse and (current_platform.is_cuda() or metax_fast_path):
             from flaggems_vllm import fused_experts_impl
 
+            # Forward ``inplace=False`` only when the resolved public entry
+            # still exposes it: main (#1982) dropped the argument while the
+            # release/v0.3.0 backport (#1995) keeps its ``False`` default.
+            inplace_kwargs = (
+                {"inplace": False}
+                if _fused_experts_impl_accepts_inplace(fused_experts_impl)
+                else {}
+            )
             output.copy_(
                 fused_experts_impl(
                     hidden_states,
@@ -619,7 +754,6 @@ class TritonExpertsFL(TritonExperts):
                     w2,
                     topk_weights,
                     topk_ids,
-                    inplace=False,
                     activation=activation.value,
                     apply_router_weight_on_input=apply_router_weight_on_input,
                     use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
@@ -636,6 +770,7 @@ class TritonExpertsFL(TritonExperts):
                     block_shape=self.block_shape,
                     w1_bias=self.w1_bias,
                     w2_bias=self.w2_bias,
+                    **inplace_kwargs,
                 )
             )
             return
@@ -1041,12 +1176,15 @@ class TritonExpertsFL(TritonExperts):
 
         # separate function is required for MoE + LoRA
         if getattr(current_platform, "vendor_name", None) == "metax":
-            from vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size import (
-                zero_invalid_expert_outputs,
-            )
+            zero_invalid_expert_outputs = getattr(self, "_qwen38_clear_invalid", None)
+            if zero_invalid_expert_outputs is None:
+                from vllm_fl.dispatch.backends.vendor.metax.impl.moe_align_block_size import (
+                    zero_invalid_expert_outputs,
+                )
 
-            clear_invalid = self._qwen38_clear_invalid or zero_invalid_expert_outputs
-            clear_invalid(intermediate_cache3, topk_ids, global_num_experts, expert_map)
+            zero_invalid_expert_outputs(
+                intermediate_cache3, topk_ids, global_num_experts, expert_map
+            )
         self.moe_sum(intermediate_cache3, output)
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:

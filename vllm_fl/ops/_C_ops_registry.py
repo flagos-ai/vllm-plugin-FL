@@ -161,13 +161,20 @@ def _is_metax_backend() -> bool:
 
 
 def _C_ops_present() -> bool:
-    """True when torch.ops._C already carries ops this module would define."""
+    """True when a native vllm._C already owns the ops this module defines.
+
+    Only the CUDA fallback set answers that question. The query set does not:
+    ``vllm_fl._C`` -- the plugin's own native extension, imported by
+    ``_patch_custom_ops`` on the line before this module runs -- registers
+    ``weak_ref_tensor`` into the same ``_C`` namespace. Counting it reports
+    "a backend owns _C" on every empty-wheel backend that ships a native
+    plugin, and the schemas for the ops vLLM actually calls (``silu_and_mul``,
+    ``rms_norm``, ...) then never get defined.
+    """
     ops = getattr(torch.ops, "_C", None)
     if ops is None:
         return False
-    names = [name for name, _ in _QUERY_OP_IMPLS]
-    names += [name for name, _ in _CUDA_FALLBACK_IMPLS]
-    return any(hasattr(ops, name) for name in names)
+    return any(hasattr(ops, name) for name, _ in _CUDA_FALLBACK_IMPLS)
 
 
 def _has_composite_kernel(name: str) -> bool:

@@ -521,3 +521,58 @@ class TestJitWarmupRegistryCapture:
 
         assert seen["active"] is not None
         assert seen["attached"] is seen["active"]
+
+
+def _load_runner_method(name, extra_namespace):
+    import ast
+    import sys
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[3] / "vllm_fl/worker/model_runner.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ModelRunnerFL"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    namespace = dict(extra_namespace)
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),
+        namespace,
+    )
+    return namespace[name], sys
+
+
+def test_profile_run_forwards_randomize_inputs_to_dummy_run():
+    import gc
+
+    method, _ = _load_runner_method(
+        "profile_run",
+        {
+            "get_pp_group": lambda: SimpleNamespace(is_last_rank=True),
+            "gc": gc,
+        },
+    )
+    calls = {}
+
+    def dummy_run(*args, **kwargs):
+        calls.update(kwargs)
+        return torch.zeros(1), torch.zeros(1)
+
+    runner = SimpleNamespace(
+        supports_mm_inputs=False,
+        encoder_cache={},
+        max_num_tokens=8,
+        is_pooling_model=False,
+        _sync_device=lambda: None,
+        _dummy_run=dummy_run,
+        _dummy_sampler_run=lambda hidden: None,
+    )
+    method(runner, randomize_inputs=True)
+    assert calls["randomize_inputs"] is True
+    assert calls["is_profile"] is True
