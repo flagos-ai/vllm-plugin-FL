@@ -627,15 +627,17 @@ def test_draft_task_registries_isolate_identical_descriptors(monkeypatch):
     target.handles[descriptor].append("target")
     prefill = registry.GraphParams()
     decode = registry.GraphParams()
-    with registry.use_graph_params(prefill):
-        registry.prepare_graph_params(descriptor).handles[descriptor].append("draft")
-        with (
-            pytest.raises(RuntimeError, match="capture failed"),
-            registry.use_graph_params(decode),
-        ):
+
+    def fail_capture():
+        with registry.use_graph_params(decode):
             registry.prepare_graph_params(descriptor)
             registry.clear_graph_params()
             raise RuntimeError("capture failed")
+
+    with registry.use_graph_params(prefill):
+        registry.prepare_graph_params(descriptor).handles[descriptor].append("draft")
+        with pytest.raises(RuntimeError, match="capture failed"):
+            fail_capture()
         assert registry.get_graph_params() is prefill
         assert prefill.handles[descriptor] == ["draft"]
     assert not decode.handles

@@ -8,12 +8,21 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-pytest.importorskip("vllm")
-from vllm_fl.dispatch.backends.vendor.ascend.impl import gdn
+
+@pytest.fixture(scope="module")
+def gdn():
+    pytest.importorskip("vllm")
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "npu":
+        pytest.skip("Ascend GDN requires the NPU attention backend")
+    from vllm_fl.dispatch.backends.vendor.ascend.impl import gdn
+
+    return gdn
 
 
 @pytest.fixture
-def batch(monkeypatch):
+def batch(gdn, monkeypatch):
     # Rows verify three and one tokens respectively, around a two-token prefill.
     meta = SimpleNamespace(
         spec_sequence_masks=torch.tensor([True, False, True]),
@@ -50,7 +59,7 @@ def batch(monkeypatch):
     return Layer(), meta, (x, x + 20, x + 10, torch.full_like(x.unsqueeze(-1), -1))
 
 
-def test_ragged_checkpoints_and_mixed_prefill(batch, monkeypatch):
+def test_ragged_checkpoints_and_mixed_prefill(batch, gdn, monkeypatch):
     layer, _, args = batch
     conv, ssm = layer.kv_cache
 
@@ -78,7 +87,7 @@ def test_ragged_checkpoints_and_mixed_prefill(batch, monkeypatch):
     assert conv[0].flatten().tolist() == [0, 1, 2, 3]
 
 
-def test_invalid_capacity_precedes_any_write(batch, monkeypatch):
+def test_invalid_capacity_precedes_any_write(batch, gdn, monkeypatch):
     layer, meta, args = batch
     meta.spec_query_start_loc = torch.tensor([0, 1, 5])
     monkeypatch.setattr(
@@ -100,7 +109,7 @@ def test_invalid_checkpoint_preserves_cache(batch, accepted, slot):
         assert torch.equal(original, actual)
 
 
-def test_decode_failure_is_not_retried(batch, monkeypatch):
+def test_decode_failure_is_not_retried(batch, gdn, monkeypatch):
     layer, _, args = batch
     calls = []
 
@@ -117,7 +126,9 @@ def test_decode_failure_is_not_retried(batch, monkeypatch):
 
 
 @pytest.mark.parametrize("drafts", [1, 3])
-def test_uniform_verification_uses_per_request_acceptance(batch, monkeypatch, drafts):
+def test_uniform_verification_uses_per_request_acceptance(
+    batch, gdn, monkeypatch, drafts
+):
     layer, meta, _ = batch
     length = drafts + 1
     meta.num_prefills = 0
