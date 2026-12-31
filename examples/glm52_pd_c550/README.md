@@ -124,6 +124,13 @@ on every rank. Those markers are emitted only after successful interleaved
 W13 execution. A missing marker invalidates the measurement.
 Do not send other requests between this check and the benchmark.
 
+## Operator coverage
+
+For an independent 4K comparison follow the [operator coverage procedure](COVERAGE.md).
+Use two fresh short deployments. The native control uses a standalone
+MetaX installation. The plugin uses the same runtime as the short benchmark.
+Keep the measured window separate from evaluation and throughput runs.
+
 ## Measure throughput
 
 Use the client in the P0 container, targeting the router's `/v1/completions`
