@@ -8,13 +8,11 @@ This backend provides operator implementations for METAX GPUs.
 
 from __future__ import annotations
 
-from typing import Optional, Union
-
 import torch
 
-from vllm_fl.dispatch.backends.base import Backend
-
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+
+from vllm_fl.dispatch.backends.base import Backend
 
 
 # Register attention backends for MACA
@@ -44,7 +42,7 @@ class MacaBackend(Backend):
         return "maca"
 
     @property
-    def vendor(self) -> Optional[str]:
+    def vendor(self) -> str | None:
         return "metax"
 
     def is_available(self) -> bool:
@@ -96,8 +94,8 @@ class MacaBackend(Backend):
         self,
         obj,
         x: torch.Tensor,
-        residual: Optional[torch.Tensor] = None,
-    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         RMS normalization using Maca's CUDA implementation.
         """
@@ -154,7 +152,15 @@ class MacaBackend(Backend):
 
         if use_mla:
             if use_sparse:
-                return AttentionBackendEnum.FLASHMLA_SPARSE.get_path()
+                from vllm_fl.envs import VLLM_FL_USE_FLAGGEMS_VLLM
+
+                sparse = AttentionBackendEnum.FLASHMLA_SPARSE
+                if VLLM_FL_USE_FLAGGEMS_VLLM and not sparse.is_overridden():
+                    return (
+                        "vllm_fl.dispatch.backends.vendor.metax.impl.attention."
+                        "mla.flashmla_sparse.MacaFlashMLASparseBackend"
+                    )
+                return sparse.get_path()
             return AttentionBackendEnum.FLASHMLA.get_path()
 
         # Default to FLASH_ATTN
