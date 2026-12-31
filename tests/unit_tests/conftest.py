@@ -14,6 +14,23 @@ from unittest.mock import MagicMock, NonCallableMagicMock
 import pytest
 import torch
 
+
+def pytest_configure(config):
+    """Spread Iluvatar workers over the runner's visible cards before collection."""
+    if config.getoption("--platform", default="") != "iluvatar":
+        return
+    worker = getattr(config, "workerinput", {}).get("workerid", "")
+    if not worker.startswith("gw") or not worker[2:].isdigit():
+        return
+
+    # Importing FlagGems can allocate a CUDA tensor during collection, even
+    # for CPU tests. Respect the runner's physical IDs and leave the serial
+    # multi-GPU pass with its full inherited visibility.
+    devices = [d.strip() for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
+    if len(devices) > 1 and all(d.isdecimal() for d in devices):
+        os.environ["CUDA_VISIBLE_DEVICES"] = devices[int(worker[2:]) % len(devices)]
+
+
 # =============================================================================
 # Platform gating for TXDA-only contract tests
 # =============================================================================

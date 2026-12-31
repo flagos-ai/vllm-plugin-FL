@@ -5,11 +5,34 @@ import itertools
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from tests import run as test_runner
+from tests.unit_tests import conftest
 from tests.utils.platform_config import TestFilter as UnitFilter
+
+
+@pytest.mark.parametrize(
+    "platform, worker, mask, expected",
+    [
+        ("iluvatar", "gw0", "4,6,7", "4"),
+        ("iluvatar", "gw10", "4,6,7", "6"),
+        ("iluvatar", None, "4,6,7", "4,6,7"),
+        ("iluvatar", "gw1", "-1", "-1"),
+        ("nvidia", "gw1", "4,6,7", "4,6,7"),
+    ],
+)
+def test_unit_worker_device_visibility(monkeypatch, platform, worker, mask, expected):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    config = SimpleNamespace(getoption=lambda name, default: platform)
+    if worker is not None:
+        config.workerinput = {"workerid": worker}
+
+    conftest.pytest_configure(config)
+
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == expected
 
 
 @pytest.fixture
