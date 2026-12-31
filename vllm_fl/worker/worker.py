@@ -912,8 +912,16 @@ class WorkerFL(WorkerBase):
         # Platforms that the upstream estimator cannot cover reserve their own
         # headroom; everything else keeps the original budget.
         vendor_cudagraph_headroom = 0
-        if getattr(current_platform, "vendor_name", "") == "hygon":
+        vendor_name = getattr(current_platform, "vendor_name", "")
+        if vendor_name == "hygon":
             from vllm_fl.dispatch.backends.vendor.hygon.worker import (
+                cudagraph_memory_headroom,
+            )
+
+            vendor_cudagraph_headroom = cudagraph_memory_headroom(self.vllm_config)
+        elif vendor_name == "thead" and self.use_v2_model_runner:
+            # The T-Head V2 runner skips profile_cudagraph_memory (#883).
+            from vllm_fl.dispatch.backends.vendor.thead.worker import (
                 cudagraph_memory_headroom,
             )
 
