@@ -214,6 +214,28 @@ def _fl_grouped_topk(
     assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
 
     if e_score_correction_bias is not None:
+        if gating_output.device.type == "npu":
+            from vllm_fl.dispatch import get_default_manager
+
+            # An ATen-only whitelist can exclude the fused router entirely.
+            # Preserve the original logits for the upstream PyTorch route.
+            if not get_default_manager().registry.get_implementations("grouped_topk"):
+                from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+                    grouped_topk,
+                )
+
+                return grouped_topk(
+                    hidden_states=hidden_states,
+                    gating_output=gating_output,
+                    topk=topk,
+                    renormalize=renormalize,
+                    num_expert_group=num_expert_group,
+                    topk_group=topk_group,
+                    scoring_func=scoring_func,
+                    routed_scaling_factor=routed_scaling_factor,
+                    e_score_correction_bias=e_score_correction_bias,
+                )
+
         if scoring_func == "sigmoid":
             topk_values, topk_indices = _grouped_topk(
                 gating_output,

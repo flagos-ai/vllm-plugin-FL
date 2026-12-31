@@ -433,6 +433,14 @@ def register_model():
 
         from vllm_fl.quantization import modelslim_w8a8  # noqa: F401
 
+        ModelRegistry.register_model(
+            "MiMoV2ForCausalLM", "vllm_fl.models.mimo_v2:MiMoV2ForCausalLM"
+        )
+        ModelRegistry.register_model(
+            "MiMoV2OmniForCausalLM",
+            "vllm_fl.models.mimo_v2_omni:MiMoV26OmniForCausalLM",
+        )
+
         # Reuse vLLM's DeepSeek-V4 model and loader with an Ascend-only
         # attention/cache adapter for the torch_npu empty build.
         ModelRegistry.register_model(

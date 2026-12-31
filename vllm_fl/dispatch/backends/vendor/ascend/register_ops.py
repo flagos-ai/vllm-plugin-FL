@@ -27,6 +27,12 @@ def _bind_is_available(fn, is_available_fn):
     return wrapper
 
 
+def _mimo_diffkv_backend(config):
+    from .impl.mimo_diffkv import select_backend
+
+    return select_backend(config)
+
+
 def _grouped_moe_experts(*args, **kwargs):
     # Import the NPU implementation only after the Ascend provider is chosen.
     from .impl.grouped_moe import grouped_experts
@@ -110,6 +116,14 @@ def register_builtins(registry: OpRegistry) -> None:
             impl_id="vendor.ascend",
             kind=BackendImplKind.VENDOR,
             fn=_bind_is_available(backend.attention_backend, is_avail),
+            vendor="ascend",
+            priority=BackendPriority.VENDOR,
+        ),
+        OpImpl(
+            op_name="mimo_diffkv_backend",
+            impl_id="vendor.ascend",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(_mimo_diffkv_backend, is_avail),
             vendor="ascend",
             priority=BackendPriority.VENDOR,
         ),
