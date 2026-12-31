@@ -13,14 +13,17 @@ matrix, scenarios, and usage.
 
 | vllm-plugin-FL Branch | Community vLLM Version |
 |-----------------------|------------------------|
-| `release/0.2` | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
-| `main` | [v0.24.0](https://github.com/vllm-project/vllm/tree/v0.24.0) |
-| `0.4.0-dev` | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
-| `0.5.0-dev` | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
+| [`release/0.2`](https://github.com/flagos-ai/vllm-plugin-FL/tree/release/0.2) | [v0.20.2](https://github.com/vllm-project/vllm/tree/v0.20.2) |
+| [`0.3.1`](https://github.com/flagos-ai/vllm-plugin-FL/tree/0.3.1) | [v0.24.0](https://github.com/vllm-project/vllm/tree/v0.24.0) |
+| [`0.4.0-dev`](https://github.com/flagos-ai/vllm-plugin-FL/tree/0.4.0-dev) | [v0.28.0](https://github.com/vllm-project/vllm/tree/v0.28.0) |
+| [`main`](https://github.com/flagos-ai/vllm-plugin-FL/tree/main) (default) | [v0.32.0](https://github.com/vllm-project/vllm/tree/v0.32.0) |
 
-The `0.5.0-dev` branch includes vLLM **0.32.0** adaptations for NVIDIA,
+When cloning for an older vLLM version, pass the matching branch from the
+table to `git clone`. For example, use `--branch 0.4.0-dev` for vLLM 0.28.0.
+
+The `main` branch targets vLLM **0.32.0** and includes adaptations for NVIDIA,
 Ascend, MetaX, T-Head, Iluvatar, Enflame, Moore Threads, Hygon, Kunlunxin,
-AMD, Sunrise, and Tsingmicro. See the platform matrix below for hardware and
+AMD, Sunrise, Tsingmicro, and EVAS. See the platform matrix below for hardware and
 deployment guides. Vendor packages may use version suffixes such as
 `0.32.0+empty` or `0.32.0+flagos`; use the image and dependency versions in
 the corresponding guide rather than mixing packages across platforms.
@@ -45,8 +48,8 @@ In theory, vllm-plugin-FL can support all models available in vLLM, as long as n
 
 ### Supported Chips
 
-The following platform adaptations are merged into `0.5.0-dev` for vLLM
-0.32.0. Support applies to the hardware, models, execution modes, and software
+The table below lists the platforms supported on `main` with vLLM 0.32.0.
+Support applies to the hardware, models, execution modes, and software
 stacks documented in each guide; it does not imply that every upstream model
 or graph configuration works on every platform.
 
@@ -85,10 +88,9 @@ NVIDIA uses the full official vLLM 0.32 CUDA distribution, including its native
 extensions. Other platforms use the vendor package or `empty` build specified
 in their guide.
 
-The source installation example below targets `0.5.0-dev` and vLLM 0.32.0;
-backend-specific instructions take precedence over this general outline.
-For vLLM 0.24.0 or 0.28.0, use the documentation on `main` or `0.4.0-dev`,
-respectively.
+The example below installs `main` with vLLM 0.32.0. Follow your platform
+guide if it specifies different setup steps. For older vLLM versions, see
+the [version compatibility table](#version-compatibility).
 
 1. Install vLLM
 
@@ -104,7 +106,7 @@ respectively.
     2.1 Clone the repository:
 
     ```sh
-    git clone --branch 0.5.0-dev https://github.com/flagos-ai/vllm-plugin-FL
+    git clone --branch main https://github.com/flagos-ai/vllm-plugin-FL
     ```
 
     2.2 Install
