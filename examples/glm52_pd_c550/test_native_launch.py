@@ -16,6 +16,7 @@ import launch
 import native_check
 import native_evidence
 import native_launch
+import native_moe
 
 HOSTS = {"p0": "192.0.2.1", "p1": "192.0.2.2", "d0": "192.0.2.3", "d1": "192.0.2.4"}
 ENV = {
@@ -88,7 +89,34 @@ class LaunchTests(unittest.TestCase):
                 native_launch.plan({**ENV, "ROLE": "p0", **bad})
 
 
+class AlignmentTests(unittest.TestCase):
+    def test_preserves_all_native_arguments(self):
+        args = tuple(object() for _ in range(7))
+        received = []
+        op = SimpleNamespace(moe_align_block_size=lambda *a: received.append(a))
+        fake = SimpleNamespace(ops=SimpleNamespace(_moe_C=op))
+        with patch.dict(sys.modules, {"torch": fake}):
+            native_moe.align(*args, scatter_idx=None)
+            native_moe.align(*args[:6])
+        self.assertEqual(received, [args, (*args[:6], None)])
+
+    def test_never_discards_scatter_output(self):
+        with self.assertRaises(NotImplementedError):
+            native_moe.align(*range(7), scatter_idx=object())
+
+    def test_checks_active_adapter(self):
+        ops = SimpleNamespace(moe_align_block_size=None)
+        with patch.dict(sys.modules, {"vllm._custom_ops": ops}):
+            with self.assertRaises(RuntimeError):
+                native_moe.active()
+            ops.moe_align_block_size = native_moe.align
+            self.assertEqual(native_moe.active(), native_moe.ALIGNMENT)
+
+
 class StubWorker:
+    def load_model(self, *, load_dummy_weights=False):
+        self.calls.append(("load", load_dummy_weights))
+
     def profile(
         self,
         is_start=True,
@@ -114,6 +142,13 @@ class ObserverTests(unittest.TestCase):
         overlay.start()
         self.addCleanup(overlay.stop)
         self.module = importlib.import_module("native_worker")
+        alignment = patch.object(
+            self.module.native_moe,
+            "active",
+            return_value=self.module.native_moe.ALIGNMENT,
+        )
+        alignment.start()
+        self.addCleanup(alignment.stop)
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
@@ -150,6 +185,22 @@ class ObserverTests(unittest.TestCase):
             ),
         )
         return obj
+
+    def test_bind_before_weight_loading(self):
+        obj = self.observer("d0", 0)
+        with patch.object(
+            self.module.native_moe,
+            "install",
+            side_effect=lambda: obj.calls.append("bind"),
+        ):
+            obj.load_model()
+        self.assertEqual(obj.calls, ["bind", ("load", False)])
+        with (
+            patch.object(self.module.native_moe, "install", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            obj.load_model()
+        self.assertEqual(len(obj.calls), 2)
 
     def test_all_ranks_only_zero_profiles(self):
         for role in HOSTS:

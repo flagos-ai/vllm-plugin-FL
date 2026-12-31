@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from native_check import OP_SHA256, PACKAGES, PLUGINS
+from native_moe import ALIGNMENT
 
 HERE = Path(__file__).resolve().parent
 ARMS = ("native", "flagos")
@@ -210,6 +211,7 @@ def check_workers(folder, manifest, plugin):
                             and w["kv_connector"] == "MooncakeConnector"
                             and w["indexer_kv_dtype"] == "fp8"
                             and w["indexer_cache_count"] > 0
+                            and w["moe_alignment"] == ALIGNMENT
                             and w["forbidden"] == []
                             and w["libs"] == []
                         )

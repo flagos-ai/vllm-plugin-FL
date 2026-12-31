@@ -64,6 +64,7 @@ class JointReview(unittest.TestCase):
                             kv_connector="MooncakeConnector",
                             indexer_kv_dtype="fp8",
                             indexer_cache_count=1,
+                            moe_alignment=audit.ALIGNMENT,
                             forbidden=[],
                             libs=[],
                         )

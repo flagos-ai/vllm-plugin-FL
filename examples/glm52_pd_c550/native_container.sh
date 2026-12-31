@@ -64,7 +64,8 @@ if [[ $action == check ]]; then
         --tmpfs /tmp:exec,size=1g --tmpfs /root:exec,size=512m --shm-size 256m \
         "${devices[@]}" -e MACA_VISIBLE_DEVICES=0 -e CUDA_VISIBLE_DEVICES=0 \
         --entrypoint /bin/bash "$image" -ec '/opt/conda/bin/python -Bu /opt/native/native_check.py --device
-                                     exec /opt/conda/bin/python -Bu /opt/native/native_logits.py --device' \
+                                     /opt/conda/bin/python -Bu /opt/native/native_logits.py --device
+                                     exec /opt/conda/bin/python -Bu /glm/native_moe.py --device' \
         | tee "$result"
     sha256sum "$result" > "$home/probe.sha256"
     exit 0

@@ -143,6 +143,7 @@ class TestReview(unittest.TestCase):
                     kv_connector="MooncakeConnector",
                     indexer_kv_dtype="fp8",
                     indexer_cache_count=1,
+                    moe_alignment=review.ALIGNMENT,
                     forbidden=[],
                     libs=[],
                     capture=i == 0,

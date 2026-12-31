@@ -90,11 +90,30 @@ mx-smi
 bash native_container.sh check 0
 ```
 
-Require `cache_and_import_checks_passed`, then `status=passed` in the
-indexer output. The checks verify FP8 bytes, scales and guard pages,
-changed inputs on graph replay, paged reads, prefill and decode scores,
-and TopK sets. They use one device and no model weights. Never continue
-with missing writes, a different indexer dtype or failed checks.
+Require `cache_and_import_checks_passed`, `status=passed` in the indexer
+output and `status=moe_passed` for the synthetic expert check. The checks
+verify FP8 bytes, scales and guard pages, changed inputs on graph replay,
+paged reads, prefill and decode scores, and TopK sets. They use one device
+and no model weights. Never continue with missing writes, a different
+indexer dtype or failed checks.
+
+The pinned vLLM binding passes an optional eighth scatter argument to
+`moe_align_block_size`. The native mcoplib 0.4.15 kernel takes seven
+arguments. [The control worker](native_worker.py) installs a
+[process-local adapter](native_moe.py) before loading weights. It checks
+the library, upstream binding and schema, forwards the original seven
+arguments and rejects a requested scatter output. The underlying vendor
+kernel and expert math stay unchanged. Every native receipt records the
+adapter. The plugin deployment does not import it.
+
+For W8A8, the check uses a single TP16 shard with 256 experts and eight
+routes per token. It exercises shapes [256, 256, 6144] and [256, 6144, 128]
+on 1, 14, 32 and 128 synthetic rows. The input and intermediate values
+have uniform nonzero magnitudes per quantization row, allowing a closed-form
+CPU reference. Check BF16 output within 1% relative tolerance and require
+bitwise equality between eager execution and graph replay at 1, 14 and 32
+rows, including after changing the input and route IDs. This is an
+operator diagnostic only.
 
 On **each host**, with all eight cards assigned and idle, run the following.
 The worker commands start in the background. Start both members of each

@@ -8,6 +8,7 @@ import time
 from importlib.metadata import version
 from pathlib import Path
 
+import native_moe
 from native_check import PACKAGES, PLUGINS, audit_loaded, require
 from vllm_metax.v1.worker.gpu_worker import MacaWorker
 
@@ -70,6 +71,7 @@ def metadata(worker):
         "libs": [],
         "model": repr(type(worker.model_runner.model)),
         "operator_library": extension,
+        "moe_alignment": native_moe.active(),
         "engine_id": kv.engine_id,
         "kv_connector": kv.kv_connector,
         "indexer_kv_dtype": cfg.attention_config.indexer_kv_dtype,
@@ -79,6 +81,10 @@ def metadata(worker):
 
 
 class Rank0Only(MacaWorker):
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        native_moe.install()
+        super().load_model(load_dummy_weights=load_dummy_weights)
+
     def profile(
         self,
         is_start: bool = True,

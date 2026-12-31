@@ -13,6 +13,7 @@ import launch
 import native_launch
 import readiness
 from native_check import OP_SHA256, PACKAGES, PLUGINS, require
+from native_moe import ALIGNMENT
 from worker_evidence import sha, trace_info, write
 
 
@@ -66,6 +67,7 @@ def workers(log, role):
             and before["block_size"] == 64
             and before["indexer_kv_dtype"] == "fp8"
             and before["indexer_cache_count"] > 0
+            and before["moe_alignment"] == ALIGNMENT
             and before["kv_connector"] == "MooncakeConnector"
             and before["engine_id"]
             == ("glm52-prefill" if role[0] == "p" else "glm52-decode"),
