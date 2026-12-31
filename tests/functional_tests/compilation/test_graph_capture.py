@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from vllm.platforms import current_platform
 
@@ -52,6 +53,30 @@ def _graph_capture(graph):
 
 class TestWeakRefTensors:
     """Test weak reference tensor functionality."""
+
+    @pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="requires CUDA/HIP graphs"
+    )
+    @torch.inference_mode()
+    def test_release_storage_and_replay_strided_view(self):
+        from vllm_fl.compilation.graph import weak_ref_tensors
+
+        x = torch.arange(64, device="cuda", dtype=torch.float32).reshape(8, 8)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = (x + 1)[1::2, 2:6]
+            owner = StorageWeakRef(output.untyped_storage())
+            cached = weak_ref_tensors(output)
+            assert cached.data_ptr() == output.data_ptr()
+            assert cached.stride() == output.stride()
+
+        # Retaining the allocation here prevents reuse by later graphs.
+        del output
+        assert owner.expired()
+        for offset in (3, 7):
+            x.add_(offset)
+            graph.replay()
+            torch.testing.assert_close(cached, x[1::2, 2:6] + 1)
 
     def test_weak_ref_tensors_function(self):
         """Test weak_ref_tensors function exists."""

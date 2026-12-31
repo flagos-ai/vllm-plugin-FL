@@ -1,5 +1,5 @@
-# vLLM-FL Dispatch Configuration for hygon GPU
-# Auto-loaded when running on hygon hardware
+# vLLM-FL dispatch configuration for the platform backend.
+# Auto-loaded when the platform backend is selected.
 
 # Preferred default backend type: flagos, vendor, reference
 prefer: flagos
@@ -27,7 +27,12 @@ strict: false
 #   - vendor      : Any available vendor backend (auto-detected)
 #   - vendor:hygon : hygon-specific vendor backend
 op_backends:
-  # All operators: prioritize FlagGems (Triton), fallback to vendor, then reference
+  fused_moe_wna16:
+    - flagos
+    - vendor:hygon
+    - reference
+
+  # Prioritize FlagGems, then vendor, then reference.
   attention_backend:
     - flagos
     - vendor:hygon
@@ -51,7 +56,22 @@ op_backends:
 # FlagOS operator blacklist
 # Blacklist only ops that are known to have issues
 flagos_blacklist:
+  - zeros
+  - full
+  - zero_
+  - ones
+  - arange
   - cat
+  - sum_dim
+  # Wide-vocabulary top-k/top-p sampling needs both ATen sort variants.
+  - sort
+  - sort_stable
+  - slice
+  - stack
+  # First-use FlagGems linear autotuning can corrupt dynamic prefill on BW1100.
+  - linear
+  - mm
+  - mm_out
 
 # OOT (Out-of-Tree) operator blacklist
 # These operators will NOT be registered as OOT replacements.

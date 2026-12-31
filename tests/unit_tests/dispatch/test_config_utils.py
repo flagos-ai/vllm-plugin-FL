@@ -55,6 +55,16 @@ def test_non_hopper_nvidia_keeps_vendor_wide_config(monkeypatch):
     assert "mm" not in config["flagos_blacklist"]
 
 
+def test_hygon_excludes_linear_but_keeps_flagos_wna16():
+    config = load_platform_config("hygon")
+    assert {"linear", "mm", "mm_out"}.issubset(config["flagos_blacklist"])
+    assert config["op_backends"]["fused_moe_wna16"] == [
+        "flagos",
+        "vendor:hygon",
+        "reference",
+    ]
+
+
 def test_kunlunxin_numerical_fallbacks_keep_cat_enabled():
     config = load_platform_config("kunlunxin")
     blacklist = config["flagos_blacklist"]
