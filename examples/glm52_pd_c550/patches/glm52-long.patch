@@ -1,0 +1,409 @@
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py b/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
+@@ -463,7 +463,7 @@
+
+ def _compile_friendly_all_reduce(self, input_):
+     """Use torch.distributed all_reduce which Dynamo can trace."""
+-    dist.all_reduce(input_, op=dist.ReduceOp.SUM)
++    dist.all_reduce(input_, op=dist.ReduceOp.SUM, group=self.device_group)
+     return input_
+
+
+diff --git a/vllm_fl/distributed/kv_transfer/flagcx_connector.py b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+--- a/vllm_fl/distributed/kv_transfer/flagcx_connector.py
++++ b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+@@ -54,7 +54,7 @@
+ from vllm.v1.request import RequestStatus
+ from vllm.v1.worker.block_table import BlockTable
+ from vllm.v1.worker.utils import select_common_block_size
+-from .hidden_handoff import HiddenHandoff
++from .hidden_handoff import HiddenHandoff, PairedStageHandoff
+
+ if TYPE_CHECKING:
+     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+@@ -120,6 +120,7 @@
+     registered_layer_names: list[str]
+     registered_layer_indices: list[int]
+     registered_group_indices: list[int]
++    paired_pp_stage: int = -1
+
+
+ @dataclass
+@@ -509,7 +510,7 @@
+
+ def _kv_status(worker, status, pages=0, size=0, count=0):
+     # No request ids, cache values, hashes or model output in logs.
+-    print('GLM52_KV_CHECK',status,'rank='+str(worker.tp_rank),'pages='+str(pages),
++    print('GLM52_KV_CHECK',status,'rank='+str(worker.paired_global_rank),'pages='+str(pages),
+           'bytes='+str(size),'count='+str(count),flush=True)
+     if status=='FAIL':
+         _KvPath('/var/log/glm52-pd/kv-error').touch()
+@@ -605,12 +606,113 @@
+         wait(queued)
+     return [pages,size,_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()]
+
++
++def _kv_chunk_plan(layers,capacity):
++    # One entry per layer in the deployed layouts. For a layer larger than
++    # one bank, cut on page boundaries and keep one incremental digest.
++    batch=[]
++    used=0
++    for i,(_,count,lo,hi) in enumerate(layers):
++        width,rem=divmod(hi-lo,count)
++        if rem or not 0<width<=capacity:
++            raise ValueError('Invalid GLM KV page size')
++        if batch and used+hi-lo>capacity:
++            yield batch
++            batch=[]
++            used=0
++        step=capacity//width
++        for begin in range(0,count,step):
++            end=min(begin+step,count)
++            size=(end-begin)*width
++            batch.append((i,begin,end,used,size))
++            used+=size
++            if end<count:
++                yield batch
++                batch=[]
++                used=0
++    if batch:
++        yield batch
++
++
++def _kv_manifest_chunked(worker,pages,size,layers,fragments,start):
++    from concurrent.futures import wait
++    gpu=torch.cuda.current_device()
++    if getattr(_kv_scratch,'gpu',None)!=gpu:
++        stream=torch.cuda.Stream(device=gpu)
++        host=torch.empty(_KV_CAPACITY,dtype=torch.uint8,device='cpu',pin_memory=True)
++        _kv_scratch.stream=stream
++        _kv_scratch.host=host
++        _kv_scratch.gpu=gpu
++    host=_kv_scratch.host
++    stream=_kv_scratch.stream
++    width=_KV_CAPACITY//2
++    view=memoryview(host.numpy()).cast('B')
++    # A bank may be reused only after all its readers have completed.
++    pending=[[],[]]
++    parts=[None]*len(layers)
++    indices={}
++    partial=None
++    def drain(bank):
++        for i,f in pending[bank]:
++            parts[i]=f.result()
++        pending[bank].clear()
++    stream.wait_stream(torch.cuda.current_stream())
++    try:
++        for number,batch in enumerate(_kv_chunk_plan(layers,width)):
++            bank=number%2
++            drain(bank)
++            base=bank*width
++            try:
++                with torch.cuda.stream(stream):
++                    for i,begin,end,offset,length in batch:
++                        _,cache,ordered,contiguous=fragments[i]
++                        ids=ordered[begin:end]
++                        if contiguous:
++                            source=cache[ids[0]:ids[-1]+1].detach().view(torch.uint8)
++                        else:
++                            if ids not in indices:
++                                indices[ids]=torch.tensor(ids,dtype=torch.int64,device=worker.kv_cache_device)
++                            source=torch.index_select(cache.detach().view(torch.uint8),0,indices[ids])
++                        if source.numel()!=length:
++                            raise ValueError('GLM KV gather size mismatch')
++                        host.narrow(0,base+offset,length).view(source.shape).copy_(source,non_blocking=True)
++                        del source
++            finally:
++                stream.synchronize()
++            for i,begin,end,offset,length in batch:
++                name,count,lo,hi=layers[i]
++                pos=base+offset
++                if begin==0 and end==count:
++                    layer=(name,count,pos,pos+length)
++                    pending[bank].append((i,_kv_sha_pool.submit(_kv_layer_proof,view,layer)))
++                else:
++                    if begin==0:
++                        partial=_kv_hash.sha256()
++                    partial.update(view[pos:pos+length])
++                    if end==count:
++                        parts[i]=(name,count,hi-lo,partial.hexdigest())
++                        partial=None
++        drain(0)
++        drain(1)
++    finally:
++        # A failed gather, submission or hash must never race the next request.
++        wait([f for bank in pending for _,f in bank])
++    if (partial is not None or None in parts or
++            sum(row[1] for row in parts)!=pages or sum(row[2] for row in parts)!=size):
++        raise ValueError('Incomplete GLM KV manifest')
++    proof=_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()
++    if worker.tp_rank==0:
++        print('GLM52_KV_CHUNK',pages,size,len(parts),number+1,
++              round((time.perf_counter()-start)*1000,3),flush=True)
++    return [pages,size,proof]
++
++
+ def _kv_manifest_staged(worker,blocks):
+     start=time.perf_counter()
+     with torch.inference_mode(),torch.cuda.device(worker.kv_cache_device):
+         pages,size,layers,fragments=_kv_span_layout(worker,blocks)
+         if size>_KV_CAPACITY:
+-            return _kv_manifest_serial(worker,blocks)
++            return _kv_manifest_chunked(worker,pages,size,layers,fragments,start)
+         gpu=torch.cuda.current_device()
+         if getattr(_kv_scratch,'gpu',None)!=gpu:
+             stream=torch.cuda.Stream(device=gpu)
+@@ -655,7 +757,7 @@
+                 reference=_kv_manifest_serial(worker,blocks)
+                 if result!=reference:
+                     raise ValueError('Staged KV proof differs from full serial manifest')
+-                print('GLM52_KV_MATCH',worker.tp_rank,*result[:2],flush=True)
++                print('GLM52_KV_MATCH',worker.paired_global_rank,*result[:2],flush=True)
+                 _kv_attested=True
+     return result
+
+@@ -708,18 +810,27 @@
+         self.engine_id: EngineId = engine_id
+         self.hostname = get_ip()
+
+-        # Same TP16 topology as in the byte-for-byte communication check.
++        role, stage = {
++            os.environ['P0_IP']: ('kv_producer', 0),
++            os.environ['P1_IP']: ('kv_producer', 1),
++            os.environ['D0_IP']: ('kv_consumer', 0),
++            os.environ['D1_IP']: ('kv_consumer', 1),
++        }[self.hostname]
+         rank = get_tensor_model_parallel_rank()
++        pp = get_pp_group()
++        if (vllm_config.kv_transfer_config.kv_role != role or
++                not vllm_config.kv_transfer_config.kv_connector_extra_config.get("paired_pp_stages")
++                or pp.world_size != 2 or pp.rank_in_group != stage
++                or get_tensor_model_parallel_world_size() != 8
++                or not 0 <= rank < 8 or torch.cuda.current_device() != rank):
++            raise RuntimeError("Unexpected GLM TP8/PP2 topology")
++        self.paired_global_rank = stage * 8 + rank
+         lane = 'default'
+-        if self.hostname in (os.environ["P0_IP"], os.environ["D0_IP"]):
+-            if not 0 <= rank < 8 or torch.cuda.current_device() != rank:
+-                raise RuntimeError("Unexpected rank or device for GLM KV transfer")
++        if stage == 0:
+             lane = os.environ['PD_KV_LOW' if rank < 4 else 'PD_KV_HIGH']
+             os.environ['FLAGCX_IB_HCA'] = lane
+             os.environ['FLAGCX_P2P_GID_INDEX'] = os.environ['PD_GID']
+-        elif self.hostname not in (os.environ["P1_IP"], os.environ["D1_IP"]) or rank < 8:
+-            raise RuntimeError("Unverified GLM KV endpoint")
+-        print('GLM52_KV_LANE', rank, lane, flush=True)
++        print('GLM52_KV_LANE', self.paired_global_rank, lane, flush=True)
+         # ---- FlagCX library ----
+         library_path = os.getenv("FLAGCX_LIB_PATH")
+         if library_path is None:
+@@ -841,7 +952,22 @@
+         self.async_zmq_ctx = zmq.asyncio.Context()
+         self._encoder = msgspec.msgpack.Encoder()
+         self._decoder = msgspec.msgpack.Decoder(FlagCXAgentMetadata)
+-        self.hidden_handoff = HiddenHandoff(self, vllm_config)
++        self.paired_pp_stage = -1
++        if vllm_config.kv_transfer_config.kv_connector_extra_config.get("paired_pp_stages"):
++            pp = get_pp_group()
++            if (pp.world_size != 2 or self.tp_size != 8 or
++                    vllm_config.parallel_config.local_world_size != 8 or
++                    vllm_config.model_config.hf_config.model_type != "glm_moe_dsa"):
++                raise ValueError("paired_pp_stages needs one GLM TP8 group per host and PP2")
++            self.paired_pp_stage = pp.rank_in_group
++            self.paired_audits = set()
++            self.paired_audit_lock = threading.Lock()
++            self.hidden_handoff = PairedStageHandoff(self, vllm_config)
++            logger.info("GLM paired PP stage %d TP rank %d on %s, hidden width %d",
++                        self.paired_pp_stage, self.tp_rank, self.hostname,
++                        self.hidden_handoff.hidden_size)
++        else:
++            self.hidden_handoff = HiddenHandoff(self, vllm_config)
+
+     def _sync_block_size_with_kernel(self) -> None:
+         # When the user logical block size differs from the physical kernel
+@@ -931,6 +1057,19 @@
+                     kv_data_ptrs.append(storage_addr)
+                     kv_data_lens.append(storage.nbytes())
+
++        from collections import Counter
++        indices = (0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74)
++        lo, hi = [(0,42), (42,78)][self.paired_pp_stage]
++        expected = Counter((i,73728) for i in range(lo,hi))
++        expected.update((i,8448) for i in indices if lo <= i < hi)
++        logical = Counter((i,kv_caches[n][0].numel()*kv_caches[n].element_size())
++                          for i,n in zip(self.registered_layer_indices,self.registered_layer_names))
++        if (logical != expected or len(self.registered_layer_names)!=len(set(self.registered_layer_names))
++                or self.block_size != 64 or self._physical_blocks_per_logical_kv_block != 1
++                or set(self.registered_group_indices) != {0}):
++            raise ValueError("Unexpected PP2 KV layer split, page layout or group")
++        print('GLM52_PP2_LAYOUT',self.paired_global_rank,len(self.registered_layer_names),
++              sum(w*c for (_,w),c in logical.items())//64,flush=True)
+         self.kv_caches_base_addr = region_base_addresses
+         self.device_kv_caches = kv_caches
+
+@@ -1111,7 +1250,24 @@
+             for i, group in enumerate(block_ids)
+         ]
+
++    def _audit_paired_first_requests(self, kind, ids, nbytes=0):
++        if self.paired_pp_stage < 0:
++            return
++        with self.paired_audit_lock:
++            if len(self.paired_audits) >= 4:
++                return
++            ids = sorted(ids)
++            path = f"/var/log/glm52-pd/pp2-{kind}-{self.paired_pp_stage}-{self.tp_rank}.jsonl"
++            with open(path, "a") as out:
++                print(json.dumps(dict(ids=ids, stage=self.paired_pp_stage, tp=self.tp_rank,
++                                      payload_bytes=nbytes, role=kind)), file=out)
++            self.paired_audits.update(ids)
++
+     def _send_kv_to_decode(self, meta: FlagCXAgentMetadata) -> dict | None:
++        if meta.paired_pp_stage != self.paired_pp_stage:
++            raise ValueError("Producer and consumer PP stages differ")
++        if self.paired_pp_stage >= 0 and (meta.remote_tp_rank != self.tp_rank or meta.remote_tp_size != self.tp_size):
++            raise ValueError("Paired pipeline stages require the same TP rank")
+         target_d_ranks = self.kv_topo.handshake_target_ranks(meta.remote_tp_size)
+         need = len(target_d_ranks)
+         if (need != 1 or meta.remote_tp_size != self.tp_size
+@@ -1197,6 +1353,7 @@
+         if sizes:
+             self.flagcx.flagcxP2pBatchWriteSync(conn, src_vas, dst_vas, sizes)
+
++        self._audit_paired_first_requests("p", meta.req_blocks, sum(sizes))
+         hidden = self.hidden_handoff.export([local_ids[rid] for rid, _ in ready_reqs])
+         if hidden is not None:
+             # Decode looks the records up by its own request ids.
+@@ -1365,6 +1522,7 @@
+             remote_port=self.rpc_port,
+             remote_tp_size=self.tp_size,
+             remote_tp_rank=self.tp_rank,
++            paired_pp_stage=self.paired_pp_stage,
+             req_blocks=req_blocks,
+             kv_caches_base_addr=self.kv_caches_base_addr,
+             block_lens=self.block_len_per_layer,
+@@ -1405,6 +1563,7 @@
+                 if any(self._pull_pending.get(r, 0) != 1 for r in req_ids):
+                     raise RuntimeError("Unexpected GLM KV completion before import")
+                 self.hidden_handoff.receive(hidden, req_blocks)
++                self._audit_paired_first_requests("d", hidden)
+                 ret_msg = TRANS_DONE
+             else:
+                 raise ValueError("Missing GLM KV proof")
+@@ -1494,7 +1653,12 @@
+             hosts = meta.remote_hosts or [meta.remote_host]
+             for p_rank in target_p_ranks:
+                 # Prefill TP ranks are split evenly across its nodes.
+-                host = hosts[p_rank * len(hosts) // remote_tp_size]
++                if self.paired_pp_stage >= 0:
++                    if len(hosts) != 2 or len(set(hosts)) != 2 or remote_tp_size != self.tp_size:
++                        raise ValueError("Paired PP transfer needs two distinct producer hosts and equal TP8")
++                    host = hosts[self.paired_pp_stage]
++                else:
++                    host = hosts[p_rank * len(hosts) // remote_tp_size]
+                 path = make_zmq_path("tcp", host, meta.remote_port + p_rank)
+                 kv_pulls[path][req_id] = meta.local_block_ids
+         for path, req_blocks in kv_pulls.items():
+diff --git a/vllm_fl/distributed/kv_transfer/hidden_handoff.py b/vllm_fl/distributed/kv_transfer/hidden_handoff.py
+--- a/vllm_fl/distributed/kv_transfer/hidden_handoff.py
++++ b/vllm_fl/distributed/kv_transfer/hidden_handoff.py
+@@ -22,7 +22,13 @@
+         self.outgoing = {}
+         self.incoming = {}
+         if self.enabled and not (
+-            config.parallel_config.pipeline_parallel_size == 1
++            (
++                config.parallel_config.pipeline_parallel_size == 1
++                or (
++                    config.parallel_config.pipeline_parallel_size == 2
++                    and getattr(worker, "paired_pp_stage", -1) in (0, 1)
++                )
++            )
+             and config.speculative_config is None
+             and not config.cache_config.enable_prefix_caching
+             and worker._physical_blocks_per_logical_kv_block == 1
+@@ -142,3 +148,58 @@
+         output.index_copy_(0, destinations, values)
+         self.discard([rid for _, rid, _ in selected])
+         return output
++
++
++class PairedStageHandoff(HiddenHandoff):
++    """Transport the two BF16 residual-stream values at the first PP boundary."""
++
++    def __init__(self, worker, config):
++        super().__init__(worker, config)
++        if not self.enabled:
++            raise ValueError(
++                "Paired GLM stages require the normal exact hidden handoff"
++            )
++        self.stage = worker.paired_pp_stage
++        self.width = self.hidden_size
++        if self.stage == 0:
++            self.hidden_size = 2 * self.width
++
++    def publish(self, req_ids, hidden_states, logits_indices, computed, scheduled):
++        if self.worker.kv_role == "kv_consumer":
++            return
++        if self.stage == 0:
++            hidden, residual = hidden_states["hidden_states"], hidden_states["residual"]
++            if (
++                hidden.dtype != torch.bfloat16
++                or residual.dtype != hidden.dtype
++                or hidden.shape != residual.shape
++            ):
++                raise ValueError(
++                    "Expected equally shaped BF16 hidden and residual at PP boundary"
++                )
++            hidden_states = torch.cat(
++                (hidden[logits_indices], residual[logits_indices]), dim=-1
++            )
++            logits_indices = torch.arange(
++                logits_indices.numel(), device=logits_indices.device
++            )
++        super().publish(req_ids, hidden_states, logits_indices, computed, scheduled)
++
++    def forward(self, run_model, req_ids, padded_tokens, logits_indices):
++        if self.worker.kv_role == "kv_producer" or self.stage == 1:
++            return super().forward(run_model, req_ids, padded_tokens, logits_indices)
++        with self.lock:
++            selected = any(rid in self.incoming for rid in req_ids)
++        if not selected:
++            return run_model()
++        from vllm.sequence import IntermediateTensors
++
++        def packed_forward():
++            states = run_model()
++            return torch.cat((states["hidden_states"], states["residual"]), dim=-1)
++
++        value = super().forward(packed_forward, req_ids, padded_tokens, logits_indices)
++        hidden, residual = value.split(self.width, dim=-1)
++        return IntermediateTensors(
++            {"hidden_states": hidden.contiguous(), "residual": residual.contiguous()}
++        )
+diff --git a/vllm_fl/worker/worker.py b/vllm_fl/worker/worker.py
+--- a/vllm_fl/worker/worker.py
++++ b/vllm_fl/worker/worker.py
+@@ -438,7 +438,6 @@
+             if self.vllm_config.kv_transfer_config.kv_role == "kv_consumer":
+                 from vllm_fl.glm52 import glm52_aten_patch
+                 glm52_aten_patch.install()
+-
+         # with self._maybe_get_memory_pool_context(tag="weights"):
+         #     self.model_runner.load_model(eep_scale_up=eep_scale_up)
+
+@@ -821,13 +820,6 @@
+         return self.model_runner.take_draft_token_ids()
+
+     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+-        import json, time
+-        with open(f"/var/log/glm52-pd/worker-{self.rank}.jsonl", "a") as profile_log:
+-            print(json.dumps(dict(rank=self.rank, start=is_start, time=time.time(),
+-                                  plugins=os.getenv("VLLM_PLUGINS"), capture=self.rank == 0,
+-                                  model=repr(type(self.model_runner.model)))), file=profile_log)
+-        if self.rank != 0:
+-            return
+         if self.profiler_config is None or self.profiler_config.profiler is None:
+             raise RuntimeError(
+                 "Profiling is not enabled. Please set --profiler-config to enable "

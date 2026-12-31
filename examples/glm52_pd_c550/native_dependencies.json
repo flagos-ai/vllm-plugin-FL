@@ -1,0 +1,13 @@
+{
+  "distributions": {
+    "mctlassEx": "0.1.1+metax3.7.0.7torch2.8"
+  },
+  "files": {
+    "/opt/conda/lib/python3.12/site-packages/mctlassEx/FusedMoeGEMM.py": "8fc3a7b87ada327da6d7df2fc138b00c63cc021e0d3d4f4373596aec61da36ac",
+    "/opt/conda/lib/python3.12/site-packages/mctlassEx/__mctlassExIn__.cpython-312-x86_64-linux-gnu.so": "6b4e2eccd0f3fb9c8e7a2edc970dd9d0862402664d7b1bb7ea2fe8f2056a80b0",
+    "/opt/conda/lib/python3.12/site-packages/mctlassEx/mctlassExIn.cpython-312-x86_64-linux-gnu.so": "e42161c073cc906458eb20666ff2f34b6bac7801a7e1c7beec5cc28944b270e1",
+    "/opt/maca/lib/libmccl.so": "50a80e0256af8a14cd0bb7b454cce967753653390e0a7f731e70c06c7abd9208",
+    "/opt/maca/lib/libmcruntime.so": "941efe5d59db3e34c9fb525fe83702e20437a252c0706a00ff91982a7902a99b",
+    "/usr/local/lib/libbnxt_re-rdmav34.so": "72bcb337e5ec7fe76238dc50cbb0acb75cc9889f9d5e8953ff80493d4f60e348"
+  }
+}

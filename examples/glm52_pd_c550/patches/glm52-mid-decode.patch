@@ -1,0 +1,197 @@
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/mla/flashmla_sparse.py
+@@ -85,7 +85,7 @@
+         shared = self.topk_indices_buffer
+         if (
+             shared is None
+-            or q.shape[0] not in (1, 14, 32)
++            or q.shape[0] not in (1, 4, 10)
+             or q.shape[1:] != (4, 576)
+             or topk_indices.shape[1] != 2048
+             or attn_metadata.max_query_len != 1
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py b/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/pynccl_wrapper.py
+@@ -496,7 +496,7 @@
+
+
+ def _hier_eligible(owner, tensor):
+-    return (owner is _hier_owner and tensor.ndim == 2 and tensor.shape[0] in (14, 32)
++    return (owner is _hier_owner and tensor.ndim == 2 and tensor.shape[0] in (4, 10)
+             and tensor.shape[1] == 6144 and tensor.dtype == torch.bfloat16
+             and tensor.device == _hier_shards[tensor.shape[0]].device and tensor.is_contiguous())
+
+@@ -591,9 +591,9 @@
+         raise RuntimeError(f"Unexpected Decode TP16/MLA topology: rank={rank}, device={lr}, host={host}")
+     # Warm the already-existing local communicator before measuring the incremental pair-group footprint.
+     device = torch.device("cuda", lr)
+-    warm = torch.full((32,6144), rank+1, dtype=torch.bfloat16, device=device)
++    warm = torch.full((10,6144), rank+1, dtype=torch.bfloat16, device=device)
+     shard = torch.empty(warm.numel() // 8, dtype=warm.dtype, device=device)
+-    shards = {b: shard[:b * 6144 // 8] for b in (14,32)}
++    shards = {b: shard[:b * 6144 // 8] for b in (4,10)}
+     dist.reduce_scatter_tensor(shard, warm.view(-1), op=dist.ReduceOp.SUM, group=group)
+     dist.all_gather_into_tensor(warm.view(-1), shard, group=group)
+     torch.cuda.synchronize()
+@@ -610,7 +610,7 @@
+     receive = torch.empty((2, shard.numel()), dtype=warm.dtype, device=device)
+     for b, piece in shards.items():
+         _pair_receive[b] = receive.flatten()[:2 * piece.numel()].view(2, -1)
+-    for b in (14,32):
++    for b in (4,10):
+         x = warm[:b]
+         x.fill_(rank+1)
+         y = _hier_sum(x, shards[b], group, pair)
+@@ -623,7 +623,7 @@
+     _hier_note("ready", host=host, local_rank=lr, local_members=members, pair_members=pair_members,
+                local_group_reused=True, workspace_bytes=shard.numel()*shard.element_size(),
+                pair_op="gather_add", pair_receive_bytes=receive.numel()*receive.element_size(),
+-               eager_warmup_passed=[14,32], free_before_pair=free_before, free_after_pair=free_after)
++               eager_warmup_passed=[4,10], free_before_pair=free_before, free_after_pair=free_after)
+
+
+ CudaCommunicator.prepare_communication_buffer_for_model = _hier_prepare
+diff --git a/vllm_fl/distributed/kv_transfer/flagcx_connector.py b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+--- a/vllm_fl/distributed/kv_transfer/flagcx_connector.py
++++ b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+@@ -605,12 +605,113 @@
+         wait(queued)
+     return [pages,size,_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()]
+
++
++def _kv_chunk_plan(layers,capacity):
++    # One entry per layer in the deployed layouts. For a layer larger than
++    # one bank, cut on page boundaries and keep one incremental digest.
++    batch=[]
++    used=0
++    for i,(_,count,lo,hi) in enumerate(layers):
++        width,rem=divmod(hi-lo,count)
++        if rem or not 0<width<=capacity:
++            raise ValueError('Invalid GLM KV page size')
++        if batch and used+hi-lo>capacity:
++            yield batch
++            batch=[]
++            used=0
++        step=capacity//width
++        for begin in range(0,count,step):
++            end=min(begin+step,count)
++            size=(end-begin)*width
++            batch.append((i,begin,end,used,size))
++            used+=size
++            if end<count:
++                yield batch
++                batch=[]
++                used=0
++    if batch:
++        yield batch
++
++
++def _kv_manifest_chunked(worker,pages,size,layers,fragments,start):
++    from concurrent.futures import wait
++    gpu=torch.cuda.current_device()
++    if getattr(_kv_scratch,'gpu',None)!=gpu:
++        stream=torch.cuda.Stream(device=gpu)
++        host=torch.empty(_KV_CAPACITY,dtype=torch.uint8,device='cpu',pin_memory=True)
++        _kv_scratch.stream=stream
++        _kv_scratch.host=host
++        _kv_scratch.gpu=gpu
++    host=_kv_scratch.host
++    stream=_kv_scratch.stream
++    width=_KV_CAPACITY//2
++    view=memoryview(host.numpy()).cast('B')
++    # A bank may be reused only after all its readers have completed.
++    pending=[[],[]]
++    parts=[None]*len(layers)
++    indices={}
++    partial=None
++    def drain(bank):
++        for i,f in pending[bank]:
++            parts[i]=f.result()
++        pending[bank].clear()
++    stream.wait_stream(torch.cuda.current_stream())
++    try:
++        for number,batch in enumerate(_kv_chunk_plan(layers,width)):
++            bank=number%2
++            drain(bank)
++            base=bank*width
++            try:
++                with torch.cuda.stream(stream):
++                    for i,begin,end,offset,length in batch:
++                        _,cache,ordered,contiguous=fragments[i]
++                        ids=ordered[begin:end]
++                        if contiguous:
++                            source=cache[ids[0]:ids[-1]+1].detach().view(torch.uint8)
++                        else:
++                            if ids not in indices:
++                                indices[ids]=torch.tensor(ids,dtype=torch.int64,device=worker.kv_cache_device)
++                            source=torch.index_select(cache.detach().view(torch.uint8),0,indices[ids])
++                        if source.numel()!=length:
++                            raise ValueError('GLM KV gather size mismatch')
++                        host.narrow(0,base+offset,length).view(source.shape).copy_(source,non_blocking=True)
++                        del source
++            finally:
++                stream.synchronize()
++            for i,begin,end,offset,length in batch:
++                name,count,lo,hi=layers[i]
++                pos=base+offset
++                if begin==0 and end==count:
++                    layer=(name,count,pos,pos+length)
++                    pending[bank].append((i,_kv_sha_pool.submit(_kv_layer_proof,view,layer)))
++                else:
++                    if begin==0:
++                        partial=_kv_hash.sha256()
++                    partial.update(view[pos:pos+length])
++                    if end==count:
++                        parts[i]=(name,count,hi-lo,partial.hexdigest())
++                        partial=None
++        drain(0)
++        drain(1)
++    finally:
++        # A failed gather, submission or hash must never race the next request.
++        wait([f for bank in pending for _,f in bank])
++    if (partial is not None or None in parts or
++            sum(row[1] for row in parts)!=pages or sum(row[2] for row in parts)!=size):
++        raise ValueError('Incomplete GLM KV manifest')
++    proof=_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()
++    if worker.tp_rank==0:
++        print('GLM52_KV_CHUNK',pages,size,len(parts),number+1,
++              round((time.perf_counter()-start)*1000,3),flush=True)
++    return [pages,size,proof]
++
++
+ def _kv_manifest_staged(worker,blocks):
+     start=time.perf_counter()
+     with torch.inference_mode(),torch.cuda.device(worker.kv_cache_device):
+         pages,size,layers,fragments=_kv_span_layout(worker,blocks)
+         if size>_KV_CAPACITY:
+-            return _kv_manifest_serial(worker,blocks)
++            return _kv_manifest_chunked(worker,pages,size,layers,fragments,start)
+         gpu=torch.cuda.current_device()
+         if getattr(_kv_scratch,'gpu',None)!=gpu:
+             stream=torch.cuda.Stream(device=gpu)
+diff --git a/vllm_fl/ops/fused_moe/fused_moe_utils.py b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+--- a/vllm_fl/ops/fused_moe/fused_moe_utils.py
++++ b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+@@ -46,7 +46,7 @@
+     from mctlassEx import FusedMoeGEMM
+
+     rows = a.shape[0]
+-    if (rows not in (112, 256) or tuple(a.shape) != (rows, 128)
++    if (rows != 80 or tuple(a.shape) != (rows, 128)
+             or tuple(w.shape) != (256, 6144, 128) or tuple(out.shape) != (rows // 8, 8, 6144)
+             or a_scale is None or tuple(a_scale.shape) != (rows, 1)
+             or w_scale is None or tuple(w_scale.shape) != (256, 6144, 1)
+@@ -633,8 +633,10 @@
+         )
+
+         native_w2 = (
+-            _NATIVE_W2_ENABLED and glm52_int8_moe and use_mctlass_swiglu
+-            and num_tokens in (14, 32) and top_k_num == 8 and gemm2_config["BLOCK_SIZE_M"] == 16
++            _NATIVE_W2_ENABLED and glm52_int8_moe and not uses_interleaved_w13(w1)
++            and self._lora_context is None and activation == MoEActivation.SILU
++            and expert_map is None and gemm1_config["BLOCK_SIZE_M"] == 16
++            and num_tokens == 10 and top_k_num == 8 and gemm2_config["BLOCK_SIZE_M"] == 16
+             and self.block_shape is None and self.per_act_token_quant and self.w2_bias is None
+             and not apply_router_weight_on_input and _try_glm52_native_w2(
+                 qintermediate_cache2, w2, intermediate_cache3, a2q_scale, self.w2_scale,

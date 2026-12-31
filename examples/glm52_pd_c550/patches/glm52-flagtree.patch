@@ -1,0 +1,15 @@
+diff --git a/triton/runtime/jit.py b/triton/runtime/jit.py
+--- a/triton/runtime/jit.py
++++ b/triton/runtime/jit.py
+@@ -840,4 +840,5 @@
+     launch_metadata: Optional[Callable] = None,
+     do_not_specialize: Optional[Iterable[int]] = None,
++    do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
+     debug: Optional[bool] = None,
+     noinline: Optional[bool] = None,
+@@ -853,4 +854,5 @@
+     launch_metadata: Optional[Callable] = None,
+     do_not_specialize: Optional[Iterable[int]] = None,
++    do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
+     debug: Optional[bool] = None,
+     noinline: Optional[bool] = None,

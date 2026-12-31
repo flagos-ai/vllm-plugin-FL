@@ -1,0 +1,118 @@
+diff --git a/vllm_fl/distributed/kv_transfer/flagcx_connector.py b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+--- a/vllm_fl/distributed/kv_transfer/flagcx_connector.py
++++ b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+@@ -605,12 +605,113 @@
+         wait(queued)
+     return [pages,size,_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()]
+
++
++def _kv_chunk_plan(layers,capacity):
++    # One entry per layer in the deployed layouts. For a layer larger than
++    # one bank, cut on page boundaries and keep one incremental digest.
++    batch=[]
++    used=0
++    for i,(_,count,lo,hi) in enumerate(layers):
++        width,rem=divmod(hi-lo,count)
++        if rem or not 0<width<=capacity:
++            raise ValueError('Invalid GLM KV page size')
++        if batch and used+hi-lo>capacity:
++            yield batch
++            batch=[]
++            used=0
++        step=capacity//width
++        for begin in range(0,count,step):
++            end=min(begin+step,count)
++            size=(end-begin)*width
++            batch.append((i,begin,end,used,size))
++            used+=size
++            if end<count:
++                yield batch
++                batch=[]
++                used=0
++    if batch:
++        yield batch
++
++
++def _kv_manifest_chunked(worker,pages,size,layers,fragments,start):
++    from concurrent.futures import wait
++    gpu=torch.cuda.current_device()
++    if getattr(_kv_scratch,'gpu',None)!=gpu:
++        stream=torch.cuda.Stream(device=gpu)
++        host=torch.empty(_KV_CAPACITY,dtype=torch.uint8,device='cpu',pin_memory=True)
++        _kv_scratch.stream=stream
++        _kv_scratch.host=host
++        _kv_scratch.gpu=gpu
++    host=_kv_scratch.host
++    stream=_kv_scratch.stream
++    width=_KV_CAPACITY//2
++    view=memoryview(host.numpy()).cast('B')
++    # A bank may be reused only after all its readers have completed.
++    pending=[[],[]]
++    parts=[None]*len(layers)
++    indices={}
++    partial=None
++    def drain(bank):
++        for i,f in pending[bank]:
++            parts[i]=f.result()
++        pending[bank].clear()
++    stream.wait_stream(torch.cuda.current_stream())
++    try:
++        for number,batch in enumerate(_kv_chunk_plan(layers,width)):
++            bank=number%2
++            drain(bank)
++            base=bank*width
++            try:
++                with torch.cuda.stream(stream):
++                    for i,begin,end,offset,length in batch:
++                        _,cache,ordered,contiguous=fragments[i]
++                        ids=ordered[begin:end]
++                        if contiguous:
++                            source=cache[ids[0]:ids[-1]+1].detach().view(torch.uint8)
++                        else:
++                            if ids not in indices:
++                                indices[ids]=torch.tensor(ids,dtype=torch.int64,device=worker.kv_cache_device)
++                            source=torch.index_select(cache.detach().view(torch.uint8),0,indices[ids])
++                        if source.numel()!=length:
++                            raise ValueError('GLM KV gather size mismatch')
++                        host.narrow(0,base+offset,length).view(source.shape).copy_(source,non_blocking=True)
++                        del source
++            finally:
++                stream.synchronize()
++            for i,begin,end,offset,length in batch:
++                name,count,lo,hi=layers[i]
++                pos=base+offset
++                if begin==0 and end==count:
++                    layer=(name,count,pos,pos+length)
++                    pending[bank].append((i,_kv_sha_pool.submit(_kv_layer_proof,view,layer)))
++                else:
++                    if begin==0:
++                        partial=_kv_hash.sha256()
++                    partial.update(view[pos:pos+length])
++                    if end==count:
++                        parts[i]=(name,count,hi-lo,partial.hexdigest())
++                        partial=None
++        drain(0)
++        drain(1)
++    finally:
++        # A failed gather, submission or hash must never race the next request.
++        wait([f for bank in pending for _,f in bank])
++    if (partial is not None or None in parts or
++            sum(row[1] for row in parts)!=pages or sum(row[2] for row in parts)!=size):
++        raise ValueError('Incomplete GLM KV manifest')
++    proof=_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()
++    if worker.tp_rank==0:
++        print('GLM52_KV_CHUNK',pages,size,len(parts),number+1,
++              round((time.perf_counter()-start)*1000,3),flush=True)
++    return [pages,size,proof]
++
++
+ def _kv_manifest_staged(worker,blocks):
+     start=time.perf_counter()
+     with torch.inference_mode(),torch.cuda.device(worker.kv_cache_device):
+         pages,size,layers,fragments=_kv_span_layout(worker,blocks)
+         if size>_KV_CAPACITY:
+-            return _kv_manifest_serial(worker,blocks)
++            return _kv_manifest_chunked(worker,pages,size,layers,fragments,start)
+         gpu=torch.cuda.current_device()
+         if getattr(_kv_scratch,'gpu',None)!=gpu:
+             stream=torch.cuda.Stream(device=gpu)

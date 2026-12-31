@@ -49,3 +49,20 @@ extend-exclude = [
     "tests/",
     "tests/**",
 ]
+
+# Terms from vLLM, FlagCX and Triton in the MetaX example's patch context.
+[type.glm52]
+extend-glob = ["glm52-*.patch"]
+
+[type.glm52.extend-identifiers]
+src_vas = "src_vas"
+dst_vas = "dst_vas"
+scale_ue8m0 = "scale_ue8m0"
+use_ue8m0 = "use_ue8m0"
+arange = "arange"
+
+[type.glm52-indexer]
+extend-glob = ["native_check.py", "native_logits.py"]
+
+[type.glm52-indexer.extend-identifiers]
+ue8m0 = "ue8m0"

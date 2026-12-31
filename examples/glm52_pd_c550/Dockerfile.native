@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Build from this directory. No model weights or accelerators are needed to build.
+FROM harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa791993ed5a67e1fc30eae952813ce4c27ef67b6d38abac574b53e1b
+ENV PATH=/opt/conda/bin:${PATH} PYTHONNOUSERSITE=1 PYTHONPATH=/opt/vllm
+COPY native.sh requirements-native.txt /opt/native/
+RUN bash /opt/native/native.sh
+ENV PYTHONPATH=/opt/native/site:/opt/vllm \
+    VLLM_PLUGINS=metax,metax_attn_backends,metax_enhanced_model,metax_out_of_tree \
+    USE_PRECOMPILED_KERNEL=1 VLLM_METAX_SUPPORTS_FP8=1 VLLM_USE_V2_MODEL_RUNNER=0 \
+    VLLM_NO_USAGE_STATS=1 HF_HUB_OFFLINE=1
+COPY native_check.py native_logits.py /opt/native/
+RUN /opt/conda/bin/python -B /opt/native/native_check.py --self-test && /opt/conda/bin/python -B /opt/native/native_logits.py --self-test

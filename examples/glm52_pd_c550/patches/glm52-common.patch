@@ -1,0 +1,1214 @@
+diff --git a/vllm_fl/__init__.py b/vllm_fl/__init__.py
+--- a/vllm_fl/__init__.py
++++ b/vllm_fl/__init__.py
+@@ -152,3 +152,11 @@
+         #glm5_model()
+     except Exception as e:
+         logger.error(f"Register GlmMoeDsa model error: {str(e)}")
++
++    # GLM-5.2 patches are applied when the model class is loaded, so they
++    # only take effect for GlmMoeDsa.
++    from vllm.model_executor.models import ModelRegistry
++    ModelRegistry.register_model(
++        "GlmMoeDsaForCausalLM",
++        "vllm_fl.models.glm_moe_dsa:GlmMoeDsaForCausalLM",
++    )
+diff --git a/vllm_fl/configs/glm_moe_dsa.py b/vllm_fl/configs/glm_moe_dsa.py
+--- a/vllm_fl/configs/glm_moe_dsa.py
++++ b/vllm_fl/configs/glm_moe_dsa.py
+@@ -11,6 +11,8 @@
+
+ class GlmMoeDsaConfig(DeepseekV2Config):
+     model_type = "glm_moe_dsa"
++    # vLLM 0.24 DeepseekV2 reads config.llama_4_scaling directly.
++    llama_4_scaling = None
+
+     def __init__(
+         self,
+@@ -31,7 +33,8 @@
+         dtype="bfloat16",
+         **kwargs,
+     ):
+-        super().__init__(**kwargs)
++        # Transformers 5 reads RoPE from rope_parameters; forward it to the parent.
++        super().__init__(rope_parameters=rope_parameters, **kwargs)
+         self.index_topk = index_topk
+         self.index_n_heads = index_n_heads
+         self.index_head_dim = index_head_dim
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/ops/flashmla.py b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/ops/flashmla.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/attention/ops/flashmla.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/attention/ops/flashmla.py
+@@ -236,6 +236,57 @@
+     return results
+
+
++def flash_mla_sparse_fwd(
++    q: torch.Tensor,
++    kv: torch.Tensor,
++    indices: torch.Tensor,
++    sm_scale: float,
++    d_v: int = 512,
++    topk_length: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    all_valid = None
++    if topk_length is not None:
++        all_valid = (topk_length == indices.shape[-1]).reshape(-1, 1)
++    return flash_mla.flash_mla_interface.flash_mla_sparse_fwd(
++        q,
++        kv,
++        indices,
++        sm_scale,
++        d_v,
++        indices_all_valid_per_q=all_valid,
++    )
++
++
++def flash_mla_sparse_decode(
++    q: torch.Tensor,
++    kv: torch.Tensor,
++    indices: torch.Tensor,
++    sm_scale: float,
++    cache_seqlens: torch.Tensor,
++    block_table: torch.Tensor,
++    tile_scheduler_metadata: torch.Tensor,
++    num_splits: torch.Tensor,
++    indices_all_valid_per_q: torch.Tensor,
++    d_v: int = 512,
++) -> torch.Tensor:
++    """Run the vendor sparse-decode entry on a flat physical KV cache."""
++    out, _ = flash_mla.flash_mla_interface.flash_mla_with_kvcache(
++        q.unsqueeze(1),
++        kv.view(-1, 1, 1, kv.shape[-1]),
++        block_table,
++        cache_seqlens,
++        d_v,
++        tile_scheduler_metadata,
++        num_splits,
++        softmax_scale=sm_scale,
++        causal=False,
++        is_fp8_kvcache=False,
++        indices=indices.view(q.shape[0], 1, -1),
++        indices_all_valid_per_q=indices_all_valid_per_q,
++    )
++    return out[:, 0]
++
++
+ #
+ # TODO: Add fake functions
+ #
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/impl/fused_moe.py b/vllm_fl/dispatch/backends/vendor/metax/impl/fused_moe.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/impl/fused_moe.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/impl/fused_moe.py
+@@ -53,6 +53,28 @@
+     MACA backend and works correctly under CUDA graph capture/replay.
+     """
+     from mcoplib.triton_fused_moe import fused_moe_triton_kernel
++    from vllm_fl.ops.fused_moe.fused_moe_utils import uses_interleaved_w13
++
++    # The GLM-5.2 loader interleaves W13 and its scales for the mctlass SwiGLU
++    # epilogue. The precompiled kernel has no layout argument, so prefill and
++    # non-fused decode shapes use the layout-aware kernel; otherwise they read
++    # interleaved columns as contiguous gate/up halves.
++    if uses_interleaved_w13(B):
++        # The vendor's wide prefill tile exceeds FlagTree's 64 KiB shared
++        # memory limit with layout-aware gathers. Keep M (expert alignment)
++        # unchanged; narrower N/K and one stage preserve exact INT8 sums.
++        config = dict(config)
++        config.update(BLOCK_SIZE_N=min(config["BLOCK_SIZE_N"], 64),
++                      BLOCK_SIZE_K=min(config["BLOCK_SIZE_K"], 64),
++                      num_stages=1)
++        from .glm52_v15_fused_moe import invoke_fused_moe_triton_kernel
++        return invoke_fused_moe_triton_kernel(
++            A, B, C, A_scale, B_scale, topk_weights, sorted_token_ids,
++            expert_ids, num_tokens_post_padded, mul_routed_weight, top_k,
++            config, compute_type, use_fp8_w8a8=use_fp8_w8a8,
++            use_int8_w8a8=use_int8_w8a8, use_int8_w8a16=use_int8_w8a16,
++            use_int4_w4a16=use_int4_w4a16, per_channel_quant=per_channel_quant,
++            block_shape=block_shape, B_bias=B_bias)
+
+     assert topk_weights is not None or not mul_routed_weight
+     assert topk_weights is None or topk_weights.stride(1) == 1
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/metax.py b/vllm_fl/dispatch/backends/vendor/metax/metax.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/metax.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/metax.py
+@@ -19,6 +19,13 @@
+
+ # Register attention backends for MACA
+ def register_attention_backends():
++    register_backend(
++        AttentionBackendEnum.FLASHMLA_SPARSE,
++        class_path=(
++            "vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla."
++            "flashmla_sparse.MacaFlashMLASparseBackend"
++        ),
++    )
+     register_backend(
+         AttentionBackendEnum.FLASHMLA,
+         class_path="vllm_fl.dispatch.backends.vendor.metax.impl.attention.mla.flashmla.MacaFlashMLABackend",
+diff --git a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+--- a/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
++++ b/vllm_fl/dispatch/backends/vendor/metax/patches/topk_topp_sampler.py
+@@ -15,7 +15,18 @@
+ ) -> torch.Tensor:
+     if p is None and k is None:
+         return logits
+-    return topk_topp_sampler.apply_top_k_top_p_pytorch(logits, k, p)
++    # Rows are independent and the PyTorch fallback updates logits in place.
++    # Sorting a full 64-row batch over the vocab needs several hundred MiB of
++    # temporaries, which a decode instance with a full KV budget cannot spare.
++    chunk_rows = 8
++    for start in range(0, logits.shape[0], chunk_rows):
++        stop = start + chunk_rows
++        topk_topp_sampler.apply_top_k_top_p_pytorch(
++            logits[start:stop],
++            None if k is None else k[start:stop],
++            None if p is None else p[start:stop],
++        )
++    return logits
+
+
+ # Replace the dispatch function with one that skips Triton
+diff --git a/vllm_fl/dispatch/config/metax.yaml b/vllm_fl/dispatch/config/metax.yaml
+--- a/vllm_fl/dispatch/config/metax.yaml
++++ b/vllm_fl/dispatch/config/metax.yaml
+@@ -42,6 +42,10 @@
+   topk_softmax:
+     - flagos
+     - reference
++  # INT8 MoE GEMM: the GLM-5.2 stage configs exceed FlagGems' shared memory
++  # on C550, and the interleaved W13 layout needs the vendor path.
++  invoke_fused_moe_triton_kernel:
++    - vendor:metax
+
+ # FlagOS operator blacklist
+ flagos_blacklist:
+diff --git a/vllm_fl/distributed/kv_transfer/flagcx_connector.py b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+--- a/vllm_fl/distributed/kv_transfer/flagcx_connector.py
++++ b/vllm_fl/distributed/kv_transfer/flagcx_connector.py
+@@ -1,7 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import asyncio
++import json
+ import os
++import re
+ import sys
+ import threading
+ import time
+@@ -52,6 +54,7 @@
+ from vllm.v1.request import RequestStatus
+ from vllm.v1.worker.block_table import BlockTable
+ from vllm.v1.worker.utils import select_common_block_size
++from .hidden_handoff import HiddenHandoff
+
+ if TYPE_CHECKING:
+     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+@@ -125,6 +128,8 @@
+     remote_host: str
+     remote_port: int
+     remote_tp_size: int = 0
++    # Multi-node Prefill: one host per node, in node-rank order.
++    remote_hosts: list[str] | None = None
+
+
+ @dataclass
+@@ -151,7 +156,7 @@
+ @dataclass
+ class FinishedReceiveReqSet:
+     set: set[ReqId]
+-    lock: asyncio.Lock
++    lock: threading.Lock
+
+
+ class FlagCXConnectorMetadata(KVConnectorMetadata):
+@@ -173,6 +178,7 @@
+                 remote_host=kv_transfer_params["remote_host"],
+                 remote_port=kv_transfer_params["remote_port"],
+                 remote_tp_size=kv_transfer_params.get("remote_tp_size", 0),
++                remote_hosts=kv_transfer_params.get("remote_hosts"),
+             )
+         else:
+             self.reqs_to_send[request_id] = local_block_ids
+@@ -496,6 +502,189 @@
+         )
+
+
++"""Read-only runtime checks for GLM MLA. Compare bytes on both sides of each actual PD handoff."""
++import hashlib as _kv_hash
++import os as _kv_os
++from pathlib import Path as _KvPath
++
++def _kv_status(worker, status, pages=0, size=0, count=0):
++    # No request ids, cache values, hashes or model output in logs.
++    print('GLM52_KV_CHECK',status,'rank='+str(worker.tp_rank),'pages='+str(pages),
++          'bytes='+str(size),'count='+str(count),flush=True)
++    if status=='FAIL':
++        _KvPath('/var/log/glm52-pd/kv-error').touch()
++
++def _kv_manifest_serial(worker, blocks):
++    if worker._physical_blocks_per_logical_kv_block!=1 or not worker.hidden_handoff.enabled:
++        raise ValueError('GLM52 verification requires whole MLA pages and hidden handoff')
++    parts=[]
++    total=0
++    pages=0
++    if not any(blocks):
++        raise ValueError('Missing KV blocks')
++    with torch.inference_mode(),torch.cuda.device(worker.kv_cache_device):
++        for name in sorted(worker.device_kv_caches):
++            if name not in worker._layer_group_indices:
++                continue
++            ids=blocks[worker._layer_group_indices[name]]
++            if not ids:
++                continue
++            cache=worker.device_kv_caches[name]
++            if min(ids)<0 or max(ids)>=cache.shape[0] or len(set(ids))!=len(ids):
++                raise ValueError('Invalid KV ids')
++            hasher=_kv_hash.sha256()
++            start=0
++            nbytes=0
++            # D2H from the live logical view. Exclude inter-page padding. No device pointers from peers.
++            while start<len(ids):
++                end=start+1
++                while end<len(ids) and ids[end]==ids[end-1]+1:
++                    end+=1
++                a=cache[ids[start]:ids[end-1]+1].detach().view(torch.uint8).cpu().contiguous().numpy()
++                hasher.update(memoryview(a).cast('B'))
++                nbytes+=int(a.nbytes)
++                start=end
++            pages+=len(ids)
++            total+=nbytes
++            parts.append((name,len(ids),nbytes,hasher.hexdigest()))
++    if not parts or not total:
++        raise ValueError('Empty GLM KV manifest')
++    return [pages,total,_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()]
++
++"""Read the live logical cache by contiguous spans. Match the serial proof format and digest."""
++# This snippet is inserted into the isolated connector by kv_build.install().
++# Globals from flagcx_connector: torch, json, time, threading, _kv_hash, ThreadPoolExecutor.
++_kv_scratch=threading.local()
++_kv_sha_pool=ThreadPoolExecutor(3,thread_name_prefix="kv-sha")
++_kv_rx_pool=ThreadPoolExecutor(2,thread_name_prefix="kv-rx")
++_KV_CAPACITY=384*1024**2
++
++def _kv_span_layout(worker,blocks):
++    if worker._physical_blocks_per_logical_kv_block!=1 or not worker.hidden_handoff.enabled:
++        raise ValueError('GLM52 verification requires whole MLA pages and hidden handoff')
++    if not any(blocks):
++        raise ValueError('Missing KV blocks')
++    layers=[]
++    fragments=[]
++    offset=pages=0
++    for name in sorted(worker.device_kv_caches):
++        if name not in worker._layer_group_indices:
++            continue
++        ids=blocks[worker._layer_group_indices[name]]
++        if not ids:
++            continue
++        cache=worker.device_kv_caches[name]
++        if min(ids)<0 or max(ids)>=cache.shape[0] or len(set(ids))!=len(ids):
++            raise ValueError('Invalid KV ids')
++        base=offset
++        ordered=tuple(ids)
++        contiguous=all(b==a+1 for a,b in zip(ordered,ordered[1:]))
++        fragments.append((offset,cache,ordered,contiguous))
++        offset+=cache[0].numel()*cache.element_size()*len(ordered)
++        layers.append((name,len(ids),base,offset))
++        pages+=len(ids)
++    if not pages or not offset:
++        raise ValueError('Empty GLM KV manifest')
++    return pages,offset,layers,fragments
++
++def _kv_layer_proof(host,layer):
++    name,n,start,end=layer
++    return (name,n,end-start,_kv_hash.sha256(host[start:end]).hexdigest())
++
++def _kv_digest(host,layers,pages,size):
++    # Wait for every reader, including when one of the tasks fails. The pinned
++    # buffer is thread-local and cannot be reused while a digest is in flight.
++    parts=[]
++    queued=[]
++    try:
++        for layer in layers:
++            queued.append(_kv_sha_pool.submit(_kv_layer_proof,host,layer))
++        parts=[f.result() for f in queued]
++    finally:
++        from concurrent.futures import wait
++        wait(queued)
++    return [pages,size,_kv_hash.sha256(json.dumps(parts,separators=(',',':')).encode()).hexdigest()]
++
++def _kv_manifest_staged(worker,blocks):
++    start=time.perf_counter()
++    with torch.inference_mode(),torch.cuda.device(worker.kv_cache_device):
++        pages,size,layers,fragments=_kv_span_layout(worker,blocks)
++        if size>_KV_CAPACITY:
++            return _kv_manifest_serial(worker,blocks)
++        gpu=torch.cuda.current_device()
++        if getattr(_kv_scratch,'gpu',None)!=gpu:
++            stream=torch.cuda.Stream(device=gpu)
++            host=torch.empty(_KV_CAPACITY,dtype=torch.uint8,device='cpu',pin_memory=True)
++            _kv_scratch.stream=stream
++            _kv_scratch.host=host
++            _kv_scratch.gpu=gpu
++        host=_kv_scratch.host
++        stream=_kv_scratch.stream
++        stream.wait_stream(torch.cuda.current_stream())
++        try:
++            with torch.cuda.stream(stream):
++                indices={}
++                for offset,cache,ordered,contiguous in fragments:
++                    if contiguous:
++                        source=cache[ordered[0]:ordered[-1]+1].detach().view(torch.uint8)
++                    else:
++                        if ordered not in indices:
++                            indices[ordered]=torch.tensor(ordered,dtype=torch.int64,device=worker.kv_cache_device)
++                        source=torch.index_select(cache.detach().view(torch.uint8),0,indices[ordered])
++                    host.narrow(0,offset,source.numel()).view(source.shape).copy_(source,non_blocking=True)
++                    del source
++        finally:
++            stream.synchronize()
++        copied=time.perf_counter()
++        result=_kv_digest(memoryview(host[:size].numpy()).cast('B'),layers,pages,size)
++        if worker.tp_rank==0:
++            print('GLM52_KV_STAGE',pages,size,len(fragments),
++                  round((copied-start)*1000,3),round((time.perf_counter()-copied)*1000,3),flush=True)
++        return result
++
++
++
++_kv_lock=threading.Lock()
++_kv_attested=False
++def _kv_manifest(worker,blocks):
++    global _kv_attested
++    result=_kv_manifest_staged(worker,blocks)
++    if not _kv_attested:
++        with _kv_lock:
++            if not _kv_attested:
++                reference=_kv_manifest_serial(worker,blocks)
++                if result!=reference:
++                    raise ValueError('Staged KV proof differs from full serial manifest')
++                print('GLM52_KV_MATCH',worker.tp_rank,*result[:2],flush=True)
++                _kv_attested=True
++    return result
++
++def _kv_send(worker, meta, ready, hidden):
++    if not hidden or worker.tp_size!=meta.remote_tp_size or worker.tp_rank!=meta.remote_tp_rank:
++        raise ValueError('Unexpected GLM handoff topology')
++    for rid,record in ready:
++        src=record.local_block_ids
++        dst=meta.req_blocks[rid]
++        if len(src)!=len(dst) or any(len(x)<len(y) for x,y in zip(src,dst)):
++            raise ValueError('GLM layout group mismatch')
++        ids=[x[-len(y):] if y else [] for x,y in zip(src,dst)]
++        proof=_kv_manifest(worker,ids)
++        hidden[rid]['kv_proof']=proof
++        _kv_status(worker,'SENT',*proof[:2],1)
++
++def _kv_accept(worker, blocks, hidden):
++    if not hidden or set(blocks)!=set(hidden):
++        raise ValueError('Missing GLM handoff')
++    for rid,ids in blocks.items():
++        expected=hidden[rid].pop('kv_proof')
++        proof=_kv_manifest(worker,ids)
++        if proof!=expected:
++            print('GLM52_KV_MISMATCH rank',worker.tp_rank,'same_sizes',proof[:2]==expected[:2],flush=True)
++            raise ValueError('GLM KV integrity mismatch')
++        _kv_status(worker,'OK',*proof[:2],1)
++
++
++
+ class FlagCXConnectorWorker:
+     """Worker-side logic for FlagCX PD disaggregation.
+
+@@ -519,6 +708,18 @@
+         self.engine_id: EngineId = engine_id
+         self.hostname = get_ip()
+
++        # Same TP16 topology as in the byte-for-byte communication check.
++        rank = get_tensor_model_parallel_rank()
++        lane = 'default'
++        if self.hostname in (os.environ["P0_IP"], os.environ["D0_IP"]):
++            if not 0 <= rank < 8 or torch.cuda.current_device() != rank:
++                raise RuntimeError("Unexpected rank or device for GLM KV transfer")
++            lane = os.environ['PD_KV_LOW' if rank < 4 else 'PD_KV_HIGH']
++            os.environ['FLAGCX_IB_HCA'] = lane
++            os.environ['FLAGCX_P2P_GID_INDEX'] = os.environ['PD_GID']
++        elif self.hostname not in (os.environ["P1_IP"], os.environ["D1_IP"]) or rank < 8:
++            raise RuntimeError("Unverified GLM KV endpoint")
++        print('GLM52_KV_LANE', rank, lane, flush=True)
+         # ---- FlagCX library ----
+         library_path = os.getenv("FLAGCX_LIB_PATH")
+         if library_path is None:
+@@ -580,7 +781,7 @@
+             self._receiver_t.start()
+
+         self.finished_sending_reqs = FinishedSendReqSet(set(), threading.Lock())
+-        self.finished_recving_reqs = FinishedReceiveReqSet(set(), asyncio.Lock())
++        self.finished_recving_reqs = FinishedReceiveReqSet(set(), threading.Lock())
+         self._pull_pending: dict[ReqId, int] = {}
+
+         self._abort_request_timeout = int(
+@@ -640,6 +841,7 @@
+         self.async_zmq_ctx = zmq.asyncio.Context()
+         self._encoder = msgspec.msgpack.Encoder()
+         self._decoder = msgspec.msgpack.Decoder(FlagCXAgentMetadata)
++        self.hidden_handoff = HiddenHandoff(self, vllm_config)
+
+     def _sync_block_size_with_kernel(self) -> None:
+         # When the user logical block size differs from the physical kernel
+@@ -819,9 +1021,12 @@
+
+         try:
+             metadata = self._decoder.decode(metadata_bytes)
+-            self._send_kv_to_decode(metadata)
++            hidden = self._send_kv_to_decode(metadata)
+             status = TRANS_DONE
++            if hidden is not None:
++                status += b"\n" + json.dumps(hidden).encode()
+         except Exception as e:
++            _kv_status(self, "FAIL")
+             logger.error("FlagCX sender worker error: %s", e)
+         finally:
+             pusher = make_zmq_socket(self.zmq_ctx, worker_channel_path, zmq.PUSH)
+@@ -906,33 +1111,47 @@
+             for i, group in enumerate(block_ids)
+         ]
+
+-    def _send_kv_to_decode(self, meta: FlagCXAgentMetadata) -> None:
++    def _send_kv_to_decode(self, meta: FlagCXAgentMetadata) -> dict | None:
+         target_d_ranks = self.kv_topo.handshake_target_ranks(meta.remote_tp_size)
+         need = len(target_d_ranks)
++        if (need != 1 or meta.remote_tp_size != self.tp_size
++                or meta.remote_tp_rank != self.tp_rank):
++            raise ValueError("Unexpected GLM KV sender topology")
+         if meta.remote_tp_rank not in target_d_ranks:
+-            logger.warning(
+-                "D rank %d is not a valid transfer pair for P rank %d "
+-                "(targets=%s); proceeding anyway.",
+-                meta.remote_tp_rank,
+-                self.tp_rank,
+-                target_d_ranks,
+-            )
++            raise ValueError("Unpaired GLM TP rank")
+
+         ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
++        # Decode request id -> local Prefill request id. They differ only by
++        # vLLM's per-instance random suffix unless randomization is disabled.
++        local_ids: dict[ReqId, ReqId] = {}
+         with self.reqs_need_send.lock:
++            by_base = None
+             for req_id in meta.req_blocks:
+-                send_meta = self.reqs_need_send.reqs.get(req_id)
++                local_id = req_id
++                if local_id not in self.reqs_need_send.reqs:
++                    if by_base is None:
++                        by_base = {}
++                        for rid in self.reqs_need_send.reqs:
++                            key = _base_request_id(rid)
++                            by_base[key] = None if key in by_base else rid
++                    local_id = by_base.get(_base_request_id(req_id))
++                send_meta = self.reqs_need_send.reqs.get(local_id)
+                 if send_meta is None:
+-                    logger.warning("Request %s not found in reqs_need_send", req_id)
+-                    return
+-                # Mark it as not expired. We will send it now.
+-                send_meta.expire_time = float("inf")
+-                send_meta.need_send = need
++                    raise RuntimeError("Missing producer request in GLM handoff")
++                if send_meta.need_send or send_meta.sent:
++                    raise RuntimeError("Duplicate GLM KV claim")
++                if local_id in local_ids.values():
++                    raise RuntimeError("Duplicate producer request in GLM batch")
++                local_ids[req_id] = local_id
+                 ready_reqs.append((req_id, send_meta))
++            for _, entry in ready_reqs:
++                entry.expire_time = float("inf")
++                entry.need_send = need
+
+         # Wait until the scheduler has committed each request's blocks.
+         for _, send_meta in ready_reqs:
+-            send_meta.ready.wait()
++            if not send_meta.ready.wait(timeout=30):
++                raise TimeoutError("Producer did not commit the GLM KV pages")
+
+         remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+         conn = self._get_conn(remote_session)
+@@ -978,14 +1197,21 @@
+         if sizes:
+             self.flagcx.flagcxP2pBatchWriteSync(conn, src_vas, dst_vas, sizes)
+
++        hidden = self.hidden_handoff.export([local_ids[rid] for rid, _ in ready_reqs])
++        if hidden is not None:
++            # Decode looks the records up by its own request ids.
++            hidden = {rid: dict(hidden[local_ids[rid]]) for rid, _ in ready_reqs}
++
++        _kv_send(self, meta, ready_reqs, hidden)
+         finished: list[ReqId] = []
+         with self.reqs_need_send.lock:
+             for req_id, send_meta in ready_reqs:
+                 send_meta.sent += 1
+                 if send_meta.sent >= max(send_meta.need_send, 1):
+-                    self.reqs_need_send.reqs.pop(req_id, None)
+-                    finished.append(req_id)
++                    self.reqs_need_send.reqs.pop(local_ids[req_id], None)
++                    finished.append(local_ids[req_id])
+         if finished:
++            self.hidden_handoff.discard(finished)
+             with self.finished_sending_reqs.lock:
+                 self.finished_sending_reqs.set.update(finished)
+
+@@ -995,6 +1221,7 @@
+             len(sizes),
+             time.perf_counter() - start_time,
+         )
++        return hidden
+
+     def _build_transfer_params(
+         self,
+@@ -1157,6 +1384,30 @@
+         try:
+             await sock.send(encoded_data)
+             ret_msg = await sock.recv()
++            if ret_msg.startswith(TRANS_DONE + b"\n"):
++                hidden = json.loads(ret_msg.split(b"\n", 1)[1])
++                check = asyncio.get_running_loop().run_in_executor(
++                    _kv_rx_pool, _kv_accept, self, req_blocks, hidden)
++                try:
++                    await asyncio.shield(check)
++                except asyncio.CancelledError as cancelled:
++                    _kv_status(self, "FAIL")
++                    while not check.done():
++                        try:
++                            await asyncio.shield(check)
++                        except asyncio.CancelledError:
++                            continue
++                        except Exception:
++                            break
++                    if not check.cancelled():
++                        check.exception()
++                    raise cancelled
++                if any(self._pull_pending.get(r, 0) != 1 for r in req_ids):
++                    raise RuntimeError("Unexpected GLM KV completion before import")
++                self.hidden_handoff.receive(hidden, req_blocks)
++                ret_msg = TRANS_DONE
++            else:
++                raise ValueError("Missing GLM KV proof")
+             if ret_msg != TRANS_DONE:
+                 logger.error(
+                     "Error happens during transferring kvcache for %s, "
+@@ -1166,16 +1417,22 @@
+                 return
+
+         except zmq.ContextTerminated:
++            _kv_status(self, "FAIL")
+             logger.debug("ZMQ context terminated, exiting FlagCX receiver thread.")
++            return
+         except Exception as e:
++            _kv_status(self, "FAIL")
+             logger.error("FlagCXAgentMetadata transfer failed for %s: %s", req_ids, e)
+             return
+         finally:
+             sock.close()
+
+-        async with self.finished_recving_reqs.lock:
++        with self.finished_recving_reqs.lock:
++            if any(self._pull_pending.get(r, 0) <= 0 for r in req_ids):
++                _kv_status(self, "FAIL")
++                raise RuntimeError("Unexpected GLM KV completion")
+             for req_id in req_ids:
+-                remaining = self._pull_pending.get(req_id, 1) - 1
++                remaining = self._pull_pending[req_id] - 1
+                 if remaining <= 0:
+                     self._pull_pending.pop(req_id, None)
+                     self.finished_recving_reqs.set.add(req_id)
+@@ -1205,7 +1462,7 @@
+                     if block_ids:
+                         send_meta.local_block_ids = block_ids
+                         send_meta.ready.set()
+-                        send_meta.expire_time = (
++                        send_meta.expire_time = float("inf") if send_meta.need_send else (
+                             time.perf_counter() + self._abort_request_timeout
+                         )
+
+@@ -1223,31 +1480,34 @@
+         loop; populates ``_pull_pending`` and launches the per-peer pulls
+         without an intervening await, so it is atomic w.r.t. other coroutines.
+         """
++        with self.finished_recving_reqs.lock:
++            duplicate = any(r in self._pull_pending or r in self.finished_recving_reqs.set
++                            for r in reqs_to_recv)
++        if duplicate:
++            _kv_status(self, "FAIL")
++            raise RuntimeError("Duplicate GLM KV receiver request")
+         kv_pulls: dict[str, dict[ReqId, list[list[int]]]] = defaultdict(dict)
+         for req_id, meta in reqs_to_recv.items():
+             remote_tp_size = meta.remote_tp_size or self.tp_size
+             target_p_ranks = self.kv_topo.handshake_target_ranks(remote_tp_size)
+             self._pull_pending[req_id] = len(target_p_ranks)
++            hosts = meta.remote_hosts or [meta.remote_host]
+             for p_rank in target_p_ranks:
+-                path = make_zmq_path(
+-                    "tcp", meta.remote_host, meta.remote_port + p_rank
+-                )
++                # Prefill TP ranks are split evenly across its nodes.
++                host = hosts[p_rank * len(hosts) // remote_tp_size]
++                path = make_zmq_path("tcp", host, meta.remote_port + p_rank)
+                 kv_pulls[path][req_id] = meta.local_block_ids
+         for path, req_blocks in kv_pulls.items():
+             asyncio.ensure_future(self._receive_kv(path, req_blocks))
+
+-    async def _fetch_finished_recving(self) -> set[ReqId]:
+-        async with self.finished_recving_reqs.lock:
++    def _fetch_finished_recving(self) -> set[ReqId]:
++        with self.finished_recving_reqs.lock:
+             result = self.finished_recving_reqs.set
+             self.finished_recving_reqs.set = set()
+         return result
+
+     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
+-        fut = None
+-        if self.kv_role != "kv_producer":
+-            fut = asyncio.run_coroutine_threadsafe(
+-                self._fetch_finished_recving(), self.receiver_loop
+-            )
++        finished_recving = self._fetch_finished_recving() if self.kv_role != "kv_producer" else set()
+
+         if self.kv_role != "kv_consumer":
+             with self.finished_sending_reqs.lock:
+@@ -1256,7 +1516,6 @@
+         else:
+             finished_sending = set()
+
+-        finished_recving = fut.result() if fut else set()
+
+         now = time.perf_counter()
+         with self.reqs_need_send.lock:
+@@ -1268,6 +1527,7 @@
+             for rid in expired:
+                 logger.warning("Request %s send timed out, freeing blocks", rid)
+                 del self.reqs_need_send.reqs[rid]
++            self.hidden_handoff.discard(expired)
+             if expired:
+                 finished_sending.update(expired)
+
+@@ -1546,6 +1806,15 @@
+     return aligned_local, aligned_remote, None
+
+
++_RANDOM_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
++
++
++def _base_request_id(request_id: str) -> str:
++    """Strip vLLM's per-instance ``-<8 hex>`` request id suffix so the P and D
++    ids of one proxied request match, as upstream's NIXL connector does."""
++    return _RANDOM_SUFFIX_RE.sub("", request_id)
++
++
+ def _get_side_channel_port(vllm_config: VllmConfig) -> int:
+     base_port = int(os.getenv("FLAGCX_BOOTSTRAP_PORT", "8998"))
+     return (
+diff --git a/vllm_fl/ops/_C_ops_registry.py b/vllm_fl/ops/_C_ops_registry.py
+--- a/vllm_fl/ops/_C_ops_registry.py
++++ b/vllm_fl/ops/_C_ops_registry.py
+@@ -35,11 +35,49 @@
+     logits.mul_(scaling)
+
+
++def _per_token_group_fp8_quant_impl(
++    input: torch.Tensor,
++    output_q: torch.Tensor,
++    output_s: torch.Tensor,
++    group_size: int,
++    eps: float,
++    fp8_min: float,
++    fp8_max: float,
++    scale_ue8m0: bool,
++    dummy_is_scale_transposed: bool,
++    dummy_is_tma_aligned: bool,
++) -> None:
++    """Triton fallback for _C::per_token_group_fp8_quant, using vLLM's own
++    kernels; the caller has already allocated the scales in their layout."""
++    import triton
++    from vllm.model_executor.layers.quantization.utils import fp8_utils
++
++    block = triton.next_power_of_2(group_size)
++    launch = dict(
++        fp8_min=fp8_min,
++        fp8_max=fp8_max,
++        use_ue8m0=scale_ue8m0,
++        BLOCK=block,
++        num_warps=min(max(block // 256, 1), 8),
++        num_stages=1,
++    )
++    grid = (input.numel() // group_size,)
++    if dummy_is_scale_transposed:
++        fp8_utils._per_token_group_quant_fp8_colmajor[grid](
++            input, output_q, output_s, group_size, input.shape[1],
++            input.stride(0), output_s.stride(1), eps, **launch)
++    else:
++        fp8_utils._per_token_group_quant_fp8[grid](
++            input, output_q, output_s, group_size, input.shape[1],
++            input.stride(0), eps, **launch)
++
++
+ # Ops that need a CUDA dispatch because vLLM calls them directly
+ # (not routed through FL's call_op) and only has _C kernel + torch fallback
+ # gated behind is_cuda checks.
+ _CUDA_FALLBACK_IMPLS = [
+     ("apply_repetition_penalties_", _apply_repetition_penalties_impl),
++    ("per_token_group_fp8_quant", _per_token_group_fp8_quant_impl),
+ ]
+
+
+diff --git a/vllm_fl/ops/fused_moe/fused_moe_utils.py b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+--- a/vllm_fl/ops/fused_moe/fused_moe_utils.py
++++ b/vllm_fl/ops/fused_moe/fused_moe_utils.py
+@@ -33,6 +33,62 @@
+ _moe_sum = CachedOp("moe_sum")
+
+ logger = init_logger(__name__)
++# Set by the GLM-5.2 loader patch when W13 and its scales are stored with
++# gate/up columns interleaved for the mctlass SwiGLU epilogue.
++INTERLEAVED_W13 = False
++
++
++def uses_interleaved_w13(w13: torch.Tensor) -> bool:
++    return INTERLEAVED_W13 and tuple(w13.shape) == (256, 256, 6144)
++
++
++_METAX_GLM52_PREFILL_MOE_GEMM1_CONFIG = {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "SPLIT_K": 1,
++    "num_warps": 4,
++    "num_stages": 2,
++}
++_METAX_GLM52_PREFILL_MOE_GEMM2_CONFIG = {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "SPLIT_K": 1,
++    "num_warps": 4,
++    "num_stages": 1,
++}
++# M7 decode steps (7-slot 16K decode instance).
++_METAX_GLM52_M7_MOE_GEMM1_CONFIG = {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "SPLIT_K": 1,
++    "num_warps": 2,
++    "num_stages": 2,
++}
++_METAX_GLM52_M7_MOE_GEMM2_CONFIG = {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "SPLIT_K": 1,
++    "num_warps": 1,
++    "num_stages": 1,
++}
++
++
++@triton.jit
++def _compact_interleaved_swiglu_pairs(src, dst, n: tl.constexpr):
++    offs = tl.program_id(0) * 256 + tl.arange(0, 256)
++    mask = offs < n
++    rows = offs // 128
++    cols = offs % 128
++    values = tl.load(src + rows * 256 + cols * 2, mask=mask)
++    tl.store(dst + offs, values, mask=mask)
+
+
+ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBackend]:
+@@ -273,6 +329,21 @@
+     )
+
+ class TritonExpertsFL(TritonExperts):
++    @staticmethod
++    def _supports_quant_scheme(weight_key, activation_key) -> bool:
++        from vllm.model_executor.layers.quantization.utils.quant_utils import (
++            kInt8DynamicTokenSym,
++            kInt8StaticChannelSym,
++        )
++
++        if (
++            current_platform.vendor_name == "metax"
++            and (weight_key, activation_key)
++            == (kInt8StaticChannelSym, kInt8DynamicTokenSym)
++        ):
++            return True
++        return TritonExperts._supports_quant_scheme(weight_key, activation_key)
++
+     def apply(
+         self,
+         output: torch.Tensor,
+@@ -339,6 +410,7 @@
+             torch.float32,
+             torch.float16,
+             torch.bfloat16,
++            torch.int8,
+             torch.float8_e4m3fn,
+             torch.float8_e4m3fnuz,
+         ]
+@@ -358,6 +430,26 @@
+             num_tokens,
+             block_shape=self.block_shape,
+         )
++
++        if current_platform.vendor_name == "metax" and self.quant_config.use_int8_w8a8:
++            config = config.copy()
++            config["num_stages"] = 1
++
++        gemm1_config = config
++        gemm2_config = config
++        # Stage configs measured for the GLM-5.2 INT8 expert shapes on C550.
++        glm52_int8_moe = (
++            current_platform.vendor_name == "metax"
++            and self.quant_config.use_int8_w8a8
++            and tuple(w1.shape) == (256, 256, 6144)
++            and tuple(w2.shape) == (256, 6144, 128)
++        )
++        if glm52_int8_moe and 1024 <= num_tokens <= 2048:
++            gemm1_config = _METAX_GLM52_PREFILL_MOE_GEMM1_CONFIG
++            gemm2_config = _METAX_GLM52_PREFILL_MOE_GEMM2_CONFIG
++        elif glm52_int8_moe and num_tokens == 7:
++            gemm1_config = _METAX_GLM52_M7_MOE_GEMM1_CONFIG
++            gemm2_config = _METAX_GLM52_M7_MOE_GEMM2_CONFIG
+
+         if hidden_states.dtype == torch.bfloat16:
+             compute_type = tl.bfloat16
+@@ -370,6 +462,8 @@
+             or hidden_states.dtype == torch.float8_e4m3fnuz
+         ):
+             compute_type = tl.bfloat16
++        elif hidden_states.dtype == torch.int8:
++            compute_type = tl.bfloat16
+         else:
+             raise ValueError(f"Unsupported compute_type: {hidden_states.dtype}")
+
+@@ -384,7 +478,7 @@
+         sorted_token_ids, expert_ids, num_tokens_post_padded = (
+             _prepare_expert_assignment(
+                 topk_ids,
+-                config,
++                gemm1_config,
+                 num_tokens,
+                 top_k_num,
+                 global_num_experts,
+@@ -395,28 +489,61 @@
+             )
+         )
+
+-        _invoke_fused_moe_triton_kernel(
+-            hidden_states,
+-            w1,
+-            intermediate_cache1,
+-            a1q_scale,
+-            self.w1_scale,
+-            None,  # topk_weights
+-            sorted_token_ids,
+-            expert_ids,
+-            num_tokens_post_padded,
+-            False,  # mul_routed_weights
+-            top_k_num,
+-            config,
+-            compute_type=compute_type,
+-            use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+-            use_int8_w8a8=self.quant_config.use_int8_w8a8,
+-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
+-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
+-            per_channel_quant=self.per_act_token_quant,
+-            block_shape=self.block_shape,
+-            B_bias=self.w1_bias,
+-        )
++        # The interleaved W13 is only set up for the INT8 W8A8 GLM-5.2 experts;
++        # the fused kernel has no LoRA or expert-map input.
++        use_mctlass_swiglu = (
++            uses_interleaved_w13(w1)
++            and self._lora_context is None
++            and activation == MoEActivation.SILU
++            and expert_map is None
++            and num_tokens in (14, 25, 64)
++            and gemm1_config["BLOCK_SIZE_M"] == 16
++        )
++        if use_mctlass_swiglu:
++            import glm52_mctlass_swiglu_epilogue
++
++            glm52_mctlass_swiglu_epilogue.run(
++                hidden_states,
++                w1,
++                intermediate_cache1,
++                a1q_scale,
++                self.w1_scale,
++                sorted_token_ids,
++                expert_ids,
++                num_tokens_post_padded,
++                sorted_token_ids.numel(),
++                top_k_num,
++            )
++            n = intermediate_cache2.numel()
++            _compact_interleaved_swiglu_pairs[(triton.cdiv(n, 256),)](
++                intermediate_cache1,
++                intermediate_cache2,
++                n=n,
++                num_warps=4,
++            )
++        else:
++            _invoke_fused_moe_triton_kernel(
++                hidden_states,
++                w1,
++                intermediate_cache1,
++                a1q_scale,
++                self.w1_scale,
++                None,  # topk_weights
++                sorted_token_ids,
++                expert_ids,
++                num_tokens_post_padded,
++                False,  # mul_routed_weights
++                top_k_num,
++                gemm1_config,
++                compute_type=compute_type,
++                use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
++                use_int8_w8a8=self.quant_config.use_int8_w8a8,
++                use_int8_w8a16=self.quant_config.use_int8_w8a16,
++                use_int4_w4a16=self.quant_config.use_int4_w4a16,
++                per_channel_quant=self.per_act_token_quant,
++                block_shape=self.block_shape,
++                B_bias=self.w1_bias,
++            )
+
+         # LoRA w13: applied to intermediate_cache1 before activation, using
+         # hidden_states as the lora_a input.  moe_lora_align_block_size is
+@@ -445,9 +572,10 @@
+                 top_k_num=top_k_num,
+             )
+
+-        apply_moe_activation(
+-            activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+-        )
++        if not use_mctlass_swiglu:
++            apply_moe_activation(
++                activation, intermediate_cache2, intermediate_cache1.view(-1, N)
++            )
+
+         a2q_scale: torch.Tensor | None = None
+
+@@ -472,7 +600,7 @@
+             num_tokens_post_padded,
+             not apply_router_weight_on_input,
+             1,
+-            config,
++            gemm2_config,
+             compute_type=compute_type,
+             use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+             use_int8_w8a8=self.quant_config.use_int8_w8a8,
+diff --git a/vllm_fl/ops/fused_moe/layer.py b/vllm_fl/ops/fused_moe/layer.py
+--- a/vllm_fl/ops/fused_moe/layer.py
++++ b/vllm_fl/ops/fused_moe/layer.py
+@@ -54,9 +54,11 @@
+     #    _fused_moe_pkg.FusedMoE with FusedMoEFL.
+     runner: MoERunner = _OrigFusedMoE(*args, **kwargs)
+
+-    # 2. Replace quant_method with FL version.
+-    fl_quant_method = UnquantizedFusedMoEMethodFL(runner.moe_config)
+-    runner._replace_quant_method(fl_quant_method)
++    # 2. Replace only the unquantized method. Quantized methods already use
++    # the MetaX experts class selected by the patched quantization oracle.
++    if isinstance(runner.routed_experts.quant_method, UnquantizedFusedMoEMethod):
++        fl_quant_method = UnquantizedFusedMoEMethodFL(runner.moe_config)
++        runner._replace_quant_method(fl_quant_method)
+
+     # 3. Replace router _compute_routing with FL version via monkey-patch.
+     #    replace_router_with_fl() patches the class method so the router
+diff --git a/vllm_fl/ops/fused_moe/router.py b/vllm_fl/ops/fused_moe/router.py
+--- a/vllm_fl/ops/fused_moe/router.py
++++ b/vllm_fl/ops/fused_moe/router.py
+@@ -94,6 +94,29 @@
+     assert hidden_states.size(0) == gating_output.size(0), (
+         "Number of tokens mismatch"
+     )
++
++    if (
++        e_score_correction_bias is not None
++        and scoring_func == "sigmoid"
++        and num_expert_group == 1
++        and topk_group == 1
++    ):
++        # Single-group routing (GLM-5.2) is a plain top-k over the biased
++        # scores. Keep it exact: the dispatched grouped_topk changes the
++        # selected experts under an FP32 correction bias.
++        scores = torch.sigmoid(gating_output)
++        topk_ids = torch.topk(
++            scores + e_score_correction_bias.unsqueeze(0),
++            k=topk,
++            dim=-1,
++            sorted=False,
++        ).indices
++        topk_weights = scores.gather(1, topk_ids)
++        if renormalize:
++            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
++        if routed_scaling_factor != 1.0:
++            topk_weights = topk_weights * routed_scaling_factor
++        return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+
+     if e_score_correction_bias is not None:
+         if scoring_func == "sigmoid":
+diff --git a/vllm_fl/quantization/quant_linear.py b/vllm_fl/quantization/quant_linear.py
+--- a/vllm_fl/quantization/quant_linear.py
++++ b/vllm_fl/quantization/quant_linear.py
+@@ -58,3 +58,18 @@
+         _POSSIBLE_FP8_BLOCK_KERNELS[PlatformEnum.OOT] = list(
+             _POSSIBLE_FP8_BLOCK_KERNELS.get(source, [])
+         )
++
++    if current_platform.vendor_name == "metax":
++        from vllm.model_executor.kernels.linear.scaled_mm.triton import (
++            TritonInt8ScaledMMLinearKernel,
++        )
++        from vllm_fl.quantization.metax_int8_scaled_mm import (
++            MetaXTritonInt8ScaledMMLinearKernel,
++        )
++
++        _POSSIBLE_INT8_KERNELS[PlatformEnum.OOT] = [
++            MetaXTritonInt8ScaledMMLinearKernel
++            if kernel is TritonInt8ScaledMMLinearKernel
++            else kernel
++            for kernel in _POSSIBLE_INT8_KERNELS[PlatformEnum.OOT]
++        ]
+diff --git a/vllm_fl/worker/model_runner.py b/vllm_fl/worker/model_runner.py
+--- a/vllm_fl/worker/model_runner.py
++++ b/vllm_fl/worker/model_runner.py
+@@ -3396,6 +3396,14 @@
+         # Update output token ids with tokens sampled in last step
+         # if async scheduling and required by current sampling params.
+         self.input_batch.update_async_output_token_ids()
++        # Chunked prefill discards samples for unfinished prompts. Preserve
++        # the actual RNG position: FlagGems consumes a backend-dependent
++        # amount, so the upstream hard-coded rewind of four is not valid.
++        self._discard_rng_positions = {
++            int(i): gen.get_offset()
++            for i, gen in self.input_batch.generators.items()
++            if self.discard_request_mask.np[int(i)]
++        }
+         if spec_decode_metadata is None:
+             return self.sampler(
+                 logits=logits,
+@@ -3443,7 +3451,7 @@
+         for i in discard_sampled_tokens_req_indices:
+             gen = self.input_batch.generators.get(int(i))
+             if gen is not None:
+-                gen.set_offset(gen.get_offset() - 4)
++                gen.set_offset(self._discard_rng_positions[int(i)])
+
+         # Copy some objects so they don't get modified after returning.
+         # This is important when using async scheduling.
+@@ -3883,6 +3891,12 @@
+             kv_connector_metadata = scheduler_output.kv_connector_metadata
+             assert kv_connector_metadata is not None
+             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
++            worker = getattr(get_kv_transfer_group(), 'connector_worker', None)
++            handoff = getattr(worker, 'hidden_handoff', None)
++            if handoff is not None and handoff.enabled:
++                with handoff.lock:
++                    for rid in scheduler_output.finished_req_ids:
++                        handoff.incoming.pop(rid, None)
+
+         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+         with (
+@@ -4108,13 +4122,27 @@
+                 defer_finalize=defer_kv_connector_finalize,
+             ) as kv_connector_output,
+         ):
+-            model_output = self._model_forward(
+-                input_ids=input_ids,
+-                positions=positions,
+-                intermediate_tensors=intermediate_tensors,
+-                inputs_embeds=inputs_embeds,
+-                **model_kwargs,
+-            )
++            def run_model():
++                return self._model_forward(
++                    input_ids=input_ids,
++                    positions=positions,
++                    intermediate_tensors=intermediate_tensors,
++                    inputs_embeds=inputs_embeds,
++                    **model_kwargs,
++                )
++
++            worker = (getattr(get_kv_transfer_group(), 'connector_worker', None)
++                      if has_kv_transfer_group() else None)
++            handoff = getattr(worker, 'hidden_handoff', None)
++            if handoff is not None and handoff.enabled:
++                req_ids = self.input_batch.req_ids[:num_reqs]
++                computed = self.input_batch.num_computed_tokens_cpu[:num_reqs]
++                model_output = handoff.forward(
++                    run_model, req_ids, num_tokens_padded, logits_indices)
++                handoff.publish(req_ids, model_output, logits_indices, computed,
++                                scheduler_output.num_scheduled_tokens)
++            else:
++                model_output = run_model()
+
+         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
+             if self.use_aux_hidden_state_outputs:
+diff --git a/vllm_fl/worker/worker.py b/vllm_fl/worker/worker.py
+--- a/vllm_fl/worker/worker.py
++++ b/vllm_fl/worker/worker.py
+@@ -261,6 +261,14 @@
+                     record=should_record, once=True, path=fl_envs.FLAGGEMS_ENABLE_OPLIST_PATH
+                 )
+
++        # The generic FlagGems FP32 exponential path clips the RNG's lower tail.
++        # Require the same native sampler on every worker before any inference.
++        registered = next(s for s in torch._C._dispatch_dump_table("aten::exponential_").splitlines()
++                          if s.startswith("CUDA:"))
++        if not fl_envs.USE_FLAGGEMS or "RegisterCUDA" not in registered:
++            raise RuntimeError("GLM52 sampler guard: " + registered)
++        print(f"GLM52_SAMPLING_CHECK rank={rank} native_exponential=True {registered}", flush=True)
++
+     # def sleep(self, level: int = 1) -> None:
+     #     TODO(lms): rewrite CuMemAllocator
+     #     from vllm.device_allocator.cumem import CuMemAllocator
+@@ -425,6 +433,12 @@
+         ### TODO(lms): support manages a memory pool for device tensors.
+         with set_current_vllm_config(self.vllm_config):
+             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
++            from vllm_fl.glm52 import glm52_concat
++            glm52_concat.install()
++            if self.vllm_config.kv_transfer_config.kv_role == "kv_consumer":
++                from vllm_fl.glm52 import glm52_aten_patch
++                glm52_aten_patch.install()
++
+         # with self._maybe_get_memory_pool_context(tag="weights"):
+         #     self.model_runner.load_model(eep_scale_up=eep_scale_up)
+
+@@ -680,6 +694,11 @@
+             else:
+                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+
++        # Return warmup cache blocks to the device once at startup. No numeric
++        # effect; keeps headroom for later non-PyTorch allocations.
++        torch.cuda.synchronize()
++        torch.cuda.empty_cache()
++
+         # Reset the seed to ensure that the random state is not affected by
+         # the model initialization and profiling.
+         set_random_seed(self.model_config.seed)
+@@ -802,6 +821,13 @@
+         return self.model_runner.take_draft_token_ids()
+
+     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
++        import json, time
++        with open(f"/var/log/glm52-pd/worker-{self.rank}.jsonl", "a") as profile_log:
++            print(json.dumps(dict(rank=self.rank, start=is_start, time=time.time(),
++                                  plugins=os.getenv("VLLM_PLUGINS"), capture=self.rank == 0,
++                                  model=repr(type(self.model_runner.model)))), file=profile_log)
++        if self.rank != 0:
++            return
+         if self.profiler_config is None or self.profiler_config.profiler is None:
+             raise RuntimeError(
+                 "Profiling is not enabled. Please set --profiler-config to enable "

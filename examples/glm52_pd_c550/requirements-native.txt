@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Install only this wheel on the pinned MetaX image. Preserve its hardware stack.
+transformers==5.19.0 --hash=sha256:afcd2dd5f603ed28c1e1fcb00a338ccbb4ef5f878ed289635df8b58187afb518
