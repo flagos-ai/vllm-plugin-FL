@@ -123,6 +123,114 @@ _CUDA_FALLBACK_IMPLS = [
 ]
 
 
+def _swigluoai_and_mul_impl(
+    out: torch.Tensor,
+    input: torch.Tensor,
+    alpha: float = 1.702,
+    limit: float = 7.0,
+) -> None:
+    """Capture-safe native fallback for ``_C::swigluoai_and_mul``.
+
+    Mirrors ``SwigluOAIAndMul.forward_native``: the interleaved even columns
+    are the gate, the odd columns are up, both clamped by ``limit``.
+    """
+    gate = input[..., ::2].to(torch.float32).clamp(max=limit)
+    up = input[..., 1::2].to(torch.float32).clamp(min=-limit, max=limit)
+    result = (up + 1.0) * gate * torch.sigmoid(gate * alpha)
+    out.copy_(result)
+
+
+def _gather_cache_rows(
+    src_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq: torch.Tensor,
+    pos: torch.Tensor,
+) -> torch.Tensor:
+    page_size = src_cache.shape[1]
+    block_ids = block_table[seq, pos // page_size].to(torch.long)
+    slot = block_ids * page_size + (pos % page_size)
+    flat_cache = src_cache.reshape(-1, src_cache.shape[-1])
+    return flat_cache[slot]
+
+
+def _maybe_dequant_cache_rows(
+    rows: torch.Tensor,
+    scale: torch.Tensor | None,
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    if rows.dtype == target_dtype:
+        return rows
+    if rows.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and scale is not None:
+        return (rows.to(torch.float32) * scale.to(torch.float32)).to(target_dtype)
+    return rows.to(target_dtype)
+
+
+def _gather_and_maybe_dequant_cache_impl(
+    src_cache: torch.Tensor,
+    dst: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seq_lens: torch.Tensor,
+    token_to_seq: torch.Tensor,
+    num_tokens: int,
+    kv_cache_dtype: str,
+    scale: torch.Tensor,
+    seq_starts: torch.Tensor | None = None,
+) -> None:
+    """Vectorized, capture-safe fallback for MLA context cache gather."""
+    del kv_cache_dtype
+    if num_tokens <= 0:
+        return
+    device = src_cache.device
+    tokens = torch.arange(num_tokens, device=device, dtype=torch.long)
+    seq = token_to_seq.reshape(-1)[:num_tokens].to(device=device, dtype=torch.long)
+    cu_seq_lens = cu_seq_lens.to(device=device, dtype=torch.long)
+    pos = tokens - cu_seq_lens[seq]
+    if seq_starts is not None:
+        pos = pos + seq_starts.to(device=device, dtype=torch.long)[seq]
+    rows = _gather_cache_rows(src_cache, block_table, seq, pos)
+    out = dst[:num_tokens]
+    rows = _maybe_dequant_cache_rows(rows, scale, out.dtype).reshape(out.shape)
+    out.copy_(rows)
+
+
+def _cp_gather_cache_impl(
+    src_cache: torch.Tensor,
+    dst: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seq_lens: torch.Tensor,
+    batch_size: int,
+    seq_starts: torch.Tensor | None = None,
+) -> None:
+    """Vectorized, capture-safe fallback for ``_C_cache_ops::cp_gather_cache``."""
+    num_tokens = dst.shape[0]
+    if num_tokens <= 0 or batch_size <= 0:
+        return
+    device = src_cache.device
+    tokens = torch.arange(num_tokens, device=device, dtype=torch.long)
+    cu_seq_lens = cu_seq_lens.to(device=device, dtype=torch.long)
+    seq = torch.searchsorted(cu_seq_lens[1:], tokens, right=True)
+    seq = seq.clamp(max=batch_size - 1)
+    pos = tokens - cu_seq_lens[seq]
+    if seq_starts is not None:
+        pos = pos + seq_starts.to(device=device, dtype=torch.long)[seq]
+    rows = _gather_cache_rows(src_cache, block_table, seq, pos)
+    dst.copy_(rows.reshape(dst.shape))
+
+
+# Ops whose schema exists in the empty build but whose native kernels live in
+# vllm._C / _C_cache_ops. CompositeExplicitAutograd makes the fallback work on
+# every accelerator dispatch key while native backend kernels still win.
+_COMPOSITE_FALLBACK_IMPLS = [
+    ("_C", "swigluoai_and_mul", _swigluoai_and_mul_impl),
+    (
+        "_C_cache_ops",
+        "gather_and_maybe_dequant_cache",
+        _gather_and_maybe_dequant_cache_impl,
+    ),
+    ("_C_cache_ops", "cp_gather_cache", _cp_gather_cache_impl),
+]
+
+
 def _is_metax_backend() -> bool:
     """True when vLLM resolved the MetaX (maca) platform.
 
@@ -289,6 +397,22 @@ def register_op_schemas():
             )
             if not has_native:
                 c_lib.impl(name, fn, "CUDA")
+
+    for namespace, name, fn in _COMPOSITE_FALLBACK_IMPLS:
+        lib = libs.get(namespace)
+        if lib is None:
+            continue
+        ops = getattr(torch.ops, namespace, None)
+        if ops is None or not hasattr(ops, name):
+            continue
+        qualified_name = f"{namespace}::{name}"
+        has_native = _has_composite_kernel(qualified_name) or (
+            torch._C._dispatch_has_kernel_for_any_dispatch_key(
+                qualified_name, torch._C._dispatch_keyset_full()
+            )
+        )
+        if not has_native:
+            lib.impl(name, fn, "CompositeExplicitAutograd")
 
     # Library registrations are removed when the Library is garbage-collected.
     register_op_schemas._libs = libs
