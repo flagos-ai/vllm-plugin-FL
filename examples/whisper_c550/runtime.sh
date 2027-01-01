@@ -40,6 +40,8 @@ if [[ $mode == profile ]]; then args+=(--trace-dir "$work/traces"); fi
 cd "$work"
 "${args[@]}" &
 server=$!
+# Invoked indirectly by the EXIT trap.
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     kill -TERM "$server" 2>/dev/null || true
     wait "$server" 2>/dev/null || true

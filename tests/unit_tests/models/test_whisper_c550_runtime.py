@@ -8,7 +8,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 APP = Path(__file__).resolve().parents[3] / "examples/whisper_c550"
 
 
@@ -23,8 +22,8 @@ class TestWhisperRuntime(unittest.TestCase):
             shutil.copy(APP / script, self.example)
         (self.example / "launch.sh").write_text(
             'echo "$GPU $PORT $@" > "$TEST_ROOT/server"\n'
-            'trap \'echo stopped > "$TEST_ROOT/stopped"; exit 0\' TERM\n'
-            'while :; do sleep 0.05; done\n'
+            "trap 'echo stopped > \"$TEST_ROOT/stopped\"; exit 0' TERM\n"
+            "while :; do sleep 0.05; done\n"
         )
 
     def invoke(self, *args, **overrides):

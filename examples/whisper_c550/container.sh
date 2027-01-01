@@ -94,6 +94,8 @@ id=$(docker run --pull=never --detach --init --network host --shm-size 16g \
     "$image" "${profile[@]}" --model-dir /model --gpu 0 --host 127.0.0.1 --port "$port")
 [[ $id =~ ^[0-9a-f]{64}$ ]]
 printf '%s\n' "$id" >"$work/cid"
+# Invoked indirectly by the EXIT trap.
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     if (( $? )); then docker logs --tail 60 "$id" >&2 || true; fi
     docker stop -t 30 "$id" >/dev/null && docker rm "$id" >/dev/null

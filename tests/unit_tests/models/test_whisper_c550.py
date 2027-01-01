@@ -101,9 +101,11 @@ def test_native_uses_vendor_profile_without_fl(args, monkeypatch, tmp_path):
     monkeypatch.setattr(
         serve,
         "version",
-        lambda name: "0.32.0+g0962c87.maca3.9.0.31.torch2.10.0"
-        if name == "vllm-metax"
-        else "0.32.0+empty",
+        lambda name: (
+            "0.32.0+g0962c87.maca3.9.0.31.torch2.10.0"
+            if name == "vllm-metax"
+            else "0.32.0+empty"
+        ),
     )
     command, env = serve.build_command(
         args + ["--profile", "native", "--trace-dir", str(tmp_path)]
