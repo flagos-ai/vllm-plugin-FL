@@ -273,6 +273,8 @@ def _input_batch_kernel_block_sizes_kwarg(kernel_block_sizes: list[int]) -> dict
     if "kernel_block_sizes" in parameters:
         return {"kernel_block_sizes": kernel_block_sizes}
     return {}
+
+
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
@@ -892,9 +894,7 @@ class ModelRunnerFL(
             block_sizes=[placeholder_block_size],
             max_num_blocks_per_req=[placeholder_max_num_blocks],
             num_spec_tokens=self.num_spec_tokens,
-            **_input_batch_kernel_block_sizes_kwarg(
-                self._init_kernel_block_sizes
-            ),
+            **_input_batch_kernel_block_sizes_kwarg(self._init_kernel_block_sizes),
             logitsprocs=build_logitsprocs(
                 self.vllm_config,
                 self.device,
@@ -1516,7 +1516,7 @@ class ModelRunnerFL(
                 generator=generator,
                 block_ids=new_req_data.block_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
-                output_token_ids=[],
+                output_token_ids=self._carried_output_token_ids(new_req_data),
                 lora_request=new_req_data.lora_request,
             )
             self.requests[req_id] = req_state
@@ -1847,14 +1847,28 @@ class ModelRunnerFL(
             req_state.prompt_token_ids, req_state.prompt_embeds
         )
 
-        # Clear `output_token_ids` as previous output tokens are now part of
-        # `prompt_token_ids`.
-        req_state.output_token_ids.clear()
+        # Streaming updates carry only prompt tokens. The V2 scheduler can
+        # also carry generated tokens when a preempted request resumes.
+        req_state.output_token_ids[:] = self._carried_output_token_ids(new_req_data)
 
         if self.uses_mrope:
             self._init_mrope_positions(req_state)
 
         return req_state
+
+    @staticmethod
+    def _carried_output_token_ids(new_req_data: NewRequestData) -> list[int]:
+        """Restore generated tokens when the scheduler resends a preempted request."""
+        prefill_token_ids = getattr(new_req_data, "prefill_token_ids", None)
+        if prefill_token_ids is None:
+            return []
+        num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
+            new_req_data.prompt_token_ids, new_req_data.prompt_embeds
+        )
+        # Slicing copies the list. This matters because, with the in-process
+        # executor, `prefill_token_ids` is the scheduler's live
+        # `Request._all_token_ids`, which keeps growing.
+        return prefill_token_ids[num_prompt_tokens:]
 
     def _init_mrope_positions(self, req_state: CachedRequestState):
         model = self.get_model()
@@ -5613,6 +5627,24 @@ class ModelRunnerFL(
             new_config = update_config(config, config_overrides)
             setattr(self, config_name, new_config)
 
+    def _configure_iluvatar_rope_cache(self) -> None:
+        from vllm_fl import envs as fl_envs
+
+        if (
+            getattr(current_platform, "vendor_name", None) == "iluvatar"
+            and fl_envs.VLLM_FL_ILUVATAR_FUSED_ROPE_CACHE
+            and fl_envs.VLLM_FL_ILUVATAR_PAGED_ATTENTION
+            and self.model_config.enforce_eager
+            and self.vllm_config.speculative_config is None
+            and self.vllm_config.kv_transfer_config is None
+            and self.lora_config is None
+        ):
+            from vllm_fl.dispatch.backends.vendor.iluvatar.patches.rope_cache import (
+                install_fused_rope_cache,
+            )
+
+            install_fused_rope_cache(self.model, self.model_config)
+
     @instrument(span_name="Loading (GPU)")
     def load_model(self, load_dummy_weights: bool = False) -> None:
         """
@@ -5640,6 +5672,8 @@ class ModelRunnerFL(
                     self.model = model_loader.load_model(
                         vllm_config=self.vllm_config, model_config=self.model_config
                     )
+                if not load_dummy_weights:
+                    self._configure_iluvatar_rope_cache()
                 if self.lora_config:
                     self.model = self.load_lora_model(
                         self.model, self.vllm_config, self.device
@@ -6701,9 +6735,7 @@ class ModelRunnerFL(
                     sampling_metadata=replace(
                         dummy_metadata,
                         generators={
-                            0: torch.Generator(
-                                device=self.device
-                            ).manual_seed(0)
+                            0: torch.Generator(device=self.device).manual_seed(0)
                         },
                     ),
                 )

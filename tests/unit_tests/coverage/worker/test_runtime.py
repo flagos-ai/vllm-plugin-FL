@@ -78,17 +78,28 @@ class _VllmStubTree:
         self._put("vllm.v1.worker")
         self._put("vllm.v1.worker.utils")
 
+        registry = {}
+
+        def register_op(_decorated_op_cls, name):
+            assert name not in registry
+            registry[name] = _decorated_op_cls
+
+        def register_layer(_decorated_layer_cls, name):
+            assert name not in registry
+            registry[name] = _decorated_layer_cls
+
         class _CustomOp:
-            register_oot = MagicMock()
+            register_oot = MagicMock(side_effect=register_op)
 
         class _PluggableLayer:
-            register_oot = MagicMock()
+            register_oot = MagicMock(side_effect=register_layer)
 
         self.custom_op_cls = _CustomOp
         self._put(
             "vllm.model_executor.custom_op",
             CustomOp=_CustomOp,
             PluggableLayer=_PluggableLayer,
+            op_registry_oot=registry,
         )
         self._put("vllm.model_executor.layers")
         self._put(
@@ -559,3 +570,13 @@ class TestOotRegistrationStillRuns:
         assert tree.fused_moe_layer.FusedMoEFactory is custom_ops.FusedMoEFactoryFL
         assert tree.fused_moe_layer.FusedMoE is custom_ops.FusedMoEFactoryFL
         assert tree.fused_moe_pkg.FusedMoE is custom_ops.FusedMoEFactoryFL
+
+
+def test_oot_registration_is_idempotent(vllm_stubs, monkeypatch):
+    monkeypatch.setenv("USE_FLAGGEMS", "0")
+    runtime, tree = _fresh_runtime(vllm_stubs)
+    runtime._initialize_fl_runtime(0)
+    first_count = tree.custom_op_cls.register_oot.call_count
+    assert first_count > 0
+    runtime._initialize_fl_runtime(0)
+    assert tree.custom_op_cls.register_oot.call_count == first_count

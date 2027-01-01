@@ -348,6 +348,9 @@ def _base_runner(model_runner_module, input_batch, **overrides):
         _num_valid_draft_tokens_event=None,
         _num_valid_draft_tokens_cpu=None,
     )
+    runner._carried_output_token_ids = (
+        model_runner_module.ModelRunnerFL._carried_output_token_ids
+    )
     runner._update_streaming_request = MethodType(
         model_runner_module.ModelRunnerFL._update_streaming_request, runner
     )
@@ -3255,4 +3258,42 @@ class TestGatherMmEmbeddings:
             [1, 2, 3],
             [4, 5, 6],
             [7, 8, 9],
+        ]
+
+
+class TestCarriedOutputTokens:
+    """Preemption must preserve outputs without sharing scheduler storage."""
+
+    def test_resumed_request_copies_only_generated_tokens(self, model_runner_module):
+        tokens = [1, 2, 3, 4]
+        data = _new_req_data(
+            model_runner_module, "resumed", [1, 2], [0], prefill_token_ids=tokens
+        )
+        output = model_runner_module.ModelRunnerFL._carried_output_token_ids(data)
+        assert output == [3, 4]
+        tokens.append(5)
+        assert output == [3, 4]
+        output.append(6)
+        assert tokens == [1, 2, 3, 4, 5]
+
+    @pytest.mark.parametrize("prefill", [None, [1, 2]])
+    def test_new_request_has_no_generated_tokens(self, model_runner_module, prefill):
+        data = _new_req_data(
+            model_runner_module, "new", [1, 2], [0], prefill_token_ids=prefill
+        )
+        assert model_runner_module.ModelRunnerFL._carried_output_token_ids(data) == []
+
+    def test_embedding_prompt_length_is_excluded(self, model_runner_module):
+        torch = import_module("torch")
+        data = _new_req_data(
+            model_runner_module,
+            "embeds",
+            None,
+            [0],
+            prompt_embeds=torch.empty(2, 4),
+            prefill_token_ids=[0, 0, 7, 8],
+        )
+        assert model_runner_module.ModelRunnerFL._carried_output_token_ids(data) == [
+            7,
+            8,
         ]

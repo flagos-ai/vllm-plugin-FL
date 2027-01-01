@@ -8,7 +8,7 @@ the config shapes come from the real vllm config classes.
 """
 
 from importlib import import_module
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -60,6 +60,7 @@ class TestCompileOrWarmUp:
             execute_model=lambda so: None,
             sample_tokens=lambda g: None,
         )
+        w._set_worker_seed = MethodType(worker_mod.WorkerFL._set_worker_seed, w)
         w._platform = platform
         # The V1 tail warms the sampler through the runner double.
         runner.is_pooling_model = True
@@ -405,3 +406,10 @@ class TestProfileContract:
         monkeypatch.setattr(worker_mod, "ProtonProfilerWrapper", _FakeWrapper)
         worker_mod.WorkerFL.profile(w, is_start=True, profile_prefix="runA")
         assert "runA" in created.get("worker_name", "")  # wrapper engaged
+
+
+def test_default_worker_seed_delegates_to_vllm(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker_mod, "set_random_seed", calls.append)
+    worker_mod.WorkerFL._set_worker_seed(SimpleNamespace(), 123)
+    assert calls == [123]
