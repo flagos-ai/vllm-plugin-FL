@@ -13,6 +13,8 @@ from packaging.version import InvalidVersion, Version
 from vllm.v1.attention.backends.fa_utils import logger
 from vllm.platforms import current_platform
 
+from vllm_fl.models.qwen3_vl_embedding import E1_ENABLED, can_write_packed
+
 from ..ops._kernel_utils import has_cuda_or_composite_kernel
 
 _flaggems_cache_state = {"eligible": None, "writer": None}
@@ -88,6 +90,16 @@ def reshape_and_cache_flash(
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
 ) -> None:
+    if E1_ENABLED and can_write_packed(
+        key, value, key_cache, value_cache, slot_mapping,
+        kv_cache_dtype, k_scale, v_scale, torch,
+    ):
+        if slot_mapping.numel():
+            from ..ops.qwen3_vl_embedding import write_packed
+
+            write_packed(key, value, key_cache, slot_mapping)
+        return
+
     if has_cuda_or_composite_kernel("_C_cache_ops::reshape_and_cache_flash"):
         return ops.reshape_and_cache_flash(
             key,

@@ -387,7 +387,10 @@ class WorkerFL(WorkerBase):
         ) == "kunlunxin" and _is_hybrid_kv_model(vllm_config):
             os.environ.setdefault("USE_RESHAPE_AND_CACHE_FLASH", "1")
 
-        _initialize_fl_runtime(self.rank)
+        from vllm_fl.models.qwen3_vl_embedding import use_text_profile
+
+        self._defer_embedding_aten = use_text_profile(vllm_config, current_platform)
+        _initialize_fl_runtime(self.rank, defer_aten=self._defer_embedding_aten)
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -560,6 +563,12 @@ class WorkerFL(WorkerBase):
     @instrument(span_name="Init device")
     def init_device(self):
         _apply_worker_vendor_patches()
+        self._slot_observer = None
+        slot_dir = os.environ.get("VLLM_FL_QWEN3_SLOT_DIR")
+        if slot_dir and self.rank == 0 and self._defer_embedding_aten:
+            from vllm_fl.models.qwen3_vl_embedding_slots import SlotObserver
+
+            self._slot_observer = SlotObserver(slot_dir)
         if self.device_config.device_type == current_platform.device_type:
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
@@ -759,6 +768,14 @@ class WorkerFL(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=20),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+
+        # The checkpoint reader uses CPU tensors. Only the opt-in embedding
+        # worker delays ATen dispatch until loading succeeds, before profiling.
+        if getattr(self, "_defer_embedding_aten", False):
+            from vllm_fl.worker.runtime import _enable_flaggems_aten
+
+            _enable_flaggems_aten(self.rank)
+            self._defer_embedding_aten = False
 
         if (
             self.use_v2_model_runner
@@ -1614,7 +1631,14 @@ class WorkerFL(WorkerBase):
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
 
-    def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+    def profile(
+        self,
+        is_start: bool = True,
+        profile_prefix: str | None = None,
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+    ):
         # Check if profiling is enabled
         if self.profiler_config is None or self.profiler_config.profiler is None:
             raise RuntimeError(
@@ -1665,13 +1689,25 @@ class WorkerFL(WorkerBase):
                         f"Invalid profiler value of {self.profiler_config.profiler}"
                     )
 
-            self.profiler.start()
+            # vLLM 0.32 passes these keywords even for an unbounded window.
+            # Older wrappers only implement start() without overrides.
+            if delay_iterations is None and max_iterations is None:
+                self.profiler.start()
+            else:
+                self.profiler.start(
+                    delay_iterations=delay_iterations,
+                    max_iterations=max_iterations,
+                )
+            if self._slot_observer is not None:
+                self._slot_observer.begin()
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
                 return
             try:
                 self.profiler.stop()
+                if self._slot_observer is not None:
+                    self._slot_observer.end()
             finally:
                 if self.profiler_config.profiler == "proton":
                     # Proton output names are fixed when the wrapper is constructed.
