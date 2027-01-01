@@ -58,7 +58,7 @@ class TestRegisterVendorBackends:
 
 
 def test_reference_registration_keeps_implemented_fallbacks():
-    """A missing optional method must not drop every reference fallback."""
+    """All implemented reference fallbacks are registered."""
     from vllm_fl.dispatch.backends.reference.register_ops import (
         register_builtins as register_reference,
     )
@@ -77,14 +77,10 @@ def test_reference_registration_keeps_implemented_fallbacks():
         "moe_align_block_size",
         "moe_sum",
         "topk_softmax",
-    }
-    missing = {
         "grouped_topk",
     }
     for op_name in implemented:
         assert registry.get_implementation(op_name, "reference.torch") is not None
-    for op_name in missing:
-        assert registry.get_implementation(op_name, "reference.torch") is None
 
 
 def test_reference_topk_softmax_matches_upstream_contract():

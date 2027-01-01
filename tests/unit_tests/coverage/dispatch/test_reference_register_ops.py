@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from vllm_fl.dispatch.backends.reference.reference import ReferenceBackend
 from vllm_fl.dispatch.backends.reference.register_ops import (
     _bind_is_available,
     _reference_w8a8_moe_experts,
@@ -29,7 +30,7 @@ class TestRegisterBuiltins:
         """Every backend attr present is registered with reference metadata."""
         register_builtins(_fresh_registry)
         ops = set(_fresh_registry.list_operators())
-        # 11 backend ops (grouped_topk absent on this build) + w8a8_moe_experts.
+        assert "grouped_topk" in ops
         assert "silu_and_mul" in ops
         assert "rms_norm" in ops
         assert "rotary_embedding" in ops
@@ -52,10 +53,14 @@ class TestRegisterBuiltins:
         assert impl.vendor is None
         assert impl.is_available() is True
 
-    def test_grouped_topk_absent_does_not_register(self, _fresh_registry):
-        """An op missing from the backend (grouped_topk) is skipped silently."""
+    def test_missing_optional_method_does_not_block_registration(
+        self, _fresh_registry, monkeypatch
+    ):
+        """An omitted optional method leaves the other reference ops registered."""
+        monkeypatch.delattr(ReferenceBackend, "grouped_topk")
         register_builtins(_fresh_registry)
         assert "grouped_topk" not in _fresh_registry.list_operators()
+        assert "topk_softmax" in _fresh_registry.list_operators()
 
     def test_duplicate_registration_raises(self, _fresh_registry):
         """Re-registering the same impl_id is rejected by the registry."""

@@ -145,6 +145,38 @@ class ReferenceBackend(Backend):
             expert_ids = torch.where(expert_ids >= 0, mapped, expert_ids)
         return sorted_ids, expert_ids, num_tokens_post_padded
 
+    def grouped_topk(
+        self,
+        scores,
+        num_expert_group,
+        topk_group,
+        topk,
+        renormalize,
+        routed_scaling_factor,
+        bias,
+        scoring_func=0,
+    ):
+        from vllm import envs
+
+        # Softmax callers already pass normalized scores.
+        if scoring_func == 1:
+            scores = scores.sigmoid()
+        elif scoring_func != 0:
+            raise ValueError(f"Unsupported grouped top-k scoring function: {scoring_func}")
+
+        grouped = (scores + bias).unflatten(-1, (num_expert_group, -1))
+        sorted_topk = envs.VLLM_BATCH_INVARIANT
+        group_scores = grouped.topk(min(2, grouped.size(-1)), dim=-1).values.sum(-1)
+        selected = group_scores.topk(topk_group, dim=-1, sorted=sorted_topk).indices
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool)
+        group_mask.scatter_(1, selected, True)
+        masked = grouped.masked_fill(~group_mask.unsqueeze(-1), -torch.inf)
+        ids = masked.flatten(1).topk(topk, dim=-1, sorted=sorted_topk).indices
+        weights = scores.gather(1, ids)
+        if renormalize:
+            weights = weights / weights.sum(dim=-1, keepdim=True)
+        return (weights * routed_scaling_factor).float(), ids.to(torch.int32)
+
     def moe_sum(self, inp: torch.Tensor, out: torch.Tensor) -> None:
         """PyTorch fallback for the fused MoE reduction over top-k experts."""
         torch.sum(inp, dim=1, out=out)
