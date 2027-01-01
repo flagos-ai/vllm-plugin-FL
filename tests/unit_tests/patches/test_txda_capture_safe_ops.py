@@ -78,6 +78,44 @@ def test_masked_fill_uses_only_pointwise_ops(monkeypatch):
     assert calls == []
 
 
+def test_masked_fill_materializes_broadcast_operands(monkeypatch):
+    """Expanded mask/fill reach ``torch.where`` contiguous.
+
+    FlagGems' ``where`` calls ``.contiguous()`` on non-contiguous inputs, which
+    lowers to a strided copy and invalidates a TXDA capture stream.
+    """
+    seen = []
+    original = torch.where
+
+    def spy(condition, input=None, other=None):
+        if isinstance(condition, torch.Tensor) and condition.dtype == torch.bool:
+            seen.append(
+                (
+                    condition.is_contiguous(),
+                    input is not None and input.is_contiguous(),
+                )
+            )
+        if other is None:
+            return original(condition)
+        return original(condition, input, other)
+
+    monkeypatch.setattr(torch, "where", spy)
+    values = torch.zeros(2, 3)
+    mask = torch.tensor([[True], [False]])
+    fill = torch.tensor([[1.0], [2.0]])
+    got = capture_safe_ops._masked_fill_impl(mask, values, fill)
+    expected = values.clone()
+    expected[0] = fill[0, 0]
+    torch.testing.assert_close(got, expected)
+
+    mask_full = torch.zeros(2, 1, dtype=torch.bool)
+    mask_full[1] = True
+    got = capture_safe_ops._masked_fill_impl(mask_full, values, 5.0)
+    torch.testing.assert_close(got, torch.masked_fill(values, mask_full, 5.0))
+    assert len(seen) == 2
+    assert seen == [(True, True), (True, True)]
+
+
 def _install_and_capture_comparisons(monkeypatch):
     """Register the lt/le overrides on a stub Library and return them.
 
@@ -190,3 +228,125 @@ def test_masked_fill_never_produces_nan_from_inf():
     got = c._masked_fill_impl(torch.tensor([True, False]), inp, float("-inf"))
     assert not torch.isnan(got).any()
     assert got.tolist() == [float("-inf"), 2.0]
+
+
+# --- TXDA guard and partial-rotary M-RoPE forward_native rewrite -----------
+
+
+@pytest.fixture
+def mrope_module(monkeypatch):
+    """Yield a clean, unpatched ``mrope`` module and restore it afterwards."""
+    from vllm.model_executor.layers.rotary_embedding import mrope
+
+    cls = mrope.MRotaryEmbedding
+    had_interleave = hasattr(mrope, "_fl_txda_interleave")
+    had_idx = hasattr(cls, "_fl_txda_idx")
+    if had_interleave:
+        monkeypatch.delattr(mrope, "_fl_txda_interleave")
+    if had_idx:
+        monkeypatch.delattr(cls, "_fl_txda_idx")
+    yield mrope
+    # The installer sets these flags; drop them if they did not exist before
+    # so a later test (or another test file) still sees an unpatched module.
+    if not had_interleave and hasattr(mrope, "_fl_txda_interleave"):
+        delattr(mrope, "_fl_txda_interleave")
+    if not had_idx and hasattr(cls, "_fl_txda_idx"):
+        delattr(cls, "_fl_txda_idx")
+
+
+def test_capture_safe_where_skips_non_txda_platforms(monkeypatch, mrope_module):
+    """The M-RoPE rewrite must not leak onto other vendors' vLLM classes."""
+    from vllm.platforms import current_platform
+
+    original = mrope_module.MRotaryEmbedding.forward_native
+    monkeypatch.setattr(current_platform, "device_type", "cuda")
+    capture_safe_ops._install_capture_safe_where()
+    assert mrope_module.MRotaryEmbedding.forward_native is original
+    assert not getattr(mrope_module.MRotaryEmbedding, "_fl_txda_idx", False)
+
+
+def _install_partial_rotary_patch(monkeypatch, mrope_module):
+    """Install the rewrite on a clean module and return (patched, original)."""
+    from vllm.platforms import current_platform
+
+    original = mrope_module.MRotaryEmbedding.forward_native
+    monkeypatch.setattr(current_platform, "device_type", "txda")
+    capture_safe_ops._install_capture_safe_where()
+    patched = mrope_module.MRotaryEmbedding.forward_native
+    assert patched is not original
+    # Keep ``original`` usable as the reference implementation.
+    monkeypatch.setattr(mrope_module.MRotaryEmbedding, "forward_native", original)
+    return patched, original
+
+
+@pytest.mark.parametrize("interleaved", [True, False])
+def test_partial_rotary_mrope_matches_upstream(monkeypatch, mrope_module, interleaved):
+    """The partial-rotary rewrite must be numerically identical to upstream."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.compilation import CompilationConfig, CompilationMode
+
+    patched, original = _install_partial_rotary_patch(monkeypatch, mrope_module)
+    cfg = VllmConfig(compilation_config=CompilationConfig(mode=CompilationMode.NONE))
+    with set_current_vllm_config(cfg):
+        emb = mrope_module.MRotaryEmbedding(
+            head_size=256,
+            rotary_dim=64,
+            max_position_embeddings=64,
+            base=1e7,
+            is_neox_style=True,
+            dtype=torch.float32,
+            mrope_section=[11, 11, 10],
+            mrope_interleaved=interleaved,
+        )
+    pos_1d = torch.arange(4, dtype=torch.int64)
+    pos_2d = torch.stack([torch.arange(4), torch.arange(4) + 10, torch.arange(4) + 20])
+    q = torch.randn(4, 4 * 256, dtype=torch.float32)
+    k = torch.randn(4, 2 * 256, dtype=torch.float32)
+    for positions in (pos_1d, pos_2d):
+        got = patched(emb, positions, q, k)
+        want = original(emb, positions, q, k)
+        torch.testing.assert_close(got[0], want[0], rtol=0, atol=0)
+        torch.testing.assert_close(got[1], want[1], rtol=0, atol=0)
+
+
+def test_partial_rotary_mrope_falls_back_for_full_rotary_and_offsets(
+    monkeypatch, mrope_module
+):
+    """Rotary that does not need the pass-through materialisation falls back."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.compilation import CompilationConfig, CompilationMode
+
+    patched, original = _install_partial_rotary_patch(monkeypatch, mrope_module)
+    cfg = VllmConfig(compilation_config=CompilationConfig(mode=CompilationMode.NONE))
+    pos = torch.arange(4, dtype=torch.int64)
+    q = torch.randn(4, 4 * 256, dtype=torch.float32)
+    k = torch.randn(4, 2 * 256, dtype=torch.float32)
+    with set_current_vllm_config(cfg):
+        full = mrope_module.MRotaryEmbedding(
+            head_size=256,
+            rotary_dim=256,
+            max_position_embeddings=64,
+            base=1e7,
+            is_neox_style=True,
+            dtype=torch.float32,
+            mrope_section=[43, 43, 42],
+            mrope_interleaved=True,
+        )
+        partial = mrope_module.MRotaryEmbedding(
+            head_size=256,
+            rotary_dim=64,
+            max_position_embeddings=64,
+            base=1e7,
+            is_neox_style=True,
+            dtype=torch.float32,
+            mrope_section=[11, 11, 10],
+            mrope_interleaved=True,
+        )
+    for emb, kwargs in (
+        (full, {}),
+        (partial, {"offsets": torch.zeros(4, dtype=torch.int64)}),
+    ):
+        got = patched(emb, pos, q, k, **kwargs)
+        want = original(emb, pos, q, k, **kwargs)
+        torch.testing.assert_close(got[0], want[0], rtol=0, atol=0)
+        torch.testing.assert_close(got[1], want[1], rtol=0, atol=0)
