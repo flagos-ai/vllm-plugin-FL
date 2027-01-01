@@ -14,10 +14,10 @@ fi
 GPU=${GPU:-0}
 PORT=${PORT:-8000}
 [[ $GPU =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Select one GPU" >&2; exit 2; }
-[[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || {
+if [[ ! $PORT =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
     echo "Expected a TCP port between 1 and 65535" >&2
     exit 2
-}
+fi
 if [[ ${1:-} != --dry-run && ! -r "$MODEL_DIR/config.json" ]]; then
     echo "Cannot read MODEL_DIR/config.json" >&2
     exit 2

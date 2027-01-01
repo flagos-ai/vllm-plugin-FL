@@ -338,8 +338,8 @@ class ProfileTests(unittest.TestCase):
                     b"",
                     json.dumps({"data": [{"id": evaluate.MODEL}]}),
                 ]
-                payloads.side_effect = lambda length, phase: [b"request"] * (
-                    8 if phase == "warmup" else 16
+                payloads.side_effect = lambda length, phase: (
+                    [b"request"] * (8 if phase == "warmup" else 16)
                 )
                 replay.side_effect = lambda length, bodies: [
                     {"index": i} for i in range(len(bodies))
