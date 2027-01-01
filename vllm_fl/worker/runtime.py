@@ -13,8 +13,9 @@ logger = init_logger(__name__)
 
 def _initialize_fl_runtime(rank: int) -> None:
     """Install FL dispatch hooks before model/operator construction."""
-    from vllm_fl.ops.custom_ops import register_oot_ops
     from vllm.platforms import current_platform
+
+    from vllm_fl.ops.custom_ops import register_oot_ops
 
     if getattr(current_platform, "vendor_name", "") == "metax":
         from vllm_fl.dispatch.backends.vendor.metax.patches import ensure_patches
@@ -55,7 +56,16 @@ def _initialize_fl_runtime(rank: int) -> None:
             # to AMD so the other backends keep their proven call unchanged.
             _enable_except(flag_gems, blacklist, common)
         else:
+            if getattr(current_platform, "vendor_name", None) == "metax":
+                from vllm_fl.models.whisper_wc81a import ENABLED, wc81a_registrar
+
+                if ENABLED:
+                    common["registrar"] = wc81a_registrar(flag_gems.registrar)
             flag_gems.enable(unused=blacklist, **common)
+            if "registrar" in common and rank == 0:
+                print(
+                    "Whisper wc81a: FlagGems stack and LayerNorm registered", flush=True
+                )
     else:
         logger.info("[FlagGems] Enable all ops")
         flag_gems.enable(**common)

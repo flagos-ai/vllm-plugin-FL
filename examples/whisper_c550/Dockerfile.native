@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Build with this example directory as the context, independently of the FL image.
+FROM harbor.baai.ac.cn/flagrelease-public/metax-plugin-0.32.0@sha256:1e73934aa791993ed5a67e1fc30eae952813ce4c27ef67b6d38abac574b53e1b
+ENV PATH=/opt/conda/bin:${PATH} PYTHONNOUSERSITE=1 PYTHONPATH=/opt/vllm
+COPY native.sh requirements.txt /opt/native/
+RUN bash /opt/native/native.sh
+ENV VLLM_NO_USAGE_STATS=1 HF_HUB_OFFLINE=1 VLLM_PLUGINS=metax,metax_attn_backends,metax_enhanced_model,metax_out_of_tree

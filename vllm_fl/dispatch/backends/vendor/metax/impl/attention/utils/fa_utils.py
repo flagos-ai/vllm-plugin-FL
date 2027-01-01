@@ -10,10 +10,11 @@ from typing import Any
 import torch
 from packaging.version import InvalidVersion, Version
 
-from vllm.v1.attention.backends.fa_utils import logger
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.fa_utils import logger
 
 from ..ops._kernel_utils import has_cuda_or_composite_kernel
+from vllm_fl.models import whisper_wc81a
 
 _flaggems_cache_state = {"eligible": None, "writer": None}
 
@@ -68,8 +69,9 @@ def _flaggems_cache_layout_supported(key_cache, value_cache) -> bool:
 
 
 if current_platform.is_out_of_tree():
-    from vllm import _custom_ops as ops
     from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache  # noqa: F401
+
+    from vllm import _custom_ops as ops
 
     compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
 
@@ -88,6 +90,12 @@ def reshape_and_cache_flash(
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
 ) -> None:
+    if whisper_wc81a.ENABLED and whisper_wc81a.supports_kv(
+        key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, torch
+    ):
+        from vllm_fl.models.whisper_c550.wc81a_kernels import cache
+
+        return cache(key, value, key_cache, value_cache, slot_mapping)
     if has_cuda_or_composite_kernel("_C_cache_ops::reshape_and_cache_flash"):
         return ops.reshape_and_cache_flash(
             key,
