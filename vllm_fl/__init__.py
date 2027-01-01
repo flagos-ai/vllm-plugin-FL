@@ -408,6 +408,19 @@ def register_model():
     from vllm_fl.utils import DeviceInfo
 
     vendor_name = DeviceInfo().vendor_name
+    if vendor_name == "thead":
+        # PPU has no native FP8 GEMM: register pure-torch FP8 quantization ops
+        # and the BF16-dequant linear kernel (issue #807). Never block startup
+        # when the optional adapter is unavailable.
+        try:
+            from vllm_fl.quantization.fp8 import install_thead_fp8_adapters
+
+            install_thead_fp8_adapters()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "[vllm_fl] T-Head FP8 linear adapters not installed: %s", exc
+            )
+
     if vendor_name == "iluvatar":
         from vllm_fl.dispatch.backends.vendor.iluvatar.shutdown import (
             install_worker_cleanup,
