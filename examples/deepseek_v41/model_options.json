@@ -1,0 +1,19 @@
+{
+  "deepseek_v41_indexer_max_context": 66560,
+  "deepseek_v41_share_indexer_workspace": true,
+  "deepseek_v41_partition_indexer_queries": true,
+  "deepseek_v41_balance_indexer_queries": true,
+  "deepseek_v41_small_head_attention": true,
+  "deepseek_v41_prefill_query_parallel": true,
+  "deepseek_v41_residual_sequence_parallel": true,
+  "deepseek_v41_local_shared_expert": true,
+  "deepseek_v41_dense_query_tiles": {
+    "64": [
+      2,
+      8,
+      0
+    ]
+  },
+  "deepseek_v41_compact_reindex_tile": 2,
+  "deepseek_v41_compact_decode_tile": 0
+}

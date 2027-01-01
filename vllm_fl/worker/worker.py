@@ -356,6 +356,7 @@ class WorkerFL(WorkerBase):
         if (
             vllm_config.num_speculative_tokens == 1
             and vllm_config.scheduler_config.async_scheduling
+            and getattr(vllm_config.scheduler_config, "scheduler_cls", None) is None
         ):
             vllm_config.scheduler_config.scheduler_cls = (
                 "vllm_fl.worker.scheduler_fl.AsyncSchedulerFL"
@@ -721,10 +722,20 @@ class WorkerFL(WorkerBase):
                     GPUModelRunner as GPUModelRunnerV2,
                 )
 
-            if getattr(current_platform, "vendor_name", None) == "iluvatar":
+            if vendor == "iluvatar":
                 from vllm_fl.dispatch.backends.vendor.iluvatar.worker.model_runner_v2 import (
                     IluvatarGPUModelRunnerV2 as GPUModelRunnerV2,
                 )
+            elif (
+                vendor == "metax"
+                and self.model_config.hf_config.model_type == "deepseek_v41"
+            ):
+                from vllm_fl.models.deepseek_v41.config import indexer_max_context
+
+                if indexer_max_context(self.vllm_config) is not None:
+                    from vllm_fl.worker.deepseek_v41 import (
+                        DeepseekV41ModelRunner as GPUModelRunnerV2,
+                    )
 
             # HACK(woosuk): This is a temporary fix to avoid type errors.
             self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
@@ -1209,7 +1220,18 @@ class WorkerFL(WorkerBase):
                 logger.warning("kernel_warmup skipped: %s", e)
 
         cuda_graph_memory_bytes = 0
+        sampler_prepared_before_capture = False
         if not self.model_config.enforce_eager:
+            if (
+                self.use_v2_model_runner
+                and getattr(current_platform, "vendor_name", None) == "metax"
+                and self.model_config.hf_config.model_type == "deepseek_v41"
+            ):
+                from vllm_fl.worker.deepseek_v41 import prepare_v41_graph_kernels
+
+                sampler_prepared_before_capture = prepare_v41_graph_kernels(
+                    self, warmup_kernels
+                )
             cuda_graph_memory_bytes = self.model_runner.capture_model()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
@@ -1287,12 +1309,10 @@ class WorkerFL(WorkerBase):
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
         if self.use_v2_model_runner:
-            if self.vllm_config.kernel_config.enable_jit_warmup:
-                # V2: Run full execute_model + sample_tokens to JIT compile
-                # triton kernels. Gated the way upstream gates it: enforce_eager
-                # (and -cc.mode=none) clear this flag because runtime JIT is
-                # then expected, and a vendor compiler that cannot lower one of
-                # vllm's own warmup kernels would otherwise fail startup.
+            if (
+                not sampler_prepared_before_capture
+                and self.vllm_config.kernel_config.enable_jit_warmup
+            ):
                 warmup_kernels(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
