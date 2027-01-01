@@ -341,6 +341,7 @@ class GraphWrapper:
 
     entry_type = GraphEntry
     _graph_type = Graph.graph
+    _model_cudagraph_key = None
 
     _all_instances: ClassVar[weakref.WeakSet["GraphWrapper"]] = weakref.WeakSet()
 
@@ -359,6 +360,9 @@ class GraphWrapper:
         graph_runtime: Any | None = None,
     ):
         self.runnable = runnable
+        key_owner = getattr(runnable, "__self__", runnable)
+        key_fn = getattr(key_owner, "get_cudagraph_key", None)
+        self._model_cudagraph_key = key_fn if callable(key_fn) else None
         self.vllm_config = vllm_config
         self.runtime_mode = runtime_mode
         self.compilation_config = vllm_config.compilation_config
@@ -381,7 +385,7 @@ class GraphWrapper:
         self.cudagraph_options = cudagraph_options
         # the entries for different batch descriptors that we need to capture
         # cudagraphs for.
-        self.concrete_graph_entries: dict[BatchDescriptor, GraphEntry] = {}
+        self.concrete_graph_entries: dict[object, GraphEntry] = {}
 
         GraphWrapper._all_instances.add(self)
 
@@ -436,13 +440,16 @@ class GraphWrapper:
             return self.runnable(*args, **kwargs)
 
         assert batch_descriptor is not None
-        if batch_descriptor not in self.concrete_graph_entries:
+        graph_key = batch_descriptor
+        if self._model_cudagraph_key is not None:
+            graph_key = self._model_cudagraph_key(batch_descriptor, forward_context)
+        if graph_key not in self.concrete_graph_entries:
             # create a new entry for this batch descriptor
-            self.concrete_graph_entries[batch_descriptor] = self.entry_type(
+            self.concrete_graph_entries[graph_key] = self.entry_type(
                 batch_descriptor=batch_descriptor
             )
 
-        entry = self.concrete_graph_entries[batch_descriptor]
+        entry = self.concrete_graph_entries[graph_key]
 
         if entry.graph is None:
             return self._capture_graph(entry, args, kwargs)

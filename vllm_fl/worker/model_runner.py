@@ -273,6 +273,8 @@ def _input_batch_kernel_block_sizes_kwarg(kernel_block_sizes: list[int]) -> dict
     if "kernel_block_sizes" in parameters:
         return {"kernel_block_sizes": kernel_block_sizes}
     return {}
+
+
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
@@ -892,9 +894,7 @@ class ModelRunnerFL(
             block_sizes=[placeholder_block_size],
             max_num_blocks_per_req=[placeholder_max_num_blocks],
             num_spec_tokens=self.num_spec_tokens,
-            **_input_batch_kernel_block_sizes_kwarg(
-                self._init_kernel_block_sizes
-            ),
+            **_input_batch_kernel_block_sizes_kwarg(self._init_kernel_block_sizes),
             logitsprocs=build_logitsprocs(
                 self.vllm_config,
                 self.device,
@@ -2562,7 +2562,8 @@ class ModelRunnerFL(
                 blk_table_tensor = blk_table.get_device_tensor(num_reqs_padded)
 
             # Clear padded request rows before reusing the metadata buffers.
-            blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
+            if num_reqs_padded > num_reqs:
+                blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
             return blk_table_tensor
 
         assert slot_mappings is not None
@@ -4433,7 +4434,8 @@ class ModelRunnerFL(
 
             # Fill unused with -1. Needed for reshape_and_cache in full cuda
             # graph mode. `blk_table_tensor` -1 to match mamba PAD_SLOT_ID
-            slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
+            if num_tokens_padded > num_tokens_unpadded:
+                slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
 
             return slot_mapping
 
@@ -6701,9 +6703,7 @@ class ModelRunnerFL(
                     sampling_metadata=replace(
                         dummy_metadata,
                         generators={
-                            0: torch.Generator(
-                                device=self.device
-                            ).manual_seed(0)
+                            0: torch.Generator(device=self.device).manual_seed(0)
                         },
                     ),
                 )
@@ -8291,3 +8291,8 @@ class ModelRunnerFL(
                     stats = self.encoder_timing_registry[req_id]
                     stats.encoder_forward_secs += per_request_time
                     stats.num_encoder_calls += 1
+
+
+from vllm_fl.worker.qwen3_8_flash_next import install_qwen38_runner_hooks
+
+install_qwen38_runner_hooks(ModelRunnerFL)
