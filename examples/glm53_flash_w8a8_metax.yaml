@@ -1,0 +1,78 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+prefer: flagos
+strict: false
+native_eager_all_reduce: true
+sparse_mla:
+  indexer_query_cp: {min_tokens: 256, min_score_elements: 12582912}
+  query_cp: {min_tokens: 256}
+  tp8_head_padding: staged
+  skip_nope_query_copy: true
+kda_metadata: {reuse_precomputed_chunks: true}
+kernel_launch_configs:
+  mhc_projection: {min_rows: 256, BLOCK_M: 64, num_warps: 4, num_stages: 1}
+  paged_indexer:
+    page_size: 32
+    max_pool_len: 4352
+    num_warps: 4
+    num_stages: 1
+    tiles:
+      8: 32
+      32: {tile: 128, num_warps: 2}
+      128: {tile: 256, num_warps: 2}
+  indexer_mqa: {BLOCK_M: 64, BLOCK_N: 64, HEAD_BLOCK: 2, num_warps: 4, num_stages: 1}
+  kda_wy: {num_warps: 4, num_stages: 1}
+  rejection_insert: {num_warps: 1}
+  mhc_pre:
+    enabled: true
+    BLOCK_H: 1024
+    num_warps: 4
+    num_stages: 2
+    tiled: {min_rows: 256, TOKEN_TILE: 4, BLOCK_H: 512, num_warps: 4, num_stages: 1}
+  mhc_post: {enabled: true, BLOCK_H: 1024, num_warps: 4, num_stages: 1}
+  kda_recurrent:
+    8: {BV: 16, num_warps: 1, num_stages: 1, query_lengths: [2]}
+    32: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [2]}
+    64: {BV: 64, num_warps: 4, num_stages: 1, query_lengths: [1, 2]}
+  moe:
+    reuse_output: true
+    key: 288,256,int8_w8a8,0,0
+    tokens:
+      1: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      64:
+        gemm1: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 256, GROUP_SIZE_M: 1, num_warps: 4, num_stages: 1, SWAP_AB: true}
+        gemm2: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      128:
+        gemm1: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 256, GROUP_SIZE_M: 1, num_warps: 4, num_stages: 1, SWAP_AB: true}
+        gemm2: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      129: {BLOCK_SIZE_M: 16, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 128, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+      2048: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 128, BLOCK_SIZE_K: 64, GROUP_SIZE_M: 8, num_warps: 4, num_stages: 2}
+  scaled_int8_quant: {enabled: true, num_warps: 4, num_stages: 1}
+  kda_intra: {min_rows: 1536, max_rows: 4096, num_warps: 8, num_stages: 1}
+op_backends:
+  staged_sparse_mla_fwd: ['vendor:metax']
+  mhc_post: [flagos]
+  mhc_pre: [flagos]
+  mhc_pre_from_projection: [flagos]
+  mhc_fp32_projection: [reference]
+  mhc_rms_norm: [flagos]
+  rms_norm_sigmoid_gate: [flagos]
+  silu_and_mul_with_clamp: [flagos]
+  attention_backend: ['vendor:metax']
+  w8a8_scaled_mm: ['vendor:metax']
+  prepare_w8a8_linear_weight: ['vendor:metax', reference]
+  w8a8_moe_experts: ['vendor:metax']
+  fp8_fp4_mqa_logits: [flagos]
+  paged_mqa_logits: [flagos]
+  indexer_topk_prefill: [flagos]
+  indexer_topk_decode: [flagos]
+  cp_gather_indexer_k_quant_cache: [flagos]
+  moe_align_block_size: ['vendor:metax']
+  silu_and_mul: [flagos, reference]
+  rms_norm: [flagos, reference]
+  rotary_embedding: [flagos, reference]
+  topk_softmax: [flagos, reference]
+# ATen exemptions are appended by this profile's launch example.
+flagos_blacklist: [w8a8_scaled_mm, masked_fill, masked_fill_]
+oot_blacklist: [masked_fill, masked_fill_]
+moe_sdk: {gemm1: triton, gemm2: mctlass, max_tokens: 128, min_tokens: 16}

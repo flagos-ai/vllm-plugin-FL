@@ -36,10 +36,19 @@ def prepare_metax_v2_runtime(vllm_config) -> bool:
     ):
         return False
 
+    from vllm.compilation import breakable_cudagraph
     from vllm.utils import torch_utils
     from vllm.v1.worker.gpu import buffer_utils
 
-    from vllm_fl.compilation.graph import _weak_ref_metax_tensor
+    from vllm_fl.compilation.graph import (
+        _weak_ref_metax_tensor,
+        _weak_ref_metax_tensors,
+    )
+    from vllm_fl.dispatch.backends.vendor.metax.patches.glm5next import (
+        configure_glm5next,
+    )
+
+    configure_glm5next(vllm_config)
 
     if (
         getattr(getattr(vllm_config, "parallel_config", None), "nnodes_within_dp", 1)
@@ -62,4 +71,7 @@ def prepare_metax_v2_runtime(vllm_config) -> bool:
     # the existing MetaX native-first primitive, including its borrowed-storage
     # fallback, rather than introducing another output lifetime mechanism.
     torch_utils.weak_ref_tensor = _weak_ref_metax_tensor
+    # Breakable eager seams import the singular helper by value before this
+    # worker hook runs, so update that existing alias as well.
+    breakable_cudagraph.weak_ref_tensor = _weak_ref_metax_tensors
     return True

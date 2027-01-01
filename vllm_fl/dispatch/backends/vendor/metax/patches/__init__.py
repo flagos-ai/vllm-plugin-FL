@@ -28,6 +28,7 @@ _PATCH_MODULES = (
     "chunk_delta_h",
     "moe_topk_compat",
     "gdn_linear_attn",
+    "mhc",
 )
 
 # Keep the optional third-party triton_kernels package disabled, matching

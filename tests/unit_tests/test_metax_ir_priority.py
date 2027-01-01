@@ -21,7 +21,7 @@ def test_metax_ir_defaults_only_select_registered_implementations(
         gelu_and_mul_sparse: list
 
     registry = {
-        "rms_norm": SimpleNamespace(impls={"native": object()}),
+        "rms_norm": SimpleNamespace(impls={"native": object(), "vllm_c": object()}),
         "fused_add_rms_norm": SimpleNamespace(
             impls={"native": object(), "vllm_c": object()}
         ),
@@ -48,6 +48,16 @@ def test_metax_ir_defaults_only_select_registered_implementations(
             setattr(modules[parent], child, module)
         monkeypatch.setitem(sys.modules, name, module)
 
+    kernel_utils = (
+        "vllm_fl.dispatch.backends.vendor.metax.impl.attention.ops._kernel_utils"
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        kernel_utils,
+        SimpleNamespace(
+            has_cuda_or_composite_kernel=lambda name: name == "_C::fused_add_rms_norm"
+        ),
+    )
     path = Path(__file__).resolve().parents[2] / "vllm_fl/platform.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     platform = next(

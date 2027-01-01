@@ -194,6 +194,8 @@ def test_compile_friendly_all_reduce_preserves_input_and_returns_independent_ten
     reduce = _definitions(
         "pynccl_wrapper.py",
         ["_compile_friendly_all_reduce"],
+        _use_native_eager=True,
+        torch=torch,
         dist=SimpleNamespace(
             all_reduce=all_reduce, ReduceOp=SimpleNamespace(SUM=sum_op)
         ),
@@ -209,3 +211,82 @@ def test_compile_friendly_all_reduce_preserves_input_and_returns_independent_ten
     assert result.untyped_storage().data_ptr() != input_.untyped_storage().data_ptr()
     assert len(calls) == 1
     assert calls[0][0] is result and calls[0][1] is sum_op and calls[0][2] is group
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_native_eager_selection_and_execution_error_propagation(fails):
+    calls = []
+    result = object()
+
+    def upstream(self, tensor):
+        calls.append((self, tensor))
+        if fails:
+            raise RuntimeError("MCCL execution failed")
+        return result
+
+    fallback = Mock(side_effect=AssertionError("must not retry after execution"))
+    reduce = _definitions(
+        "pynccl_wrapper.py",
+        ["_compile_friendly_all_reduce"],
+        _use_native_eager=True,
+        torch=torch,
+        _native_all_reduce=upstream,
+        dist=SimpleNamespace(all_reduce=fallback),
+    )._compile_friendly_all_reduce
+    tensor = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        dtype=torch.bfloat16,
+        is_contiguous=lambda: True,
+    )
+    comm = object()
+    if fails:
+        with pytest.raises(RuntimeError, match="MCCL execution failed"):
+            reduce(comm, tensor)
+    else:
+        assert reduce(comm, tensor) is result
+    assert calls == [(comm, tensor)]
+    fallback.assert_not_called()
+
+
+def test_compiling_cuda_input_uses_traceable_fallback(monkeypatch):
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    native = Mock(side_effect=AssertionError("ctypes path must not be traced"))
+    output = object()
+    tensor = SimpleNamespace(clone=lambda: output)
+    fallback = Mock()
+    group, sum_op = object(), object()
+    reduce = _definitions(
+        "pynccl_wrapper.py",
+        ["_compile_friendly_all_reduce"],
+        _use_native_eager=True,
+        torch=torch,
+        _native_all_reduce=native,
+        dist=SimpleNamespace(all_reduce=fallback, ReduceOp=SimpleNamespace(SUM=sum_op)),
+    )._compile_friendly_all_reduce
+    assert reduce(SimpleNamespace(device_group=group), tensor) is output
+    native.assert_not_called()
+    fallback.assert_called_once_with(output, op=sum_op, group=group)
+
+
+def test_unqualified_fp16_cuda_keeps_legacy_path():
+    native = Mock(side_effect=AssertionError("FP16 is outside native trial scope"))
+    output = object()
+    tensor = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        dtype=torch.float16,
+        is_contiguous=lambda: True,
+        clone=lambda: output,
+    )
+    fallback = Mock()
+    group, sum_op = object(), object()
+    reduce = _definitions(
+        "pynccl_wrapper.py",
+        ["_compile_friendly_all_reduce"],
+        _use_native_eager=True,
+        torch=torch,
+        _native_all_reduce=native,
+        dist=SimpleNamespace(all_reduce=fallback, ReduceOp=SimpleNamespace(SUM=sum_op)),
+    )._compile_friendly_all_reduce
+    assert reduce(SimpleNamespace(device_group=group), tensor) is output
+    native.assert_not_called()
+    fallback.assert_called_once_with(output, op=sum_op, group=group)

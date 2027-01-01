@@ -23,6 +23,9 @@ def _load(monkeypatch, name, path):
 
 @pytest.fixture
 def registration(monkeypatch):
+    # This fixture covers the empty-wheel/MCOPLIB capability checks without
+    # independently installed FlagGems vendor extensions.
+    monkeypatch.setitem(sys.modules, "flag_gems", ModuleType("flag_gems"))
     package = ModuleType("metax_native_registration_test")
     package.__path__ = [str(SOURCE)]
     monkeypatch.setitem(sys.modules, package.__name__, package)
@@ -30,6 +33,15 @@ def registration(monkeypatch):
         module = ModuleType(f"{package.__name__}.{suffix}")
         module.__path__ = []
         monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    monkeypatch.setitem(sys.modules, "flaggems_vllm", ModuleType("flaggems_vllm"))
+    monkeypatch.setitem(
+        sys.modules,
+        f"{package.__name__}.impl.w8a8_moe_sdk",
+        SimpleNamespace(
+            available=lambda hw: False, w8a8_moe_experts=lambda **kwargs: None
+        ),
+    )
 
     class Backend:
         available = True

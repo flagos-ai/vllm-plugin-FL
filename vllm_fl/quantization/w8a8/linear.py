@@ -32,6 +32,8 @@ from vllm_fl.utils import (
 FLAGGEMS_W8A8_LINEAR_OP = "w8a8_dynamic_per_token_linear"
 
 _dynamic_per_token_quant_int8 = CachedOp("dynamic_per_token_quant_int8")
+_w8a8_scaled_mm = CachedOp("w8a8_scaled_mm")
+_prepare_w8a8_linear_weight = CachedOp("prepare_w8a8_linear_weight")
 
 
 class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
@@ -75,11 +77,14 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         if weight_scale.numel() != weight.shape[0]:
             raise ValueError("FL W8A8 requires one scale per output channel")
 
-        # FlagGems scaled_mm consumes B in [K, N] layout. Keep scales as [N].
+        # Providers share [K, N] values but may prefer different strides.
+        # Prepare the static layout once, before graph capture or inference.
         replace_parameter(
             layer,
             w_q_name,
-            torch.nn.Parameter(weight.t().contiguous(), requires_grad=False),
+            torch.nn.Parameter(
+                _prepare_w8a8_linear_weight(weight), requires_grad=False
+            ),
         )
         replace_parameter(
             layer,
@@ -99,13 +104,11 @@ class FLW8A8DynamicLinearKernel(Int8ScaledMMLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from flag_gems import scaled_mm
-
         weight, weight_scale, _, _, _ = self._get_layer_params(layer)
         original_shape = x.shape
         x_2d = x.reshape(-1, original_shape[-1]).contiguous()
         x_q, x_scale = _dynamic_per_token_quant_int8(x_2d)
-        output = scaled_mm(
+        output = _w8a8_scaled_mm(
             x_q,
             weight,
             x_scale,
