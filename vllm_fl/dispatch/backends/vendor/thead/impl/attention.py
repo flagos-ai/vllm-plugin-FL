@@ -153,6 +153,21 @@ import vllm.v1.attention.backends.flash_attn as _flash_attn_mod
 _flash_attn_mod.flash_attn_varlen_func = _thead_flash_attn_varlen_func
 
 
+def _thead_flash_attn_supports_sinks() -> bool:
+    """PPU FA3 wheel accepts attention sinks through its ``s_aux`` argument.
+
+    Upstream ``flash_attn.py`` only imports ``flash_attn_supports_sinks``
+    from ``fa_utils`` when ``is_flash_attn_varlen_func_available()`` is true,
+    which is false for platforms reporting ``PlatformEnum.OOT``.  Without
+    this binding, models with attention sinks (e.g. GPT-OSS) fail in
+    ``FlashAttentionImpl.__init__`` with ``NameError``.
+    """
+    return True
+
+
+_flash_attn_mod.flash_attn_supports_sinks = _thead_flash_attn_supports_sinks
+
+
 def _thead_get_scheduler_metadata(
     batch_size,
     max_seqlen_q,
@@ -310,8 +325,8 @@ class TheadFlashAttentionBackend(FlashAttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
-        if has_sink:
-            return "sink not supported on PPU (CC < 9.0)"
+        # The PPU FA3 bridge forwards ``s_aux`` to the wheel, so attention
+        # sinks are supported (see ``_thead_flash_attn_supports_sinks``).
         if use_mla:
             return "MLA not supported in thead flash attention backend"
         if use_sparse:
