@@ -29,7 +29,7 @@ class TestSpeech(unittest.TestCase):
             engine = SimpleNamespace(
                 add_request=lambda *a: None,
                 abort_request=cancelled.append,
-                step=lambda: [
+                step=lambda token=token: [
                     SimpleNamespace(
                         request_id="r", outputs=[SimpleNamespace(token_ids=[token])]
                     )
