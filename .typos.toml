@@ -19,6 +19,8 @@
 extend-ignore-re = [
     # Hex-encoded strings and hashes
     "[0-9a-fA-F]{32,}",
+    # Exact ATen operator name in the native coverage manifest.
+    '\baten::arange\b',
 ]
 
 [default.extend-words]
