@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched
 
 _PATCH_FLAG = "_fl_lpu_warmup_guard"
 _GATED_NAMES = ("_warmup_ll_bf16_router_gemm", "flashinfer_autotune")
@@ -49,8 +49,7 @@ def patch_kernel_warmup_guard() -> bool:
     for name in _GATED_NAMES + _DEVICE_GATED_NAMES:
         if getattr(kernel_warmup, name, None) is None:
             continue
-        record_binding(kernel_warmup, name)
-        setattr(kernel_warmup, name, _noop)
+        bind_attribute(kernel_warmup, name, _noop)
         patched.append(name)
     logger.info(
         "LPU: disabled CUDA-only warmups: %s",

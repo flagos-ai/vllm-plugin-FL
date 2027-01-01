@@ -20,7 +20,7 @@ import logging
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +129,6 @@ def patch_qwen2_moe_gate() -> None:
         return torch.nn.functional.sigmoid(gate) * out
 
     mark_patched(_lpu_qwen2_moe_mlp_forward, "_lpu_moe_gate_patched")
-    record_binding(Qwen2MoeMLP, "forward")
-    Qwen2MoeMLP.forward = _lpu_qwen2_moe_mlp_forward
+    bind_attribute(Qwen2MoeMLP, "forward", _lpu_qwen2_moe_mlp_forward)
     globals()["_PATCHED"] = True
     logger.info("EVAS capture-safe shared-expert gate multiply installed on Qwen2MoeMLP")

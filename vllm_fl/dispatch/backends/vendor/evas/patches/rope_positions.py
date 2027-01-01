@@ -3,13 +3,16 @@
 
 The kernel's int64 request-index load does not compile; the state is
 request-scale, so the update runs on the host and copies row slices.
+
+Restore condition: reinstall the upstream kernel once the EVAS Triton backend
+lowers its int64 request-index load, and re-run the contract probe.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
 
@@ -74,8 +77,8 @@ def patch_rope_positions() -> None:
     from vllm.v1.worker.gpu.mm.rope import RopeState
 
     original = RopeState.prepare_positions
-    replacements = {"prepare_positions": (original, prepare_positions)}
-    record_binding(RopeState, "prepare_positions")
-    RopeState.prepare_positions = prepare_positions
-    rebind(replacements)
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[(RopeState, "prepare_positions", prepare_positions)],
+        replacements={"prepare_positions": (original, prepare_positions)},
+    )

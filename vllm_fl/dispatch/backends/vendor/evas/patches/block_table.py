@@ -5,13 +5,16 @@
 builds slot mappings with Triton kernels that the LPU compiler rejects.  The
 index math is request-scale, so it runs on the host and only the resulting
 slices are copied to the device.
+
+Restore condition: reinstall the upstream block-table kernels once the EVAS
+Triton backend compiles them, and re-run the contract probe.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
 
@@ -177,8 +180,8 @@ def patch_block_table() -> None:
             compute_slot_mappings,
         ),
     }
-    for name, (_, fn) in replacements.items():
-        record_binding(BlockTables, name)
-        setattr(BlockTables, name, fn)
-    rebind(replacements)
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[(BlockTables, name, fn) for name, (_, fn) in replacements.items()],
+        replacements=replacements,
+    )

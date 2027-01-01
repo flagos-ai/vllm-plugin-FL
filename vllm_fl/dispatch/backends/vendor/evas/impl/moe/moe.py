@@ -29,7 +29,7 @@ logger = init_logger(__name__)
 
 def install_evas_fp8_block_moe_selector() -> bool:
     """Prefer the Evas experts for block FP8 MoE on LPU."""
-    from ...patches._patch_utils import record_binding
+    from ...patches._patch_utils import bind_attribute
 
     oracle_module = import_module(_ORACLE_MODULE)
     scheme_module = import_module(_SCHEME_MODULE)
@@ -40,8 +40,7 @@ def install_evas_fp8_block_moe_selector() -> bool:
             getattr(scheme_module, "select_fp8_moe_backend", None)
             is not current_selector
         ):
-            record_binding(scheme_module, "select_fp8_moe_backend")
-            scheme_module.select_fp8_moe_backend = current_selector
+            bind_attribute(scheme_module, "select_fp8_moe_backend", current_selector)
         return True
 
     def select_fp8_moe_backend_fl(
@@ -120,14 +119,11 @@ def install_evas_fp8_block_moe_selector() -> bool:
                 method.moe_kernel = None
                 raise
 
-    record_binding(scheme_module.Fp8MoEMethod, "_init_moe_kernel")
-    scheme_module.Fp8MoEMethod._init_moe_kernel = init_moe_kernel_fl
+    bind_attribute(scheme_module.Fp8MoEMethod, "_init_moe_kernel", init_moe_kernel_fl)
     setattr(select_fp8_moe_backend_fl, _ADAPTER_MARKER, True)
-    record_binding(oracle_module, "select_fp8_moe_backend")
-    oracle_module.select_fp8_moe_backend = select_fp8_moe_backend_fl
+    bind_attribute(oracle_module, "select_fp8_moe_backend", select_fp8_moe_backend_fl)
     # The FP8 quant method imported the selector by name.
-    record_binding(scheme_module, "select_fp8_moe_backend")
-    scheme_module.select_fp8_moe_backend = select_fp8_moe_backend_fl
+    bind_attribute(scheme_module, "select_fp8_moe_backend", select_fp8_moe_backend_fl)
     return True
 
 

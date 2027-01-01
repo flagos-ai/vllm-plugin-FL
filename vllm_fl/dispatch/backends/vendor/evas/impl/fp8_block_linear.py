@@ -13,16 +13,11 @@ quant-config change is involved.
 
 from __future__ import annotations
 
-import logging
-
 import torch
 
 from vllm.model_executor.kernels.linear import Fp8BlockScaledMMLinearKernel
 
-from ..local.e4m3 import dequant_e4m3, quant_act_per_block
 from ..local.gems_ops import get_gems_op
-
-logger = logging.getLogger(__name__)
 
 _BLOCK = 128
 _FP8_MAX = 448.0
@@ -31,7 +26,73 @@ _FP8_MAX = 448.0
 # uint8 (LPU has no usable fp8 cast) while the loaded weight is native fp8.
 _FP8_CONTAINERS = (torch.uint8, torch.float8_e4m3fn)
 
-_FALLBACK_WARNED = False
+_ACT_QUANT_OP = None
+
+
+def _act_quant_op():
+    """Resolve the Evas Triton block quantizer once (fail loudly if absent)."""
+    global _ACT_QUANT_OP
+    if _ACT_QUANT_OP is None:
+        _ACT_QUANT_OP = get_gems_op("per_token_group_quant_fp8")
+    return _ACT_QUANT_OP
+
+
+def _require_supported(A: torch.Tensor, block: int, fp8_max: float) -> None:
+    """Validate the fixed Evas Triton block-quant contract."""
+    if block <= 0:
+        raise ValueError(f"quant block must be > 0, got {block}")
+    if A.shape[-1] % block:
+        raise ValueError(f"K={A.shape[-1]} is not divisible by quant block {block}")
+    if fp8_max != 448.0:
+        raise ValueError(
+            f"Evas Triton block quant requires fp8_max=448.0, got {fp8_max}"
+        )
+    if A.dtype != torch.bfloat16:
+        raise TypeError(
+            f"Evas Triton block quant requires bfloat16 activations, got {A.dtype}"
+        )
+    if A.dim() not in (2, 3):
+        raise ValueError(
+            f"Evas Triton block quant requires a 2-D or 3-D input, got {A.dim()}-D"
+        )
+    if A.stride(-1) != 1:
+        raise ValueError("Evas Triton block quant requires a unit last-dim stride")
+    if A.device.type != "lpu":
+        raise RuntimeError(
+            "Evas Triton block quant requires LPU tensors, got "
+            f"device type {A.device.type!r}"
+        )
+
+
+def quant_act_per_block(
+    A: torch.Tensor, block: int = 128, fp8_max: float = 448.0, eps: float = 1e-10
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic per-(token, block) FP8 E4M3 activation quant (uint8 + fp32 scale).
+
+    Only the Evas Triton ``per_token_group_quant_fp8`` kernel is used; the
+    former torch encoder/decoder and per-block torch fallback were retired.
+    Callers must provide an LPU bfloat16 [..., K] tensor with K divisible by
+    ``block``; unsupported inputs fail loudly instead of silently falling back.
+
+    Args:
+        A: [..., K] bfloat16 LPU activations, K divisible by ``block``.
+        block: quantization block width along K (128 = the weight block).
+        fp8_max: E4M3 max finite magnitude (448).
+        eps: floor on the group amax so an all-zero group cannot divide by zero.
+    Returns:
+        (q, scale): q [..., K] uint8 E4M3 bytes; scale [..., K // block] fp32.
+    """
+    _require_supported(A, block, fp8_max)
+    k = A.shape[-1]
+    nb = k // block
+    if A.numel() == 0:
+        return (
+            torch.empty(A.shape, dtype=torch.uint8, device=A.device),
+            torch.empty(A.shape[:-1] + (nb,), dtype=torch.float32, device=A.device),
+        )
+    x2d = A if A.dim() == 2 else A.reshape(-1, k)
+    q, s = _act_quant_op()(x2d, block, eps)
+    return q.view(torch.uint8).reshape(A.shape), s.reshape(A.shape[:-1] + (nb,))
 
 
 def as_fp8_operand(t: torch.Tensor) -> torch.Tensor:
@@ -51,8 +112,8 @@ def kernel_supported(
     """Whether the evas W8A8 kernel can run this call.
 
     Mirrors the kernel's own asserts -- 128x128 block grid, 128-aligned N/K,
-    unit last-dim strides, matching scale grids -- so the fallback below is
-    chosen before the op is reached rather than by catching its assertion.
+    unit last-dim strides, matching scale grids -- so an unsupported call is
+    rejected explicitly before the op is reached.
     """
     if list(block_size) != [_BLOCK, _BLOCK]:
         return False
@@ -72,59 +133,6 @@ def kernel_supported(
     if As.shape[-1] != k // _BLOCK:
         return False
     return tuple(Bs.shape) == (n // _BLOCK, k // _BLOCK)
-
-
-def _scale_grid(size: int, block: int) -> int:
-    return (size + block - 1) // block
-
-
-def _dequant_reference(
-    A_u8: torch.Tensor,
-    B: torch.Tensor,
-    As: torch.Tensor,
-    Bs: torch.Tensor,
-    block: tuple[int, int],
-    out_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Torch W8A8 substitute for shapes the Triton kernel declines.
-
-    Dequantizes the activation and weight bytes with their block scales and
-    runs a plain matmul.  It keeps the W8A8 arithmetic of the kernel -- the
-    activation is quantized, not passed through as bf16 -- so an unsupported
-    layer shape degrades in speed rather than in numerics.
-
-    The scale grid is expanded with the checkpoint's own block shape and the
-    result is returned in the layer's configured output dtype; a grid that
-    does not match that block shape means the weight format cannot be inferred
-    from the module configuration, so the call is rejected instead of being
-    silently run with the wrong boundaries.
-    """
-    block_rows, block_cols = block
-    n, k = B.shape
-    if block_rows <= 0 or block_cols <= 0:
-        raise ValueError(f"invalid FP8 block shape {block}")
-    if As.shape[-1] != _scale_grid(k, block_cols):
-        raise ValueError(
-            "FP8 activation scale grid "
-            f"{tuple(As.shape)} does not match block {block} for K={k}"
-        )
-    if tuple(Bs.shape) != (_scale_grid(n, block_rows), _scale_grid(k, block_cols)):
-        raise ValueError(
-            "FP8 weight scale grid "
-            f"{tuple(Bs.shape)} does not match block {block} for N={n}, K={k}"
-        )
-    a_scale = As.to(torch.float32).repeat_interleave(block_cols, dim=-1)[..., :k]
-    w_scale = (
-        Bs.to(torch.float32)
-        .repeat_interleave(block_rows, 0)
-        .repeat_interleave(block_cols, 1)[:n, :k]
-    )
-    a = dequant_e4m3(A_u8) * a_scale
-    w = dequant_e4m3(B) * w_scale
-    # ``torch.matmul`` on purpose, not ``@``: the gemm patch rebinds the
-    # module attribute, while the operator form reaches LPU's broken native
-    # mm and returns garbage.
-    return torch.matmul(a, w.t()).to(out_dtype)
 
 
 class EvasFp8BlockScaledMMLinearKernel(Fp8BlockScaledMMLinearKernel):
@@ -149,25 +157,19 @@ class EvasFp8BlockScaledMMLinearKernel(Fp8BlockScaledMMLinearKernel):
         Bs: torch.Tensor,
     ) -> torch.Tensor:
         block = [self.weight_group_shape.row, self.weight_group_shape.col]
+        if block != [_BLOCK, _BLOCK]:
+            raise NotImplementedError(
+                "EVAS FP8 block linear requires 128x128 blocks, got "
+                f"block={block}"
+            )
         x = A if A.is_contiguous() else A.contiguous()
         q_u8, a_scale = quant_act_per_block(x, block[1], _FP8_MAX)
         if not kernel_supported(q_u8, B, a_scale, Bs, block):
-            if not _FALLBACK_WARNED:
-                globals()["_FALLBACK_WARNED"] = True
-                logger.warning(
-                    "evas W8A8 kernel declined A=%s B=%s block=%s; using the "
-                    "torch W8A8 reference for this and later such layers",
-                    tuple(A.shape),
-                    tuple(B.shape),
-                    block,
-                )
-            return _dequant_reference(
-                q_u8,
-                B,
-                a_scale,
-                Bs,
-                (block[0], block[1]),
-                self.config.out_dtype or torch.bfloat16,
+            raise NotImplementedError(
+                "EVAS FP8 block linear requires 128-aligned contiguous shapes "
+                f"with matching scale grids; got A={tuple(A.shape)} "
+                f"B={tuple(B.shape)} block={block} "
+                f"a_scale={tuple(a_scale.shape)} Bs={tuple(Bs.shape)}"
             )
         return get_gems_op("w8a8_block_fp8_matmul")(
             as_fp8_operand(q_u8),

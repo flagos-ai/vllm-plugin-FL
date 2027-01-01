@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from ..local.gems_ops import get_gems_op
 from ..local.lpu_tensors import dense_lpu_tensor
-from ._patch_utils import rebind, record_binding
+from ._patch_utils import bind_attribute, rebind
 
 _PATCHED = False
 _EVAS_TRITON_CONV_FN = None
@@ -76,11 +76,8 @@ def _wrap():
                     "EVAS causal_conv1d_fn provider is required on LPU; install "
                     "flaggems_vllm with causal_conv1d_fn"
                 )
-            # Upstream causal_conv1d_fn preserves the caller's (1, D)
-            # column-major layout (e.g. mixed_qkv.transpose(0, 1)) so a
-            # subsequent .transpose(0, 1) yields contiguous [T, D] for
-            # fused_post_conv_prep.  EVAS's tiled kernel always returns
-            # row-major [D, T]; restore column-major strides when needed.
+            # Restore column-major [D, T] when needed so fused_post_conv_prep
+            # receives contiguous [T, D] after transpose.
             preserve_col_major = (
                 x.ndim == 2
                 and x.shape[0] > 1
@@ -236,9 +233,7 @@ def patch_causal_conv1d() -> None:
         "causal_conv1d_fn": (upstream.causal_conv1d_fn, fn),
         "causal_conv1d_update": (upstream.causal_conv1d_update, update),
     }
-    record_binding(upstream, "causal_conv1d_fn")
-    upstream.causal_conv1d_fn = fn
-    record_binding(upstream, "causal_conv1d_update")
-    upstream.causal_conv1d_update = update
+    bind_attribute(upstream, "causal_conv1d_fn", fn)
+    bind_attribute(upstream, "causal_conv1d_update", update)
     rebind(replacements)
     globals()["_PATCHED"] = True

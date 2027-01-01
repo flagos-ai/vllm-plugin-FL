@@ -4,10 +4,7 @@
 ``v1/worker/gpu/sample/logit_bias.py::_bias_kernel`` does not compile for LPU:
 it starts with an i64 scalar load the SDK rejects, and after narrowing that the
 flagtree Triton-to-linalg lowering still fails on an ``arith.select`` with an
-i8 condition.  Both are in code this repo only consumes, so the kernel is
-replaced -- the same treatment the other V2 Triton kernels get.  One row per
-scheduled sequence, and a row touches at most a few hundred entries, so the
-row loop loses nothing to the vectorised kernel.
+i8 condition. The replacement processes one row per scheduled token.
 
 Semantics are carried over one-for-one:
 
@@ -17,13 +14,17 @@ Semantics are carried over one-for-one:
 * ``min_tokens`` -- while ``pos + 1 < min_len``, set the stop token ids to
   ``-inf``; put the finite stop logits back if masking left the row with no
   finite value at all.
+
+Restore condition: reinstall the upstream logit-bias kernel once the EVAS
+Triton backend compiles it, and re-run the contract probe.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, rebind, record_binding
+from ._patch_utils import is_patched
+from ._torch_shim import install_shim
 
 _NEG_INF = float("-inf")
 
@@ -53,9 +54,7 @@ def apply_logit_bias(
     if num_tokens == 0:
         return
 
-    # One host round-trip for every per-row scalar, rather than one sync per
-    # field per row.  The per-request arrays are UVA-backed and small
-    # (max_num_reqs entries); the per-row ones are at most max_num_seqs.
+    # Copy each scalar array to the host once to avoid per-row synchronization.
     rows = expanded_idx_mapping[:num_tokens].to("cpu").tolist()
     positions = pos[:num_tokens].to("cpu").tolist()
     n_allowed = num_allowed_token_ids.to("cpu").tolist()
@@ -116,7 +115,9 @@ def patch_logit_bias() -> None:
     if is_patched(original, "_evas_torch"):
         return
 
-    mark_patched(apply_logit_bias, "_evas_torch")
-    record_binding(module, "apply_logit_bias")
-    module.apply_logit_bias = apply_logit_bias
-    rebind({"apply_logit_bias": (original, apply_logit_bias)})
+    install_shim(
+        globals(),
+        bindings=[(module, "apply_logit_bias", apply_logit_bias)],
+        markers=[(apply_logit_bias, "_evas_torch")],
+        replacements={"apply_logit_bias": (original, apply_logit_bias)},
+    )

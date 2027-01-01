@@ -12,8 +12,7 @@ second and later prefill chunks of one request), the complement is an empty
 bool mask.  EVAS ``index_put`` does not treat an empty selection as a no-op: it
 writes element 0 of the indexed axis, which zeroes the gathered state of the
 first sequence.  Chunked prefill then runs its remaining tokens from a zero
-recurrence state and diverges from the single-chunk result
-(``deploy_logs/t20261210-16/result.md``).
+recurrence state and diverges from the single-chunk result.
 
 The statement is replaced by ``_evas_zero_initial_state_rows``, which walks the
 request axis with row views: rows that keep their state are never written
@@ -25,8 +24,8 @@ upstream method; the rest of ``_forward_core`` is re-bound verbatim from
 found exactly once.
 
 Restore condition: drop this patch once EVAS ``index_put`` treats an empty
-selection as a no-op, and re-run the masked-zeroing contract probe plus the
-chunked-prefill A/B in ``deploy_logs/t20261210-19``.
+selection as a no-op, and re-run the masked-zeroing contract probe and a
+chunked-prefill A/B equivalence check.
 """
 
 from __future__ import annotations
@@ -35,7 +34,8 @@ import inspect
 import logging
 import textwrap
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import is_patched
+from ._torch_shim import host_list, install_shim
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +54,7 @@ _SCATTER_CALL = (
 
 
 def _slot_list(indices) -> list[int]:
-    if hasattr(indices, "detach"):
-        return [int(v) for v in indices.detach().reshape(-1).cpu().tolist()]
-    return [int(v) for v in indices]
+    return [int(v) for v in host_list(indices)]
 
 
 def _evas_gather_ssm_rows(ssm_state, prefill_state_indices):
@@ -118,10 +116,7 @@ def _evas_zero_initial_state_rows(initial_state, keep_mask) -> None:
     the EVAS element-0 write, and the rows share the gathered tensor's storage.
     """
     rows = int(initial_state.shape[0])
-    if hasattr(keep_mask, "detach"):
-        flags = keep_mask.detach().reshape(-1).cpu().tolist()
-    else:
-        flags = list(keep_mask)
+    flags = host_list(keep_mask)
     for i in range(min(rows, len(flags))):
         if not flags[i]:
             initial_state[i].zero_()
@@ -157,19 +152,19 @@ def patch_gdn_prefill_state() -> None:
     # Exec against the live module globals so later rebinds (e.g. the FLA
     # chunk entry) stay visible to the restored method.
     namespace = vars(gdn)
-    for name, helper in (
-        ("_evas_zero_initial_state_rows", _evas_zero_initial_state_rows),
-        ("_evas_gather_ssm_rows", _evas_gather_ssm_rows),
-        ("_evas_scatter_ssm_rows", _evas_scatter_ssm_rows),
-    ):
-        record_binding(gdn, name)
-        namespace[name] = helper
     exec(compile(patched, "<evas-gdn-forward-core>", "exec"), namespace)
     forward_core = namespace.pop("_forward_core")
-    mark_patched(forward_core, "_evas_zero_rows")
-    record_binding(cls, "_forward_core")
-    cls._forward_core = forward_core
-    globals()["_PATCHED"] = True
+    bindings = [
+        (gdn, "_evas_zero_initial_state_rows", _evas_zero_initial_state_rows),
+        (gdn, "_evas_gather_ssm_rows", _evas_gather_ssm_rows),
+        (gdn, "_evas_scatter_ssm_rows", _evas_scatter_ssm_rows),
+        (cls, "_forward_core", forward_core),
+    ]
+    install_shim(
+        globals(),
+        bindings=bindings,
+        markers=[(forward_core, "_evas_zero_rows")],
+    )
     logger.info(
         "EVAS GDN prefill state gather/zero/scatter uses row-wise copy_/zero_ "
         "(avoids LPU index_put bugs on empty masks and padded single-die views)"

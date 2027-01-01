@@ -3,7 +3,8 @@
 
 The LPU path delegates to the public ``flaggems_vllm`` EVAS kernels; these
 CPU tests pin slot and argument forwarding plus fail-fast behavior when the
-provider or an LPU tensor is missing.
+provider or an LPU tensor is missing, and cover the aligned Mamba state-index
+replacement.
 """
 
 from types import SimpleNamespace
@@ -11,11 +12,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_fl.dispatch.backends.vendor.evas.patches import gdn_fused_update
+from vllm_fl.dispatch.backends.vendor.evas.patches import _patch_utils, gdn_fused_update
 from vllm_fl.dispatch.backends.vendor.evas.patches.gdn_fused_update import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
     patch_gdn_fused_update,
+)
+from vllm_fl.dispatch.backends.vendor.evas.patches.mamba_precopy import (
+    _compute_aligned_indices_torch,
+    _compute_aligned_state_indices,
 )
 
 
@@ -45,14 +50,25 @@ def _run(args, indices):
     )
 
 
-def test_patch_binds_the_production_call_site():
-    patch_gdn_fused_update()
+def test_patch_binds_the_production_call_site(monkeypatch):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.third_party.flash_linear_attention.ops import fused_sigmoid_gating
 
-    assert (
-        qwen_gdn_linear_attn.fused_sigmoid_gating_delta_rule_update
-        is fused_sigmoid_gating_delta_rule_update
+    mark = _patch_utils.undo_mark()
+    monkeypatch.setattr(gdn_fused_update, "_PATCHED", False)
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "fused_sigmoid_gating_delta_rule_update",
+        fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update,
     )
+    try:
+        patch_gdn_fused_update()
+        assert (
+            qwen_gdn_linear_attn.fused_sigmoid_gating_delta_rule_update
+            is fused_sigmoid_gating_delta_rule_update
+        )
+    finally:
+        _patch_utils.undo_to(mark)
 
 
 @pytest.fixture
@@ -214,3 +230,64 @@ def test_packed_decode_fails_fast_without_lpu_or_provider(monkeypatch):
         match="flaggems_vllm.fused_recurrent_gated_delta_rule_packed_decode",
     ):
         fused_recurrent_gated_delta_rule_packed_decode(**call)
+
+
+def _tables():
+    return [torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32)]
+
+
+def test_aligned_indices_follow_first_cached_block():
+    out = torch.full((1, 2, 2), -1, dtype=torch.int32)
+    result = _compute_aligned_indices_torch(
+        torch.tensor([3, 1], dtype=torch.int32), 2, _tables(), 2, out
+    )
+    # seq_len 3 -> first block (3-1)//2 = 1 -> slots [11, 12]
+    # seq_len 1 -> first block 0            -> slots [20, 21]
+    assert result.tolist() == [[[11, 12], [20, 21]]]
+
+
+def test_aligned_indices_empty_batch():
+    out = torch.zeros((1, 3, 2), dtype=torch.int32)
+    result = _compute_aligned_indices_torch(
+        torch.tensor([5, 5, 5], dtype=torch.int32), 0, _tables(), 2, out
+    )
+    assert result.shape == (1, 0, 2)
+
+
+def test_aligned_indices_reject_table_without_room():
+    out = torch.zeros((1, 1, 2), dtype=torch.int32)
+    narrow = [torch.tensor([[7]], dtype=torch.int32)]
+    try:
+        _compute_aligned_indices_torch(
+            torch.tensor([5], dtype=torch.int32), 1, narrow, 2, out
+        )
+    except ValueError as exc:
+        assert "reaches slot" in str(exc)
+    else:  # pragma: no cover - the call must fail
+        raise AssertionError("expected ValueError for a too-narrow table")
+
+
+def test_aligned_indices_reject_capacity_mismatch():
+    out = torch.zeros((2, 1, 2), dtype=torch.int32)
+    try:
+        _compute_aligned_indices_torch(
+            torch.tensor([1], dtype=torch.int32), 1, _tables(), 2, out
+        )
+    except ValueError as exc:
+        assert "mamba groups" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError for a group mismatch")
+
+
+def test_dispatcher_keeps_upstream_path_off_lpu():
+    class _Fake:
+        def _evas_original_compute_aligned(self, lens, n):
+            return "cuda"
+
+        block_size = 2
+        aligned_state_indices = torch.zeros((1, 1, 1), dtype=torch.int32)
+
+    assert (
+        _compute_aligned_state_indices(_Fake(), torch.tensor([1], dtype=torch.int32), 1)
+        == "cuda"
+    )

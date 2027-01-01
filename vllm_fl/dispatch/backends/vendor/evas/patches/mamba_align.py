@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._torch_shim import KernelShim, install_shim
 
 _PATCHED = False
 
@@ -76,14 +76,12 @@ def _preprocess(
     num_accepted_tokens.copy_(accepted_h)
 
 
-class _KernelShim:
+class _KernelShim(KernelShim):
     """Stand-in for a ``triton.jit`` kernel: ``kernel[grid](...)``."""
 
-    def __getitem__(self, grid):
-        return self
-
-    def __call__(
+    def run(
         self,
+        grid,
         idx_mapping_ptr,
         state_idx_ptr,
         num_computed_tokens_ptr,
@@ -123,7 +121,8 @@ def patch_mamba_align() -> None:
     if original is SHIM:
         globals()["_PATCHED"] = True
         return
-    record_binding(mamba_utils, "preprocess_mamba_align_fused_kernel")
-    mamba_utils.preprocess_mamba_align_fused_kernel = SHIM
-    rebind({"preprocess_mamba_align_fused_kernel": (original, SHIM)})
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[(mamba_utils, "preprocess_mamba_align_fused_kernel", SHIM)],
+        replacements={"preprocess_mamba_align_fused_kernel": (original, SHIM)},
+    )

@@ -201,17 +201,6 @@ class EvasAttentionBackend(AttentionBackend):
             layout = KVCacheLayout.LBNHC if hnd else KVCacheLayout.LBHNC
         return layout.stride_order
 
-    @staticmethod
-    def get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
-        if kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            return torch.float8_e4m3fn
-        else:
-            raise ValueError(f"Unrecognized FP8 dtype: {kv_cache_dtype}")
-
-    @staticmethod
-    def use_cascade_attention(*args, **kwargs) -> bool:
-        return False
-
 
 @dataclass
 class EvasAttentionMetadata:

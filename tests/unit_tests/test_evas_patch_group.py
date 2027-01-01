@@ -3,16 +3,51 @@
 
 A missing entry point aborts before any consumer is rebound, and a failure
 inside the group restores the bindings installed so far while leaving
-``_applied`` unset.
+``_applied`` unset.  The registry probes pin that ``_PATCH_MODULES`` matches
+the shipped patch modules and functions.
 """
 
+import ast
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
 from vllm_fl.dispatch.backends.vendor.evas import patches
 from vllm_fl.dispatch.backends.vendor.evas.patches import _patch_utils, platform_compat
+
+
+def _install_fake_module_tree(monkeypatch, name, **attrs):
+    """Install a module and its parent packages in ``sys.modules``."""
+    parts = name.split(".")
+    parent = None
+    for index, part in enumerate(parts, start=1):
+        prefix = ".".join(parts[:index])
+        is_leaf = index == len(parts)
+        if is_leaf or prefix not in sys.modules:
+            module = types.ModuleType(prefix)
+            if not is_leaf:
+                module.__path__ = []
+            monkeypatch.setitem(sys.modules, prefix, module)
+        else:
+            module = sys.modules[prefix]
+        if parent is not None:
+            monkeypatch.setattr(parent, part, module, raising=False)
+        parent = module
+    for key, value in attrs.items():
+        setattr(parent, key, value)
+    return parent
+
+
+@pytest.fixture
+def install_fake(monkeypatch):
+    """Return a helper that installs fake modules into ``sys.modules``."""
+
+    def install(name, **attrs):
+        return _install_fake_module_tree(monkeypatch, name, **attrs)
+
+    return install
 
 
 @pytest.fixture
@@ -160,6 +195,205 @@ def test_undo_removes_marker_attributes_that_did_not_exist():
     _patch_utils.undo_to(mark)
     assert not hasattr(module, "_lpu_probe_patched")
     assert len(_patch_utils._UNDO_LOG) == mark
+
+
+def test_patch_transaction_rolls_back_all_binding_classes(monkeypatch):
+    module = types.ModuleType("vllm._txn_probe")
+    module.existing = "old"
+    consumer = types.ModuleType("vllm._txn_consumer")
+    old = lambda: "old"  # noqa: E731 - probe identity only
+    new = lambda: "new"  # noqa: E731 - probe identity only
+    consumer.probe_fn = old
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+
+    mapping = {"keep": "old"}
+    marker_owner = types.SimpleNamespace()
+    mark = _patch_utils.undo_mark()
+
+    def apply(transaction):
+        transaction.bind(module, "existing", "new")
+        transaction.bind(module, "added", 1)
+        transaction.bind_mapping(mapping, "keep", "new")
+        transaction.bind_mapping(mapping, "added", [1])
+        transaction.mark_patched(marker_owner, "_patched")
+        transaction.rebind({"probe_fn": (old, new)})
+
+    def apply_and_fail(transaction):
+        apply(transaction)
+        raise RuntimeError("injected failure")
+
+    with (
+        pytest.raises(RuntimeError, match="injected failure"),
+        _patch_utils.PatchTransaction() as transaction,
+    ):
+        apply_and_fail(transaction)
+
+    assert module.existing == "old"
+    assert not hasattr(module, "added")
+    assert mapping == {"keep": "old"}
+    assert not hasattr(marker_owner, "_patched")
+    assert consumer.probe_fn is old
+    assert _patch_utils.undo_mark() == mark
+
+    with _patch_utils.PatchTransaction() as transaction:
+        apply(transaction)
+    assert module.existing == "new"
+    assert module.added == 1
+    assert mapping == {"keep": "new", "added": [1]}
+    assert marker_owner._patched is True
+    assert consumer.probe_fn is new
+
+
+def test_patch_transaction_rolls_back_when_binding_is_rejected(monkeypatch):
+    class RejectingTarget:
+        def __init__(self):
+            object.__setattr__(self, "ok", "old")
+
+        def __setattr__(self, name, value):
+            if name == "bad":
+                raise RuntimeError("read-only binding")
+            object.__setattr__(self, name, value)
+
+    target = RejectingTarget()
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+    with (
+        pytest.raises(RuntimeError, match="read-only binding"),
+        _patch_utils.PatchTransaction() as transaction,
+    ):
+        transaction.bind(target, "ok", "new")
+        transaction.bind(target, "bad", 1)
+
+    assert target.ok == "old"
+    assert not hasattr(target, "bad")
+    assert _patch_utils.undo_mark() == 0
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+def test_group_preflight_hook_aborts_before_patch_bindings(
+    monkeypatch, lpu_platform, reset_group
+):
+    consumer = types.ModuleType("vllm._preflight_consumer")
+    old = lambda: "old"  # noqa: E731 - probe identity only
+    consumer.probe_fn = old
+    monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+
+    ran = []
+    ok = types.ModuleType(patches.__name__ + ".fakepatch_ok")
+
+    def patch_ok():
+        ran.append("ok")
+        _patch_utils.rebind({"probe_fn": (old, lambda: "new")})
+
+    ok.patch_ok = patch_ok
+    monkeypatch.setitem(sys.modules, ok.__name__, ok)
+
+    bad = types.ModuleType(patches.__name__ + ".fakepatch_preflight")
+
+    def preflight():
+        if not hasattr(consumer, "missing_api"):
+            raise AttributeError("missing_api")
+
+    bad._preflight = preflight
+    bad.patch_preflight = lambda: ran.append("bad")
+    monkeypatch.setitem(sys.modules, bad.__name__, bad)
+    monkeypatch.setattr(
+        patches,
+        "_PATCH_MODULES",
+        (("fakepatch_ok", "patch_ok"), ("fakepatch_preflight", "patch_preflight")),
+    )
+
+    with pytest.raises(RuntimeError, match="preflight failed") as error:
+        patches.apply_evas_patches()
+    assert isinstance(error.value.__cause__, AttributeError)
+    assert ran == []
+    assert consumer.probe_fn is old
+    assert "fakepatch_preflight" in patches.PATCH_ERRORS
+    assert patches._applied is False
+
+
+def test_platform_compat_step_failure_rolls_back_atomically(monkeypatch):
+    owner = types.SimpleNamespace(first="old")
+
+    def first_step():
+        _patch_utils.bind_attribute(owner, "first", "new")
+        _patch_utils.bind_attribute(owner, "added", 1)
+
+    def second_step():
+        raise RuntimeError("step boom")
+
+    original_steps = set()
+    monkeypatch.setattr(platform_compat, "_STEP_ORDER", ("first", "second"))
+    monkeypatch.setattr(
+        platform_compat,
+        "_STEP_FUNCS",
+        {"first": first_step, "second": second_step},
+    )
+    monkeypatch.setattr(platform_compat, "_STEP_DONE", original_steps)
+    monkeypatch.setattr(platform_compat, "_PATCHED", False)
+    monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
+
+    with pytest.raises(RuntimeError, match="step boom"):
+        platform_compat.patch_platform_compat(steps=("first", "second"))
+
+    assert owner.first == "old"
+    assert not hasattr(owner, "added")
+    assert platform_compat._STEP_DONE is original_steps
+    assert platform_compat._PATCHED is False
+    assert _patch_utils.undo_mark() == 0
+
+
+@pytest.mark.usefixtures("skip_platform_compat")
+def test_group_restores_structured_output_class_binding_and_retries(
+    monkeypatch, lpu_platform, reset_group, install_fake
+):
+    from vllm_fl.dispatch.backends.vendor.evas.patches import structured_output
+
+    fake_name = "vllm.v1.worker.gpu.structured_outputs"
+    fake = install_fake(fake_name)
+
+    class Worker:
+        def apply_grammar_bitmask(self):
+            pass
+
+    original = Worker.apply_grammar_bitmask
+    fake.StructuredOutputsWorker = Worker
+    monkeypatch.setitem(sys.modules, fake_name, fake)
+    consumer = types.ModuleType("vllm._structured_probe")
+    consumer.apply_grammar_bitmask = original
+    monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+    monkeypatch.setattr(structured_output, "_PATCHED", False)
+
+    fail = types.ModuleType(patches.__name__ + ".fakepatch_fail")
+
+    def patch_fail():
+        assert (
+            Worker.apply_grammar_bitmask is structured_output._apply_grammar_bitmask_lpu
+        )
+        raise ValueError("injected late failure")
+
+    fail.patch_fail = patch_fail
+    monkeypatch.setitem(sys.modules, fail.__name__, fail)
+    entry = ("structured_output", "patch_structured_output")
+    monkeypatch.setattr(
+        patches, "_PATCH_MODULES", (entry, ("fakepatch_fail", "patch_fail"))
+    )
+
+    with pytest.raises(RuntimeError, match="aborted at fakepatch_fail") as error:
+        patches.apply_evas_patches()
+    assert isinstance(error.value.__cause__, ValueError)
+    assert Worker.apply_grammar_bitmask is original
+    assert consumer.apply_grammar_bitmask is original
+    assert not structured_output._PATCHED
+    assert not patches._applied
+
+    monkeypatch.setattr(patches, "_PATCH_MODULES", (entry,))
+    patches.apply_evas_patches()
+    assert Worker.apply_grammar_bitmask is structured_output._apply_grammar_bitmask_lpu
+    assert consumer.apply_grammar_bitmask is Worker.apply_grammar_bitmask
+    assert structured_output._PATCHED
+    assert patches._applied
 
 
 @pytest.mark.usefixtures("skip_platform_compat")
@@ -510,3 +744,37 @@ def test_uva_compat_rolls_back_when_a_later_module_rejects_rebinding(monkeypatch
     assert platform_utils.is_uva_available is original_uva
     assert probe.is_uva_available is original_uva
     assert not hasattr(platform_utils, "_fl_lpu_uva_patched")
+
+
+def test_patch_registry_matches_patch_functions():
+    excluded = {
+        "__init__",
+        "_patch_utils",
+        "platform_compat",
+        "uva_compat",
+    }
+    patch_dir = Path(patches.__file__).parent
+    entries = list(patches._PATCH_MODULES)
+    assert len(entries) == len(set(entries))
+    assert not ({name for name, _ in entries} & excluded)
+    for module_name, function_name in entries:
+        path = patch_dir / f"{module_name}.py"
+        assert path.is_file()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        functions = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert function_name in functions
+    discovered = set()
+    for path in patch_dir.glob("*.py"):
+        if path.stem in excluded:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and node.name.startswith("patch_"):
+                discovered.add((path.stem, node.name))
+    assert set(entries) == discovered

@@ -15,7 +15,7 @@ lowers int64 scalar loads, and re-run the contract probe.
 
 from __future__ import annotations
 
-from ._patch_utils import record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
 
@@ -62,8 +62,10 @@ def patch_buffer_writes() -> None:
     if buffer_utils.StagedWriteTensor.apply_write is _apply_write:
         globals()["_PATCHED"] = True
         return
-    record_binding(buffer_utils.StagedWriteTensor, "apply_write")
-    buffer_utils.StagedWriteTensor.apply_write = _apply_write
-    record_binding(buffer_utils.FusedStagedWriter, "apply")
-    buffer_utils.FusedStagedWriter.apply = _fused_apply
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[
+            (buffer_utils.StagedWriteTensor, "apply_write", _apply_write),
+            (buffer_utils.FusedStagedWriter, "apply", _fused_apply),
+        ],
+    )

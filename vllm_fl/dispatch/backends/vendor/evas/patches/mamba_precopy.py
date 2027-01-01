@@ -15,7 +15,7 @@ Triton backend lowers its int64 scalar loads, and re-run the contract probe.
 
 from __future__ import annotations
 
-from ._patch_utils import record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
 
@@ -251,22 +251,37 @@ def patch_mamba_precopy() -> None:
     if MambaSpecDecodeGPUContext.run_fused_precopy is run_fused_precopy:
         globals()["_PATCHED"] = True
         return
-    MambaSpecDecodeGPUContext._evas_original_init = (
-        MambaSpecDecodeGPUContext.initialize_from_forward_context
-    )
-    record_binding(MambaSpecDecodeGPUContext, "initialize_from_forward_context")
-    MambaSpecDecodeGPUContext.initialize_from_forward_context = _init_with_plan
-    record_binding(MambaSpecDecodeGPUContext, "run_fused_precopy")
-    MambaSpecDecodeGPUContext.run_fused_precopy = run_fused_precopy
+    bindings = [
+        (
+            MambaSpecDecodeGPUContext,
+            "_evas_original_init",
+            MambaSpecDecodeGPUContext.initialize_from_forward_context,
+        ),
+        (
+            MambaSpecDecodeGPUContext,
+            "initialize_from_forward_context",
+            _init_with_plan,
+        ),
+        (MambaSpecDecodeGPUContext, "run_fused_precopy", run_fused_precopy),
+    ]
     original_aligned = getattr(
         MambaSpecDecodeGPUContext, "compute_aligned_state_indices", None
     )
     if original_aligned is not None and (
         original_aligned is not _compute_aligned_state_indices
     ):
-        MambaSpecDecodeGPUContext._evas_original_compute_aligned = original_aligned
-        record_binding(MambaSpecDecodeGPUContext, "compute_aligned_state_indices")
-        MambaSpecDecodeGPUContext.compute_aligned_state_indices = (
-            _compute_aligned_state_indices
+        bindings.extend(
+            [
+                (
+                    MambaSpecDecodeGPUContext,
+                    "_evas_original_compute_aligned",
+                    original_aligned,
+                ),
+                (
+                    MambaSpecDecodeGPUContext,
+                    "compute_aligned_state_indices",
+                    _compute_aligned_state_indices,
+                ),
+            ]
         )
-    globals()["_PATCHED"] = True
+    install_shim(globals(), bindings=bindings)

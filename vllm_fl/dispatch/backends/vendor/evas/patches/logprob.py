@@ -8,18 +8,12 @@ bool-like, got i8), and V2 warmup compiles the logprob path even though the
 warmup request itself asks for none -- the decode step does set ``logprobs=5``,
 so the failure lands at engine startup.
 
-The replacements keep the upstream shape and dtype contract:
+Compute the maximum and log-sum-exp in fp32 for a single rounding path.
+Gather only requested logits, avoiding a full logprob matrix. Top-k scoring
+supports sampled and custom ids with padding and a validity mask.
 
-* ``compute_token_logprobs`` -- fp32 max, fp32 log-sum-exp, gather at the
-  requested ids; the full ``[batch, vocab]`` logprob tensor is still never
-  materialised.
-* ``compute_topk_scores`` -- same fast path (sampled token + top-k ids) and
-  same custom-token-id path, including the padded column matrix and its
-  validity mask.
-* token ranks -- one comparison-and-count per row.
-
-The max in the first pass is taken in fp32 rather than in the logits dtype;
-that is at least as accurate as the kernel and keeps a single rounding path.
+Restore condition: reinstall the upstream logprob kernels once the EVAS Triton
+backend compiles them, and re-run the contract probe.
 """
 
 from __future__ import annotations
@@ -28,7 +22,8 @@ import torch
 
 from vllm.v1.outputs import LogprobsTensors
 
-from ._patch_utils import is_patched, mark_patched, rebind, record_binding
+from ._patch_utils import is_patched
+from ._torch_shim import install_shim
 
 
 def compute_token_logprobs(
@@ -139,9 +134,7 @@ def compute_topk_scores(
             scores = compute_token_logprobs(logits, logprob_token_ids)
         scores = scores.masked_fill(~valid_mask, float("-inf"))
 
-    # int32 accumulator: counts fit int32 by construction and the result is
-    # cast to int64 for the rank dtype; the explicit dtype also avoids relying
-    # on a bool reduce default dtype.
+    # Count in int32 to avoid implicit bool promotion, then return int64 ranks.
     token_ranks = (
         (logits >= sampled_token_ids.unsqueeze(-1))
         .sum(dim=-1, dtype=torch.int32)
@@ -188,8 +181,10 @@ def get_prompt_logprobs_token_ids(
 
 def patch_logprob() -> None:
     """Install the torch logprob paths (idempotent)."""
-    from vllm.v1.worker.gpu.sample import logprob as module
-    from vllm.v1.worker.gpu.sample import prompt_logprob as prompt_module
+    from vllm.v1.worker.gpu.sample import (
+        logprob as module,
+        prompt_logprob as prompt_module,
+    )
 
     original_token = module.compute_token_logprobs
     if is_patched(original_token, "_evas_torch"):
@@ -197,22 +192,28 @@ def patch_logprob() -> None:
 
     original_topk = module.compute_topk_scores
     original_prompt = prompt_module.get_prompt_logprobs_token_ids
-    mark_patched(compute_token_logprobs, "_evas_torch")
-    mark_patched(compute_topk_scores, "_evas_torch")
-    mark_patched(get_prompt_logprobs_token_ids, "_evas_torch")
-    record_binding(module, "compute_token_logprobs")
-    module.compute_token_logprobs = compute_token_logprobs
-    record_binding(module, "compute_topk_scores")
-    module.compute_topk_scores = compute_topk_scores
-    record_binding(prompt_module, "get_prompt_logprobs_token_ids")
-    prompt_module.get_prompt_logprobs_token_ids = get_prompt_logprobs_token_ids
-    rebind(
-        {
+    install_shim(
+        globals(),
+        bindings=[
+            (module, "compute_token_logprobs", compute_token_logprobs),
+            (module, "compute_topk_scores", compute_topk_scores),
+            (
+                prompt_module,
+                "get_prompt_logprobs_token_ids",
+                get_prompt_logprobs_token_ids,
+            ),
+        ],
+        markers=[
+            (compute_token_logprobs, "_evas_torch"),
+            (compute_topk_scores, "_evas_torch"),
+            (get_prompt_logprobs_token_ids, "_evas_torch"),
+        ],
+        replacements={
             "compute_token_logprobs": (original_token, compute_token_logprobs),
             "compute_topk_scores": (original_topk, compute_topk_scores),
             "get_prompt_logprobs_token_ids": (
                 original_prompt,
                 get_prompt_logprobs_token_ids,
             ),
-        }
+        },
     )

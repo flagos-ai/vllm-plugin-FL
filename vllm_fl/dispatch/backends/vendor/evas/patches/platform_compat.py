@@ -16,34 +16,12 @@ from typing import Any
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import PatchTransaction, bind_attribute, is_patched, mark_patched
 
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
 _STEP_DONE: set[str] = set()
-
-# Opt-in dropped-event audit (same contract as 0.3: one line per call site).
-_AUDIT_ON = False
-
-
-def _note_dropped_event(op: str, stream: Any = None) -> None:
-    if not _AUDIT_ON:
-        return
-    frame = sys._getframe(2)
-    site = f"{frame.f_code.co_filename}:{frame.f_lineno}:{op}"
-    if site in _DROPPED_SITES:
-        return
-    _DROPPED_SITES.add(site)
-    logger.warning(
-        "[lpu-event] dropped %s() (stream=%r); a later synchronize() must "
-        "provide the device-wide barrier",
-        op,
-        stream,
-    )
-
-
-_DROPPED_SITES: set[str] = set()
 
 
 def _step_ready(name: str, installed: bool) -> bool:
@@ -60,8 +38,7 @@ def _is_wrapper(fn, marker: str) -> bool:
 
 
 def _set_binding(obj: Any, name: str, value: Any) -> None:
-    record_binding(obj, name)
-    setattr(obj, name, value)
+    bind_attribute(obj, name, value)
 
 
 # ---- device_properties ----
@@ -79,14 +56,6 @@ def _platform_device_properties() -> None:
 
 
 # ---- events ----
-
-
-def _event_err_match(exc: RuntimeError) -> bool:
-    msg = str(exc)
-    return (
-        "doesn't support synchronizing events" in msg
-        or "operation not supported" in msg
-    )
 
 
 def _patch_event_synchronize() -> None:
@@ -294,8 +263,7 @@ def _platform_accelerator_memory() -> None:
         "get_memory_info",
         lambda device=None: torch.lpu.mem_get_info(device),
     )
-    record_binding(sys.modules[__name__], "_MEMORY_PATCHED")
-    globals()["_MEMORY_PATCHED"] = True
+    _set_binding(sys.modules[__name__], "_MEMORY_PATCHED", True)
     _STEP_DONE.add("accelerator_memory")
 
 
@@ -479,11 +447,14 @@ def patch_platform_compat(steps=None) -> None:
         )
     # Step helpers mutate this set in place. Keep the original for undo.
     mod = sys.modules[__name__]
-    record_binding(mod, "_STEP_DONE")
-    _STEP_DONE = _STEP_DONE.copy()
-    for name in _STEP_ORDER:
-        if name in wanted:
-            _STEP_FUNCS[name]()
-    if steps is None:
-        record_binding(mod, "_PATCHED")
-        globals()["_PATCHED"] = all(name in _STEP_DONE for name in _STEP_ORDER)
+    with PatchTransaction():
+        _set_binding(mod, "_STEP_DONE", _STEP_DONE.copy())
+        for name in _STEP_ORDER:
+            if name in wanted:
+                _STEP_FUNCS[name]()
+        if steps is None:
+            _set_binding(
+                mod,
+                "_PATCHED",
+                all(name in _STEP_DONE for name in _STEP_ORDER),
+            )

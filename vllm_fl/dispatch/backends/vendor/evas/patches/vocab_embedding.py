@@ -15,7 +15,7 @@ import torch
 
 from vllm.model_executor.layers import vocab_parallel_embedding as _vpe_mod
 
-from ._patch_utils import record_binding
+from ._patch_utils import bind_attribute
 
 _ORIG_GET_MASKED = None
 _PATCHED = False
@@ -182,6 +182,9 @@ def patch_vocab_embedding() -> None:
     if _PATCHED:
         return
     _ORIG_GET_MASKED = _vpe_mod.get_masked_input_and_mask
-    record_binding(_vpe_mod, "get_masked_input_and_mask")
-    _vpe_mod.get_masked_input_and_mask = _lpu_get_masked_input_and_mask
+    bind_attribute(
+        _vpe_mod,
+        "get_masked_input_and_mask",
+        _lpu_get_masked_input_and_mask,
+    )
     globals()["_PATCHED"] = True

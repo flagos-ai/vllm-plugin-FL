@@ -38,7 +38,7 @@ import logging
 
 import torch
 
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched
 
 logger = logging.getLogger(__name__)
 
@@ -179,8 +179,7 @@ def _install_qwen3_vl(module) -> bool:
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
     mark_patched(fast_pos_embed_interpolate, "_lpu_device_pos_embed")
-    record_binding(cls, "fast_pos_embed_interpolate")
-    cls.fast_pos_embed_interpolate = fast_pos_embed_interpolate
+    bind_attribute(cls, "fast_pos_embed_interpolate", fast_pos_embed_interpolate)
     return True
 
 

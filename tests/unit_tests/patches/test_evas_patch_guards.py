@@ -14,7 +14,8 @@ from vllm_fl.dispatch.backends.vendor.evas.patches import (
 )
 
 
-def _install_fake(monkeypatch, name, **attrs):
+def _install_fake_module_tree(monkeypatch, name, **attrs):
+    """Install a module and its parent packages in ``sys.modules``."""
     parts = name.split(".")
     parent = None
     for index, part in enumerate(parts, start=1):
@@ -35,9 +36,18 @@ def _install_fake(monkeypatch, name, **attrs):
     return parent
 
 
-def test_causal_conv1d_rejects_unsupported_rotation_args(monkeypatch):
-    _install_fake(
-        monkeypatch,
+@pytest.fixture
+def install_fake(monkeypatch):
+    """Return a helper that installs fake modules into ``sys.modules``."""
+
+    def install(name, **attrs):
+        return _install_fake_module_tree(monkeypatch, name, **attrs)
+
+    return install
+
+
+def test_causal_conv1d_rejects_unsupported_rotation_args(monkeypatch, install_fake):
+    install_fake(
         "vllm.model_executor.layers.mamba.ops.causal_conv1d",
         PAD_SLOT_ID=-1,
         NULL_BLOCK_ID=0,
@@ -65,10 +75,9 @@ def test_causal_conv1d_rejects_unsupported_rotation_args(monkeypatch):
         update(object(), None, None, num_accepted_tokens=rotation)
 
 
-def test_causal_conv1d_requires_provider_on_lpu(monkeypatch):
+def test_causal_conv1d_requires_provider_on_lpu(monkeypatch, install_fake):
     sentinel = object()
-    _install_fake(
-        monkeypatch,
+    install_fake(
         "vllm.model_executor.layers.mamba.ops.causal_conv1d",
         PAD_SLOT_ID=-1,
         NULL_BLOCK_ID=0,
@@ -92,7 +101,7 @@ def test_causal_conv1d_requires_provider_on_lpu(monkeypatch):
     assert update(cpu_x, None, None) is sentinel
 
 
-def test_copy_to_gpu_skips_readback_during_capture(monkeypatch):
+def test_copy_to_gpu_skips_readback_during_capture(monkeypatch, install_fake):
     capturing = [True]
     readbacks = []
 
@@ -111,7 +120,7 @@ def test_copy_to_gpu_skips_readback_during_capture(monkeypatch):
     )
     fake_torch.equal = lambda lhs, rhs: readbacks.append((lhs, rhs)) or True
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    _install_fake(monkeypatch, "vllm.logger", init_logger=lambda name: None)
+    install_fake("vllm.logger", init_logger=lambda name: None)
 
     class Device:
         type = "lpu"
@@ -140,7 +149,7 @@ def test_copy_to_gpu_skips_readback_during_capture(monkeypatch):
             self.gpu = gpu_view
             self.cpu = cpu_view
 
-    _install_fake(monkeypatch, "vllm.v1.utils", CpuGpuBuffer=CpuGpuBuffer)
+    install_fake("vllm.v1.utils", CpuGpuBuffer=CpuGpuBuffer)
     monkeypatch.setattr(_patch_utils, "_UNDO_LOG", [])
     mark = _patch_utils.undo_mark()
     try:

@@ -1,11 +1,12 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""CPU contracts for EVAS attention backend capability declarations."""
+"""CPU contracts for EVAS attention backend capability declarations and selection."""
 
 import pytest
 import torch
 
 from vllm.v1.attention.backend import AttentionType, MultipleOf
 
+from vllm_fl.dispatch.backends.vendor.evas import evas
 from vllm_fl.dispatch.backends.vendor.evas.impl.attention.attention import (
     EvasAttentionBackend,
     EvasAttentionBackendImpl,
@@ -93,3 +94,26 @@ def test_impl_rejects_unsupported_attention_type():
         AttentionType.ENCODER_ONLY,
     ):
         EvasAttentionBackendImpl(**_impl_kwargs(attn_type=attn_type))
+
+
+@pytest.fixture
+def backend(monkeypatch):
+    # The enum-slot registration is covered by its own path; keep this probe
+    # isolated from the vLLM registry.
+    monkeypatch.setattr(evas, "register_attention_backends", lambda: None)
+    return evas.EvasBackend()
+
+
+def test_gqa_selection_returns_evas_attention(backend):
+    path = backend.attention_backend()
+    assert path.endswith("attention.EvasAttentionBackend")
+
+
+def test_mla_selection_is_rejected(backend):
+    with pytest.raises(ValueError, match="MLA attention is not supported"):
+        backend.attention_backend(use_mla=True)
+
+
+def test_sparse_without_mla_is_rejected(backend):
+    with pytest.raises(ValueError, match="use_sparse"):
+        backend.attention_backend(use_sparse=True)

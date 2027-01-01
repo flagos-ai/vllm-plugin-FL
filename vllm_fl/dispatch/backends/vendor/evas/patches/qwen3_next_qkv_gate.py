@@ -20,7 +20,7 @@ import logging
 import torch
 
 from ..local.double_die import is_double_die_enabled
-from ._patch_utils import is_patched, mark_patched, record_binding
+from ._patch_utils import bind_attribute, is_patched, mark_patched
 
 logger = logging.getLogger(__name__)
 
@@ -173,8 +173,7 @@ def patch_qwen3_next_qkv_gate() -> None:
         return orig(self, qkv, positions)
 
     mark_patched(_lpu_project_qkv_gate, "_lpu_qkv_gate_patched")
-    record_binding(Qwen3NextAttention, "_project_qkv_gate")
-    Qwen3NextAttention._project_qkv_gate = _lpu_project_qkv_gate
+    bind_attribute(Qwen3NextAttention, "_project_qkv_gate", _lpu_project_qkv_gate)
     globals()["_PATCHED"] = True
     logger.info(
         "EVAS capture-safe QKV+gate split installed on Qwen3NextAttention"

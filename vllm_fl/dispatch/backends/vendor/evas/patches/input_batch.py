@@ -5,13 +5,16 @@
 batch with Triton kernels that the LPU compiler rejects.  Everything they touch
 is request-scale metadata, so the index math runs on the host and only the
 slices that actually change are moved.
+
+Restore condition: reinstall the upstream input-batch kernels once the EVAS
+Triton backend compiles them, and re-run the contract probe.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
 
@@ -270,8 +273,8 @@ def patch_input_batch() -> None:
     replacements = {
         name: (getattr(_input_batch, name), fn) for name, fn in _REPLACEMENTS.items()
     }
-    for name, (_, fn) in replacements.items():
-        record_binding(_input_batch, name)
-        setattr(_input_batch, name, fn)
-    rebind(replacements)
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[(_input_batch, name, fn) for name, (_, fn) in replacements.items()],
+        replacements=replacements,
+    )

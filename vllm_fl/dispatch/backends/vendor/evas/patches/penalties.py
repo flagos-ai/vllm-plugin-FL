@@ -7,6 +7,9 @@ pass is rebuilt from aten ops on the device: it keeps the logits on the LPU
 instead of copying each vocabulary row to the host and back.  ``bincount``
 still builds the initial per-request statistics on the host because it runs
 only for newly added requests.
+
+Restore condition: reinstall the upstream penalties kernels once the EVAS
+Triton backend compiles them, and re-run the contract probe.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from ._patch_utils import rebind, record_binding
+from ._torch_shim import install_shim
 
 _PATCHED = False
 
@@ -133,9 +136,11 @@ def patch_penalties() -> None:
         "bincount": (_penalties.bincount, bincount),
         "apply_penalties": (_penalties.apply_penalties, apply_penalties),
     }
-    record_binding(_penalties, "bincount")
-    _penalties.bincount = bincount
-    record_binding(_penalties, "apply_penalties")
-    _penalties.apply_penalties = apply_penalties
-    rebind(replacements)
-    globals()["_PATCHED"] = True
+    install_shim(
+        globals(),
+        bindings=[
+            (_penalties, "bincount", bincount),
+            (_penalties, "apply_penalties", apply_penalties),
+        ],
+        replacements=replacements,
+    )

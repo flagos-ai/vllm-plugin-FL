@@ -1,14 +1,14 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
-"""Route bare 2-D GEMM to the FlagGems evas Triton mm kernel on LPU.
+"""Route LPU GEMM to FlagGems Triton kernels because native 2-D GEMM is wrong.
 
-The native path is numerically wrong; ``torch.bmm`` goes to the FlagGems bmm
-kernel, and einsum stays only as the import-failure fallback.
+2-D products use ``mm``/``mm_out``. Batched 3-D products use ``bmm`` above a
+size gate (small ones use ``einsum``) and ``bmm_out`` when ``out`` is passed.
 """
 
 import torch
 import torch.nn.functional as _F
 
-from ._patch_utils import record_binding
+from ._patch_utils import bind_attribute
 
 _PATCHED = False
 _ORIG_LINEAR = None
@@ -25,13 +25,7 @@ _FG_MM_OUT = None
 
 
 def _on_lpu(*tensors: torch.Tensor) -> bool:
-    """Whether every operand lives on LPU.
-
-    The patched entries are process-wide, so a CPU-side call (a unit test, a
-    host reference, an offload path) must not reach the kernels: the kernel
-    would raise on the non-LPU tensor and latch the whole process onto the
-    einsum fallback.
-    """
+    """Keep non-LPU callers (CPU tests, host refs, offload) on original paths."""
     return all(t.device.type == "lpu" for t in tensors)
 
 
@@ -150,13 +144,7 @@ _huge_weight_warned = False
 
 
 def _warn_huge_linear_weight(weight: torch.Tensor) -> None:
-    """Warn once when a linear weight crosses the LPU view-materialization limit.
-
-    Past 1.5 GiB, a view sub-read of the parent makes LPU materialize the
-    whole parent per call: still correct, but the direct-view path stops being
-    cheap. The largest weight in the tree (GLM-5.2 lm_head, ~1.45 GiB) stays
-    below it, so this is a tripwire, not a fallback.
-    """
+    """Warn once past 1.5 GiB, where a view sub-read materializes the whole parent."""
     if _huge_weight_warned:
         return
     nbytes = weight.numel() * weight.element_size()
@@ -173,46 +161,31 @@ def _warn_huge_linear_weight(weight: torch.Tensor) -> None:
 
 
 def _einsum_linear(input: torch.Tensor, weight: torch.Tensor, bias=None):
-    """Drop-in replacement for torch.nn.functional.linear on LPU.
+    """Route LPU ``F.linear`` to FlagGems ``mm`` instead of native mm/addmm.
 
-    The 2D hot path goes through the FlagGems evas Triton mm on the weight's
-    [K, N] transpose view (no copy). Batched (N-D input + 2D weight) and
-    per-batch-weight (N-D input + N-D weight) cases keep a local einsum: they
-    are not on the model forward and flag_gems.mm is 2D-only. None of these
-    paths may land on LPU's broken native mm/addmm (NaN / "addmm expected self
-    and other matched shape").
-
-    When a TorchFunctionMode is active (e.g. io_dumper), delegate to the
-    original F.linear so the mode can intercept it.
+    N-D inputs with a shared 2-D weight are flattened to 2-D; N-D inputs with
+    same-rank N-D weights use local ``einsum``; non-LPU calls, an active
+    TorchFunctionMode or mismatched-rank shapes use the original ``F.linear``.
     """
     if torch._C._is_torch_function_mode_enabled():
         return _ORIG_LINEAR(input, weight, bias)
-    # The rebind is process-wide; a CPU/other-device call must keep the
-    # original semantics (einsum only fixes LPU's broken native GEMM).
     if not _on_lpu(input, weight):
         return _ORIG_LINEAR(input, weight, bias)
-    # An empty batch has no rows to split: the batched path below divides by
-    # m*k, and the LPU kernels have nothing to launch.  Return the correctly
-    # shaped empty result instead (native linear is safe here -- no compute).
+    # Empty batch: shape-only allocation needs no kernel launch.
     if input.numel() == 0:
         out = input.new_empty((*input.shape[:-1], weight.shape[0]))
         if bias is not None:
             out = out + bias
         return out
     if input.dim() == 2 and weight.dim() == 2:
-        # [M, K] @ [N, K]^T -> [M, N] through the FlagGems evas Triton GEMM.
-        # The kernel is stride-aware, so the [K, N] transpose view is consumed
-        # directly: no transposed copy, no column slabs, one launch per linear.
+        # Kernel consumes the stride-aware transpose view without copying.
         _warn_huge_linear_weight(weight)
         out = _fg_mm(input, weight.t())
         if bias is not None:
             out = out + bias
         return out
     if input.dim() >= 3 and weight.dim() == 2:
-        # Batched linear with a shared weight: [*, K] @ [N, K]^T -> [*, N].
-        # Flatten leading dims into 2-D and reuse the 2-D flag_gems.mm fast
-        # path so ViT projections (qkv/proj/mlp/merger) run on dual-die Triton
-        # instead of 3-D torch.einsum.
+        # Flatten leading dims to reuse the 2-D mm path (e.g. ViT projections).
         orig_shape = input.shape
         k = orig_shape[-1]
         n = weight.shape[0]
@@ -220,36 +193,25 @@ def _einsum_linear(input: torch.Tensor, weight: torch.Tensor, bias=None):
         out_2d = _einsum_linear(inp_2d, weight, bias)
         return out_2d.reshape(*orig_shape[:-1], n)
     if input.dim() == weight.dim() and input.dim() >= 3:
-        # Per-batch weights: [B, M, K] @ [B, N, K] -> [B, M, N].
+        # Per-batch weights: bmk, bnk -> bmn.
         orig_shape = input.shape
         m, k = orig_shape[-2], orig_shape[-1]
         b = input.numel() // (m * k)
         inp = input.reshape(b, m, k)
         wt = weight.reshape(b, weight.shape[-2], weight.shape[-1])
-        # bmk, bnk -> bmn
         out = torch.einsum("bmk,bnk->bmn", inp, wt)
         out = out.reshape(*orig_shape[:-2], m, weight.shape[-2])
         if bias is not None:
             out = out + bias
         return out
-    # Truly exotic shapes (e.g. mismatched batched dims) — preserve shape
-    # semantics via the original implementation rather than guessing. This may
-    # be wrong on LPU, but such cases do not occur in the model forward.
     return _ORIG_LINEAR(input, weight, bias)
 
 
 def _einsum_matmul(*args, **kwargs):
-    """Route torch.matmul through the FlagGems evas Triton GEMMs on LPU.
+    """Route LPU 2-D ``matmul`` to ``mm`` and same-batch 3-D to gated ``bmm``.
 
-    2D x 2D goes to flag_gems.mm. 3D x 3D with the same batch dimension is
-    exactly bmm, so it goes to the same gate as ``_einsum_bmm``
-    (flag_gems.bmm when large, einsum when small); batched matmul with
-    broadcasting batch dims, mixed 2D/3D operands and higher ranks stay on the
-    original torch.matmul, whose native path is unverified for them.
-
-    When a TorchFunctionMode is active (e.g. io_dumper), delegate to the
-    original torch.matmul so the mode can intercept it.  The patched
-    inline function would otherwise bypass the __torch_function__ protocol.
+    Non-LPU calls, an active TorchFunctionMode, broadcasting batch dims,
+    mixed-rank and higher-rank inputs use the original ``torch.matmul``.
     """
     if torch._C._is_torch_function_mode_enabled():
         return _ORIG_MATMUL(*args, **kwargs)
@@ -263,10 +225,8 @@ def _einsum_matmul(*args, **kwargs):
     ):
         a, b = args
         if a.dim() == 2 and b.dim() == 2:
-            # B is [K, N] — flag_gems.mm expects exactly that layout.
             return _fg_mm(a, b)
         if a.dim() == 3 and b.dim() == 3 and a.shape[0] == b.shape[0]:
-            # Same batch dim = bmm semantics; share its gate and fail-safe.
             batch, m, k = a.shape
             n = b.shape[-1]
             if _use_triton_bmm(batch, m, k, n):
@@ -276,33 +236,19 @@ def _einsum_matmul(*args, **kwargs):
 
 
 def _orig_mm(input, mat2, out=None, out_dtype=None):
-    """Call the saved ``torch.mm`` with the kwargs it actually accepts.
-
-    torch 2.11 raises when ``out_dtype=None`` is passed explicitly, so the
-    delegating paths must omit the kwarg rather than forward the default.
-    """
+    """Call saved ``torch.mm`` omitting ``out_dtype`` when None (torch 2.11 raises)."""
     if out_dtype is None:
         return _ORIG_MM(input, mat2, out=out)
     return _ORIG_MM(input, mat2, out=out, out_dtype=out_dtype)
 
 
 def _einsum_mm(input: torch.Tensor, mat2: torch.Tensor, *, out=None, out_dtype=None):
-    """Route torch.mm through the FlagGems evas Triton GEMM on LPU.
+    """Route LPU 2-D ``torch.mm`` to FlagGems ``mm``/``mm_out``.
 
-    ``out`` goes through ``flag_gems.mm_out`` so the EVAS out-tensor contract
-    (resize of empty/wrong-shaped out, non-contiguous staging, dtype/device
-    checks, overlap rejection, alias safety) lives in FlagGems instead of a
-    local ``out.copy_``.  A ``flag_gems.mm_out`` import failure falls back to
-    the staged result with the same resize-before-copy behavior.
-
-    ``out_dtype`` (torch 2.11 mm API, e.g. the DSV4 compressor's
-    ``torch.mm(..., out_dtype=torch.float32)``) asks for the accumulation to
-    be written at that precision.  Casting a bf16/fp16 result afterwards
-    rounds twice (the Triton kernel writes ``C.dtype``); the evas mm kernel
-    already accumulates in fp32 and writes the operands' promoted dtype, so
-    upcasting the operands to fp32 when a wider output is requested keeps the
-    single-rounding contract (bf16 ``1 + 2^-8`` stays ``1.00390625`` instead
-    of collapsing to ``1.0``).
+    For bf16/fp16 operands with ``out_dtype=torch.float32``, upcast to fp32
+    before ``mm`` so accumulation rounds once into the wider output (casting
+    after ``mm`` would round twice). Non-LPU calls, an active TorchFunctionMode
+    and non-2-D inputs use the original ``torch.mm``.
     """
     if torch._C._is_torch_function_mode_enabled():
         return _orig_mm(input, mat2, out=out, out_dtype=out_dtype)
@@ -339,15 +285,12 @@ def _einsum_mm(input: torch.Tensor, mat2: torch.Tensor, *, out=None, out_dtype=N
 
 
 def _einsum_bmm(input: torch.Tensor, mat2: torch.Tensor, *, out=None):
-    """Route torch.bmm for 3D x 3D on LPU.
+    """Route LPU 3-D ``bmm`` to FlagGems ``bmm``/``bmm_out``.
 
-    Batched or wide products without ``out`` go through the FlagGems evas
-    Triton bmm kernel (flag_gems.bmm); small ones stay on einsum, which was
-    measurably faster there.  With ``out`` the call goes through
-    ``flag_gems.bmm_out`` so the EVAS out-tensor contract is shared with
-    FlagGems.  Neither the LPU native kernel nor the einsum-only safety net is
-    left on the path: the native kernel is the ~80x slow one and einsum pays
-    per batch, which is what made this worth wiring.
+    Without ``out``, products above the size gate use ``bmm`` and small ones
+    use ``einsum``; with ``out`` the call goes to ``bmm_out`` (or staged result
+    if import failed). Non-LPU calls, an active TorchFunctionMode and non-3-D
+    inputs use the original ``torch.bmm``.
     """
     if torch._C._is_torch_function_mode_enabled():
         return _ORIG_BMM(input, mat2, out=out)
@@ -366,15 +309,7 @@ def _einsum_bmm(input: torch.Tensor, mat2: torch.Tensor, *, out=None):
 
 
 def patch_gemm() -> None:
-    """Replace LPU's broken 2D GEMM with the FlagGems evas Triton mm path.
-
-    Patches F.linear, torch.matmul, torch.mm, and torch.bmm.  The first three
-    are on the model hot path and route through ``_fg_mm`` (flag_gems.mm, with
-    a local einsum only as the fail-safe); torch.bmm routes through
-    ``_fg_bmm`` (flag_gems.bmm) for batched or wide products and keeps einsum
-    for small ones.  Calls with ``out=`` go through ``flag_gems.mm_out`` /
-    ``flag_gems.bmm_out`` for the shared EVAS out-tensor contract.
-    """
+    """Rebind ``F.linear`` and ``torch.matmul``/``mm``/``bmm`` to the LPU GEMM paths."""
     global _ORIG_LINEAR, _ORIG_MATMUL, _ORIG_MM, _ORIG_BMM
     if _PATCHED:
         return
@@ -382,12 +317,8 @@ def patch_gemm() -> None:
     _ORIG_MATMUL = torch.matmul
     _ORIG_MM = torch.mm
     _ORIG_BMM = torch.bmm
-    record_binding(_F, "linear")
-    _F.linear = _einsum_linear
-    record_binding(torch, "matmul")
-    torch.matmul = _einsum_matmul
-    record_binding(torch, "mm")
-    torch.mm = _einsum_mm
-    record_binding(torch, "bmm")
-    torch.bmm = _einsum_bmm
+    bind_attribute(_F, "linear", _einsum_linear)
+    bind_attribute(torch, "matmul", _einsum_matmul)
+    bind_attribute(torch, "mm", _einsum_mm)
+    bind_attribute(torch, "bmm", _einsum_bmm)
     globals()["_PATCHED"] = True
