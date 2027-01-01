@@ -48,6 +48,8 @@ op_backends:
     - reference
   grouped_moe_experts:
     - vendor:ascend
+  w8a8_dynamic_per_token_linear:
+    - vendor:ascend
   w8a8_moe_experts:
     - vendor:ascend
     - flagos

@@ -161,18 +161,47 @@ def _ascend_w8a8_grouped_experts(
     if tokens == 0:
         return hidden_states.new_empty((0, w2.shape[1]))
 
-    local_ids = _local_expert_ids(topk_ids, expert_map).flatten()
-    routed_rows = torch.where((local_ids >= 0) & (local_ids < w1.shape[0]))[0]
-    routed = hidden_states.new_zeros((tokens * top_k, w2.shape[1]))
-    if routed_rows.numel() == 0:
-        return routed.view(tokens, top_k, w2.shape[1]).sum(dim=1)
+    # Native routing keeps the number of expanded rows fixed for graph
+    # replay. The portable path also supports input-side router weights.
+    fixed_routes = not apply_router_weight_on_input and all(
+        callable(getattr(torch_npu, op, None))
+        for op in ("npu_moe_init_routing_v2", "npu_moe_token_unpermute")
+    )
+    if fixed_routes:
+        from vllm_fl.dispatch.backends.vendor.ascend.impl.fused_moe import (
+            _prepare_native_routes,
+        )
 
-    expert_ids, order = torch.sort(local_ids[routed_rows])
-    routed_rows = routed_rows[order]
-    counts = torch.bincount(expert_ids.long(), minlength=w1.shape[0]).to(torch.int64)
-    # The modular prepare stage has already applied input-side router weights.
-    expanded = hidden_states[routed_rows // top_k].contiguous()
-    route_weights = topk_weights.flatten()[routed_rows].to(hidden_states.dtype)
+        local_ids = _local_expert_ids(topk_ids, expert_map)
+        inputs, ids, probabilities = _prepare_native_routes(
+            hidden_states, local_ids, topk_weights, w1.shape[0]
+        )
+        expanded, row_indices, counts, _ = torch_npu.npu_moe_init_routing_v2(
+            inputs,
+            ids,
+            active_num=tokens * top_k,
+            expert_num=w1.shape[0],
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, w1.shape[0]],
+            quant_mode=-1,
+        )
+        counts = counts.to(torch.int64)
+    else:
+        local_ids = _local_expert_ids(topk_ids, expert_map).flatten()
+        routed_rows = torch.where((local_ids >= 0) & (local_ids < w1.shape[0]))[0]
+        routed = hidden_states.new_zeros((tokens * top_k, w2.shape[1]))
+        if routed_rows.numel() == 0:
+            return routed.view(tokens, top_k, w2.shape[1]).sum(dim=1)
+
+        expert_ids, order = torch.sort(local_ids[routed_rows])
+        routed_rows = routed_rows[order]
+        counts = torch.bincount(expert_ids.long(), minlength=w1.shape[0]).to(
+            torch.int64
+        )
+        # The modular prepare stage has already applied input-side router weights.
+        expanded = hidden_states[routed_rows // top_k].contiguous()
+        route_weights = topk_weights.flatten()[routed_rows].to(hidden_states.dtype)
 
     def quantized_grouped_matmul(
         value: torch.Tensor,
@@ -201,6 +230,12 @@ def _ascend_w8a8_grouped_experts(
         else torch_npu.npu_swiglu(gate_up, dim=-1)
     )
     expert_output = quantized_grouped_matmul(activated, w2, w2_scale, w2_bias)
+    if fixed_routes:
+        return torch_npu.npu_moe_token_unpermute(
+            permuted_tokens=expert_output,
+            sorted_indices=row_indices.abs(),
+            probs=probabilities,
+        )
     if not apply_router_weight_on_input:
         expert_output = (
             expert_output.float() * route_weights.float().unsqueeze(-1)

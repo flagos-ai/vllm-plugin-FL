@@ -34,6 +34,34 @@ def _grouped_moe_experts(*args, **kwargs):
     return grouped_experts(*args, **kwargs)
 
 
+def _has_dynamic_linear() -> bool:
+    import torch_npu
+
+    return all(
+        callable(getattr(torch_npu, name, None))
+        for name in ("npu_dynamic_quant", "npu_quant_matmul")
+    )
+
+
+def _w8a8_dynamic_linear(x, weight, weight_scale, bias=None):
+    """Dynamic token INT8 by channel INT8, with pre-transposed [K, N] weights."""
+    import torch_npu
+
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError("Ascend dynamic W8A8 requires FP16 or BF16 input")
+    if bias is not None and bias.dtype != x.dtype:
+        raise TypeError("Ascend dynamic W8A8 bias must match the input dtype")
+    quantized, scales = torch_npu.npu_dynamic_quant(x)
+    return torch_npu.npu_quant_matmul(
+        quantized,
+        weight,
+        weight_scale,
+        pertoken_scale=scales,
+        bias=bias,
+        output_dtype=x.dtype,
+    )
+
+
 def _w8a8_moe_experts(*, w1_bias, w2_bias, **kwargs):
     """Choose the native NPU kernel by the checkpoint's bias contract."""
     from vllm_fl.quantization.w8a8.moe_experts import (
@@ -122,6 +150,16 @@ def register_builtins(registry: OpRegistry) -> None:
             priority=BackendPriority.VENDOR,
         ),
         OpImpl(
+            op_name="w8a8_dynamic_per_token_linear",
+            impl_id="vendor.ascend",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(
+                _w8a8_dynamic_linear, lambda: is_avail() and _has_dynamic_linear()
+            ),
+            vendor="ascend",
+            priority=BackendPriority.VENDOR,
+        ),
+        OpImpl(
             op_name="w8a8_moe_experts",
             impl_id="vendor.ascend",
             kind=BackendImplKind.VENDOR,
@@ -130,6 +168,25 @@ def register_builtins(registry: OpRegistry) -> None:
             priority=BackendPriority.VENDOR,
         ),
     ]
+
+    from .impl import deepseek_v4
+
+    for name, fn in (
+        ("deepseek_v4_pack_index_key", deepseek_v4.pack_index_key),
+        ("deepseek_v4_index_topk", deepseek_v4.index_topk),
+    ):
+        impls.append(
+            OpImpl(
+                op_name=name,
+                impl_id="vendor.ascend",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(
+                    fn, lambda: is_avail() and deepseek_v4.available()
+                ),
+                vendor="ascend",
+                priority=BackendPriority.VENDOR,
+            )
+        )
 
     for op_name in ("gdn_decode", "gdn_prefill"):
         impls.append(

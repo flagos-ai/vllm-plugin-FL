@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import functools
 
+import torch
+
 from vllm.logger import init_logger
 
 from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
@@ -182,6 +184,30 @@ def register_builtins(registry) -> None:
             priority=BackendPriority.DEFAULT,
         ),
     ]
+
+    scatter = getattr(flaggems_vllm, "paged_scatter_triton", None)
+    if callable(scatter):
+        is_ascend = getattr(flaggems_vllm, "vendor_name", None) == "ascend"
+
+        def paged_scatter(cache, slots, values, block_size):
+            # Packed index rows contain raw INT8 codes and FP32 scale bytes.
+            # The Ascend scatter API accepts signed bytes. Views retain all
+            # bits and the original shared cache storage and strides.
+            if is_ascend and cache.dtype == values.dtype == torch.uint8:
+                cache = cache.view(torch.int8)
+                values = values.view(torch.int8)
+            return scatter(cache, slots, values, block_size)
+
+        impls.append(
+            OpImpl(
+                op_name="paged_scatter_triton",
+                impl_id="default.flagos",
+                kind=BackendImplKind.DEFAULT,
+                fn=_bind_is_available(paged_scatter, is_avail),
+                vendor=None,
+                priority=BackendPriority.DEFAULT,
+            )
+        )
 
     filtered = [impl for impl in impls if use_flaggems_op(impl.op_name)]
     registry.register_many(filtered)

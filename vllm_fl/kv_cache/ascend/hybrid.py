@@ -135,6 +135,34 @@ def _layer_specs(kv_cache_config):
     return specs, group_ids
 
 
+def gather_mla_rows(cache: torch.Tensor, slots: torch.Tensor, block_size: int):
+    """Read logical cache rows without assuming contiguous page allocation."""
+    if cache.ndim != 3 or cache.shape[1] != block_size:
+        raise ValueError(
+            f"Unexpected DeepSeek-V4 KV cache shape {tuple(cache.shape)} "
+            f"for block size {block_size}"
+        )
+    # Advanced indexing on a strided NPU view materializes the full pool.
+    # Express logical rows as indices into contiguous units of the same
+    # backing storage. The index cache may have padding between pages.
+    width = cache.size(2)
+    if cache.stride(2) != 1 or cache.stride(1) != width:
+        raise ValueError("Expected dense rows within each MLA page")
+    stride = cache.stride(0)
+    offset = cache.storage_offset()
+    unit = math.gcd(width, stride, offset)
+    end = offset + (cache.size(0) - 1) * stride + block_size * width
+    storage = cache.as_strided((end // unit, unit), (unit, 1), 0)
+    start = (
+        offset // unit
+        + (slots // block_size) * (stride // unit)
+        + (slots % block_size) * (width // unit)
+    )
+    if unit != width:
+        start = start[..., None] + torch.arange(width // unit, device=slots.device)
+    return storage.index_select(0, start.flatten()).view(*slots.shape, width)
+
+
 def _attention_kernel_view(manager, spec, kernel_block_size):
     """Map the manager's BHNC axes to native planar K/V without a copy."""
     if (
@@ -181,12 +209,23 @@ def allocate_ascend_kv_cache(
     specs, group_ids = _layer_specs(kv_cache_config)
     has_attention = any(isinstance(spec, AttentionSpec) for spec in specs.values())
     has_mamba = any(isinstance(spec, MambaSpec) for spec in specs.values())
-    expected_layout = "LBNHC" if use_dense else "LHBNC"
-    if (use_dense or has_attention) and layout.name != expected_layout:
-        raise NotImplementedError(
-            f"Ascend {'dense hybrid' if use_dense else 'planar'} cache requires "
-            f"{expected_layout}, got {layout.name}"
-        )
+    # MLA stores one latent vector per state. Unlike planar K/V, its
+    # manager view is already the layout expected by bind_kv_cache().
+    latent_only = has_attention and all(
+        isinstance(spec, AttentionSpec) and spec.head_size_v == 0
+        for spec in specs.values()
+    )
+    if latent_only and not use_dense:
+        # vLLM interleaves layers for shared compressor and SWA page pools.
+        if layout.name not in ("BLHNC", "LBNHC"):
+            raise NotImplementedError(f"Unsupported Ascend MLA layout: {layout.name}")
+    elif use_dense or has_attention:
+        expected_layout = "LBNHC" if use_dense else "LHBNC"
+        if layout.name != expected_layout:
+            raise NotImplementedError(
+                f"Ascend {'dense hybrid' if use_dense else 'planar'} cache requires "
+                f"{expected_layout}, got {layout.name}"
+            )
     if not use_dense and has_attention and has_mamba:
         raise NotImplementedError(
             "Ascend mixed attention/Mamba caches require the dense GDN layout"
@@ -205,7 +244,16 @@ def allocate_ascend_kv_cache(
         )
         for name, manager in manager_views.items():
             spec = specs[name]
-            if isinstance(spec, AttentionSpec):
+            if latent_only:
+                if (
+                    kernel_block_sizes[group_ids[name]] != spec.block_size
+                    or manager.ndim != 4
+                    or manager.shape[1:3] != (1, spec.num_states)
+                ):
+                    raise NotImplementedError("Unsupported Ascend MLA page layout")
+                bind_views[name] = manager
+                planes.append(manager[:, 0])
+            elif isinstance(spec, AttentionSpec):
                 kernel_size = kernel_block_sizes[group_ids[name]]
                 bind_views[name] = _attention_kernel_view(manager, spec, kernel_size)
                 # Each plane is individually contiguous across its blocks;
@@ -322,6 +370,16 @@ def allocate_ascend_kv_cache(
     return bind_views, manager_views, _deduplicate_block_planes(planes)
 
 
+def _can_index_as_int32(plane):
+    # torch_npu can materialize the entire shared pool when indexing a
+    # strided plane. Copy individual rows in that case.
+    return (
+        plane.is_contiguous()
+        and plane.storage_offset() % 4 == 0
+        and plane.shape[1] % 4 == 0
+    )
+
+
 def copy_block_planes(planes, copies):
     """Snapshot every source row before writing through integer or byte views."""
     if not planes or not copies:
@@ -330,11 +388,7 @@ def copy_block_planes(planes, copies):
     indices_by_device = {}
     snapshots = []
     for plane in planes:
-        aligned = (
-            plane.storage_offset() % 4 == 0
-            and plane.stride(0) % 4 == 0
-            and plane.shape[1] % 4 == 0
-        )
+        aligned = _can_index_as_int32(plane)
         # Raw int32 preserves every bit while avoiding the NPU uint8
         # index_copy_ bug that corrupts untouched rows of offset views.
         target = plane.view(torch.int32) if aligned else plane
@@ -343,7 +397,12 @@ def copy_block_planes(planes, copies):
                 copies, dtype=torch.long, device=plane.device
             ).unbind(dim=1)
         source, destination = indices_by_device[plane.device]
-        snapshots.append((target, destination, target[source], aligned))
+        snapshot = (
+            target[source]
+            if aligned
+            else torch.stack([target[src] for src, _ in copies])
+        )
+        snapshots.append((target, destination, snapshot, aligned))
     for target, destination, snapshot, aligned in snapshots:
         if aligned:
             target.index_copy_(0, destination, snapshot)
@@ -359,11 +418,7 @@ def zero_block_planes(planes, block_ids):
         return
     indices_by_device = {}
     for plane in _deduplicate_block_planes(planes):
-        aligned = (
-            plane.storage_offset() % 4 == 0
-            and plane.stride(0) % 4 == 0
-            and plane.shape[1] % 4 == 0
-        )
+        aligned = _can_index_as_int32(plane)
         if aligned:
             if plane.device not in indices_by_device:
                 indices_by_device[plane.device] = torch.tensor(

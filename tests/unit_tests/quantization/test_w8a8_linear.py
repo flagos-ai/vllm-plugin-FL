@@ -115,6 +115,7 @@ def test_oot_quant_registry_inherits_mxfp8_candidates(monkeypatch):
 
 
 def test_w8a8_linear_uses_common_flaggems_policy(monkeypatch):
+    monkeypatch.setattr(linear, "current_platform", SimpleNamespace(device_type="cuda"))
     monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
     policy_calls = []
 
@@ -132,6 +133,7 @@ def test_w8a8_linear_uses_common_flaggems_policy(monkeypatch):
 
 
 def test_w8a8_linear_policy_disable_falls_back_to_native_candidate(monkeypatch):
+    monkeypatch.setattr(linear, "current_platform", SimpleNamespace(device_type="cuda"))
     monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
     monkeypatch.setattr(linear, "use_flaggems_op", lambda op_name: False)
 
@@ -285,3 +287,84 @@ def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
 
     assert actual.shape == (1, 2, 3)
     assert torch.equal(actual, expected)
+
+
+def test_npu_linear_support_requires_dispatch_provider(monkeypatch):
+    monkeypatch.setattr(linear, "current_platform", SimpleNamespace(device_type="npu"))
+    monkeypatch.setattr(linear, "is_oot_enabled", lambda: True)
+    monkeypatch.setattr(linear, "use_flaggems_op", lambda op: False)
+    calls = []
+
+    def resolve(name):
+        calls.append(name)
+        if len(calls) > 1:
+            raise RuntimeError("no provider")
+        return torch.mm
+
+    monkeypatch.setattr(linear, "resolve_op", resolve)
+    check = linear.FLW8A8DynamicLinearKernel.is_supported
+    assert check() == (True, None)
+    assert check() == (False, "no provider")
+    assert calls == ["w8a8_dynamic_per_token_linear"] * 2
+
+
+def test_ascend_linear_does_not_retry_failed_matmul(monkeypatch):
+    from vllm_fl.dispatch.backends.vendor.ascend import register_ops
+
+    calls = []
+
+    def matmul(x, w, scale, **kwargs):
+        calls.append((x, w, scale, kwargs))
+        raise RuntimeError("matmul failed")
+
+    quantized = torch.ones(2, 8, dtype=torch.int8)
+    scales = torch.ones(2)
+    provider = SimpleNamespace(
+        npu_dynamic_quant=lambda x: (quantized, scales),
+        npu_quant_matmul=matmul,
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", provider)
+    weight = torch.ones(8, 4, dtype=torch.int8)
+    channels = torch.ones(4)
+    with pytest.raises(RuntimeError, match="matmul failed"):
+        register_ops._w8a8_dynamic_linear(
+            torch.ones(2, 8, dtype=torch.bfloat16), weight, channels
+        )
+    assert calls == [
+        (
+            quantized,
+            weight,
+            channels,
+            dict(pertoken_scale=scales, bias=None, output_dtype=torch.bfloat16),
+        )
+    ]
+
+
+@pytest.mark.skipif(
+    not hasattr(torch, "npu") or not torch.npu.is_available(), reason="requires Ascend"
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_ascend_dynamic_linear_against_cpu_reference(dtype, with_bias):
+    rng = torch.Generator().manual_seed(123)
+    x = torch.randn(2, 3, 512, dtype=dtype, generator=rng)
+    x[0, 1].zero_()
+    w = torch.randint(-127, 128, (256, 512), dtype=torch.int8, generator=rng)
+    scale = torch.rand(256, generator=rng) * 0.001
+    bias = torch.rand(256, dtype=dtype, generator=rng) if with_bias else None
+    expected = w8a8_linear_reference(x, w, scale, bias)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(w.npu(), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scale[:, None].npu(), requires_grad=False)
+    kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
+    kernel.layer_param_names = [
+        "weight",
+        "weight_scale",
+        "input_scale",
+        "input_zero_point",
+        "azp_adj",
+    ]
+    kernel.process_weights_after_loading(layer)
+    out = kernel.apply_weights(layer, x.npu(), bias.npu() if with_bias else None)
+    torch.testing.assert_close(out.cpu(), expected, atol=0.016, rtol=0.008)
+    torch.testing.assert_close(out.cpu()[0, 1], expected[0, 1], atol=0, rtol=0)

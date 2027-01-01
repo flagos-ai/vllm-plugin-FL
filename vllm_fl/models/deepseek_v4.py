@@ -1,11 +1,5 @@
-"""Ascend 910C execution adapter for vLLM 0.28's DeepSeek-V4 model.
-
-The model architecture and weight loader are inherited from upstream vLLM.
-The 0.28.0+empty build includes that model, but its device-specific attention
-and cache paths do not run on torch_npu. This module supplies bounded BF16 NPU
-attention and cache operations: max_model_len <= 128 and <= sliding_window.
-Long-context, MTP decoding, and graph mode are not validated here.
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""Ascend BF16 attention and paged state for vLLM 0.32 DeepSeek V4."""
 
 from __future__ import annotations
 
@@ -13,6 +7,7 @@ from typing import cast
 
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.sparse_mla import (
@@ -27,9 +22,18 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWAMetadataBuilder,
 )
 
+from vllm_fl.dispatch import CachedOp, resolve_op
+from vllm_fl.kv_cache.ascend.hybrid import gather_mla_rows
 
-def _validate_short_context_attention(vllm_config) -> None:
-    """Only admit contexts where C4A can select every compressed candidate."""
+_pack_key = CachedOp("deepseek_v4_pack_index_key")
+_index_topk = CachedOp("deepseek_v4_index_topk")
+_paged_scatter = CachedOp("paged_scatter_triton")
+
+
+def _validate_attention(vllm_config) -> None:
+    """Validate compressed attention before allocating the model."""
+    if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+        resolve_op("paged_scatter_triton")
     config = vllm_config.model_config.hf_config
     for layer_id, ratio in enumerate(
         config.compress_ratios[: config.num_hidden_layers]
@@ -39,44 +43,20 @@ def _validate_short_context_attention(vllm_config) -> None:
                 "DeepSeek-V4 Ascend BF16 attention does not support "
                 f"layer {layer_id} compress_ratio={ratio}."
             )
-    max_model_len = vllm_config.model_config.max_model_len
-    supported_context = min(config.sliding_window, 128)
-    if max_model_len > supported_context:
-        raise ValueError(
-            "DeepSeek-V4 on Ascend 910C currently supports max_model_len <= "
-            f"128 and <= sliding_window ({config.sliding_window}); set "
-            f"--max-model-len {supported_context}."
-        )
     if (
         4 in config.compress_ratios[: config.num_hidden_layers]
-        and (max_model_len + 3) // 4 > config.index_topk
+        and vllm_config.model_config.max_model_len > 4 * config.index_topk
     ):
-        raise NotImplementedError(
-            "DeepSeek-V4 C4A on Ascend requires all compressed candidates "
-            "to fit index_topk within the configured max_model_len."
-        )
-
-
-def _cache_rows(cache: torch.Tensor, slots: torch.Tensor, block_size: int):
-    """Read logical cache rows without assuming contiguous page allocation."""
-    if cache.ndim != 3 or cache.shape[1] != block_size:
-        raise ValueError(
-            f"Unexpected DeepSeek-V4 KV cache shape {tuple(cache.shape)} "
-            f"for block size {block_size}"
-        )
-    return cache[slots // block_size, slots % block_size]
-
-
-def _store_cache_rows(
-    cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor, block_size: int
-) -> None:
-    """Write logical rows into potentially non-contiguous shared KV pages."""
-    if cache.ndim != 3 or cache.shape[1] != block_size:
-        raise ValueError(
-            f"Unexpected DeepSeek-V4 KV cache shape {tuple(cache.shape)} "
-            f"for block size {block_size}"
-        )
-    cache[slots // block_size, slots % block_size] = rows.to(cache.dtype)
+        if (config.index_n_heads, config.index_head_dim, config.index_topk) != (
+            64,
+            128,
+            512,
+        ):
+            raise NotImplementedError(
+                "Unsupported Ascend DeepSeek V4 indexer dimensions"
+            )
+        resolve_op("deepseek_v4_pack_index_key")
+        resolve_op("deepseek_v4_index_topk")
 
 
 class DeepseekV4FLMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
@@ -84,7 +64,9 @@ class DeepseekV4FLMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
 
     def build_tile_scheduler(self, num_decode_tokens: int):
         del num_decode_tokens
-        return {"swaonly": None, "c4a": None, "c128a": None}
+        # Request the upstream empty schedule for every layer type. Ascend
+        # does not use the CUDA FlashMLA planner, including during decode.
+        return super().build_tile_scheduler(0)
 
 
 class DeepseekV4FLSWABackend(DeepseekSparseSWABackend):
@@ -98,6 +80,8 @@ class DeepseekV4FLSWABackend(DeepseekSparseSWABackend):
 
 
 class DeepseekV4FLBackend(DeepseekV4SparseMLABackend):
+    # Attention runs inside the layer and has no host-side FIA task updates.
+    requires_graph_update = False
     supported_kv_cache_dtypes = ["auto"]
 
     @staticmethod
@@ -126,8 +110,12 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         if vllm_config is None and args:
             vllm_config = args[0]
         assert vllm_config is not None
-        _validate_short_context_attention(vllm_config)
+        _validate_attention(vllm_config)
 
+        self.use_paged_scatter = (
+            vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        )
+        self.max_decode_tokens = vllm_config.scheduler_config.max_num_seqs
         original_event = torch.cuda.Event
         torch.cuda.Event = torch.npu.Event  # type: ignore[attr-defined,misc]
         try:
@@ -188,9 +176,37 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         if self.compressor is not None:
             weight = self.compressor.fused_wkv_wgate.weight
             kv_score = torch.mm(hidden_states.float(), weight.float().T)
-        # C4A selects all compressed candidates in this bounded context, so
-        # indexer ranking and its auxiliary projection do not affect attention.
+        if (
+            self.indexer is not None
+            and self.max_model_len > 4 * self.indexer.topk_tokens
+        ):
+            weight = self.indexer.compressor.fused_wkv_wgate.weight
+            index_score = torch.mm(hidden_states.float(), weight.float().T)
+            weights, _ = self.indexer.weights_proj(hidden_states)
+            return qr_kv, kv_score, index_score, weights
         return qr_kv, kv_score, None, None
+
+    def _store_cache_rows(
+        self,
+        cache: torch.Tensor,
+        slots: torch.Tensor,
+        rows: torch.Tensor,
+        block_size: int,
+    ) -> None:
+        """Write logical rows into potentially non-contiguous shared KV pages."""
+        if cache.ndim != 3 or cache.shape[1] != block_size:
+            raise ValueError(
+                f"Unexpected DeepSeek-V4 KV cache shape {tuple(cache.shape)} "
+                f"for block size {block_size}"
+            )
+        if self.use_paged_scatter:
+            if not _paged_scatter(cache, slots, rows.to(cache.dtype), block_size):
+                raise ValueError("Unsupported DeepSeek-V4 paged scatter layout")
+            return
+        valid = slots >= 0
+        if valid.any():
+            slots = slots[valid]
+            cache[slots // block_size, slots % block_size] = rows[valid].to(cache.dtype)
 
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         if not isinstance(attn_metadata, dict):
@@ -205,60 +221,54 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         q, rotated_kv = self.rotary_emb.forward_native(positions, q, kv.unsqueeze(1))
         assert rotated_kv is not None
         kv = rotated_kv.squeeze(1)
-        slots = metadata.slot_mapping
-        valid = slots >= 0
-        if valid.any():
-            _store_cache_rows(
-                self.swa_cache_layer.kv_cache,
-                slots[valid].long(),
-                kv[valid],
-                metadata.block_size,
-            )
+        self._store_cache_rows(
+            self.swa_cache_layer.kv_cache,
+            metadata.slot_mapping[: positions.shape[0]].long(),
+            kv,
+            metadata.block_size,
+        )
         return q
 
-    def _compress_kv_bf16(self, kv_score, positions) -> None:
-        """Build the upstream C4A/C128A compressed key in the BF16 cache."""
+    def _compress(self, compressor, kv_score, positions, slots):
+        """Build compressed keys for the attention or indexer cache."""
         metadata_dict = get_forward_context().attn_metadata
         if not isinstance(metadata_dict, dict):
-            return
-        compressor = self.compressor
+            return None
         assert compressor is not None
         ratio = self.compress_ratio
         overlap = ratio == 4
         coff = 1 + overlap
-        state_width = coff * self.head_dim
+        state_width = coff * compressor.head_dim
         state_metadata = metadata_dict[compressor.state_cache.prefix]
-        compressed_metadata = metadata_dict[self.prefix]
 
         kv, score = kv_score.split([state_width, state_width], dim=-1)
         ape = compressor.ape[positions.remainder(ratio)]
         packed_state = torch.cat((kv, score + ape), dim=-1)
         state_cache = compressor.state_cache.kv_cache
         state_slots = state_metadata.slot_mapping[: positions.shape[0]].long()
-        valid_state = state_slots >= 0
-        if valid_state.any():
-            _store_cache_rows(
-                state_cache,
-                state_slots[valid_state],
-                packed_state[valid_state],
-                state_metadata.block_size,
-            )
+        self._store_cache_rows(
+            state_cache, state_slots, packed_state, state_metadata.block_size
+        )
 
         num_tokens = positions.shape[0]
-        compressed_slots = compressed_metadata.slot_mapping[:num_tokens].long()
-        active = ((positions + 1).remainder(ratio) == 0) & (compressed_slots >= 0)
-        if not active.any():
-            return
-        positions = positions[active]
-        compressed_slots = compressed_slots[active]
+        compressed_slots = slots[:num_tokens].long()
+        assert state_metadata.token_to_req_indices is not None
+        request_ids = state_metadata.token_to_req_indices[:num_tokens].long()
+        # Upstream marks non-boundary and padded rows with slot -1. During
+        # replay keep fixed shapes and let paged scatter skip those rows.
+        if not self.use_paged_scatter or num_tokens > self.max_decode_tokens:
+            active = compressed_slots >= 0
+            if not active.any():
+                return None
+            positions = positions[active]
+            compressed_slots = compressed_slots[active]
+            request_ids = request_ids[active]
 
         window = coff * ratio
         offsets = torch.arange(window, device=positions.device)
         history_pos = positions[:, None] - window + 1 + offsets[None, :]
         history_valid = history_pos >= 0
         safe_pos = history_pos.clamp_min(0)
-        assert state_metadata.token_to_req_indices is not None
-        request_ids = state_metadata.token_to_req_indices[:num_tokens][active].long()
         state_block_size = state_metadata.block_size
         state_blocks = state_metadata.block_table[
             request_ids[:, None], safe_pos // state_block_size
@@ -267,13 +277,13 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         history_slots = (
             state_blocks.clamp_min(0) * state_block_size + safe_pos % state_block_size
         ).long()
-        history = _cache_rows(state_cache, history_slots, state_block_size)
+        history = gather_mla_rows(state_cache, history_slots, state_block_size)
 
-        channel_offsets = torch.arange(self.head_dim, device=positions.device)
+        channel_offsets = torch.arange(compressor.head_dim, device=positions.device)
         if overlap:
             channel_offsets = (
                 channel_offsets[None, :]
-                + (offsets[:, None] >= ratio).long() * self.head_dim
+                + (offsets[:, None] >= ratio).long() * compressor.head_dim
             )
         else:
             channel_offsets = channel_offsets[None, :].expand(window, -1)
@@ -299,11 +309,44 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         ).flatten(-2)
         compressed = torch.cat((compressed[:, :-rope_dim], rotated), dim=-1)
 
-        _store_cache_rows(
-            self.kv_cache,
-            compressed_slots,
-            compressed,
-            compressed_metadata.block_size // ratio,
+        return compressed_slots, compressed
+
+    def _select_index(self, qr, positions, score, weights, metadata):
+        index = self.indexer
+        cache = index.k_cache.kv_cache
+        info = metadata[index.k_cache.prefix]
+        result = self._compress(index.compressor, score, positions, info.slot_mapping)
+        if result is not None:
+            slots, keys = result
+            self._store_cache_rows(
+                cache, slots, _pack_key(keys.to(qr.dtype)), cache.size(1)
+            )
+
+        query = index._wq_b_proj(qr).view(-1, index.n_head, index.head_dim)
+        query, _ = self.rotary_emb.forward_native(positions, query, None)
+        # NPU Lightning Indexer takes contiguous key and scale pages. Gather
+        # only this batch's pages from the interleaved V2 allocation.
+        table = info.block_table
+        n_pages = (self.max_model_len + 255) // 256
+        physical = table[:, :n_pages].long()
+        columns = torch.arange(n_pages, device=positions.device)
+        valid = columns[None, :] * 256 < info.seq_lens[:, None]
+        block_ids = physical.masked_fill(~valid, 0).clamp_min(0).flatten()
+        slots = block_ids[:, None] * cache.size(1) + torch.arange(
+            cache.size(1), device=positions.device
+        )
+        pages = gather_mla_rows(cache, slots, cache.size(1))
+        request_ids = (
+            metadata[self.prefix].req_id_per_token[: positions.shape[0]].long()
+        )
+        local_table = request_ids[:, None] * n_pages + columns[None, :]
+        return _index_topk(
+            query,
+            pages,
+            weights * (index.softmax_scale * index.n_head**-0.5),
+            ((positions + 1) // 4).int(),
+            local_table.int(),
+            index.topk_tokens,
         )
 
     def _prepare_and_attn(
@@ -317,15 +360,28 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         positions,
         o_padded,
     ) -> None:
-        del hidden_states, indexer_kv_score, indexer_weights
+        del hidden_states
         q = self.wq_b(qr).view(-1, self.n_local_heads, self.head_dim)
         q = self._fused_qnorm_rope_kv_insert(
             q, kv, positions, get_forward_context().attn_metadata
         )
-        if self.compressor is not None:
-            assert kv_score is not None
-            self._compress_kv_bf16(kv_score, positions)
-        if self.compress_ratio == 4:
+        metadata = get_forward_context().attn_metadata
+        if self.compressor is not None and isinstance(metadata, dict):
+            info = metadata[self.prefix]
+            result = self._compress(
+                self.compressor, kv_score, positions, info.slot_mapping
+            )
+            if result is not None:
+                slots, keys = result
+                self._store_cache_rows(
+                    self.kv_cache, slots, keys, info.block_size // self.compress_ratio
+                )
+        if indexer_kv_score is not None and isinstance(metadata, dict):
+            indices = self._select_index(
+                qr, positions, indexer_kv_score, indexer_weights, metadata
+            )
+            self.topk_indices_buffer[: positions.shape[0]].copy_(indices)
+        elif self.compress_ratio == 4:
             assert self.indexer is not None
             assert self.topk_indices_buffer is not None
             candidates = torch.arange(
@@ -379,7 +435,9 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
         swa_slots = (
             swa_blocks.clamp_min(0) * swa_block_size + safe_pos % swa_block_size
         ).long()
-        history = _cache_rows(self.swa_cache_layer.kv_cache, swa_slots, swa_block_size)
+        history = gather_mla_rows(
+            self.swa_cache_layer.kv_cache, swa_slots, swa_block_size
+        )
 
         if self.compress_ratio > 1:
             compressed_metadata = cast(
@@ -402,16 +460,17 @@ class DeepseekV4FLAttention(DeepseekV4Attention):
             compressed_valid = (candidates >= 0) & (
                 candidates < ((positions[:, None] + 1) // self.compress_ratio)
             )
-            safe_candidates = candidates.clamp_min(0)
+            safe_candidates = candidates.masked_fill(~compressed_valid, 0)
             compressed_blocks = compressed_metadata.block_table[
                 request_ids[:, None], safe_candidates // compressed_block_size
             ].long()
             compressed_valid &= compressed_blocks >= 0
+            compressed_blocks = compressed_blocks.masked_fill(~compressed_valid, 0)
             compressed_slots = (
                 compressed_blocks.clamp_min(0) * compressed_block_size
                 + safe_candidates % compressed_block_size
             ).long()
-            compressed_history = _cache_rows(
+            compressed_history = gather_mla_rows(
                 self.kv_cache, compressed_slots, compressed_block_size
             )
             history = torch.cat((compressed_history, history), dim=1)
@@ -485,10 +544,10 @@ if current_platform.device_type == "npu":
 
 
 class DeepseekV4ForCausalLM(_xpu_model.DeepseekV4ForCausalLM):
-    """vLLM 0.28 DeepSeek-V4 architecture with Ascend BF16 attention."""
+    """vLLM 0.32 DeepSeek-V4 architecture with Ascend BF16 attention."""
 
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
-        _validate_short_context_attention(vllm_config)
+        _validate_attention(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
 

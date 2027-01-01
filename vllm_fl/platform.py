@@ -1048,6 +1048,20 @@ class PlatformFL(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        if cls.vendor_name == "ascend" and cls.dist_backend == "hccl":
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            if (
+                config is not None
+                and config.use_v2_model_runner
+                and config.model_config is not None
+                and config.model_config.hf_text_config.model_type == "deepseek_v4"
+                and config.parallel_config.enable_expert_parallel
+                and config.parallel_config.data_parallel_size > 1
+                and config.parallel_config.all2all_backend == "allgather_reducescatter"
+            ):
+                return "vllm_fl.distributed.ascend_communicator.AscendAgRsCommunicator"
         if cls.dist_backend == "flagcx":
             if cls.vendor_name == "metax" and _metax_uses_v2_runner():
                 return "vllm_fl.distributed.metax_communicator.MetaxCommunicatorFL"

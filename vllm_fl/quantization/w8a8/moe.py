@@ -63,7 +63,13 @@ def install_fl_w8a8_moe_selector() -> bool:
             canonical_w8a8
             and (current_platform.is_cuda() or current_platform.is_out_of_tree())
             and is_oot_enabled()
-            and use_flaggems_op(FLAGGEMS_W8A8_MOE_OP)
+            and (
+                (
+                    not current_platform.is_cuda()
+                    and current_platform.device_type == "npu"
+                )
+                or use_flaggems_op(FLAGGEMS_W8A8_MOE_OP)
+            )
         )
         if use_fl:
             if getattr(config, "is_lora_enabled", False):
@@ -78,7 +84,7 @@ def install_fl_w8a8_moe_selector() -> bool:
 
             from vllm_fl.quantization.w8a8.moe_experts import FlagGemsW8A8Experts
 
-            logger.info_once("Using FlagGems W8A8 MoE experts.")
+            logger.info_once("Using FL W8A8 MoE experts.")
             return (
                 oracle_module.Int8MoeBackend.TRITON,
                 FlagGemsW8A8Experts,

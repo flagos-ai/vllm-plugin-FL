@@ -5,13 +5,14 @@ import torch
 
 pytest.importorskip("torch_npu")
 
+from vllm.config import CUDAGraphMode
+
 from vllm_fl.models import deepseek_v4
 from vllm_fl.models.deepseek_v4 import (
     DeepseekV4FLAttention,
     DeepseekV4ForCausalLM,
-    _cache_rows,
-    _store_cache_rows,
-    _validate_short_context_attention,
+    _validate_attention,
+    gather_mla_rows,
 )
 
 
@@ -21,9 +22,12 @@ def _config(ratios, max_model_len=128, index_topk=512, sliding_window=128):
         num_hidden_layers=len(ratios),
         sliding_window=sliding_window,
         index_topk=index_topk,
+        index_n_heads=64,
+        index_head_dim=128,
     )
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf_config, max_model_len=max_model_len)
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        model_config=SimpleNamespace(hf_config=hf_config, max_model_len=max_model_len),
     )
 
 
@@ -31,7 +35,7 @@ def test_short_context_compressed_config_accepted_without_mutation():
     config = _config([0, 1, 4, 128])
     ratios = config.model_config.hf_config.compress_ratios.copy()
 
-    _validate_short_context_attention(config)
+    _validate_attention(config)
 
     assert config.model_config.hf_config.compress_ratios == ratios
 
@@ -39,24 +43,17 @@ def test_short_context_compressed_config_accepted_without_mutation():
 @pytest.mark.parametrize("ratio", [2, 64])
 def test_unimplemented_compression_ratio_rejected(ratio):
     with pytest.raises(NotImplementedError, match=rf"compress_ratio={ratio}"):
-        _validate_short_context_attention(_config([0, ratio]))
+        _validate_attention(_config([0, ratio]))
 
 
-def test_c4a_requires_all_candidates_to_fit_index_topk():
-    with pytest.raises(NotImplementedError, match="all compressed candidates"):
-        _validate_short_context_attention(_config([4], index_topk=31))
+def test_c4a_rejects_unsupported_index_dimensions():
+    with pytest.raises(NotImplementedError, match="indexer dimensions"):
+        _validate_attention(_config([4], index_topk=31))
 
 
-def test_context_beyond_window_rejected():
-    with pytest.raises(ValueError, match="<= sliding_window"):
-        _validate_short_context_attention(_config([4], max_model_len=129))
-
-
-def test_context_beyond_128_rejected_even_with_larger_window():
-    with pytest.raises(ValueError, match="max_model_len <= 128"):
-        _validate_short_context_attention(
-            _config([4], max_model_len=129, sliding_window=256)
-        )
+@pytest.mark.parametrize("length", [129, 2048, 4096])
+def test_context_beyond_window_supported(length):
+    _validate_attention(_config([4], max_model_len=length))
 
 
 @pytest.mark.parametrize("device", ["cpu", "npu"])
@@ -71,9 +68,11 @@ def test_noncontiguous_shared_cache_pages(device):
     slots = torch.tensor([0, 2, 4], device=device)
     rows = torch.arange(12, dtype=torch.float32, device=device).view(3, 4)
 
-    _store_cache_rows(cache, slots, rows, block_size=3)
+    DeepseekV4FLAttention._store_cache_rows(
+        SimpleNamespace(use_paged_scatter=False), cache, slots, rows, block_size=3
+    )
 
-    torch.testing.assert_close(_cache_rows(cache, slots, block_size=3), rows)
+    torch.testing.assert_close(gather_mla_rows(cache, slots, block_size=3), rows)
     assert torch.count_nonzero(backing[:, 1]) == 0
 
 
@@ -202,6 +201,7 @@ def test_compressed_bf16_cache_matches_reference(
         dim=1,
     )
     compressor = SimpleNamespace(
+        head_dim=head_dim,
         ape=ape,
         state_cache=SimpleNamespace(
             prefix="layer.compressor.state_cache", kv_cache=state_cache
@@ -219,7 +219,14 @@ def test_compressed_bf16_cache_matches_reference(
         kv_cache=compressed_cache,
     )
 
-    DeepseekV4FLAttention._compress_kv_bf16(attention, kv_score, positions)
+    attention.use_paged_scatter = False
+    attention._store_cache_rows = DeepseekV4FLAttention._store_cache_rows.__get__(
+        attention
+    )
+    slots, rows = DeepseekV4FLAttention._compress(
+        attention, compressor, kv_score, positions, compressed_slots
+    )
+    attention._store_cache_rows(compressed_cache, slots, rows, 128 // ratio)
 
     for slot, position in enumerate(boundaries):
         start = position - coff * ratio + 1
