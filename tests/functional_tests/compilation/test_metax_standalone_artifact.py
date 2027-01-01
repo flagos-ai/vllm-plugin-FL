@@ -56,7 +56,11 @@ def test_compile_save_load_and_fresh_process(tmp_path, format, device, dtype):
     graph = torch.fx.symbolic_trace(_function)
     cache = importlib.import_module("torch._functorch._aot_autograd.autograd_cache")
     cache.check_cacheable(graph)
-    artifact = patch.standalone_compile(graph, [x, y])
+    # This test checks artifact persistence, not CPU SIMD capability detection.
+    # The MACA runtime's ISA probes spawn fresh torch imports for each ISA;
+    # keep CPU code scalar so those probes cannot stall the GPU CI matrix.
+    options = {"config_patches": {"cpp.vec_isa_ok": False}} if device == "cpu" else None
+    artifact = patch.standalone_compile(graph, [x, y], options=options)
     assert isinstance(artifact, native.CompiledArtifact)
     _check(artifact(x, y), x, y)
     x.add_(0.25)
@@ -76,6 +80,9 @@ import vllm_fl
 from vllm.platforms import current_platform
 assert current_platform.vendor_name == 'metax'
 native = importlib.import_module('torch._inductor.standalone_compile')
+if sys.argv[5] == 'cpu':
+    # Keep the same scalar CPU configuration while restoring the artifact.
+    torch._inductor.config.cpp.vec_isa_ok = False
 x, y = torch.load(sys.argv[3], weights_only=True)
 backing = torch.empty((9, 19), device=sys.argv[5], dtype=x.dtype)
 view = backing[1:9, 1:17:2]

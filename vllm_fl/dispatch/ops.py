@@ -74,6 +74,21 @@ class VLLMFLBackendBase(ABC):
         """
         pass
 
+    def w8a8_dynamic_per_token_linear(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Dynamic symmetric INT8 linear with per-channel weight scales.
+
+        Inputs are contiguous floating ``x=[M,K]``, INT8 ``weight=[K,N]``
+        and FP32 ``weight_scale=[N]``. Return a fresh ``[M,N]`` tensor on
+        x's device with x's dtype. No inputs are mutated or aliased.
+        """
+        raise NotImplementedError
+
     # ==================== Activation Operators ====================
 
     @abstractmethod

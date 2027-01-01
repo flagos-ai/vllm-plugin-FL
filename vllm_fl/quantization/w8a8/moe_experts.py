@@ -454,7 +454,6 @@ class FlagGemsW8A8Experts(TritonExperts):
                 w2=w2,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
-                inplace=False,
                 activation=activation.value,
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 use_fp8_w8a8=False,

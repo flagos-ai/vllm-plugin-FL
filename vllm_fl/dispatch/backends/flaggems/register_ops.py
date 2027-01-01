@@ -30,6 +30,14 @@ def _bind_is_available(fn, is_available_fn):
     return wrapper
 
 
+def _supports_w8a8_linear(is_available) -> bool:
+    if not is_available():
+        return False
+    import flaggems_vllm
+
+    return callable(getattr(flaggems_vllm, "triton_scaled_mm", None))
+
+
 def _supports_moe_alignment(is_available) -> bool:
     from vllm.platforms import current_platform
 
@@ -55,10 +63,22 @@ def register_builtins(registry) -> None:
 
     backend = FlagGemsBackend()
     is_avail = backend.is_available
+    from .impl.w8a8_linear import w8a8_dynamic_per_token_linear
     from .impl.w8a8_moe import w8a8_moe_experts
 
     impls = [
         # Quantization
+        OpImpl(
+            op_name="w8a8_dynamic_per_token_linear",
+            impl_id="default.flagos",
+            kind=BackendImplKind.DEFAULT,
+            fn=_bind_is_available(
+                w8a8_dynamic_per_token_linear,
+                lambda: _supports_w8a8_linear(is_avail),
+            ),
+            vendor=None,
+            priority=BackendPriority.DEFAULT,
+        ),
         OpImpl(
             op_name="dynamic_per_token_quant_int8",
             impl_id="default.flagos",
