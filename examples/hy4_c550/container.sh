@@ -55,7 +55,7 @@ if [[ ${1:-} == --check ]]; then
     [[ $limit =~ ^[1-9][0-9]{0,4}$ ]] || exit 2
     cid=$(docker run -d "${args[@]}" -e VLLM_LOGGING_LEVEL=INFO "${IMAGE:-hy4-final}")
     # Called by the EXIT trap below.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     cleanup() {
         local rc=$?
         trap - EXIT INT TERM

@@ -9,7 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_fl/models/hy4/compact915_indexer.py"
+SOURCE = (
+    Path(__file__).resolve().parents[3] / "vllm_fl/models/hy4/compact915_indexer.py"
+)
 
 
 class _Tile:
