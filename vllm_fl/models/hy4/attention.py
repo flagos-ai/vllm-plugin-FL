@@ -22,6 +22,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.utils import get_pp_indices
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
@@ -81,7 +82,7 @@ def compute_skip_topk_layers(config: PretrainedConfig) -> set[int]:
                 f"indexer_types only supports 'full' and 'shared', got {invalid_types}."
             )
         skip_layers = {i for i, kind in enumerate(indexer_types) if kind == "shared"}
-        _validate_topk_producers(config, skip_layers)
+        _shared_topk_producers(config, skip_layers)
         return skip_layers
 
     freq = getattr(config, "index_topk_freq", 1)
@@ -96,12 +97,13 @@ def compute_skip_topk_layers(config: PretrainedConfig) -> set[int]:
                 skip_layers.add(layer_idx)
         elif 0 <= layer_idx < len(pattern) and pattern[layer_idx] == "S":
             skip_layers.add(layer_idx)
-    _validate_topk_producers(config, skip_layers)
+    _shared_topk_producers(config, skip_layers)
     return skip_layers
 
 
-def _validate_topk_producers(config, skip_layers: set[int]) -> None:
+def _shared_topk_producers(config, skip_layers: set[int]) -> dict[int, int]:
     layer_types = getattr(config, "layer_types", None)
+    producers: dict[int, int] = {}
     producer = None
     for i in range(config.num_hidden_layers):
         sparse = layer_types is None or layer_types[i] in _SPARSE_LAYER_TYPES
@@ -112,12 +114,39 @@ def _validate_topk_producers(config, skip_layers: set[int]) -> None:
                 raise ValueError(
                     f"HY4 shared indexer layer {i} has no preceding full sparse producer"
                 )
+            producers[i] = producer
         else:
             producer = i
+    return producers
 
 
-def validate_hy4_parallel_config(config, pipeline_parallel_size: int) -> None:
+def validate_hy4_parallel_config(
+    config, pipeline_parallel_size: int, *, topk_handoff: bool = False
+) -> None:
     shared = compute_skip_topk_layers(config)
+    if topk_handoff:
+        layers = config.num_hidden_layers
+        if (
+            pipeline_parallel_size != 2
+            or layers != 78
+            or getattr(config, "index_topk", None) != 2048
+            or get_pp_indices(layers, 0, 2) != (0, 39)
+            or get_pp_indices(layers, 1, 2) != (39, 78)
+        ):
+            raise ValueError(
+                "HY4 top-k handoff requires a 78-layer 39/39 split and K=2048"
+            )
+        crossing = {
+            layer: producer
+            for layer, producer in _shared_topk_producers(config, shared).items()
+            if producer < 39 <= layer
+        }
+        if crossing != {39: 37, 40: 37}:
+            raise ValueError(
+                f"Unexpected HY4 top-k dependencies across 39/39: {crossing}"
+            )
+        return
+
     if pipeline_parallel_size > 1 and shared:
         raise ValueError(
             "HY4 shared top-k indices are not transferred between PP stages; "
@@ -168,6 +197,7 @@ class Indexer(nn.Module):
         self.head_dim = config.index_head_dim
         self.rope_dim = config.qk_rope_head_dim
         self.q_lora_rank = q_lora_rank
+        self.bf16_indexer = runtime_plan.provider == "compact915"
 
         # No tensor parallelism, just replicated.
         self.wq_b = ReplicatedLinear(
@@ -187,19 +217,36 @@ class Indexer(nn.Module):
             disable_tp=True,
             prefix=f"{prefix}.wk_weights_proj",
         )
-        self.k_norm = LayerNorm(self.head_dim, eps=1e-6)
+        self.k_norm = (
+            nn.LayerNorm(self.head_dim, eps=config.rms_norm_eps, dtype=torch.float32)
+            if self.bf16_indexer
+            else LayerNorm(self.head_dim, eps=1e-6)
+        )
         self.softmax_scale = self.head_dim**-0.5
 
         self.scale_fmt = "ue8m0"
         self.quant_block_size = 128
         self.topk_indices_buffer = topk_indices_buffer
 
-        # FP8 naive cache: values in fp8 plus one fp32 scale per
-        # ``quant_block_size`` elements.
         assert cache_config is not None, "HYV4 indexer requires cache_config"
-        self.k_cache = DeepseekV32IndexerCache(
-            head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
-            dtype=torch.uint8,
+        cache_width = self.head_dim
+        cache_dtype = torch.bfloat16
+        if not self.bf16_indexer:
+            # The FP8 layout stores one FP32 scale per quantization block.
+            cache_width += self.head_dim // self.quant_block_size * 4
+            cache_dtype = torch.uint8
+        cache_cls = DeepseekV32IndexerCache
+        if self.bf16_indexer:
+            from .compact915 import final_enabled
+            from vllm_fl.utils import use_flaggems_op
+
+            if final_enabled() and use_flaggems_op("sub"):
+                from .c550.indexer_metadata import FinalIndexerCache
+
+                cache_cls = FinalIndexerCache
+        self.k_cache = cache_cls(
+            head_dim=cache_width,
+            dtype=cache_dtype,
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
@@ -209,6 +256,20 @@ class Indexer(nn.Module):
         from vllm.v1.attention.backends.mla.indexer import get_max_prefill_buffer_size
 
         self.max_total_seq_len = get_max_prefill_buffer_size(vllm_config)
+        if self.bf16_indexer:
+            from .compact915_indexer import Compact915Indexer
+
+            if (self.head_dim, self.n_head, self.topk_tokens) != (128, 32, 2048):
+                raise ValueError("HY4 compact915 requires indexer dims (128, 32, 2048)")
+            self.indexer_op = Compact915Indexer(
+                self.k_cache,
+                self.topk_indices_buffer,
+                self.max_model_len,
+                self.max_total_seq_len,
+                vllm_config.scheduler_config.max_num_seqs,
+                self.runtime_plan.operations,
+            )
+            return
         kwargs = {}
         indexer_cls = SparseAttnIndexer
         if self.runtime_plan.provider == "flaggems":
@@ -259,7 +320,11 @@ class Indexer(nn.Module):
         k = kw[:, : self.head_dim]
         weights = kw[:, self.head_dim :]
 
-        k = self.k_norm(k)
+        k = (
+            self.k_norm(k.float()).to(torch.bfloat16)
+            if self.bf16_indexer
+            else self.k_norm(k)
+        )
         k_nope, k_pe = torch.split(
             k, [self.head_dim - self.rope_dim, self.rope_dim], dim=-1
         )
@@ -274,6 +339,10 @@ class Indexer(nn.Module):
         q = torch.cat([q_nope, q_pe], dim=-1)
         # ``k_pe`` is [num_tokens, 1, rope_dim] (MQA).
         k = torch.cat([k_nope, k_pe.squeeze(-2)], dim=-1)
+
+        if self.bf16_indexer:
+            weights = weights.float() * (self.softmax_scale * self.n_head**-0.5)
+            return hidden_states, q.contiguous(), k.contiguous(), weights.contiguous()
 
         # Only q is quantized here; k quantization is fused with cache insertion.
         q = q.view(-1, self.head_dim)
@@ -367,7 +436,10 @@ class HYV4MLAAttention(nn.Module):
         # Do not silently degrade sparse layers into dense attention. Probe the
         # sparse MLA backend directly and fail fast with the real error.
         kv_cache_dtype = cache_config.cache_dtype if cache_config else "auto"
-        if self.is_sparse:
+        sparse_backend = runtime_plan.sparse_backend if self.is_sparse else None
+        if sparse_backend is not None:
+            self._validate_sink_backend(sparse_backend, kv_cache_dtype)
+        elif self.is_sparse:
             try:
                 get_attn_backend(
                     head_size=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -515,9 +587,10 @@ class HYV4MLAAttention(nn.Module):
         # holds the local TP shard.
         self.learnable_sink = bool(getattr(config, "learnable_sink", False))
         sinks = None
-        sink_backend: type[AttentionBackend] | None = None
+        sink_backend = sparse_backend
         if self.learnable_sink:
-            sink_backend = self._resolve_sink_backend(kv_cache_dtype)
+            if sink_backend is None:
+                sink_backend = self._resolve_sink_backend(kv_cache_dtype)
             self.learnable_sink_param = nn.Parameter(
                 torch.empty(
                     self.num_local_heads,
@@ -572,8 +645,21 @@ class HYV4MLAAttention(nn.Module):
 
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 
+        self._validate_sink_backend(HYV4FlashMLASparseBackend, kv_cache_dtype)
+        logger.info_once(
+            "HYV4 learnable sink enabled: using the sink-capable "
+            "FLASHMLA_SPARSE impl instead of %s, which cannot apply sinks.",
+            selected_cls.get_name(),
+        )
+        return HYV4FlashMLASparseBackend
+
+    def _validate_sink_backend(
+        self, backend: type[AttentionBackend], kv_cache_dtype: str
+    ) -> None:
         # Mirror how the selector derives the configuration-dependent inputs so
         # this check accepts exactly what the backend would accept at runtime.
+        head_size = self.kv_lora_rank + self.qk_rope_head_dim
+        dtype = torch.get_default_dtype()
         capability = current_platform.get_device_capability()
         if capability is None:
             raise RuntimeError(
@@ -586,7 +672,7 @@ class HYV4MLAAttention(nn.Module):
             if cache_config is not None and cache_config.user_specified_block_size
             else None
         )
-        invalid_reasons = HYV4FlashMLASparseBackend.validate_configuration(
+        invalid_reasons = backend.validate_configuration(
             head_size=head_size,
             dtype=dtype,
             kv_cache_dtype=cast(CacheDType, kv_cache_dtype),
@@ -601,18 +687,10 @@ class HYV4MLAAttention(nn.Module):
         )
         if invalid_reasons:
             raise RuntimeError(
-                f"HY4 requires attention sink support; {selected_cls.get_name()} "
-                "has no sinks and HYV4FlashMLASparseBackend rejected "
+                f"HY4 requires attention sink support; {backend.get_name()} rejected "
                 f"device={current_platform.device_type}, dtype={dtype}, "
                 f"kv_cache_dtype={kv_cache_dtype}: {', '.join(invalid_reasons)}"
             )
-
-        logger.info_once(
-            "HYV4 learnable sink enabled: using the sink-capable "
-            "FLASHMLA_SPARSE impl instead of %s, which cannot apply sinks.",
-            selected_cls.get_name(),
-        )
-        return HYV4FlashMLASparseBackend
 
     def _force_sparse_mqa(self) -> None:
         """Keep every token on the sink-capable sparse MQA path.
@@ -646,12 +724,42 @@ class HYV4MLAAttention(nn.Module):
             "as the dense MLA prefill backends cannot apply sinks."
         )
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        llama_4_scaling: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    def _project_qkv(self, hidden_states):
+        joint_norm = self.runtime_plan.operations.get("fused_q_kv_rmsnorm")
+        q_norm, kv_norm = self.q_a_layernorm, self.kv_a_layernorm
+        if (
+            joint_norm is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and hidden_states.dtype == torch.bfloat16
+            and q_norm is not None
+            and q_norm.has_weight
+            and kv_norm.has_weight
+            and q_norm.variance_epsilon == kv_norm.variance_epsilon
+            and q_norm.variance_size_override is None
+            and kv_norm.variance_size_override is None
+            and not any(
+                layer._forward_hooks or layer._forward_pre_hooks
+                for layer in (
+                    q_norm,
+                    kv_norm,
+                    self.q_a_proj,
+                    self.q_b_proj,
+                    self.kv_a_proj_with_mqa,
+                )
+            )
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+        ):
+            raw_q = self.q_a_proj(hidden_states)[0]
+            kv, k_pe = self.kv_a_proj_with_mqa(hidden_states)[0].split(
+                (self.kv_lora_rank, self.qk_rope_head_dim), dim=-1
+            )
+            q_c, kv = joint_norm(
+                raw_q, kv, q_norm.weight, kv_norm.weight, q_norm.variance_epsilon
+            )
+            return q_c, self.q_b_proj(q_c)[0], kv, k_pe
+
         q_c = None
         if self.q_lora_rank is not None:
             assert self.q_a_proj is not None
@@ -667,7 +775,45 @@ class HYV4MLAAttention(nn.Module):
         assert self.kv_a_proj_with_mqa is not None
         kv_lora = self.kv_a_proj_with_mqa(hidden_states)[0]
         kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        kv_c_normed = self.kv_a_layernorm(kv_c)
+        from .compact915 import final_enabled
+
+        norm = self.kv_a_layernorm
+        if (
+            final_enabled()
+            and not self.training
+            and not torch.is_grad_enabled()
+            and kv_c.is_cuda
+            and kv_c.ndim == 2
+            and 64 < kv_c.shape[0] <= 2048
+            and kv_c.shape[1] == 512
+            and kv_c.stride() == (576, 1)
+            and kv_c.dtype == torch.bfloat16
+            and norm.has_weight
+            and norm.variance_epsilon == 1e-5
+            and norm.variance_size_override is None
+            and norm.weight.shape == (512,)
+            and norm.weight.is_contiguous()
+            and norm.weight.dtype == kv_c.dtype
+            and norm.weight.device == kv_c.device
+            and not norm._forward_hooks
+            and not norm._forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+        ):
+            from .c550.rows import strided_rms
+
+            kv_c_normed = strided_rms(kv_c, norm.weight)
+        else:
+            kv_c_normed = norm(kv_c)
+        return q_c, q, kv_c_normed, k_pe
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q_c, q, kv_c_normed, k_pe = self._project_qkv(hidden_states)
 
         q = q.view(-1, self.num_local_heads, self.qk_head_dim)
         # Add a head dim of 1 to k_pe.

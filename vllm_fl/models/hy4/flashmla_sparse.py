@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sink-capable FlashMLA sparse backend for HY V4 (NVIDIA).
+"""Sink-capable FlashMLA sparse backend for HY V4.
 
 HY V4 adds a per-head learnable attention sink on top of sparse MLA. The
 vendored FlashMLA kernels already accept an ``attn_sink`` argument, but vLLM's
@@ -87,6 +87,10 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
         )
         self._validate_sinks(sinks, num_heads)
         self.sinks = sinks
+
+    @staticmethod
+    def _sparse_attention(*args, **kwargs):
+        return flash_mla_sparse_fwd(*args, **kwargs)
 
     @staticmethod
     def _validate_sinks(sinks: torch.Tensor | None, num_heads: int) -> None:
@@ -242,7 +246,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
             q = q_padded
 
         topk_indices = topk_indices.view(num_tokens, 1, -1)
-        output = flash_mla_sparse_fwd(
+        output = self._sparse_attention(
             q,
             kv_c_and_k_pe_cache,
             topk_indices,
@@ -269,3 +273,98 @@ class HYV4FlashMLASparseBackend(FlashMLASparseBackend):
     @classmethod
     def supports_sink(cls) -> bool:
         return True
+
+
+def make_hy4_metax_sparse_backend(implementation):
+    """Bind the already-selected BF16 provider to this HY4 model."""
+
+    class MetaXSparseImpl(HYV4FlashMLASparseImpl):
+        _sparse_attention = staticmethod(implementation)
+
+    class MetaXSparseBackend(HYV4FlashMLASparseBackend):
+        supported_kv_cache_dtypes = ["auto", "bfloat16"]
+
+        @staticmethod
+        def get_impl_cls() -> type[MetaXSparseImpl]:
+            return MetaXSparseImpl
+
+        @classmethod
+        def supports_compute_capability(cls, capability) -> bool:
+            # Provider availability was checked against the actual C550 device
+            # before constructing this backend.
+            return True
+
+    from .compact915 import final_enabled
+
+    if not final_enabled():
+        return MetaXSparseBackend
+
+    from dataclasses import replace
+
+    from .c550.decode import try_decode
+    from .c550.prefill import prepare_step, run_prefill
+
+    class FinalBuilder(MetaXSparseBackend.get_builder_cls()):
+        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            metadata = super().build(
+                common_prefix_len, common_attn_metadata, fast_build
+            )
+            metadata.hy4_step = prepare_step(metadata, common_attn_metadata)
+            return metadata
+
+    class FinalImpl(MetaXSparseImpl):
+        def _bf16_flash_mla_kernel(
+            self, q, kv_c_and_k_pe_cache, topk_indices, topk_length=None
+        ):
+            # Run before vLLM pads the eight local heads to 64/128 heads.
+            result = try_decode(
+                q,
+                kv_c_and_k_pe_cache.view(-1, 1, 576),
+                topk_indices.view(q.shape[0], 1, -1),
+                self.softmax_scale,
+                self.sinks,
+                topk_length,
+            )
+            if result is not None:
+                return result
+            return super()._bf16_flash_mla_kernel(
+                q, kv_c_and_k_pe_cache, topk_indices, topk_length
+            )
+
+        def _forward_bf16_kv(self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata):
+            baseline = super()._forward_bf16_kv
+            step = getattr(attn_metadata, "hy4_step", None)
+            if step is not None:
+
+                def decode_prefix(n):
+                    # Preserve vLLM's request-relative to physical slot conversion.
+                    meta = replace(
+                        attn_metadata,
+                        num_actual_tokens=n,
+                        req_id_per_token=attn_metadata.req_id_per_token[:n],
+                    )
+                    return baseline(q[:n], kv_c_and_k_pe_cache, topk_indices[:n], meta)
+
+                out = run_prefill(
+                    step,
+                    q,
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    self.sinks,
+                    self.softmax_scale,
+                    decode_prefix,
+                )
+                if out is not None:
+                    return out
+            return baseline(q, kv_c_and_k_pe_cache, topk_indices, attn_metadata)
+
+    class FinalBackend(MetaXSparseBackend):
+        @staticmethod
+        def get_builder_cls():
+            return FinalBuilder
+
+        @staticmethod
+        def get_impl_cls():
+            return FinalImpl
+
+    return FinalBackend

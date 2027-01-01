@@ -146,6 +146,23 @@ def grouped_topk_flaggems(
     bias,
     scoring_func=0,
 ):
+    from vllm_fl.models.hy4.compact915 import final_enabled
+
+    if final_enabled():
+        from vllm_fl.models.hy4.c550.experts import fused, supports
+
+        if supports(
+            scores,
+            n_group,
+            topk_group,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            bias,
+            scoring_func,
+        ):
+            return fused(scores, bias, routed_scaling_factor)
+
     if fl_envs.VLLM_FL_USE_FLAGGEMS_VLLM:
         from flaggems_vllm import grouped_topk
     else:

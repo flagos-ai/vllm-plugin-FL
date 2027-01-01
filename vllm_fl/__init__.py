@@ -304,6 +304,13 @@ def register_model():
 
     register_hy_v4_support()
 
+    from vllm_fl.models.hy4.compact915 import compact915_enabled
+
+    if compact915_enabled():
+        from vllm_fl.patches.hy4_compact915 import install_compact915_patches
+
+        install_compact915_patches()
+
     from vllm_fl.models.minimax_m3_registration import register_minimax_m3_support
 
     register_minimax_m3_support()

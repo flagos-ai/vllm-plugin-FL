@@ -3459,21 +3459,40 @@ class ModelRunnerFL(
 
         tp = self.vllm_config.parallel_config.tensor_parallel_size
         is_rs = is_residual_scattered_for_sp(self.vllm_config, num_tokens)
+        topk = self.intermediate_tensors.tensors.get("hy4_topk")
+        if topk is not None and num_tokens > topk.shape[0]:
+            raise ValueError("HY4 PP graph batch exceeds the top-k buffer")
 
         # When sequence parallelism is enabled, the "residual" tensor is
         # sharded across TP ranks. All-gather it here because downstream
         # QKV + Attention needs the full residual before the SP split point.
         if sync_self:
             assert intermediate_tensors is not None
+            if topk is not None:
+                received = intermediate_tensors.tensors.get("hy4_topk")
+                if (
+                    not isinstance(received, torch.Tensor)
+                    or received.dtype != topk.dtype
+                    or received.device != topk.device
+                    or received.shape != (num_tokens, topk.shape[1])
+                ):
+                    raise ValueError(
+                        "HY4 PP must receive INT32 top-k for every logical and padded row"
+                    )
             for k, v in intermediate_tensors.items():
                 is_scattered = k == "residual" and is_rs
                 if is_scattered:
                     local_len = num_tokens // tp
                     v = get_tp_group().all_gather(v[:local_len], dim=0)
 
-                self.intermediate_tensors[k][:num_tokens].copy_(
-                    v[:num_tokens], non_blocking=True
-                )
+                target = self.intermediate_tensors[k][:num_tokens]
+                if topk is not None and k == "streams" and target.is_set_to(v):
+                    # HY4 Final already gathered PP streams into the graph input.
+                    continue
+                target.copy_(v[:num_tokens], non_blocking=True)
+        elif topk is not None:
+            # The last dummy forward may have overwritten this aliased input.
+            topk[:num_tokens].fill_(-1)
 
         return IntermediateTensors(
             {k: v[:num_tokens] for k, v in self.intermediate_tensors.items()}

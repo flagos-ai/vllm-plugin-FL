@@ -98,6 +98,7 @@ class HY4RuntimePlan:
     operations: Mapping[str, Callable]
     prefill_backend: type
     kv_cache_dtypes: tuple[str, ...]
+    sparse_backend: type | None = None
 
 
 def _prefill_is_available(backend) -> bool:
@@ -140,6 +141,14 @@ def _resolve_query_quantizer():
 def prepare_hy4_runtime(vllm_config) -> HY4RuntimePlan:
     plan = validate_hy4_runtime(vllm_config)
     install_hy4_flaggems_fallback(plan)
+    if plan.provider == "compact915":
+        from vllm_fl.distributed.hy4_collectives import configure_hy4_collectives
+
+        from .compact915_indexer import check_bf16_paged_scores
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        check_bf16_paged_scores(plan.operations["bf16_paged_mqa_logits"], device)
+        configure_hy4_collectives(vllm_config)
     logger.info_once(
         "HY4 runtime: sparse_provider=%s, query_quantizer=%s, prefill=%s, KV=%s",
         plan.provider,
@@ -156,46 +165,72 @@ def validate_hy4_runtime(vllm_config) -> HY4RuntimePlan:
 
     from vllm_fl.dispatch.types import BackendImplKind
 
-    if not current_platform.is_cuda():
-        raise ValueError("HY4 currently requires an NVIDIA CUDA runtime")
+    from .compact915 import compact915_enabled, validate_compact915_config
+
+    is_metax = getattr(current_platform, "vendor_name", None) == "metax"
+    compact = compact915_enabled(vllm_config)
+    if compact:
+        validate_compact915_config(vllm_config, current_platform.vendor_name)
+    if not (current_platform.is_cuda() or is_metax):
+        raise ValueError("HY4 requires an NVIDIA CUDA or MetaX C550 runtime")
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
         raise ValueError(f"Unsupported HY4 KV cache dtype: {cache_dtype}")
+    if is_metax:
+        if not compact and not vllm_config.model_config.enforce_eager:
+            raise ValueError("HY4 on MetaX C550 requires enforce_eager=True")
+        if vllm_config.model_config.dtype != torch.bfloat16:
+            raise ValueError("HY4 on MetaX C550 requires BF16 model dtype")
+        if cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("HY4 on MetaX C550 requires BF16 KV cache")
+        sparse_override = vllm_config.attention_config.backend
+        if sparse_override is not None and sparse_override.name != "FLASHMLA_SPARSE":
+            raise ValueError("HY4 on MetaX C550 requires the FLASHMLA_SPARSE backend")
+
     import vllm.model_executor.layers.attention.mla_attention as mla_attention
 
     config = vllm_config.model_config.hf_text_config
-    native_sparse = native_hy4_available(config.index_topk)
+    native_sparse = not is_metax and native_hy4_available(config.index_topk)
+    indexer_ops = (
+        ("top_k_per_row_prefill", "top_k_per_row_decode", "flash_mla_sparse_fwd")
+        if compact
+        else _FLAGGEMS_INDEXER_OPS
+    )
     selected = {
         name: _resolve_registered_operator(name, native_available=native_sparse)
-        for name in _FLAGGEMS_INDEXER_OPS
+        for name in indexer_ops
     }
     native_indexer = all(
         impl.kind == BackendImplKind.VENDOR for impl in selected.values()
     )
-    paged_logits = selected["fp8_fp4_paged_mqa_logits"]
-    graph_paged_logits = paged_logits.kind == BackendImplKind.VENDOR or (
-        getattr(paged_logits.fn, "_supports_cuda_graph", lambda: False)()
-    )
     if (
-        not native_indexer
-        and not graph_paged_logits
+        not compact
+        and not native_indexer
         and not getattr(vllm_config.model_config, "enforce_eager", True)
     ):
-        raise ValueError(
-            "HY4 portable sparse indexer currently requires enforce_eager=True: "
-            "the selected paged MQA logits API has no graph-safe entry point; "
-            "upgrade the operator library or use enforce_eager=True"
-        )
+        paged_logits = selected["fp8_fp4_paged_mqa_logits"]
+        if paged_logits.kind != BackendImplKind.VENDOR and not getattr(
+            paged_logits.fn, "_supports_cuda_graph", lambda: False
+        )():
+            raise ValueError(
+                "HY4 portable sparse indexer currently requires enforce_eager=True: "
+                "the selected paged MQA logits API has no graph-safe entry point; "
+                "upgrade the operator library or use enforce_eager=True"
+            )
     cache = _resolve_registered_operator("concat_and_cache_mla")
     concat = _resolve_registered_operator("concat_mla_q")
     native_cache = cache.kind == BackendImplKind.VENDOR
     native_concat = concat.kind == BackendImplKind.VENDOR
-    native_prefill = select_hy4_prefill_backend(
-        vllm_config, mla_attention.get_mla_prefill_backend
-    )
     explicit = vllm_config.attention_config.mla_prefill_backend is not None
+    native_prefill = (
+        select_hy4_prefill_backend(vllm_config, mla_attention.get_mla_prefill_backend)
+        if not is_metax or explicit
+        else None
+    )
     if explicit:
         flaggems_explicit = native_prefill.get_name() == "FLAGGEMS_MLA_PREFILL"
+        if is_metax and not flaggems_explicit:
+            raise ValueError("HY4 on MetaX C550 requires FlagGems MLA prefill")
         permitted = (
             _flaggems_operator_allowed("mla_prefill_backend")
             if flaggems_explicit
@@ -228,6 +263,16 @@ def validate_hy4_runtime(vllm_config) -> HY4RuntimePlan:
     implementations = (
         {} if native_indexer else {name: impl.fn for name, impl in selected.items()}
     )
+    if compact:
+        from vllm_fl.dispatch.capabilities import get_flaggems_vllm_operator
+
+        from .compact915_indexer import resolve_bf16_indexer_ops
+
+        implementations.update(resolve_bf16_indexer_ops())
+        if use_flaggems_op("fused_q_kv_rmsnorm"):
+            joint_norm = get_flaggems_vllm_operator("fused_q_kv_rmsnorm")
+            if callable(joint_norm):
+                implementations["fused_q_kv_rmsnorm"] = joint_norm
     if not native_cache:
         implementations["concat_and_cache_mla"] = cache.fn
     if not native_concat:
@@ -242,12 +287,20 @@ def validate_hy4_runtime(vllm_config) -> HY4RuntimePlan:
         implementation = _resolve_registered_operator("flash_attn_varlen_func").fn
         implementations["flash_attn_varlen_func"] = implementation
         prefill_backend = _make_hy4_flaggems_mla_prefill_backend(implementation)
+    sparse_backend = None
+    if is_metax:
+        from .flashmla_sparse import make_hy4_metax_sparse_backend
+
+        sparse_backend = make_hy4_metax_sparse_backend(
+            implementations["flash_mla_sparse_fwd"]
+        )
     return HY4RuntimePlan(
-        "native" if native_indexer else "flaggems",
+        "compact915" if compact else "native" if native_indexer else "flaggems",
         _resolve_query_quantizer(),
         MappingProxyType(implementations),
         prefill_backend,
         ("auto", "bfloat16") if portable else ("auto", "bfloat16", "fp8", "fp8_e4m3"),
+        sparse_backend,
     )
 
 
@@ -336,7 +389,7 @@ def _install_fallback(tx, plan: HY4RuntimePlan) -> bool:
     if getattr(sparse_indexer, "_hy4_runtime_installed", False):
         return bool(plan.operations)
     implementations = plan.operations
-    if plan.provider == "flaggems":
+    if plan.provider == "flaggems" and plan.sparse_backend is None:
         flash_mla_sparse_fwd = implementations["flash_mla_sparse_fwd"]
 
         # HY4's sink-capable backend imports these functions by value.  Rebind its

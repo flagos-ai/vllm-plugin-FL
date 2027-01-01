@@ -59,6 +59,7 @@ from .attention import (
     is_skip_topk_indexer_weight,
     validate_hy4_parallel_config,
 )
+from .compact915 import compact915_enabled, final_enabled
 from .config import HYV4Config
 from .coverage import HY4LoadCoverage
 from .indexer import (
@@ -130,6 +131,92 @@ def _make_hyv4_expert_params_mapping(
     return mapping
 
 
+def _fixed_hc(streams: torch.Tensor) -> bool:
+    return (
+        streams.is_cuda
+        and 1 <= streams.shape[0] <= 2048
+        and streams.shape[1:] == (4, 6144)
+        and streams.dtype == torch.bfloat16
+        and not torch.is_grad_enabled()
+        and final_enabled()
+    )
+
+
+def _bounded_hc(streams: torch.Tensor) -> bool:
+    return streams.shape[0] > 64 and _fixed_hc(streams)
+
+
+def _hc_scale_gates(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if (
+        x.is_cuda
+        and x.dtype == scale.dtype == torch.float32
+        and x.device == scale.device
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= 2048
+        and x.shape[1] in (4, 8)
+        and x.stride(1) == 1
+        and (scale.ndim == 0 or scale.shape == (x.shape[0], 1))
+        and not torch.is_grad_enabled()
+        and final_enabled()
+    ):
+        from .c550.ihc_scale import scale_gates
+
+        return scale_gates(x, scale)
+    return x * scale
+
+
+def _hc_project(
+    streams: torch.Tensor, weight: torch.Tensor, eps: float, bounded: bool
+) -> torch.Tensor:
+    if bounded:
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+
+        # Final does not use DBO. Projection finishes before attention or MoE
+        # can borrow the same workspace. No view survives the normalization.
+        if is_workspace_manager_initialized():
+            shape = (streams.shape[0], 24576)
+            (flat,) = current_workspace_manager().get_simultaneous(
+                (shape, torch.float32)
+            )
+            if flat.device != streams.device:
+                raise RuntimeError("HY4 projection workspace is on the wrong device")
+            flat.view_as(streams).copy_(streams)
+        else:
+            flat = streams.flatten(1).float(memory_format=torch.contiguous_format)
+        projection = F.linear(flat, weight)
+        norm = torch.rsqrt(flat.square_().mean(dim=-1, keepdim=True) + eps)
+        return _hc_scale_gates(projection, norm)
+    flat = streams.flatten(1).float()
+    norm = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + eps)
+    if (
+        1 <= streams.shape[0] <= 64
+        and weight.shape == (8, 24576)
+        and flat.is_cuda
+        and not torch.is_grad_enabled()
+        and final_enabled()
+    ):
+        from .c550.ihc_gate import decode_gate
+
+        return _hc_scale_gates(decode_gate(flat, weight), norm)
+    return _hc_scale_gates(F.linear(flat, weight), norm)
+
+
+def _hc_collapse(read: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
+    if (
+        _fixed_hc(streams)
+        and read.shape == streams.shape[:2]
+        and read.device == streams.device
+        and read.dtype == torch.float32
+    ):
+        from .c550.ihc_scale import collapse_streams
+
+        return collapse_streams(streams, read)
+    return (read.unsqueeze(-1) * streams.float()).sum(dim=1)
+
+
 class HYV4HyperConnection(nn.Module):
     """Four identity residual streams with token-dependent read/write gates."""
 
@@ -150,19 +237,19 @@ class HYV4HyperConnection(nn.Module):
 
     def read(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Collapse streams and return the write gates for the branch output."""
-        flat = streams.flatten(1).float()
-        norm = torch.rsqrt(
-            flat.square().mean(dim=-1, keepdim=True) + self.normalize_eps
+        gates = _hc_project(
+            streams, self.hc_fn, self.normalize_eps, _bounded_hc(streams)
         )
-        gates = F.linear(flat, self.hc_fn) * norm
         read, write = gates.split(self.num_streams, dim=-1)
-        read = torch.sigmoid(read * self.hc_scale[0] + self.hc_base[: self.num_streams])
+        read = torch.sigmoid(
+            _hc_scale_gates(read, self.hc_scale[0]) + self.hc_base[: self.num_streams]
+        )
         write = self.magnitude * torch.sigmoid(
-            write * self.hc_scale[1] + self.hc_base[self.num_streams :]
+            _hc_scale_gates(write, self.hc_scale[1]) + self.hc_base[self.num_streams :]
         )
         read = read + self.hc_eps
         write = write + self.hc_eps
-        collapsed = (read.unsqueeze(-1) * streams.float()).sum(dim=1)
+        collapsed = _hc_collapse(read, streams)
         return collapsed.to(streams.dtype), write
 
     @staticmethod
@@ -172,6 +259,17 @@ class HYV4HyperConnection(nn.Module):
         write: torch.Tensor,
     ) -> torch.Tensor:
         """Write one branch result into all identity residual streams."""
+        if (
+            _fixed_hc(streams)
+            and delta.dtype == torch.bfloat16
+            and delta.shape == (streams.shape[0], 6144)
+            and write.shape == streams.shape[:2]
+            and write.dtype == torch.float32
+            and streams.device == delta.device == write.device
+        ):
+            from .c550.ihc_scale import write_streams
+
+            return write_streams(streams, delta, write)
         return (
             streams.float() + write.float().unsqueeze(-1) * delta.float().unsqueeze(1)
         ).to(delta.dtype)
@@ -203,18 +301,16 @@ class HYV4HyperHead(nn.Module):
         self.normalize_eps = float(config.rms_norm_eps)
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        flat = streams.flatten(1).float()
-        norm = torch.rsqrt(
-            flat.square().mean(dim=-1, keepdim=True) + self.normalize_eps
+        gates = _hc_project(
+            streams, self.hc_head_fn, self.normalize_eps, _bounded_hc(streams)
         )
         read = (
             torch.sigmoid(
-                F.linear(flat, self.hc_head_fn) * norm * self.hc_head_scale
-                + self.hc_head_base
+                _hc_scale_gates(gates, self.hc_head_scale) + self.hc_head_base
             )
             + self.hc_eps
         )
-        hidden = (read.unsqueeze(-1) * streams.float()).sum(dim=1)
+        hidden = _hc_collapse(read, streams)
         return hidden.to(streams.dtype)
 
 
@@ -257,6 +353,30 @@ class HYV4DenseMLP(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
+        if final_enabled() and not self.training and not torch.is_grad_enabled():
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            from vllm_fl.quantization.w8a8.linear import FLW8A8DynamicLinearKernel
+
+            down = self.down_proj
+            kernel = getattr(getattr(down, "scheme", None), "kernel", None)
+            if (
+                type(down) is RowParallelLinear
+                and type(kernel) is FLW8A8DynamicLinearKernel
+                and down.input_is_parallel
+                and down.bias is None
+                and not any(
+                    layer._forward_hooks or layer._forward_pre_hooks
+                    for layer in (down, self.act_fn)
+                )
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                out = kernel.try_swiglu_down(down, gate_up)
+                if out is not None:
+                    if down.reduce_results and down.tp_size > 1:
+                        return tensor_model_parallel_all_reduce(out)
+                    return out
         hidden_states = self.act_fn(gate_up)
         hidden_states, _ = self.down_proj(hidden_states)
         return hidden_states
@@ -449,6 +569,7 @@ class HYV4DecoderLayer(nn.Module):
         hidden = self.input_layernorm(hidden)
         hidden = self.self_attn(positions, hidden)
         streams = self.hc_attn_layer.hc_pre.write(streams, hidden, write)
+        del hidden, write
 
         hidden, write = self.hc_mlp_layer.hc_pre.read(streams)
         hidden = self.post_attention_layernorm(hidden)
@@ -474,8 +595,11 @@ class HYV4Model(nn.Module):
         super().__init__()
         config = typing.cast(HYV4Config, vllm_config.model_config.hf_config)
         self.config = config
+        self.pp_topk_handoff = compact915_enabled(vllm_config)
         validate_hy4_parallel_config(
-            config, vllm_config.parallel_config.pipeline_parallel_size
+            config,
+            vllm_config.parallel_config.pipeline_parallel_size,
+            topk_handoff=self.pp_topk_handoff,
         )
         self.runtime_plan = prepare_hy4_runtime(vllm_config)
         self.topk_indices_buffer = torch.empty(
@@ -510,12 +634,58 @@ class HYV4Model(nn.Module):
         else:
             self.hc_head = PPMissingLayer()
             self.norm = PPMissingLayer()
-        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["streams"],
-            config.hc_mult * config.hidden_size,
+        if not self.pp_topk_handoff:
+            self.make_empty_intermediate_tensors = (
+                make_empty_intermediate_tensors_factory(
+                    ["streams"], config.hc_mult * config.hidden_size
+                )
+            )
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        topk = self.topk_indices_buffer
+        if batch_size > topk.shape[0] or topk.device != device:
+            raise ValueError("HY4 PP graph inputs must fit the local top-k buffer")
+        streams = torch.zeros(
+            (batch_size, self.config.hc_mult * self.config.hidden_size),
+            dtype=dtype,
+            device=device,
         )
+        return IntermediateTensors({"streams": streams, "hy4_topk": topk[:batch_size]})
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            final_enabled()
+            and input_ids.is_cuda
+            and input_ids.is_contiguous()
+            and input_ids.numel()
+        ):
+            from vllm.distributed import tensor_model_parallel_all_reduce
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                UnquantizedEmbeddingMethod,
+            )
+
+            from .c550.rows import lookup
+
+            emb = self.embed_tokens
+            if (
+                type(emb) is VocabParallelEmbedding
+                and emb.tp_size > 1
+                and type(emb.quant_method) is UnquantizedEmbeddingMethod
+                and input_ids.dtype in (torch.int32, torch.int64)
+                and emb.weight.dtype == torch.bfloat16
+                and emb.weight.ndim == 2
+                and emb.weight.device == input_ids.device
+                and emb.weight.stride(1) == 1
+                and not emb._forward_hooks
+                and not emb._forward_pre_hooks
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                return tensor_model_parallel_all_reduce(
+                    lookup(emb.weight, input_ids, emb.shard_indices)
+                )
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -543,12 +713,20 @@ class HYV4Model(nn.Module):
                 self.config.hc_mult,
                 self.config.hidden_size,
             )
+            if self.pp_topk_handoff:
+                self.topk_indices_buffer[: streams.shape[0]].copy_(
+                    intermediate_tensors["hy4_topk"]
+                )
 
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             streams = layer(positions, streams)
 
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"streams": streams.flatten(1)})
+            tensors = {"streams": streams.flatten(1)}
+            if self.pp_topk_handoff:
+                # The blocking PP send keeps this view alive until it is sent.
+                tensors["hy4_topk"] = self.topk_indices_buffer[: streams.shape[0]]
+            return IntermediateTensors(tensors)
         hidden_states = self.hc_head(streams)
         return self.norm(hidden_states)
 

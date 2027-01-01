@@ -195,6 +195,42 @@ def test_w8a8_linear_quantizes_then_calls_flaggems_scaled_mm(monkeypatch):
     }
 
 
+def test_compact915_int8_projection_preserves_metax_weight_layout(monkeypatch):
+    monkeypatch.setattr(linear, "compact915_enabled", lambda: True)
+    monkeypatch.setattr(linear, "_COMPACT915_PROJECTIONS", {(4, 3)})
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight", torch.nn.Parameter(torch.ones((3, 4), dtype=torch.int8), False)
+    )
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(torch.ones((3, 1)), False)
+    )
+    kernel = object.__new__(linear.FLW8A8DynamicLinearKernel)
+    kernel.layer_param_names = [
+        "weight",
+        "weight_scale",
+        "input_scale",
+        "input_zero_point",
+        "azp_adj",
+    ]
+    kernel.process_weights_after_loading(layer)
+    x = torch.ones((2, 4), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        linear,
+        "_dynamic_per_token_quant_int8",
+        lambda value: (value.to(torch.int8), torch.full((2, 1), 0.5)),
+    )
+
+    def scaled_mm(a, b, scale_a, scale_b, *, out):
+        assert b.stride() == (1, 4)
+        assert scale_a.shape == (2, 1) and scale_b.shape == (3, 1)
+        out.copy_((a.float() @ b.float()) * scale_a * scale_b.T)
+
+    monkeypatch.setattr(linear, "_metax_scaled_mm", lambda: scaled_mm)
+
+    torch.testing.assert_close(kernel.apply_weights(layer, x), x.new_full((2, 3), 2))
+
+
 def test_w8a8_linear_weight_layout_and_numerics_match_flaggems_contract(
     monkeypatch,
 ):
