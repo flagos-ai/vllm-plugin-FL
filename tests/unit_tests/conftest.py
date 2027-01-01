@@ -118,3 +118,12 @@ def dtype_tensors():
         "float16": torch.randn(2, 4, dtype=torch.float16),
         "bfloat16": torch.randn(2, 4, dtype=torch.bfloat16),
     }
+
+
+@pytest.fixture
+def bge_metax_impl():
+    if os.getenv("GEMS_VENDOR") != "metax":
+        pytest.skip("requires the MetaX backend")
+    from vllm_fl.dispatch.backends.vendor.metax.impl import bge_m3
+
+    return bge_m3
