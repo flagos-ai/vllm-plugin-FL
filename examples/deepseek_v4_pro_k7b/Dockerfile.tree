@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
+# Optional rebuild of the archived FlagTree revision. Build the public image
+# from the same PR first, then use build_tree.sh. This creates a separate tag.
+ARG COMPILER_IMAGE=harbor.baai.ac.cn/flagrelease-public/deepseekv4-flash-metax001-gems5.5.0-tree0.7.0-cxnone-plugin0.3.0-vllm0.24.0-sglangnone-sglangflnone-cp312-pt210-maca38-x64-3.8.1@sha256:70c61a83528977a4de8070a9a9bc20ea702ab08abaea52e8a894ea25688e6562
+ARG PUBLIC_IMAGE=fl-deepseek-v4-pro:k7b
+FROM ${COMPILER_IMAGE} AS compiler
+WORKDIR /opt/k7b-tree-build
+COPY examples/deepseek_v4_pro_k7b/install_public.py examples/deepseek_v4_pro_k7b/compile_tree.py ./
+ARG MAX_JOBS=8
+ARG K7B_PYPI=pypi
+ENV FLAGTREE_BACKEND=metax FLAGTREE_WHEEL_VERSION=0.7.0+metax \
+    TRITON_OFFLINE_BUILD=1 TRITON_BUILD_PROTON=OFF USE_FLAGPRISM=OFF \
+    LLVM_SYSPATH=/root/.flagtree/metax/metax-llvm19 JSON_SYSPATH=/root/.triton/json \
+    PATH=/opt/conda/bin:$PATH PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN python -B compile_tree.py
+FROM ${PUBLIC_IMAGE}
+COPY --from=compiler /opt/k7b-wheels/ /opt/k7b-wheels/
+RUN python -m pip install --no-index --no-deps --target /opt/k7b-tree /opt/k7b-wheels/flagtree-*.whl
+ENV PYTHONPATH=/opt/k7b-tree:$PYTHONPATH
+RUN python -B -c 'import triton; from importlib.metadata import version; assert version("flagtree")=="0.7.0+metax"; assert triton.__file__.startswith("/opt/k7b-tree/")' \
+    && python examples/deepseek_v4_pro_metax.py --mode k7b --prepare-only --profile short \
+       --model /model --master-addr localhost --node-ip localhost --node-rank 0
