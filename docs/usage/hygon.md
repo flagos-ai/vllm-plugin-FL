@@ -227,6 +227,103 @@ and successful server startup alone do not verify model generation.
 For image requests, send an OpenAI `image_url` content item containing a data
 URI, or explicitly configure a local media path mounted into the container.
 
+## DeepSeek-V3.2 / Xing4.1-Preview (sparse MLA / DSA)
+
+DeepSeek-V3.2 uses MLA with DeepSeek Sparse Attention (DSA) and
+`index_topk=2048`. On Hygon, vLLM 0.32's native `vllm._flashmla_C` extension
+is not built in the empty vLLM wheel, so the plugin routes the DSA indexer, the
+MLA cache operators and the sparse MLA prefill kernel to the FlagGems-vLLM
+Triton implementations. Only a **BF16 KV cache** is supported. Quantized cache
+formats (`fp8`, `fp8_ds_mla`, `nvfp4_ds_mla`, ...) are rejected during engine
+configuration and attention-backend selection instead of failing at the first
+attention call.
+
+Use the same pinned image and host stack as above:
+
+- Image:
+  `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-hygon-dev@sha256:748eb4bc174e77f7ed3bb6a3fe71a07fd0bf97c93c41dfdf3408e5f7de9436d7`
+- Host driver: `6.4.2-V2.1.0`; vendor runtime: Ubuntu 24.04 / DTK 26.10
+  (`/opt/dtk-26.10`); Python 3.12 (`/flagos`).
+- Dependencies: PyTorch `2.13.0+dtk2610.2610261432.gefb4e1`, vLLM
+  `0.32.0+flagos`, FlagGems `5.4.0`, FlagGems-vLLM `0.3.0.dev20261129`,
+  FlagTree `0.7.1a1+hcu3.6`, NumPy `1.26.4`.
+- Plugin revision: a checkout containing both the DSA indexer/MLA cache ops
+  changes (PR #907) and the sparse MLA attention changes (this guide's PR
+  #920). Install it into the running container exactly as in section 3:
+
+```bash
+docker exec "$CONTAINER" /bin/bash -c '
+  git config --global --add safe.directory /plugin-src &&
+  exec /flagos/bin/python -m pip install --no-build-isolation --no-deps /plugin-src
+'
+```
+
+Create the container as in section 3 with the DCUs needed by the checkpoint.
+The recorded BF16 `Xing4.1-Preview` deployment is a 285B MoE model on two
+BW1000 nodes of eight 64 GiB cards each (TP8 × PP2, 16 DCUs total). Replace the
+two-device flags in section 3 with the eight render nodes and
+`CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` on each node, and keep
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0` with `FLAGCX_PATH` unset.
+
+Launch one rank per node (set `NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT` to
+match the two-node job):
+
+```bash
+docker exec --detach "$CONTAINER" /bin/bash -c '
+  exec /flagos/bin/python -P -B -m vllm.entrypoints.cli.main serve "$MODEL_PATH" \
+    --served-model-name "$SERVED_MODEL" --host 0.0.0.0 --port "$PORT" \
+    --trust-remote-code --dtype bfloat16 \
+    --hf-overrides '\''{"model_type":"deepseek_v32","index_topk":2048}'\'' \
+    --kv-cache-dtype auto \
+    --distributed-executor-backend mp \
+    --tensor-parallel-size 8 --pipeline-parallel-size 2 \
+    --nnodes 2 --node-rank "$NODE_RANK" \
+    --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \
+    --block-size 64 --max-model-len 16384 \
+    --gpu-memory-utilization 0.92 \
+    --max-num-batched-tokens 2048 --max-num-seqs 24 \
+    --compilation-config '\''{"cudagraph_mode":"FULL_AND_PIECEWISE"}'\'' \
+    --cudagraph-capture-sizes 1 2 4 8 16 24 \
+    --max-cudagraph-capture-size 24 \
+    > /tmp/vllm-server.log 2>&1
+'
+docker exec "$CONTAINER" tail -n 40 /tmp/vllm-server.log
+curl --fail "http://127.0.0.1:$PORT/health"
+```
+
+For a single-node eight-card run, drop the `--pipeline-parallel-size`,
+`--nnodes`, `--node-rank`, `--master-addr` and `--master-port` flags and size
+`MODEL_PATH`/`--max-model-len` for that card memory. For an eager diagnostic
+run, replace the compilation/capture flags with `--enforce-eager`.
+
+### Why each non-default DeepSeek-V3.2 flag is set
+
+| Flag | Why it is set | Effect of changing it |
+|---|---|---|
+| `--dtype bfloat16` | Hygon sparse MLA currently wires only the BF16 cache/kernel path, and the recorded checkpoint is BF16. | FP16 or quantized checkpoints need the unimplemented quantized MLA/KV-cache kernels. |
+| `--trust-remote-code` and `--hf-overrides '{"model_type":"deepseek_v32","index_topk":2048}'` | The Xing4.1-Preview checkpoint config needs to resolve to the vLLM V3.2 sparse-MLA architecture with `index_topk=2048`. | Without V3.2/index_topk routing the model builds dense MLA or a different top-k path. |
+| `--kv-cache-dtype auto` | Resolves to BF16 for a BF16 model and is the only supported sparse MLA KV-cache mode on HCU. | `fp8`, `fp8_ds_mla`, `nvfp4_ds_mla`, `float16` and other non-BF16 values raise `NotImplementedError` at startup. |
+| `--distributed-executor-backend mp`, `--tensor-parallel-size 8`, `--pipeline-parallel-size 2`, `--nnodes 2` | The BF16 285B checkpoint does not fit on one node; the recorded deployment uses 16 × 64 GiB BW1000 cards across two nodes. | Changing the topology changes KV/weight memory per card and requires re-measuring the graph/headroom budget. |
+| `--block-size 64` | Matches the DSA indexer/sparse MLA KV-cache block layout; the plugin also forces MLA block sizes to a multiple of 64. | Smaller block sizes are rewritten to 64 or are incompatible with the sparse MLA metadata. |
+| `--max-model-len 16384` | Recorded production context for this model; the old 0.24 plugin 64K hard block is removed, but real-weight long-context behavior was not validated here. | Larger values consume more KV blocks and increase prefill/indexer memory; re-measure before enabling 64K+ contexts. |
+| `--gpu-memory-utilization 0.92` | Recorded production value for the 16 × 64 GiB deployment. The plugin additionally reserves its fixed graph-capture headroom (4 GiB, capped at 30% of one card). | Raising it risks OOM during graph capture on HCU; lowering it reduces KV capacity. |
+| `--max-num-batched-tokens 2048`, `--max-num-seqs 24` | Recorded C24 production workload; bounds prefill activation memory and the decode batch captured by the graph table. | Larger batches raise KV/activation pressure and require a matching capture table. |
+| `--cudagraph-capture-sizes 1 2 4 8 16 24` and `--max-cudagraph-capture-size 24` | Hygon cannot use upstream's cudagraph memory estimator (`is_cuda_alike()` is `False`), so the capture table must be bounded explicitly and cover the configured `max_num_seqs=24`. | An unbounded/default table can exhaust DCU memory during the first capture; a smaller table reuses graphs for larger batches. |
+| `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` | Enables full and piecewise graph replay. Upstream selects breakable CUDA graphs for V3.2; the Hygon V2 runner compatibility layer supplies the borrowed-storage `_C::weak_ref_tensor` CUDA kernel required by that path. | `--enforce-eager` disables graph capture/replay and is useful only for diagnostics. |
+
+### DeepSeek-V3.2 validation status
+
+| Item | Status on Hygon 0.32 |
+|---|---|
+| BF16 sparse MLA prefill/decode kernel | Validated on HCU. FlagGems `flash_mla_sparse_fwd` with the HCU tile (`BK=32, BH=64, num_warps=8, num_stages=1`) and `FLAGGEMS_FLASHMLA_SPARSE_TLE=0` matches a torch fp32 reference at `index_topk=2048` with variable `topk_length` and invalid (`-1` / `>= s_kv`) indices: prefill SQ=4 max output abs diff `8.8e-4`, decode SQ=1 `2.5e-4`, `max_logits`/`lse` abs diff `< 1e-6`; HQ=128 and DQK=512 variants also pass. |
+| Tiny synthetic DeepSeek-V3.2 runtime | Validated on HCU with `load_format="dummy"`, `index_topk=2048`, 2 layers, 64 heads TP1 and 128 heads TP4 (local 32 heads padded to 64 by the upstream BF16 path): eager TP1, graph TP1 and graph TP4 prefill + decode + graph replay all generate; eager and graph runs produce the same token ids for identical prompts. The locked BF16 TP4 path calls the kernel with `out=None`; the wrapper's `out=` copy/return alias is covered separately with real torch tensors. |
+| Real weights (`Xing4.1-Preview`, 285B BF16) | **Not validated in this revision/environment.** The command above records the production topology/settings; run a real-checkpoint preflight on the target nodes before relying on it. W8A8 checkpoints are likewise not validated on 0.32 and still depend on the quantized MLA path. |
+| Quantized KV cache (FP8 / `fp8_ds_mla` / NVFP4) | **Not supported.** Rejected explicitly during configuration and attention-backend selection; BF16 `auto` is the only accepted resolved cache dtype. |
+| DCP | **Not validated** for this sparse MLA path; keep `--decode-context-parallel-size 1`. |
+| DBO / ubatch | **Not supported** on Hygon: upstream requires DeepEP/NIXL all-to-all backends, which Hygon does not provide. |
+| Long sequences | The 0.24 plugin's `context <= 65536` hard block is removed and a tiny synthetic engine starts with `max_model_len=131072`; real-weight long-context (64K+) accuracy/performance was not validated here. |
+| MTP speculative decoding | Not part of this validation; enable only after a separate check on the target checkpoint. |
+
 ## Build the CI image
 
 Build the dev image on a Linux host with Docker:
