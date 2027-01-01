@@ -59,7 +59,10 @@ class TxdaBackend(Backend):
         return rms_norm_txda(obj, x, residual)
 
     def attention_backend(
-        self, use_mla: bool = False, use_sparse: bool = False
+        self,
+        use_mla: bool = False,
+        use_sparse: bool = False,
+        use_rswa: bool = False,
     ) -> str:
         """
         Get the attention backend class path for TXDA.
@@ -77,6 +80,11 @@ class TxdaBackend(Backend):
         Returns:
             Fully qualified class path string
         """
+        if use_rswa:
+            raise NotImplementedError(
+                "R-SWA selection is unsupported by this vendor backend"
+            )
+
         if use_sparse:
             raise ValueError("use_sparse=True is not supported on Txda.")
         if use_mla:
