@@ -39,14 +39,30 @@ pytest-cov measures `vllm_fl`; `--cov-append` adds functional coverage to the
 unit-test data and writes the combined `coverage-<platform>.json` in the checkout.
 No JSON concatenation, ZIP packaging, or additional coverage-combine step is used.
 
-After successful testing, CI uploads that coverage file once through
-`flagos-ai/FlagOps/actions/post-pytest-report@v2`, setting only the endpoint,
-token, and report path. Optional Action inputs retain their defaults as requested
-by upstream. The file is coverage.py JSON, not a pytest case-outcome report.
-If `FLAGCICD_API_TOKEN` is unavailable, upload is explicitly skipped. Existing
-runner summaries and coverage remain GitHub artifacts, including after failure;
-upload errors do not change test results. Actual parsing and dashboard ingestion
-must be verified through a trusted Nightly run after merging.
+After both suites pass, the functional job produces a second coverage.py JSON
+for FlagCICD. To reproduce it, use the **same checkout** as the raw report:
+
+```bash
+python tools/coverage/platform_scope_report.py nvidia \
+    coverage-nvidia.json coverage-applicable-nvidia.json
+```
+
+- `coverage-<platform>.json` retains full-package coverage for comparison.
+- `coverage-applicable-<platform>.json` measures covered statements divided by
+  executable statements in shared and platform-owned code. Both counts exclude
+  other backend directories, explicit vendor-only paths and identifiable
+  foreign-only bodies in selected shared files. The script lists these paths
+  in `EXPLICIT` and `KNOWN_HYBRID_FILES`. Keep the vendor aliases and device
+  types up to date when adding a backend. Ambiguous guards stay in scope.
+
+GitHub artifacts retain both reports when available, including on fork PRs.
+Failed tests can leave a partial raw report in the artifact. Only the applicable
+report is sent to FlagCICD, once via `flagos-ai/FlagOps/actions/post-pytest-report@v2`
+with the endpoint, token and report path. Failed tests, failed filtering or a
+missing `FLAGCICD_API_TOKEN` skip publication. Reporting errors do not change
+test results. Verify dashboard ingestion against the same device and run on
+a trusted Nightly after merging. Historical full-package values use a different
+denominator.
 
 ## Directory Structure
 
