@@ -12,6 +12,7 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [project]
+authors = [{ name = "The FlagOS contributors" }]
 name = "vllm-plugin-fl"
 dynamic = ["version"]
 description = "A vLLM plugin built on the FlagOS unified multi-chip backend"
