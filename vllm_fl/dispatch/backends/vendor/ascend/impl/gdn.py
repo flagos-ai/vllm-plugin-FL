@@ -3,6 +3,8 @@
 
 """Adapt upstream GDN metadata to FL-dispatched numerical operators."""
 
+import torch
+
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -16,7 +18,7 @@ _gdn_prefill = CachedOp("gdn_prefill")
 
 
 class AscendQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
-    """Non-speculative reference path, sharing eager and captured math."""
+    """Reference GDN with fixed-width graph and ragged eager verification."""
 
     def bind_kv_cache(self, kv_cache) -> None:
         from vllm_fl.kv_cache.ascend.hybrid import (
@@ -60,16 +62,144 @@ class AscendQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         if metadata is None:
             return
         metadata = metadata[self.prefix]
-        if metadata.spec_sequence_masks is not None:
-            raise NotImplementedError(
-                "Ascend reference GDN does not support speculative decoding"
-            )
         conv_state, ssm_state = self.kv_cache
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
+        if metadata.spec_sequence_masks is not None:
+            self._spec_decode(
+                metadata, mixed_qkv, a, b, core_attn_out, conv_state, ssm_state
+            )
+            if not metadata.num_prefills:
+                return
+            # The builder folds regular decodes into prefills in mixed batches.
+            tokens = metadata.non_spec_token_indx
+            output = core_attn_out.new_empty((tokens.numel(), *core_attn_out.shape[1:]))
+            self._regular_forward(
+                metadata,
+                mixed_qkv.index_select(0, tokens),
+                a.index_select(0, tokens),
+                b.index_select(0, tokens),
+                output,
+                conv_state,
+                ssm_state,
+            )
+            core_attn_out.index_copy_(0, tokens.long(), output)
+            return
+        self._regular_forward(
+            metadata, mixed_qkv, a, b, core_attn_out, conv_state, ssm_state
+        )
+
+    def _spec_decode(self, metadata, x, a, b, output, conv, ssm):
+        # Each sequence has a single sliding convolution history and one
+        # recurrent checkpoint per verified token. Snapshot the accepted
+        # prefix before writing any of this round's checkpoints.
+        table = metadata.spec_state_indices_tensor
+        if not metadata.num_prefills and getattr(
+            metadata, "uniform_spec_sequence_length", None
+        ) == table.size(1):
+            # V2 stages the table and accepted counts at stable addresses.
+            # Keep padded lanes at slot zero and never read them on the host.
+            n, length = table.shape
+            self._verify_group(
+                x,
+                a,
+                b,
+                output,
+                conv,
+                ssm,
+                table.long().clamp_min(0),
+                metadata.num_accepted_tokens[:n].long()[:, None] - 1,
+                torch.arange(n * length, device=x.device).view(n, length),
+            )
+            return
+        count = metadata.num_spec_decodes
+        starts = metadata.spec_query_start_loc[: count + 1].long()
+        slots = metadata.spec_state_indices_tensor[:count].long()
+        offsets = metadata.num_accepted_tokens[:count].long() - 1
+        kwargs = self._operator_kwargs()
+        width = kwargs["conv_weights"].size(-1) - 1
+        groups = {}
+        # One host read for the eager plan. Validate all active rows before
+        # dispatch so a bad later group cannot partially advance the cache.
+        plan = torch.cat((starts.diff()[:, None], offsets[:, None], slots), dim=1)
+        for row, (length, offset, *blocks) in enumerate(plan.tolist()):
+            if not 0 < length <= slots.size(1) or width + length - 1 > conv.size(-1):
+                raise ValueError("Invalid GDN speculative checkpoint capacity")
+            if not 0 <= offset < len(blocks) or width + offset > conv.size(-1):
+                raise ValueError("Invalid GDN accepted-token offset")
+            if any(
+                not 0 < block < ssm.size(0)
+                for block in (*blocks[:length], blocks[offset])
+            ):
+                raise ValueError("Invalid GDN speculative state slot")
+            groups.setdefault(length, []).append(row)
+
+        for length, rows in groups.items():
+            idx = torch.tensor(rows, device=x.device)
+            table = slots.index_select(0, idx)
+            accepted = offsets.index_select(0, idx)[:, None]
+            first = starts.index_select(0, idx)
+            positions = first[:, None] + torch.arange(length, device=x.device)
+            tokens = metadata.spec_token_indx.index_select(
+                0, positions.flatten()
+            ).long()
+            self._verify_group(
+                x, a, b, output, conv, ssm, table, accepted, tokens.view(-1, length)
+            )
+
+    def _verify_group(self, x, a, b, output, conv, ssm, table, accepted, token_indices):
+        n, length = token_indices.shape
+        kwargs = self._operator_kwargs()
+        width = kwargs["conv_weights"].size(-1) - 1
+        if width + length - 1 > conv.size(-1):
+            raise ValueError("Invalid GDN speculative checkpoint capacity")
+        initial = table.gather(1, accepted).flatten()
+        history = conv.index_select(0, table[:, 0])
+        window = accepted + torch.arange(width, device=x.device)
+        # gdn_decode reserves row zero for padding.
+        lanes = torch.arange(1, n + 1, device=x.device)
+        local_conv = conv.new_empty((n + 1, conv.size(1), width))
+        local_ssm = ssm.new_empty((n + 1, *ssm.shape[1:]))
+        local_conv[1:].copy_(
+            history.gather(2, window[:, None, :].expand(-1, conv.size(1), -1))
+        )
+        local_ssm[1:].copy_(ssm.index_select(0, initial))
+        for step in range(length):
+            tokens = token_indices[:, step].contiguous()
+            out = output.new_empty((n, *output.shape[1:]))
+            _gdn_decode(
+                x.index_select(0, tokens),
+                a.index_select(0, tokens),
+                b.index_select(0, tokens),
+                lanes,
+                local_conv,
+                local_ssm,
+                out,
+                packed_beta=self.enable_packed_recurrent_decode,
+                **kwargs,
+            )
+            output.index_copy_(
+                0, tokens, torch.where((table[:, 0] > 0)[:, None, None], out, 0)
+            )
+            dest = table[:, step].contiguous()
+            ssm.index_copy_(
+                0,
+                dest,
+                torch.where((dest > 0)[:, None, None, None], local_ssm[1:], ssm[:1]),
+            )
+            history[..., step : step + width].copy_(local_conv[1:])
+        base = table[:, 0].contiguous()
+        conv.index_copy_(
+            0, base, torch.where((base > 0)[:, None, None], history, conv[:1])
+        )
+
+    def _regular_forward(
+        self, metadata, mixed_qkv, a, b, core_attn_out, conv_state, ssm_state
+    ):
         indices = metadata.non_spec_state_indices_tensor
         num_decode = metadata.num_decode_tokens
         op_kwargs = self._operator_kwargs()
+        conv_state = conv_state[..., : op_kwargs["conv_weights"].size(-1) - 1]
         if metadata.num_prefills == 0:
             n = metadata.num_actual_tokens
             _gdn_decode(

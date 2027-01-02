@@ -6,7 +6,7 @@
 """Ascend execution adapter for the upstream vLLM V2 model runner.
 
 The upstream V2 request state, input preparation and sampler remain in use.
-Only native KV layouts and block operations differ from the GPU implementation.
+Ascend provides native cache layouts, graph management and sampling operators.
 """
 
 from contextlib import AbstractContextManager, nullcontext
@@ -20,7 +20,11 @@ from ..patches.ascend_v2_device import install_ascend_v2_device_shims
 # Direct imports of this adapter must get the same shims as WorkerFL imports.
 install_ascend_v2_device_shims()
 
-from ..patches.ascend_v2_sampling import install_ascend_v2_sampling_shims
+from ..patches.ascend_v2_sampling import (
+    install_ascend_v2_sampling_shims,
+    install_mtp_rejection_sampler,
+    mtp_sampling_scope,
+)
 
 install_ascend_v2_sampling_shims()
 
@@ -57,6 +61,7 @@ from vllm.v1.worker.gpu.ubatch_utils import maybe_build_ubatch_runner
 from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
 from .ascend_v2_block_table import AscendBlockTables
+from .ascend_v2_draft_graph import AscendDraftGraphManager
 from .ascend_v2_graph import (
     AscendModelGraphManager,
     install_graph_metadata_bridge,
@@ -102,6 +107,12 @@ class GPUModelRunnerFLV2(GPUModelRunner):
                 "Ascend dense hybrid KV transfer requires a connector that understands "
                 "the separate convolution, SSM and attention block planes"
             )
+        spec = vllm_config.speculative_config
+        self._use_mtp_sampling = (
+            self.use_ascend_hybrid_cache and getattr(spec, "method", None) == "mtp"
+        )
+        if self._use_mtp_sampling:
+            install_mtp_rejection_sampler()
         self._ascend_manager_views = {}
         self._ascend_block_planes = []
         super().__init__(vllm_config, device)
@@ -312,9 +323,14 @@ class GPUModelRunnerFLV2(GPUModelRunner):
                 self.attn_groups,
             )
         if self.speculator is not None:
-            # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+            if cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+                draft = self.speculator
+                prefill = AscendDraftGraphManager(draft, self.decode_query_len)
+                decode = AscendDraftGraphManager(draft, 1)
+                draft.prefill_cudagraph_manager = prefill
+                draft.decode_cudagraph_manager = decode
+            else:
+                self.speculator.init_cudagraph_manager(cudagraph_mode)
 
         # Capture warmup providers that depend on allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
@@ -381,7 +397,17 @@ class GPUModelRunnerFLV2(GPUModelRunner):
                 self._ascend_block_planes, scheduler_output.kv_cache_block_copies
             )
 
+    def sample_tokens(self, *args, **kwargs):
+        if not self._use_mtp_sampling:
+            return super().sample_tokens(*args, **kwargs)
+        with mtp_sampling_scope():
+            return super().sample_tokens(*args, **kwargs)
+
     def shutdown(self) -> None:
+        for name in ("prefill_cudagraph_manager", "decode_cudagraph_manager"):
+            manager = getattr(self.speculator, name, None)
+            if isinstance(manager, AscendDraftGraphManager):
+                manager.release_graphs()
         if isinstance(self.cudagraph_manager, AscendModelGraphManager):
             self.cudagraph_manager.release_graphs()
         self._ascend_block_planes.clear()

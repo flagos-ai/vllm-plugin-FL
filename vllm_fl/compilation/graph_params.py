@@ -12,6 +12,8 @@ without pulling vendor operator implementations into the runner.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -62,20 +64,30 @@ class GraphParams:
         self.attn_params.clear()
 
 
-_GRAPH_PARAMS = GraphParams()
+_GRAPH_PARAMS = ContextVar("graph_params", default=GraphParams())
+
+
+@contextmanager
+def use_graph_params(params: GraphParams):
+    """Keep same-sized target and draft graph tasks in separate registries."""
+    token = _GRAPH_PARAMS.set(params)
+    try:
+        yield
+    finally:
+        _GRAPH_PARAMS.reset(token)
 
 
 def get_graph_params() -> GraphParams:
-    return _GRAPH_PARAMS
+    return _GRAPH_PARAMS.get()
 
 
 def prepare_graph_params(descriptor: BatchDescriptor) -> GraphParams:
-    _GRAPH_PARAMS.prepare_capture(descriptor)
-    return _GRAPH_PARAMS
+    get_graph_params().prepare_capture(descriptor)
+    return _GRAPH_PARAMS.get()
 
 
 def clear_graph_params() -> None:
-    _GRAPH_PARAMS.clear()
+    get_graph_params().clear()
 
 
 def weak_ref_workspace(

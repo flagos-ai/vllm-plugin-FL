@@ -127,3 +127,15 @@ def test_inconsistent_or_nontrailing_padding_is_rejected(helpers):
             helpers.pad_ascend_v2_decode_metadata(
                 metadata, metadata.query_start_loc_cpu, exact
             )
+
+
+@pytest.mark.parametrize("width", [2, 4])
+def test_mtp_padding_preserves_shared_metadata(helpers, width):
+    batch, seq = common([width, width, 0, 0], [31, 52, 0, 0], padded_tokens=4 * width)
+    starts, lengths = helpers.pad_ascend_v2_decode_metadata(
+        batch, batch.query_start_loc_cpu, seq, width
+    )
+    assert starts.tolist() == [i * width for i in range(5)]
+    assert lengths.tolist() == [31, 52, width, width]
+    assert batch.query_start_loc_cpu.diff().tolist() == [width, width, 0, 0]
+    assert seq.tolist() == [31, 52, 0, 0]

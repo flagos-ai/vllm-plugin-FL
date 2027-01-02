@@ -114,3 +114,78 @@ def test_gdn_decode_capture_updates_live_slots_and_preserves_padding():
         assert torch.count_nonzero(output[1]) == 0
         assert torch.count_nonzero(conv[0]) == 0
         assert torch.count_nonzero(state[0]) == 0
+
+
+@pytest.mark.parametrize("length", [2, 4])
+@torch.inference_mode()
+def test_mtp_graph_restores_accepted_checkpoint(length):
+    from types import SimpleNamespace
+
+    from vllm_fl.dispatch.backends.vendor.ascend.impl.gdn import (
+        AscendQwenGatedDeltaNetAttention,
+    )
+    from vllm_fl.dispatch.backends.vendor.ascend.impl.gdn_reference import gdn_decode
+
+    x, a, b, _, _, kwargs = _inputs(2 * length)
+    conv = x.new_empty(2 * length + 1, length + 2, 16).transpose(1, 2)
+    state = torch.empty(2 * length + 1, 2, 4, 4, device="npu")
+    output = x.new_empty(2 * length, 2, 4)
+    table = torch.zeros(2, length, device="npu", dtype=torch.int32)
+    accepted = torch.ones(2, device="npu", dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        uniform_spec_sequence_length=length,
+        spec_state_indices_tensor=table,
+        num_accepted_tokens=accepted,
+    )
+
+    class Layer(AscendQwenGatedDeltaNetAttention):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.enable_packed_recurrent_decode = True
+
+        def _operator_kwargs(self):
+            return kwargs
+
+    layer = Layer()
+    conv.zero_()
+    state.zero_()
+    layer._spec_decode(metadata, x, a, b, output, conv, state)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        layer._spec_decode(metadata, x, a, b, output, conv, state)
+
+    for offset in range(length):
+        for tensor in (x, a, b, conv, state):
+            tensor.normal_()
+        output.fill_(float("nan"))
+        active = offset % 2
+        base = 1 + active * length
+        table.zero_()
+        table[active].copy_(torch.arange(base, base + length, device="npu"))
+        accepted[active] = offset + 1
+        expected_conv, expected_state = conv.clone(), state.clone()
+        history = conv[base, :, offset : offset + 3].repeat(2, 1, 1)
+        recurrent = state[base + offset].repeat(2, 1, 1, 1)
+        expected = torch.empty_like(output[:length])
+        for j in range(length):
+            row = slice(active * length + j, active * length + j + 1)
+            gdn_decode(
+                x[row],
+                a[row],
+                b[row],
+                torch.ones(1, device="npu", dtype=torch.long),
+                history,
+                recurrent,
+                expected[j : j + 1],
+                packed_beta=True,
+                **kwargs,
+            )
+            expected_conv[base, :, j : j + 3].copy_(history[1])
+            expected_state[base + j].copy_(recurrent[1])
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(output.view(2, length, 2, 4)[active], expected)
+        torch.testing.assert_close(conv, expected_conv)
+        torch.testing.assert_close(state, expected_state)

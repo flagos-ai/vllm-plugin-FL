@@ -618,3 +618,28 @@ def test_rotary_vendor_initialization_calls_registration_without_kernel(monkeypa
     )
     namespace[helper.name]()
     assert calls == ["register"]
+
+
+def test_draft_task_registries_isolate_identical_descriptors(monkeypatch):
+    registry = _graph_params(monkeypatch)
+    descriptor = _Descriptor()
+    target = registry.prepare_graph_params(descriptor)
+    target.handles[descriptor].append("target")
+    prefill = registry.GraphParams()
+    decode = registry.GraphParams()
+
+    def fail_capture():
+        with registry.use_graph_params(decode):
+            registry.prepare_graph_params(descriptor)
+            registry.clear_graph_params()
+            raise RuntimeError("capture failed")
+
+    with registry.use_graph_params(prefill):
+        registry.prepare_graph_params(descriptor).handles[descriptor].append("draft")
+        with pytest.raises(RuntimeError, match="capture failed"):
+            fail_capture()
+        assert registry.get_graph_params() is prefill
+        assert prefill.handles[descriptor] == ["draft"]
+    assert not decode.handles
+    assert registry.get_graph_params() is target
+    assert target.handles[descriptor] == ["target"]
