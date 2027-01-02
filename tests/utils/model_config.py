@@ -32,10 +32,10 @@ Usage::
 
     # Apply device-specific case overrides from platform YAML.
     # This first loads tests/models/qwen3_6/27b_tp2_eager.yaml, then looks up
-    # tests/platforms/nvidia.yaml -> device_overrides.h20. If the device's
+    # tests/platforms/nvidia.yaml -> device_overrides.h100. If the device's
     # cases list contains qwen3_6/27b_tp2_eager, its llm/serve overrides are
     # merged into the base model config.
-    cfg = ModelConfig.load("qwen3_6", "27b_tp2_eager", platform="nvidia", device="h20")
+    cfg = ModelConfig.load("qwen3_6", "27b_tp2_eager", platform="nvidia", device="h100")
 
 """
 

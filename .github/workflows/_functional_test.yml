@@ -29,7 +29,7 @@ on:
         required: true
         type: string
       device:
-        description: "Device name (e.g., a100, h20)"
+        description: "Device name (e.g., a100, h100)"
         required: false
         type: string
         default: ""
@@ -99,7 +99,7 @@ jobs:
         run: bash .github/scripts/${{ inputs.platform }}/check.sh
 
       - name: Verify Hopper runner
-        if: inputs.platform == 'nvidia' && inputs.device == 'h20'
+        if: inputs.platform == 'nvidia' && inputs.device == 'h100'
         run: |
           python - <<'PY'
           import torch

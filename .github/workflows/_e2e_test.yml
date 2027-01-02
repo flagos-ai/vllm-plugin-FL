@@ -77,7 +77,7 @@ jobs:
     runs-on: ${{ fromJson(inputs.runner_labels) }}
     timeout-minutes: ${{ inputs.timeout }}
     concurrency:
-      group: ${{ inputs.platform == 'nvidia' && inputs.device == 'h20' && 'e2e-gpu-nvidia-h20' || format('e2e-{0}-{1}-{2}-{3}-{4}', github.run_id, github.run_attempt, inputs.platform, inputs.device, inputs.task) }}
+      group: ${{ inputs.platform == 'nvidia' && inputs.device == 'h100' && 'e2e-gpu-nvidia-h100' || format('e2e-{0}-{1}-{2}-{3}-{4}', github.run_id, github.run_attempt, inputs.platform, inputs.device, inputs.task) }}
       cancel-in-progress: false
       queue: max
     container:

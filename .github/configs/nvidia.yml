@@ -25,14 +25,9 @@ container_volumes:
   - /data:/data
 
 # Container options (default for all devices)
-# FlagTune has no H20 candidates for some Qwen3.6 matmul shapes yet. Keep
-# FlagGems enabled and fall back to its default Triton configs.
-# --shm-size: the dsw-hosted h20 runner does not honor --ipc=host (the
-# container gets a private 64MB /dev/shm); tmpfs charges 4KB per POSIX
-# semaphore file, so the unit pass's 16 xdist workers x flag_gems' ~1k
-# libentry locks fill it and every worker dies with SemLock ENOSPC. Where
-# --ipc=host DOES apply, docker ignores --shm-size, so this is a no-op
-# there (mirrors iluvatar.yml's --shm-size=64g).
+# Keep FlagTune disabled for the Qwen3.6 workloads and use FlagGems defaults.
+# Provide enough shared memory for xdist workers on runners that ignore
+# --ipc=host. Docker ignores --shm-size when host IPC is effective.
 container_options: >-
   --privileged
   --gpus all
@@ -59,12 +54,12 @@ devices:
       - Linux
       - X64
       - flagcicd-a100
-  h20:
+  h100:
     runner_labels:
       - self-hosted
       - Linux
       - X64
-      - flagcicd-h20
+      - flagcicd-h100
     container_options: >-
       --privileged
       --gpus all

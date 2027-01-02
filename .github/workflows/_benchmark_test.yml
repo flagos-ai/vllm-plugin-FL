@@ -28,7 +28,7 @@ on:
         required: true
         type: string
       device:
-        description: "Device name (e.g., a100, h20)"
+        description: "Device name (e.g., a100, h100)"
         required: false
         type: string
         default: ""
