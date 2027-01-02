@@ -10,6 +10,29 @@ import torch.nn.functional as F
 import torch_npu
 
 
+def topk_sigmoid(gating_output, topk, correction_bias, routed_scaling_factor):
+    """Use CANN's normalized sigmoid routing with bias applied to selection."""
+    logits = gating_output.float()
+    if not logits.shape[0]:
+        return logits.new_empty((0, topk)), logits.new_empty(
+            (0, topk), dtype=torch.int32
+        )
+    bias = correction_bias.float() if correction_bias is not None else None
+    weights, indices, _ = torch_npu.npu_moe_gating_top_k(
+        logits,
+        k=topk,
+        bias=bias,
+        k_group=1,
+        group_count=1,
+        group_select_mode=1,
+        renorm=0,
+        norm_type=1,
+        routed_scaling_factor=routed_scaling_factor,
+        eps=1e-20,
+    )
+    return weights.float(), indices.to(torch.int32)
+
+
 def fused_topk(
     gating_output: torch.Tensor,
     topk: int,

@@ -136,7 +136,48 @@ def _layer_specs(kv_cache_config):
 
 
 def _attention_kernel_view(manager, spec, kernel_block_size):
-    """Map the manager's BHNC axes to native planar K/V without a copy."""
+    """Bind packed BHNC directly or expose native planar K/V without a copy."""
+    if manager.ndim == 4 and manager.shape[1] == 1:
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVQuantMode,
+            MLAAttentionSpec,
+            SparseCacheRole,
+        )
+
+        # The sparse main cache packs all K/V heads into one token record.
+        # The index cache stores a single key vector in that same BHNC layout.
+        if (
+            type(spec) is FullAttentionSpec
+            and spec.num_head_slots == 1
+            and spec.head_size_v == spec.head_size
+        ):
+            channels = spec.num_kv_heads * (spec.head_size + spec.head_size_v)
+        elif (
+            type(spec) is MLAAttentionSpec
+            and spec.cache_role == SparseCacheRole.INDEXER
+            and spec.model_version is None
+            and spec.num_kv_heads == 1
+            and spec.head_size_v == 0
+        ):
+            channels = spec.head_size
+        else:
+            raise NotImplementedError("Unsupported Ascend single-slot attention spec")
+        if (
+            spec.num_heads != 1
+            or spec.tokens_per_state != 1
+            or spec.kv_quant_mode != KVQuantMode.NONE
+            or manager.dtype != spec.dtype
+            or spec.dtype != torch.bfloat16
+            or manager.shape[2:] != (spec.block_size, channels)
+            or manager.stride(3) != 1
+            or manager.stride(2) != channels
+        ):
+            raise NotImplementedError("Unsupported Ascend single-slot attention view")
+        if kernel_block_size != spec.block_size:
+            raise ValueError("Ascend single-slot cache requires unsplit manager blocks")
+        return manager
+
     if (
         manager.ndim != 4
         or manager.shape[1] != 2
@@ -156,6 +197,54 @@ def _attention_kernel_view(manager, spec, kernel_block_size):
         spec.num_kv_heads,
         spec.head_size,
     )
+
+
+def minimax_worker_cache_plan(cache_config, layout):
+    """Preserve LBHNC scheduler slabs and pack dense K and V within each slab."""
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    if layout != KVCacheLayout.LBHNC or len(cache_config.kv_cache_groups) != 1:
+        raise ValueError("Ascend MiniMax requires a single layer-compact LBHNC group")
+    specs, _ = _layer_specs(cache_config)
+    placements = []
+    names = set()
+    end = 0
+    backing_size = None
+    for tensor in sorted(cache_config.kv_cache_tensors, key=lambda t: t.offset):
+        if tensor.host_resident or not tensor.layers or tensor.offset < end:
+            raise ValueError("Ascend MiniMax requires disjoint device layer slabs")
+        if backing_size is not None and tensor.size != backing_size:
+            raise ValueError("Ascend MiniMax requires a single backing allocation")
+        backing_size = tensor.size
+        spec = specs[tensor.layers[0]]
+        if any(specs[name] != spec for name in tensor.layers):
+            raise ValueError("Ascend MiniMax requires uniform specs within a placement")
+        if names.intersection(tensor.layers) or len(set(tensor.layers)) != len(
+            tensor.layers
+        ):
+            raise ValueError("Ascend MiniMax cannot overlay cache layers")
+        names.update(tensor.layers)
+        blocks = cache_config.num_blocks_of(tensor)
+        layers = len(tensor.layers)
+        logical = compute_layout_strides(spec, blocks, layers, layout)
+        physical = compute_layout_strides(spec, blocks, layers, KVCacheLayout.LHBNC)
+        if (
+            logical[:2] != (tensor.layer_stride, tensor.block_stride)
+            or logical[0] != physical[0]
+        ):
+            raise ValueError(
+                "Ascend MiniMax cache placement cannot preserve layer bounds"
+            )
+        end = tensor.offset + layers * tensor.layer_stride
+        if end > tensor.size:
+            raise ValueError(
+                "Ascend MiniMax cache placement exceeds the backing allocation"
+            )
+        placements.append(replace(tensor, block_stride=physical[1]))
+    if names != set(specs):
+        raise ValueError("Ascend MiniMax cache plan is missing layer placements")
+    return replace(cache_config, kv_cache_tensors=placements), KVCacheLayout.LHBNC
 
 
 def allocate_ascend_kv_cache(
@@ -203,19 +292,24 @@ def allocate_ascend_kv_cache(
         manager_views = allocate_kv_cache(
             kv_cache_config, device, layout, kernel_block_sizes=None
         )
+        has_packed = False
         for name, manager in manager_views.items():
             spec = specs[name]
             if isinstance(spec, AttentionSpec):
                 kernel_size = kernel_block_sizes[group_ids[name]]
                 bind_views[name] = _attention_kernel_view(manager, spec, kernel_size)
-                # Each plane is individually contiguous across its blocks;
-                # flattening the whole BHNC manager would allocate a copy.
-                planes.extend((manager[:, 0], manager[:, 1]))
+                has_packed |= manager.shape[1] == 1
+                # Keep the manager block stride for each packed or planar row.
+                planes.extend(manager.unbind(dim=1))
             elif isinstance(spec, MambaSpec):
                 bind_views[name] = manager
                 planes.append(manager)
             else:
                 raise NotImplementedError(f"Unsupported Ascend KV spec: {type(spec)}")
+        # LHBNC overlays separate groups from offset zero. A packed token row
+        # and a planar K/V row then assign different bytes to the same block ID.
+        if has_packed and len({group_ids[name] for name in manager_views}) > 1:
+            raise ValueError("Ascend packed cache requires a single allocated KV group")
     else:
         sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
         if len(sizes) != 1:

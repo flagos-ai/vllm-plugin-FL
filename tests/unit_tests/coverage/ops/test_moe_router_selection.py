@@ -951,6 +951,42 @@ class TestFusedTopKBiasRouterComputeRouting:
         torch.testing.assert_close(weights, torch.tensor([[0.5, 0.5]]))
         assert ids.tolist() == [[0, 1]]
 
+    def test_ascend_normalized_sigmoid_uses_dispatch_and_masks_padding(
+        self, monkeypatch
+    ):
+        bias = torch.nn.Parameter(torch.arange(8, dtype=torch.float32))
+        router = self._router(
+            scoring_func="sigmoid",
+            renormalize=True,
+            routed_scaling_factor=2.0,
+            e_score_correction_bias=bias,
+        )
+        recorded = {}
+
+        def provider(logits, topk, correction_bias, scale):
+            recorded.update(topk=topk, bias=correction_bias, scale=scale)
+            return logits.new_ones((2, 2)), torch.tensor([[1, 2], [3, 4]])
+
+        def resolve(name):
+            assert name == "topk_sigmoid"
+            return provider
+
+        dispatch = types.ModuleType("vllm_fl.dispatch")
+        dispatch.resolve_op = resolve
+        monkeypatch.setitem(sys.modules, "vllm_fl.dispatch", dispatch)
+        monkeypatch.setattr(fl_router, "_is_ascend_npu_tensor", lambda _: True)
+        monkeypatch.setattr(
+            fl_router, "_get_padding_mask", lambda _: torch.tensor([False, True])
+        )
+        weights, ids = router._compute_routing(
+            torch.zeros(2, 3), torch.zeros(2, 8), torch.int32
+        )
+        assert recorded["topk"] == 2 and recorded["scale"] == 2.0
+        assert recorded["bias"].data_ptr() == bias.data_ptr()
+        assert weights.tolist() == [[1.0, 1.0], [0.0, 0.0]]
+        assert ids.dtype == torch.int32
+        assert ids.tolist() == [[1, 2], [-1, -1]]
+
     def test_correction_bias_data_is_forwarded(self, monkeypatch):
         """The registered nn.Parameter .data is what reaches fused_topk_bias."""
         bias = torch.nn.Parameter(torch.tensor([0.1, 0.2, 0.3, 0.4]))

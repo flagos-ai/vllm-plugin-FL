@@ -368,6 +368,25 @@ class FusedTopKBiasRouterFL(FusedTopKBiasRouter):
                 hash_indices_table=self._hash_indices_table,
                 routed_scaling_factor=self.routed_scaling_factor,
             )
+        elif (
+            self.scoring_func == "sigmoid"
+            and self.renormalize
+            and self._hash_indices_table is None
+            and self.bias_vl is None
+            and _is_ascend_npu_tensor(router_logits)
+        ):
+            from vllm_fl.dispatch import resolve_op
+
+            topk_weights, topk_ids = resolve_op("topk_sigmoid")(
+                router_logits, self.top_k, correction_bias, self.routed_scaling_factor
+            )
+            padding = _get_padding_mask(router_logits.shape[0])
+            if padding is not None:
+                mask = padding[: router_logits.shape[0]].unsqueeze(-1)
+                topk_weights.masked_fill_(mask, 0.0)
+                topk_ids.masked_fill_(mask, -1)
+            if indices_type is not None:
+                topk_ids = topk_ids.to(indices_type)
         else:
             topk_weights, topk_ids = fused_topk_bias(
                 hidden_states=hidden_states,

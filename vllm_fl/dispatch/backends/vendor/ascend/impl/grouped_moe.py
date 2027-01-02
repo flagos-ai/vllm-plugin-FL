@@ -2,6 +2,8 @@
 
 """Unquantized Ascend experts for vLLM's modular MoE interface."""
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -20,6 +22,7 @@ def grouped_experts(
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     clamp_limit: float | None = None,
+    packed_activation: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Group routed rows for two native NPU matmuls, then reduce per token.
 
@@ -32,13 +35,19 @@ def grouped_experts(
         "silu",
         "gelu",
         "gelu_tanh",
+        "swigluoai_uninterleave",
         "silu_no_mul",
         "gelu_no_mul",
         "gelu_tanh_no_mul",
     ):
         raise NotImplementedError(f"Ascend grouped MoE activation: {activation}")
-    if clamp_limit is not None and activation != "silu":
-        raise NotImplementedError("Ascend grouped MoE clamp requires silu")
+    packed_swiglu = activation == "swigluoai_uninterleave"
+    if packed_swiglu != (packed_activation is not None):
+        raise ValueError("Ascend grouped SwiGLU-OAI requires a configured activation")
+    if clamp_limit is not None and activation not in ("silu", "swigluoai_uninterleave"):
+        raise NotImplementedError(
+            "Ascend grouped MoE clamp requires a SwiGLU activation"
+        )
 
     tokens, top_k = topk_ids.shape
     if tokens == 0:
@@ -49,6 +58,7 @@ def grouped_experts(
         and w1_bias is None
         and w2_bias is None
         and clamp_limit is None
+        and not packed_swiglu
         and activation != "gelu_tanh_no_mul"
     ):
         # Fixed-size routing keeps all indices and expert counts on device.
@@ -99,7 +109,10 @@ def grouped_experts(
         )[0]
 
     gate_up = matmul(expanded, w1, w1_bias)
-    if activation == "silu":
+    if packed_activation is not None:
+        # Use vLLM's packed gate/up interpretation and preserve FP32 intermediates.
+        activated = packed_activation(gate_up.float()).to(gate_up.dtype)
+    elif activation == "silu":
         if clamp_limit is not None:
             gate, up = gate_up.float().chunk(2, dim=-1)
             activated = (

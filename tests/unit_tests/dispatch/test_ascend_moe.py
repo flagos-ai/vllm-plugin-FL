@@ -9,6 +9,8 @@ import torch.nn.functional as F
 pytest.importorskip("torch_npu")
 flag_gems = pytest.importorskip("flag_gems")
 
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -70,6 +72,7 @@ def test_ascend_topk_softmax_renormalization(tokens):
         (17, True, True, False, "silu", None),
         (17, False, False, True, "silu", None),
         (17, False, False, False, "silu", 0.2),
+        (17, True, False, False, "swigluoai_uninterleave", 0.2),
         (17, False, False, False, "gelu", None),
         (17, False, False, False, "gelu_tanh", None),
         (17, False, False, False, "silu_no_mul", None),
@@ -91,6 +94,9 @@ def test_modular_ascend_experts_match_cpu(
     experts, hidden, intermediate = 8, 128, 64
     top_k = 1 if on_input else 3
     gated = not activation.endswith("_no_mul")
+    use_packed_swiglu = activation == "swigluoai_uninterleave"
+    alpha = 1.702 if use_packed_swiglu else 1.0
+    beta = 1.0 if use_packed_swiglu else 0.0
 
     def randn(*shape):
         return (torch.randn(*shape, generator=generator) * 0.1).bfloat16()
@@ -126,15 +132,16 @@ def test_modular_ascend_experts_match_cpu(
                     up = up.clamp(-clamp, clamp)
             else:
                 gate = gate_up
-            act = (
-                F.silu(gate)
-                if activation.startswith("silu")
-                else F.gelu(
+            if use_packed_swiglu:
+                act = gate * torch.sigmoid(alpha * gate)
+            elif activation.startswith("silu"):
+                act = F.silu(gate)
+            else:
+                act = F.gelu(
                     gate, approximate="tanh" if "tanh" in activation else "none"
                 )
-            )
             if gated:
-                act *= up
+                act *= up + beta
             result = F.linear(act.bfloat16().float(), w2[expert].float())
             if b2 is not None:
                 result += b2[expert].float()
@@ -150,12 +157,21 @@ def test_modular_ascend_experts_match_cpu(
         triton_must_not_run,
     )
     quant = FusedMoEQuantConfig.make()
+    packed_swiglu = None
+    if use_packed_swiglu:
+        with set_current_vllm_config(VllmConfig()):
+            packed_swiglu = SiluAndMulWithClamp(
+                clamp, alpha, beta, compile_native=False
+            ).forward_native
     stub = SimpleNamespace(
         _lora_context=None,
         quant_config=quant,
         w1_bias=None if b1 is None else b1.npu(),
         w2_bias=None if b2 is None else b2.npu(),
-        activation_config=ApplyMoEActivationConfig(clamp_limit=clamp),
+        activation_config=ApplyMoEActivationConfig(
+            clamp_limit=clamp, alpha=alpha, beta=beta
+        ),
+        _packed_swiglu=packed_swiglu,
     )
     npu_weights, npu_ids = weights.npu(), ids.npu()
     npu_map = None if mapping is None else mapping.npu()
