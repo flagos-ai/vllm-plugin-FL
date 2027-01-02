@@ -155,7 +155,11 @@ def test_cpu_view_registration_exposes_only_a_real_cpu_mapping(
     monkeypatch.setattr(registry, "_CPU_VIEW_OP", name)
     monkeypatch.setattr(registry, "_QUERY_OP_IMPLS", [])
     monkeypatch.setattr(registry, "_CUDA_FALLBACK_IMPLS", [])
-    monkeypatch.setattr(registry, "_is_metax_backend", lambda: vendor == "metax")
+    # During platform registration FlagGems has already detected the vendor,
+    # but neither GEMS_VENDOR nor a resolved vLLM platform is required.
+    runtime = types.ModuleType("flag_gems.runtime")
+    runtime.device = types.SimpleNamespace(vendor_name=vendor)
+    monkeypatch.setitem(sys.modules, "flag_gems.runtime", runtime)
     monkeypatch.setattr(
         registry, "_accelerator_view_from_cpu_tensor", lambda tensor: tensor + 2
     )
@@ -171,6 +175,9 @@ def test_cpu_view_registration_exposes_only_a_real_cpu_mapping(
             qualified, "CPU"
         )
         assert has_cpu_mapping is (native_cpu or vendor == "amd")
+        assert torch._C._dispatch_has_kernel_for_dispatch_key(
+            qualified, "CompositeImplicitAutograd"
+        ) is (vendor == "metax" and not native_cpu)
 
         op = getattr(torch.ops._C, name)
         tensor = torch.tensor([1.0])

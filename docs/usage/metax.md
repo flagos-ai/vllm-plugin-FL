@@ -97,13 +97,15 @@ Check `mx-smi` and select idle cards before starting. The host needs Docker,
 checkpoints. The examples use `Qwen3.5-4B` and `Qwen3.6-35B-A3B` directly under
 that directory.
 
+FlagGems automatically detects the MetaX C550.
+
 ```bash
 export MODEL_ROOT=/data/models
 export CONTAINER=metax-vllm032
 docker run -d --name "$CONTAINER" \
   --hostname vllm-plugin-fl --ipc=host --shm-size=64g \
   --device /dev/dri:/dev/dri --device /dev/mxcd:/dev/mxcd \
-  -e GEMS_VENDOR=metax -e VLLM_PLUGINS=fl \
+  -e VLLM_PLUGINS=fl \
   -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800 \
   -e MACA_VISIBLE_DEVICES=0,1,2,3 \
   -v "$MODEL_ROOT":/data/models:ro \
@@ -346,7 +348,7 @@ export CONTAINER=metax-vllm032-flagcx
 docker run -d --name "$CONTAINER" \
   --hostname vllm-plugin-fl --ipc=host --shm-size=64g \
   --device /dev/dri:/dev/dri --device /dev/mxcd:/dev/mxcd \
-  -e GEMS_VENDOR=metax -e VLLM_PLUGINS=fl \
+  -e VLLM_PLUGINS=fl \
   -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800 \
   -e MACA_VISIBLE_DEVICES=0,1,2,3 \
   -v "$MODEL_ROOT":/data/models:ro \
@@ -480,9 +482,9 @@ export FLAGCX_DEBUG_FILE=/work/flagcx-%h-%p.log
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 ```
 
-Set `VLLM_USE_V2_MODEL_RUNNER=1` on both hosts. Keep `GEMS_VENDOR=metax`,
-`VLLM_PLUGINS=fl`, `FLAGCX_PATH` and the import/library paths from the earlier
-examples. Retain the execution-RPC watchdog of 1800 seconds. Leave
+Set `VLLM_USE_V2_MODEL_RUNNER=1` on both hosts. Keep `VLLM_PLUGINS=fl`,
+`FLAGCX_PATH` and the import/library paths from the earlier examples.
+Retain the execution-RPC watchdog of 1800 seconds. Leave
 `FLAGCX_HOSTID` and `FLAGCX_CLUSTER_SPLIT_LIST` unset so the core can detect the
 real topology. A custom network plugin is optional; the pinned core provides
 built-in network adaptors when `FLAGCX_NET_ADAPTOR_PLUGIN` is unset.
