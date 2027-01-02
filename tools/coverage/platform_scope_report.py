@@ -73,7 +73,7 @@ def field(expr: ast.expr) -> str | None:
         return expr.id
     if isinstance(expr, ast.Attribute):
         if expr.attr == "type" and field(expr.value) == "device":
-            return "device_type"
+            return "tensor_device_type"
         return expr.attr
     if isinstance(expr, ast.Call):
         if field(expr.func) == "getattr" and len(expr.args) >= 2:
@@ -95,7 +95,13 @@ def foreign(test: ast.expr, vendor: str) -> bool:
         local = vendor
         known = DEVICES.keys()
         aliases = ALIASES
-    elif key == "device_type":
+    elif key in {"device_type", "tensor_device_type"}:
+        # Even on the local accelerator, a tensor can reside on the CPU.
+        # Its negative device check is not a platform exclusion.
+        if key == "tensor_device_type" and isinstance(
+            test.ops[0], (ast.NotEq, ast.NotIn)
+        ):
+            return False
         local = DEVICES[vendor]
         known = DEVICES.values()
         aliases = {}

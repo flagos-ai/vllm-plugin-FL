@@ -82,6 +82,22 @@ if vendor_name == "nvidia": single_line()
         self.assertEqual(scope.foreign_lines(source, "hygon"), {6, 8})
         self.assertEqual(scope.foreign_lines(source, "cuda"), {4, 10})
 
+    def test_tensor_fallbacks_remain_applicable(self):
+        # Graph helpers can receive CPU tensors on accelerator platforms.
+        source = """if value.device.type != "cuda":
+    return_cpu_value()
+if value.device.type not in ("gcu", "npu"):
+    return_cpu_value()
+if current_platform.device_type != "cuda":
+    non_cuda_platform()
+if value.device.type == "npu":
+    npu_tensor()
+"""
+        for vendor in ("metax", "cuda", "hygon"):
+            self.assertEqual(scope.foreign_lines(source, vendor), {6, 8})
+        self.assertEqual(scope.foreign_lines(source, "gcu"), {8})
+        self.assertEqual(scope.foreign_lines(source, "ascend"), set())
+
     def test_file_regions_and_totals(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
