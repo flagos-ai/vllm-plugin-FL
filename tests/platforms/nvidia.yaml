@@ -15,7 +15,7 @@
 # CUDA-Based Platform Configuration
 # Flexible test selection mechanism for NVIDIA GPU environments
 #
-# This platform configuration supports multiple device types (a100, a800, h100, h20)
+# This platform configuration supports multiple device types (a100, a800, h100)
 # Users can modify the following:
 # - functional: Add/remove test case names in the support lists
 #   Example: aquila: ["tp2_pp2", "tp4_pp2"] -> add or remove items
@@ -45,10 +45,6 @@ device_types:
     compute_capability: "9.0"
     memory_gb: 80
     tags: [hopper, fp8, bf16]
-  h20:
-    compute_capability: "9.0"
-    memory_gb: 140
-    tags: [hopper, fp8, bf16, china-variant]
 
 # Default numerical tolerance for result comparison (used when device doesn't override)
 tolerance:
@@ -61,7 +57,6 @@ device_overrides:
     tolerance:
       inference:
         default: {rtol: 1e-4, atol: 1e-7}
-  h20:
     cases:
       - qwen3_6/27b_tp2_eager
       - qwen3_6/27b_tp2_graph
@@ -126,14 +121,12 @@ a100:
         enabled: true
         types: ["throughput", "latency", "serve"]
 
-h20:
-  name: "h20"
+h100:
+  name: "h100"
   tests:
     unit:
       include: "*"
-      # Same #689-reconciliation excludes as a100 (see above); the registry
-      # pair also failed h20-only before the rebase (dsw-worker Hopper
-      # specificity, bisection 11-03) — tracked with the upstream owner.
+      # Same #689-reconciliation excludes as a100 (see above).
       exclude:
         - test_op_schema_registry.py
         - test_musa_collective_splitting.py

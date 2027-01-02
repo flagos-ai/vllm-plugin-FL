@@ -94,7 +94,7 @@ jobs:
         run: bash .github/scripts/${{ inputs.platform }}/check.sh
 
       - name: Verify Hopper runner
-        if: inputs.platform == 'nvidia' && inputs.device == 'h20'
+        if: inputs.platform == 'nvidia' && inputs.device == 'h100'
         run: |
           python - <<'PY'
           import torch

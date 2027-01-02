@@ -29,7 +29,7 @@ on:
         required: true
         type: string
       device:
-        description: "Device name (e.g., a100, h20)"
+        description: "Device name (e.g., a100, h100)"
         required: false
         type: string
         default: ""
@@ -99,7 +99,7 @@ jobs:
         run: bash .github/scripts/${{ inputs.platform }}/check.sh
 
       - name: Verify Hopper runner
-        if: inputs.platform == 'nvidia' && inputs.device == 'h20'
+        if: inputs.platform == 'nvidia' && inputs.device == 'h100'
         run: |
           python - <<'PY'
           import torch
@@ -129,6 +129,15 @@ jobs:
             --device ${{ inputs.device }} \
             --scope functional
 
+      - name: Build platform-applicable coverage for FlagCICD
+        id: scope
+        continue-on-error: true
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          python tools/coverage/platform_scope_report.py "$PLATFORM" \
+            "coverage-$PLATFORM.json" "coverage-applicable-$PLATFORM.json"
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -139,10 +148,11 @@ jobs:
             test-results-${{ inputs.platform }}.xml
             test-results-${{ inputs.platform }}.json
             coverage-${{ inputs.platform }}.json
+            coverage-applicable-${{ inputs.platform }}.json
 
       - name: Check FlagCICD authentication
         id: flagcicd
-        if: ${{ !cancelled() && hashFiles(format('coverage-{0}.json', inputs.platform)) != '' }}
+        if: steps.scope.outcome == 'success'
         env:
           FLAGCICD_API_TOKEN: ${{ secrets.FLAGCICD_API_TOKEN }}
         run: |
@@ -153,11 +163,11 @@ jobs:
             echo "FlagCICD: upload skipped because credentials are unavailable; reports were retained as artifacts." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload combined coverage report to FlagCICD
+      - name: Upload platform-applicable coverage to FlagCICD
         if: steps.flagcicd.outputs.configured == 'true'
         uses: flagos-ai/FlagOps/actions/post-pytest-report@v2
         continue-on-error: true
         with:
           backend_url: 'https://flagcicd.flagos.net/flagcicd/api/v1/cicd/metrics/'
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
-          report_path: 'coverage-${{ inputs.platform }}.json'
+          report_path: 'coverage-applicable-${{ inputs.platform }}.json'
